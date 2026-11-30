@@ -122,7 +122,7 @@ campaign on `f2z-target` (Debian 13, kernel 6.12, nftables, 8 vCPU, 16 GiB)
 measured a cold restart with 65,536 installed bans reaching readiness in 373 s,
 idle at 12 % of one core at that size and 3.5 % with 20,000 bans, and a healthy
 stop of about one second; these are measurements on that host, not guarantees.
-ARM64, ARM and MIPS artifacts have build/static/QEMU smoke evidence, not live
-hardware enforcement qualification. See the
+The ARM64 artifact has build/static/QEMU smoke evidence, not live hardware
+enforcement qualification. See the
 [release notes](../../RELEASE_NOTES.md)
 and [migration verification](../guides/migration-from-fail2ban.md#verify-protection).

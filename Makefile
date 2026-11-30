@@ -24,7 +24,7 @@ help:
 		install 'Install the native release executable into $$(PREFIX)/bin (root)' \
 		lint 'Static analysis: zig fmt --check, shellcheck, yamllint' \
 		release 'Build a stripped ReleaseSafe executable (RELEASE_TARGET)' \
-		release-all 'Build all five release architectures into separate prefixes' \
+		release-all 'Build both release architectures into separate prefixes' \
 		test 'Run one delivered daemon/client smoke check' \
 		test-full 'Run the firewall parser suites and the assembled daemon suites'
 

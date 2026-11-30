@@ -7,9 +7,9 @@ library.
 
 Selected live release qualification passed on Debian 13 x86_64 using the stripped
 `x86_64-linux-musl` executable before the version-only change from the unpublished 0.3.1
-candidate to 0.4.0. Rebuilt artifacts passed cross-build and native/emulated command checks. ARM64, ARMv7
-hard float and both MIPS32r2 soft-float byte orders have cross-build/static-inspection/QEMU
-smoke tiers, with no real-hardware or kernel-enforcement claim. Journal input uses journald and `journalctl`; iptables
+candidate to 0.4.0. Rebuilt artifacts passed cross-build and native/emulated command checks. The ARM64
+artifact has a cross-build/static-inspection/QEMU smoke tier, with no real-hardware or
+kernel-enforcement claim. Journal input uses journald and `journalctl`; iptables
 and ipset enforcement use those host tools with fixed argument arrays; nftables enforcement talks
 directly to the kernel through netlink. The 0.4.1 SSH-default repair passed isolated log-only journal-origin and restart checks
 on Debian 13 and Ubuntu 24.04, covering split-session and single-executable SSH layouts.

@@ -32,9 +32,9 @@ every file you intend to install. A matching checksum establishes integrity
 relative to the checksum file. Attestation adds build provenance, not a guarantee
 that the source or toolchain is defect-free.
 
-The packet has 13 assets: five executables, the unit, example config, installer,
+The packet has 10 assets: two executables, the unit, example config, installer,
 two man pages, LICENSE, SQLITE-NOTICE.md and SHA256SUMS.
-There are 12 content entries in the checksum file. No separate client asset ships.
+There are 9 content entries in the checksum file. No separate client asset ships.
 
 ## Inspect static linkage
 
@@ -98,9 +98,6 @@ inspection; fail2zig's native nftables path does not require `nft`.
 | ----------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `x86_64-linux-musl`     | Selected Debian 13 live systemd/foreground, file/journal, backend, identity, recovery and migration checks. |
 | `aarch64-linux-musl`    | Static cross-build, ELF inspection and QEMU command smoke.                                                  |
-| `arm-linux-musleabihf`  | ARM hard float; static cross-build, ELF inspection and QEMU command smoke.                                  |
-| `mips-linux-musleabi`   | MIPS32r2 soft float, big endian; static cross-build, ELF inspection and QEMU smoke.                         |
-| `mipsel-linux-musleabi` | MIPS32r2 soft float, little endian; static cross-build, ELF inspection and QEMU smoke.                      |
 
 The 0.4.0 release established the selected Debian 13 x86_64 baseline. The 0.4.1
 SSH repair added isolated Debian and Ubuntu journal-origin and restart checks; that

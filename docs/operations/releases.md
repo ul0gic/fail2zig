@@ -48,9 +48,9 @@ verifies which GitHub workflow, PR and source produced the evidence.
 3. GitHub verifies the successful run and merged PR. The actual tested Git tree
    must equal the released source tree, even if squash or rebase changed the commit
    ID. A head-only checkout, stale base, docs-only run or stale attempt is refused.
-4. GitHub builds all five release executables in parallel. The x86 executable must
-   match the PR-tested SHA-256. The other four targets receive ELF/static-link
-   validation; there is no independent second build of those four targets.
+4. GitHub builds both release executables in parallel. The x86 executable must
+   match the PR-tested SHA-256. The aarch64 executable receives ELF/static-link
+   validation; there is no independent second build of it.
 5. The workflow assembles the fixed package, generates `SHA256SUMS`, and attests its
    source and toolchain. The run summary prints every payload hash and the digest
    of `SHA256SUMS`. Download the verified package artifact for any additional
@@ -80,6 +80,6 @@ that run's exact source commit. There is no silent fallback that reruns the suit
 during release. An older source that no longer has verifiable evidence must be
 requalified through a current release PR or an explicitly selected main run.
 
-The package still contains five executables, eight support files and
+The package contains two executables (x86_64 and aarch64), seven support files and
 `SHA256SUMS`. Verify downloads using the manifest; provenance adds origin evidence.
-The workflow no longer requires a developer-machine rebuild of all five targets.
+The workflow does not require a developer-machine rebuild of either target.
