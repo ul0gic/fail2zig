@@ -130,7 +130,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         missing_sources += @intFromBool(entry.state == .missing);
                     }
                     decisions +|= jail.summary.decisions;
-                    installed +|= self.rangeConfirmed(&jail, now, self.confirmationKnown(effect_ms));
+                    installed +|= rangeConfirmed(self, &jail, now, self.confirmationKnown(effect_ms));
                 }
                 if (self.published_effects) |effects| healthy = healthy and !(effects.uncertain and !self.published_view.transient_uncertain);
                 if (self.backend_failure != null) healthy = false;
@@ -198,7 +198,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .intake_waiting = self.published_intake_waiting,
                     .footprint = self.published_footprint,
                     .pool = self.published_pool,
-                    .sources = try self.captureSources(&memory, redact),
+                    .sources = try captureSources(self, &memory, redact),
                 };
             };
             var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = limit };
@@ -271,7 +271,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 for (snapshot.perJail()) |series| {
                     const jail = self.findJail(series.name()) orelse continue;
                     var kept = series;
-                    kept.active_bans = self.rangeConfirmed(jail, now, self.confirmationKnown(effect_ms));
+                    kept.active_bans = rangeConfirmed(self, jail, now, self.confirmationKnown(effect_ms));
                     kept.source_state = sourceState(jail);
                     snapshot.jails[live] = kept;
                     live += 1;

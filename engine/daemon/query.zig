@@ -202,7 +202,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.mem.eql(u8, &generation, &self.published_generation);
         }
         pub fn expiredKey(index: usize) query_v1.ItemKey {
-            var bytes = [_]u8{0xff} ** 33;
+            var bytes = @as([33]u8, @splat(0xff));
             std.mem.writeInt(u16, bytes[31..33], @intCast(index), .big);
             return query_v1.ItemKey.init(&bytes);
         }
@@ -328,7 +328,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var now: i64 = undefined;
             var known: bool = undefined;
             self.mutex.lock();
-            if (!self.fenceMatches(fence)) {
+            if (!fenceMatches(self, fence)) {
                 self.mutex.unlock();
                 return error.InvalidatedCursor;
             }
@@ -353,7 +353,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 {
                     self.mutex.lock();
                     defer self.mutex.unlock();
-                    if (!self.fenceMatches(fence)) return error.InvalidatedCursor;
+                    if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
                     const jail = &self.jails[i];
                     if (self.jailEnforces(jail) and fence.pending) return error.HistoryUnavailable;
                     if (!self.jailEnforces(jail) and jail.retry_revision == null) return error.HistoryUnavailable;
@@ -377,7 +377,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 {
                     self.mutex.lock();
                     defer self.mutex.unlock();
-                    if (!self.fenceMatches(fence)) return error.InvalidatedCursor;
+                    if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
                     const jail = &self.jails[i];
                     enforcing = self.jailEnforces(jail);
                     if (enforcing) {
@@ -422,7 +422,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         {
                             self.mutex.lock();
                             defer self.mutex.unlock();
-                            if (!self.fenceMatches(fence)) return error.InvalidatedCursor;
+                            if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
                             const range = self.jails[i].owner_range;
                             @memcpy(owners[owner_count..][0..count], self.owner_active[range.start + start + batch ..][0..count]);
                         }
@@ -448,11 +448,11 @@ pub fn Methods(comptime Coordinator: type) type {
             try reader.commitTransaction();
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (!self.fenceMatches(fence)) return error.InvalidatedCursor;
+            if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
             return .{ .jails = jails };
         }
         pub fn queryResponse(self: *Coordinator, a: std.mem.Allocator, body: []const u8, peer_class: query_v1.PeerClass) !shared.Response {
-            return self.queryResponseInner(a, body, peer_class) catch |failure| switch (failure) {
+            return queryResponseInner(self, a, body, peer_class) catch |failure| switch (failure) {
                 error.ResponseTooLarge => .{ .err = .{ .code = 413, .message = try a.dupe(u8, "response exceeds 1 MiB") } },
                 error.InvalidatedCursor => .{ .err = .{ .code = 409, .message = try a.dupe(u8, "cursor expired or observation changed; restart pagination without a cursor") } },
                 error.HistoryUnavailable => .{ .err = .{ .code = 503, .message = try a.dupe(u8, "query source is not available") } },
@@ -465,7 +465,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const arena = arena_state.allocator();
             const requested_kind = query_v1.requestedKind(arena, body);
             if (peer_class == .monitor and requested_kind != null and query_v1.requiresAdmin(requested_kind.?)) {
-                const result = try query_v1.handle(a, body, peer_class, [_]u8{0} ** 32, .{});
+                const result = try query_v1.handle(a, body, peer_class, @as([32]u8, @splat(0)), .{});
                 return switch (result) {
                     .payload => |bytes| .{ .ok = .{ .payload = bytes } },
                     .failure => |failure| .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
@@ -519,7 +519,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.mutex.lock();
                 defer self.mutex.unlock();
                 generation = self.published_generation;
-                if (firewall_request or requested_kind == .scopes) fence = try self.captureFence();
+                if (firewall_request or requested_kind == .scopes) fence = try captureFence(self);
                 if (firewall_request) {
                     firewall_source = if (self.firewall_observation_cache) |cache| .{ .cache = .{
                         .ctx = cache,
@@ -527,9 +527,9 @@ pub fn Methods(comptime Coordinator: type) type {
                         .origin_ctx = self,
                         .origin = firewallOrigin,
                     } } else .{ .unavailable = self.firewall_observation_unavailable };
-                } else if (requested_kind == .config) config_view = try self.copyConfig(&memory.?, peer_class == .monitor);
+                } else if (requested_kind == .config) config_view = try copyConfig(self, &memory.?, peer_class == .monitor);
             }
-            if (requested_kind == .scopes) scopes_view = try self.copyScopes(&memory.?, body, arena, &fence.?);
+            if (requested_kind == .scopes) scopes_view = try copyScopes(self, &memory.?, body, arena, &fence.?);
             var status_query = StatusQuery{ .coordinator = self, .redact = peer_class == .monitor };
             var history_query = HistoryQuery{ .coordinator = self, .generation = generation, .details = history_details, .memory = if (history_details) &memory.? else null };
             const result = try query_v1.handle(
@@ -554,7 +554,7 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             if (firewall_request) {
                 self.mutex.lock();
-                const coherent = self.fenceMatches(&fence.?);
+                const coherent = fenceMatches(self, &fence.?);
                 self.mutex.unlock();
                 if (!coherent) {
                     result.deinit(a);

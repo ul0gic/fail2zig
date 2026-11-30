@@ -41,7 +41,7 @@ pub const Policy = struct {
     }
     pub fn encode(self: Policy) Error![policy_bytes]u8 {
         try self.validate();
-        var bytes = [_]u8{0} ** policy_bytes;
+        var bytes = @as([policy_bytes]u8, @splat(0));
         @memcpy(bytes[0..4], "F2RP");
         bytes[4] = 2;
         bytes[5] = @intFromBool(self.enforce);

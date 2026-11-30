@@ -116,7 +116,7 @@ pub fn Methods(comptime Store: type) type {
                 try insert.int(5, now_us);
                 try insert.done();
             }
-            try self.touchMigrationRunTx(run_id, null, now_us);
+            try touchMigrationRunTx(self, run_id, null, now_us);
             try self.fault(.after_migration_step_intent);
             try self.commitTransaction();
             return seq;
@@ -136,7 +136,7 @@ pub fn Methods(comptime Store: type) type {
             try update.int(5, now_us);
             try update.done();
             if (self.api.changes(self.db) != 1) return error.MigrationStepMissing;
-            try self.touchMigrationRunTx(run_id, state, now_us);
+            try touchMigrationRunTx(self, run_id, state, now_us);
             try self.fault(.after_migration_step_outcome);
             try self.commitTransaction();
         }
@@ -299,8 +299,8 @@ pub fn Methods(comptime Store: type) type {
                 std.mem.writeInt(u64, &counter, item.seq, .little);
                 const decision_id = effects.hashParts("fail2zig-migration-owner-v1", &.{ &run_id, &counter });
                 // Why: With the activation ledger a rerun skips rows already activated, so it cannot reinstate an owner since released.
-                if (ledger and !try self.recordMigrationActivationTx(run_id, item.seq, now)) {
-                    if (try self.migrationOwnerCurrentTx(try (try effects.Scope.exact(scope)).key(installation), item.jail[0..item.jail_len], decision_id)) activated += 1;
+                if (ledger and !try recordMigrationActivationTx(self, run_id, item.seq, now)) {
+                    if (try migrationOwnerCurrentTx(self, try (try effects.Scope.exact(scope)).key(installation), item.jail[0..item.jail_len], decision_id)) activated += 1;
                     continue;
                 }
                 if (lease == .finite and lease.finite <= now) continue;
@@ -332,7 +332,7 @@ pub fn Methods(comptime Store: type) type {
                 if (native) |owner| {
                     const native_live = owner.permanent or (owner.deadline_us orelse 0) > now;
                     if (native_live) {
-                        try self.recordMigrationConflictTx(run_id, item.seq, &item.scope, jail, item.lease_kind, item.deadline_us, now);
+                        try recordMigrationConflictTx(self, run_id, item.seq, &item.scope, jail, item.lease_kind, item.deadline_us, now);
                         const extend = !owner.permanent and lease == .finite and (owner.deadline_us orelse 0) < lease.finite;
                         if (extend) {
                             _ = try self.setOwnerTx(

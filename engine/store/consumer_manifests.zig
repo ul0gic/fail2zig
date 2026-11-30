@@ -296,7 +296,7 @@ pub fn Methods(comptime Store: type) type {
             for (manifest.required, saved_snapshot.states[0..saved_snapshot.count]) |requirement, state| {
                 try self.checkRequiredState(requirement, saved_snapshot.status == .first_use);
                 if (state.revision != 0 and state.format_version != requirement.format_version) return error.InvalidConsumer;
-                try self.checkConsumerRevision(requirement.key, state.revision, .{ .value = state.valid_until_us });
+                try checkConsumerRevision(self, requirement.key, state.revision, .{ .value = state.valid_until_us });
             }
             try self.commitTransaction();
         }
@@ -324,7 +324,7 @@ pub fn Methods(comptime Store: type) type {
             for (batch.dependencies) |dependency| {
                 for (manifest.required) |requirement| {
                     if (consumers.Key.eql(requirement.key, dependency.key)) break;
-                } else try self.checkSharedDnsDependency(manifest, batch, dependency);
+                } else try checkSharedDnsDependency(self, manifest, batch, dependency);
             }
             try self.checkConsumerBatch(batch, allow_history);
         }
@@ -363,10 +363,10 @@ pub fn Methods(comptime Store: type) type {
             try self.fault(.after_manifest_ready);
         }
         pub fn commitConsumerInput(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch) Error!void {
-            try self.consumerInput(manifest, batch, false);
+            try consumerInput(self, manifest, batch, false);
         }
         pub fn bootstrapConsumerManifest(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch) Error!void {
-            try self.consumerInput(manifest, batch, true);
+            try consumerInput(self, manifest, batch, true);
         }
         fn consumerInput(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, initialize: bool) Error!void {
             try self.beginAdmissionWrite();
@@ -437,7 +437,7 @@ pub fn Methods(comptime Store: type) type {
         }
         pub fn checkConsumerBatch(self: *Store, batch: consumers.Batch, allow_history: bool) Error!void {
             for (batch.dependencies) |dependency|
-                try self.checkConsumerRevision(dependency.key, dependency.expected_revision, .{ .value = dependency.valid_until_us });
+                try checkConsumerRevision(self, dependency.key, dependency.expected_revision, .{ .value = dependency.valid_until_us });
             for (batch.deltas) |delta| {
                 if (delta.key.kind == .history and !allow_history) return error.InvalidHistoryTransition;
                 if (dnsAuthority(delta.key) and (delta.expected_revision != 0 or delta.format_version != 1 or delta.valid_until_us != null or !std.mem.eql(
@@ -445,7 +445,7 @@ pub fn Methods(comptime Store: type) type {
                     delta.payload,
                     &delta.key.generation,
                 ))) return error.InvalidConsumer;
-                try self.checkConsumerRevision(delta.key, delta.expected_revision, null);
+                try checkConsumerRevision(self, delta.key, delta.expected_revision, null);
             }
             _ = try self.checkConsumerTime(batch);
         }
@@ -551,7 +551,7 @@ pub fn Methods(comptime Store: type) type {
             for ([_][:0]const u8{
                 "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
                 "UPDATE retry_escalation_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-            }) |sql| report.retry_rows = std.math.add(u32, report.retry_rows, try self.rekeyRows(sql, jail, legacy, planned)) catch return error.StorageLimit;
+            }) |sql| report.retry_rows = std.math.add(u32, report.retry_rows, try rekeyRows(self, sql, jail, legacy, planned)) catch return error.StorageLimit;
             try self.rekeyGenerationTablesTx(jail, legacy, planned, &report);
             switch (cursors) {
                 .none => {},
@@ -596,7 +596,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn rekeyGenerationTablesTx(self: *Store, jail: []const u8, old: [32]u8, new: [32]u8, report: *RekeyReport) Error!void {
             report.manifests = std.math.add(u32, report.manifests, try self.rekeyConsumerManifestsTx(jail, old, new)) catch return error.StorageLimit;
             for (generation_statements) |entry| {
-                const rows = try self.rekeyRows(entry.sql, jail, old, new);
+                const rows = try rekeyRows(self, entry.sql, jail, old, new);
                 const total: *u32 = switch (entry.counted) {
                     .pending => &report.pending_receipts,
                     .manifests => &report.manifests,

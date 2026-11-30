@@ -4,6 +4,8 @@
 // Holds: Nothing is recorded on a thread that has not called attach; every recording entry point returns early while attached is false.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const build_options = @import("build_options");
 const posix = std.posix;
 
@@ -146,18 +148,18 @@ const Totals = struct {
     wall_ns: u64 = 0,
     cpu_ns: u64 = 0,
     sum_ns: u64 = 0,
-    buckets: [bucket_count]u64 = [_]u64{0} ** bucket_count,
+    buckets: [bucket_count]u64 = @as([bucket_count]u64, @splat(0)),
 };
 
 const Snapshot = struct {
-    sections: [section_count]Totals = [_]Totals{.{}} ** section_count,
-    max_ns: [section_count]u64 = [_]u64{0} ** section_count,
-    counters: [counter_count]u64 = [_]u64{0} ** counter_count,
-    gauges: [gauge_count]u64 = [_]u64{0} ** gauge_count,
-    limit_used: [limit_count]u64 = [_]u64{0} ** limit_count,
-    limit_max: [limit_count]u64 = [_]u64{0} ** limit_count,
-    limit_peak: [limit_count]u64 = [_]u64{0} ** limit_count,
-    events: [event_count]u64 = [_]u64{0} ** event_count,
+    sections: [section_count]Totals = @splat(.{}),
+    max_ns: [section_count]u64 = @as([section_count]u64, @splat(0)),
+    counters: [counter_count]u64 = @as([counter_count]u64, @splat(0)),
+    gauges: [gauge_count]u64 = @as([gauge_count]u64, @splat(0)),
+    limit_used: [limit_count]u64 = @as([limit_count]u64, @splat(0)),
+    limit_max: [limit_count]u64 = @as([limit_count]u64, @splat(0)),
+    limit_peak: [limit_count]u64 = @as([limit_count]u64, @splat(0)),
+    events: [event_count]u64 = @as([event_count]u64, @splat(0)),
     events_suppressed: u64 = 0,
     clock_failures: u64 = 0,
     write_failures: u64 = 0,
@@ -166,15 +168,15 @@ const Snapshot = struct {
 };
 
 const State = struct {
-    timer: std.time.Timer = undefined,
+    timer: shared.clock.Timer = undefined,
     journal: ?posix.fd_t = null,
     child_wall_ns: u64 = 0,
     child_cpu_ns: u64 = 0,
     total: Snapshot = .{},
     at_summary: Snapshot = .{},
-    window_max_ns: [section_count]u64 = [_]u64{0} ** section_count,
-    window_event_lines: [event_count]u8 = [_]u8{0} ** event_count,
-    headroom_alerted: [limit_count]bool = [_]bool{false} ** limit_count,
+    window_max_ns: [section_count]u64 = @as([section_count]u64, @splat(0)),
+    window_event_lines: [event_count]u8 = @as([event_count]u8, @splat(0)),
+    headroom_alerted: [limit_count]bool = @as([limit_count]bool, @splat(false)),
     last_backlog_ns: ?u64 = null,
     started_wall_ns: u64 = 0,
     last_summary_ns: u64 = 0,
@@ -212,7 +214,7 @@ fn timedFsync(fd: c_int) callconv(.c) c_int {
 }
 
 fn clockNs(id: posix.clockid_t) u64 {
-    const ts = posix.clock_gettime(id) catch {
+    const ts = sys.clock_gettime(id) catch {
         state.total.clock_failures += 1;
         return 0;
     };
@@ -225,7 +227,7 @@ fn threadStimeUs() u64 {
 }
 
 pub fn attach() void {
-    state.timer = std.time.Timer.start() catch |err| {
+    state.timer = shared.clock.Timer.start() catch |err| {
         std.log.err("diag: timer unavailable: {s}", .{@errorName(err)});
         return;
     };
@@ -242,20 +244,20 @@ pub fn attach() void {
 }
 
 fn openJournal() void {
-    const dir = posix.getenv("FAIL2ZIG_DIAG_DIR") orelse return;
+    const dir = sys.getenv("FAIL2ZIG_DIAG_DIR") orelse return;
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrintZ(&path_buffer, "{s}/" ++ journal_name, .{dir}) catch {
         std.log.err("diag: FAIL2ZIG_DIAG_DIR is too long; no event journal", .{});
         return;
     };
-    state.journal = posix.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch |err| {
+    state.journal = sys.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch |err| {
         std.log.err("diag: cannot open {s}: {s}; no event journal", .{ path, @errorName(err) });
         return;
     };
     std.log.info("diag: event journal {s}", .{path});
     var line: [512]u8 = undefined;
     var stream = std.io.fixedBufferStream(&line);
-    stream.writer().print("{{\"ts_ms\":{d},\"type\":\"start\",\"version\":\"{s}\",\"pid\":{d}}}\n", .{ std.time.milliTimestamp(), build_options.version, std.os.linux.getpid() }) catch return;
+    stream.writer().print("{{\"ts_ms\":{d},\"type\":\"start\",\"version\":\"{s}\",\"pid\":{d}}}\n", .{ shared.clock.milliTimestamp(), build_options.version, std.os.linux.getpid() }) catch return;
     writeLine(stream.getWritten());
 }
 
@@ -327,7 +329,7 @@ pub fn ingestBacklog(jails: anytype) void {
         for (session.file.sources.sources.items) |source| {
             const file = source.file orelse continue;
             const saved = source.committed orelse continue;
-            const stat = posix.fstat(file.handle) catch continue;
+            const stat = sys.fstat(file.handle) catch continue;
             if (stat.ino != saved.inode) continue;
             bytes +|= (std.math.cast(u64, stat.size) orelse 0) -| saved.offset;
         }
@@ -398,7 +400,7 @@ pub fn event(kind: Event, detail: EventDetail) void {
     var stream = std.io.fixedBufferStream(&line);
     const w = stream.writer();
     const subject = detail.subject[0..@min(detail.subject.len, max_subject_bytes)];
-    w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"event\",\"kind\":\"{s}\",\"subject\":", .{ std.time.milliTimestamp(), elapsedS(), @tagName(kind) }) catch return writeFailed();
+    w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"event\",\"kind\":\"{s}\",\"subject\":", .{ shared.clock.milliTimestamp(), elapsedS(), @tagName(kind) }) catch return writeFailed();
     std.json.encodeJsonString(subject, .{}, w) catch return writeFailed();
     if (detail.cause.len != 0) {
         w.writeAll(",\"cause\":") catch return writeFailed();
@@ -425,7 +427,7 @@ fn writeLine(bytes: []const u8) void {
     const fd = state.journal orelse return;
     var written: usize = 0;
     while (written < bytes.len) {
-        const n = posix.write(fd, bytes[written..]) catch return writeFailed();
+        const n = sys.write(fd, bytes[written..]) catch return writeFailed();
         if (n == 0) return writeFailed();
         written += n;
     }
@@ -500,8 +502,8 @@ fn summarize(now_ns: u64) void {
     defer {
         state.last_summary_ns = now_ns;
         state.at_summary = state.total;
-        state.window_max_ns = [_]u64{0} ** section_count;
-        state.window_event_lines = [_]u8{0} ** event_count;
+        state.window_max_ns = @as([section_count]u64, @splat(0));
+        state.window_event_lines = @as([event_count]u8, @splat(0));
     }
     if (state.journal == null) return;
     const total = &state.total;
@@ -525,7 +527,7 @@ fn writeSummary(w: anytype, now_ns: u64, proc_ns: u64, coord_ns: u64, attributed
     const total = &state.total;
     const prior = &state.at_summary;
     try w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"summary\",\"window_ms\":{d},\"proc_cpu_ms\":{d},\"coord_cpu_ms\":{d},\"coord_stime_ms\":{d},\"other_thr_cpu_ms\":{d},\"unattributed_coord_cpu_ms\":{d}", .{
-        std.time.milliTimestamp(),
+        shared.clock.milliTimestamp(),
         (now_ns -| state.started_wall_ns) / std.time.ns_per_s,
         ms(now_ns -| state.last_summary_ns),
         ms(proc_ns),

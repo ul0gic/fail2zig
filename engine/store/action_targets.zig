@@ -58,7 +58,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn prepareActionTargetsTx(self: *Store, intent: action_outcome.Intent, now: i64) Error!void {
             try intent.validate();
             var existing: [action_outcome.max_targets_per_action]action_outcome.Target = undefined;
-            const existing_count = try self.readActionTargetsTx(intent.action_id, &existing);
+            const existing_count = try readActionTargetsTx(self, intent.action_id, &existing);
             if (existing_count != 0) {
                 if (existing_count != action_outcome.max_targets_per_action) return error.InvalidActionTarget;
                 for (existing, 0..) |target, index| {
@@ -93,7 +93,7 @@ pub fn Methods(comptime Store: type) type {
             if (std.mem.allEqual(u8, &action_id, 0) or self.schema_version < 21) return error.InvalidActionTarget;
             try self.beginRead();
             errdefer self.rollback();
-            const count = try self.readActionTargetsTx(action_id, output);
+            const count = try readActionTargetsTx(self, action_id, output);
             try self.commitTransaction();
             return count;
         }
@@ -153,7 +153,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             if (self.schema_version < 21) return error.ActionTargetStorageRequired;
             var targets: [action_outcome.max_targets_per_action]action_outcome.Target = undefined;
-            const count = try self.readActionTargetsTx(action_id, &targets);
+            const count = try readActionTargetsTx(self, action_id, &targets);
             var selected: ?action_outcome.Target = null;
             for (targets[0..count]) |target| {
                 if (target.kind == kind) selected = target;

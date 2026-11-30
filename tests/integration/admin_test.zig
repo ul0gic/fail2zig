@@ -4,6 +4,8 @@
 // Holds: Cases that touch firewall rules require a network namespace other than F2Z_NATIVE_PARENT_NETNS, then unshare a fresh one.
 
 const std = @import("std");
+const shared_module = @import("shared");
+const sys = @import("shared").sys;
 const harness = @import("harness.zig");
 
 const t = std.testing;
@@ -88,34 +90,34 @@ fn generationFromStatus(status: []const u8) ![]const u8 {
 }
 
 fn waitHealthy(h: *harness.Harness) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if (std.mem.indexOf(u8, s, "\"storage\":\"healthy\"") != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitListContains(h: *harness.Harness, needle: []const u8, timeout_ms: u64) !bool {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const listing = try h.queryList();
         defer t.allocator.free(listing);
         if (std.mem.indexOf(u8, listing, needle) != null) return true;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return false;
 }
 
 fn waitRecords(h: *harness.Harness, minimum: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if ((harness.parseJsonUintField(s, "committed_records") orelse 0) >= minimum) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -142,7 +144,7 @@ test "admin: prefix without address returns 400 and keeps serving" {
     defer stream.close();
     const timeout = std.posix.timeval{ .sec = 2, .usec = 0 };
     try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-    try shared.protocol.serializeCommand(.{ .admin_v1 = .{ .request_id = [_]u8{32} ** 32, .body = try shared.Command.Body.init(body) } }, stream.writer());
+    try shared.protocol.serializeCommand(.{ .admin_v1 = .{ .request_id = @as([32]u8, @splat(32)), .body = try shared.Command.Body.init(body) } }, stream.writer());
     const response = try shared.protocol.deserializeResponse(stream.reader(), a);
     switch (response) {
         .err => |err| {
@@ -177,7 +179,7 @@ test "admin: unrecorded outcome is uncertain and the request remains fresh" {
     const generation = try generationFromStatus(status);
     var body_buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"schema_version\":1,\"kind\":\"group_pause\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":0}}", .{generation});
-    const request_id = [_]u8{25} ** 32;
+    const request_id = @as([32]u8, @splat(25));
 
     const engine = @import("engine");
     var probe = try engine.native_store_mod.Store.open(a, h.state_path);
@@ -386,7 +388,7 @@ test "admin: log-only bans are rejected, unknown jails are absent, legacy ids an
     const gen_start = (std.mem.indexOf(u8, status, "\"generation\":\"") orelse return error.MissingField) + 14;
     const generation = status[gen_start .. gen_start + 64];
     const body = try std.fmt.bufPrint(&stale_body, "{{\"schema_version\":1,\"kind\":\"group_pause\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":99}}", .{generation});
-    const request = @import("shared").Command.Request{ .request_id = [_]u8{9} ** 32, .body = try @import("shared").Command.Body.init(body) };
+    const request = @import("shared").Command.Request{ .request_id = @as([32]u8, @splat(9)), .body = try @import("shared").Command.Body.init(body) };
     try t.expectError(error.UnexpectedResponse, h.sendCommand(.{ .admin_v1 = request }));
     const jails = try admin(a, &h, &.{"jails"});
     defer jails.deinit(a);
@@ -463,10 +465,10 @@ fn kernelHas(a: std.mem.Allocator, needle: []const u8) !bool {
 }
 
 fn waitKernel(a: std.mem.Allocator, needle: []const u8, present: bool, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if (try kernelHas(a, needle) == present) return;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -479,22 +481,22 @@ fn nftKernelHas(a: std.mem.Allocator, needle: []const u8) !bool {
 }
 
 fn waitNftKernel(a: std.mem.Allocator, needle: []const u8, present: bool, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if (try nftKernelHas(a, needle) == present) return;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitReady(h: *harness.Harness, timeout_ms: u64) !void {
     const shared = @import("shared");
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const health = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") });
         defer t.allocator.free(health);
         if (std.mem.indexOf(u8, health, "\"ready\":true") != null) return;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -504,18 +506,18 @@ fn waitStatus(h: *harness.Harness, needle: []const u8) !void {
 }
 
 fn waitStatusFor(h: *harness.Harness, needle: []const u8, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if (std.mem.indexOf(u8, s, needle) != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitListCount(h: *harness.Harness, expected: usize, timeout_ms: u64) ![]const u8 {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const listing = try h.queryList();
         const parsed = parseValue(t.allocator, listing) catch {
@@ -526,18 +528,18 @@ fn waitListCount(h: *harness.Harness, expected: usize, timeout_ms: u64) ![]const
         parsed.deinit();
         if (count == expected) return listing;
         t.allocator.free(listing);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitActiveBans(h: *harness.Harness, expected: u32, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const status = try h.queryStatus();
         defer t.allocator.free(status);
         if ((harness.parseJsonUintField(status, "active_bans") orelse std.math.maxInt(u32)) == expected) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -551,8 +553,8 @@ fn ownerExpiry(items: []const std.json.Value, jail: []const u8) !i64 {
 }
 
 test "kernel: admin: nftables network ban list and unban preserve CIDR" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -581,7 +583,7 @@ test "kernel: admin: nftables network ban list and unban preserve CIDR" {
 }
 
 fn waitOverlapJailBans(h: *harness.Harness, sshd: u32, secondary: u32) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 5 * std.time.ns_per_s) {
         const listed = try admin(t.allocator, h, &.{"jails"});
         defer listed.deinit(t.allocator);
@@ -599,7 +601,7 @@ fn waitOverlapJailBans(h: *harness.Harness, sshd: u32, secondary: u32) !void {
             if (std.mem.eql(u8, name, "secondary")) second = count.integer == @as(i64, secondary);
         }
         if (first and second) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -617,8 +619,8 @@ fn expectKernelHostRules(a: std.mem.Allocator, address: []const u8, expected: us
 }
 
 test "kernel: admin: shared-owner unban preserves finite and permanent protection" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -686,7 +688,7 @@ test "kernel: admin: shared-owner unban preserves finite and permanent protectio
     try waitOverlapJailBans(&h, 1, 1);
     try expectKernelHostRules(a, "203.0.113.7", 1);
 
-    var release_timer = try std.time.Timer.start();
+    var release_timer = try shared_module.clock.Timer.start();
     const release_first = try admin(a, &h, &.{ "unban", "203.0.113.7", "--jail", "sshd" });
     defer release_first.deinit(a);
     std.debug.print("shared-owner unban: finite-owner release completed in {d} ms\n", .{release_timer.read() / std.time.ns_per_ms});
@@ -827,8 +829,8 @@ fn expectRemainingDisableOwners(probe: *@import("engine").native_store_mod.Store
 }
 
 test "kernel: admin: a failure after one committed release page is partial and replay-fenced" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -856,7 +858,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
     try t.expectEqual(@as(?u32, 66), harness.parseJsonUintField(status, "mutation_revision"));
     var body_buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"schema_version\":1,\"kind\":\"group_disable\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":66}}", .{generation});
-    const request_id = [_]u8{33} ** 32;
+    const request_id = @as([32]u8, @splat(33));
 
     const engine = @import("engine");
     var probe = try engine.native_store_mod.Store.open(a, h.state_path);
@@ -916,7 +918,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
     try probe.inspectExec("DROP TRIGGER fail_second_page;");
     trigger_installed = false;
 
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     var completed = false;
     while (timer.read() < 15 * std.time.ns_per_s) {
         const resumed = try sendAdminFrame(a, &h, request_id, body);
@@ -928,7 +930,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
             break;
         }
         try t.expectEqual(@as(u16, 507), resumed.code);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     try t.expect(completed);
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger("SELECT count(*) FROM effect_owners WHERE jail='sshd' AND lease_kind!=0;"));
@@ -954,8 +956,8 @@ fn savedAdminSourceCursor(a: std.mem.Allocator, probe: *@import("engine").native
 }
 
 test "kernel: admin: disabled resume consumes input without decisions and defers configured bans through reload and restart" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -976,7 +978,7 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
     const revision = harness.parseJsonUintField(initial, "mutation_revision") orelse return error.MissingField;
     var body_buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"schema_version\":1,\"kind\":\"group_disable\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":{d}}}", .{ generation, revision });
-    const request_id = [_]u8{159} ** 32;
+    const request_id = @as([32]u8, @splat(159));
     const disabled = try sendAdminFrame(a, &h, request_id, body);
     defer disabled.deinit(a);
     try t.expectEqual(@as(u16, 200), disabled.code);
@@ -994,7 +996,7 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
     defer a.free(manual_status);
     var manual_buffer: [512]u8 = undefined;
     const manual_body = try std.fmt.bufPrint(&manual_buffer, "{{\"schema_version\":1,\"kind\":\"ban\",\"jail\":\"sshd\",\"address\":\"198.51.100.158\",\"duration_s\":3600,\"expected_generation\":\"{s}\",\"expected_mutation_revision\":{d}}}", .{ try generationFromStatus(manual_status), harness.parseJsonUintField(manual_status, "mutation_revision") orelse return error.MissingField });
-    const manual = try sendAdminFrame(a, &h, [_]u8{158} ** 32, manual_body);
+    const manual = try sendAdminFrame(a, &h, @as([32]u8, @splat(158)), manual_body);
     defer manual.deinit(a);
     try t.expectEqual(@as(u16, 409), manual.code);
     try t.expect(std.mem.indexOf(u8, manual.body, "\"outcome\":\"rejected\"") != null);
@@ -1054,8 +1056,8 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
 }
 
 test "kernel: admin: post-removal settlement failure stays uncertain and reconciles after restart" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -1124,7 +1126,7 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     );
     var trigger_installed = true;
     defer if (trigger_installed) probe.inspectExec("DROP TRIGGER fail_settlement;") catch {};
-    const request_id = [_]u8{35} ** 32;
+    const request_id = @as([32]u8, @splat(35));
     const uncertain = try sendAdminFrame(a, &h, request_id, body);
     defer uncertain.deinit(a);
     try t.expectEqual(@as(u16, 508), uncertain.code);
@@ -1164,7 +1166,7 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     trigger_installed = false;
     try h.startDaemon();
     try waitReady(&h, 15_000);
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     var completed = false;
     while (timer.read() < 15 * std.time.ns_per_s) {
         const resumed = try sendAdminFrame(a, &h, request_id, body);
@@ -1175,7 +1177,7 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
             break;
         }
         try t.expect(resumed.code == 507 or resumed.code == 508);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     try t.expect(completed);
     try t.expect(!try kernelHas(a, "192.0.2.36"));
@@ -1220,8 +1222,8 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
 }
 
 test "kernel: admin: enforcing manual ban, unban and disable settle only by kernel readback; reload re-key keeps the rule" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -1249,8 +1251,8 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     try t.expectEqual(@as(u8, 0), reload.code);
     try t.expect(std.mem.indexOf(u8, reload.stdout, "\"outcome\":\"applied\"") != null);
     // Why: Reload commits before health is republished, so wait for a kernel readback newer than the reload in confirmed_at_us.
-    const reloaded_us = std.time.microTimestamp();
-    var reload_timer = try std.time.Timer.start();
+    const reloaded_us = shared_module.clock.microTimestamp();
+    var reload_timer = try shared_module.clock.Timer.start();
     while (true) {
         const snapshot = try h.queryStatus();
         defer a.free(snapshot);
@@ -1258,7 +1260,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
         defer view.deinit();
         if ((view.value.confirmed_at_us orelse 0) >= reloaded_us) break;
         if (reload_timer.read() >= 10 * std.time.ns_per_s) return error.TimedOut;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     try waitReady(&h, 10_000);
     try waitStatus(&h, "\"state\":\"active\"");
@@ -1318,7 +1320,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     const again = try activate(a, &h, &run_hex);
     defer a.free(again.out);
     try t.expectEqual(@as(u8, 0), again.code);
-    const unknown = try activate(a, &h, "ff" ** 32);
+    const unknown = try activate(a, &h, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
     defer a.free(unknown.out);
     try t.expectEqual(@as(u8, 1), unknown.code);
     try t.expect(std.mem.indexOf(u8, unknown.out, "\"outcome\":\"absent\"") != null);
@@ -1338,11 +1340,11 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     defer a.free(root);
     const db_path = try std.fs.path.join(a, &.{ root, "fail2ban.sqlite3" });
     defer a.free(db_path);
-    try engine.migration_fixture_mod.build(db_path, .{ .omit_sentinel = true, .now = std.time.timestamp() });
+    try engine.migration_fixture_mod.build(db_path, .{ .omit_sentinel = true, .now = shared_module.clock.timestamp() });
     const staging = try std.fs.path.join(a, &.{ root, "staging" });
     defer a.free(staging);
     try std.fs.cwd().makeDir(staging);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
+    try sys.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
     const plan_path = try std.fs.path.join(a, &.{ root, "plan.json" });
     defer a.free(plan_path);
     const source_socket = try std.fs.path.join(a, &.{ root, "f2b.sock" });
@@ -1383,7 +1385,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
         try h.writeLine("Failed password for root from 192.0.2.10 port 22 ssh2");
     }
     try waitRecords(&h, records_before_lines + 4);
-    std.time.sleep(500 * std.time.ns_per_ms);
+    shared_module.clock.sleep(500 * std.time.ns_per_ms);
     {
         var probe = try engine.native_store_mod.Store.open(a, h.state_path);
         defer probe.close();
@@ -1542,7 +1544,7 @@ fn ownerDigest(a: std.mem.Allocator, state_path: []const u8) ![]u8 {
 }
 
 fn stagedRunId() [32]u8 {
-    return [_]u8{0xa5} ** 32;
+    return @as([32]u8, @splat(0xa5));
 }
 
 fn stageMigration(a: std.mem.Allocator, state_path: []const u8, base: u8) !void {
@@ -1552,8 +1554,8 @@ fn stageMigration(a: std.mem.Allocator, state_path: []const u8, base: u8) !void 
     var store = try durable.Store.open(a, state_path);
     defer store.close();
     const run_id = stagedRunId();
-    try store.createMigrationRun(.{ .run_id = run_id, .host_id = [_]u8{1} ** 32, .source_db_fp = [_]u8{2} ** 32, .source_cfg_fp = [_]u8{3} ** 32, .plan_fp = [_]u8{4} ** 32, .recovery_point = "recovery.sqlite3", .generation = [_]u8{0} ** 32, .state = .planned, .created_us = 100, .updated_us = 100 });
-    const far = std.time.microTimestamp() + 300 * std.time.us_per_s;
+    try store.createMigrationRun(.{ .run_id = run_id, .host_id = @as([32]u8, @splat(1)), .source_db_fp = @as([32]u8, @splat(2)), .source_cfg_fp = @as([32]u8, @splat(3)), .plan_fp = @as([32]u8, @splat(4)), .recovery_point = "recovery.sqlite3", .generation = @as([32]u8, @splat(0)), .state = .planned, .created_us = 100, .updated_us = 100 });
+    const far = shared_module.clock.microTimestamp() + 300 * std.time.us_per_s;
     const owners = [_]durable.Store.StagedOwnerRow{
         .{ .jail = "sshd", .scope = try (canonical.Scope{ .subject = canonical.Subject.host(.{ .ipv4 = (192 << 24) | (2 << 8) | @as(u32, base + 0) }) }).encode(), .lease_kind = 1, .deadline_us = far, .source_event_us = 1_000_000, .source_row = 1 },
         .{ .jail = "sshd", .scope = try (canonical.Scope{ .subject = canonical.Subject.host(.{ .ipv4 = (192 << 24) | (2 << 8) | @as(u32, base + 1) }) }).encode(), .lease_kind = 2, .deadline_us = null, .source_event_us = 1_000_000, .source_row = 2 },
@@ -1685,8 +1687,8 @@ fn banHost(a: std.mem.Allocator, h: *harness.Harness, address: []const u8) !void
 }
 
 test "kernel: admin: history without a cursor starts at the oldest retained record after retention pruned the first records" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -1705,13 +1707,13 @@ test "kernel: admin: history without a cursor starts at the oldest retained reco
     try banHost(a, &h, "192.0.2.12");
 
     var early: HistoryPage = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (true) {
         early = try readHistory(a, &h, "50", null);
         if (early.sequences.items.len >= 2) break;
         early.deinit(a);
         if (timer.read() > 5 * std.time.ns_per_s) return error.TimedOut;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     defer early.deinit(a);
     try expectContiguousFrom(1, early.sequences.items);
@@ -1722,7 +1724,7 @@ test "kernel: admin: history without a cursor starts at the oldest retained reco
     const stale_cursor = first_page.next orelse return error.MissingNextCursor;
 
     // Why: Retention removes only records at least history_retention old, so the first two must age before two newer bans arrive.
-    std.time.sleep((history_retention_s * 1000 + 500) * std.time.ns_per_ms);
+    shared_module.clock.sleep((history_retention_s * 1000 + 500) * std.time.ns_per_ms);
     try banHost(a, &h, "192.0.2.13");
     try banHost(a, &h, "192.0.2.14");
 
@@ -1734,7 +1736,7 @@ test "kernel: admin: history without a cursor starts at the oldest retained reco
         if (retained.sequences.items[0] >= pruned_through + 1) break;
         retained.deinit(a);
         if (timer.read() > 20 * std.time.ns_per_s) return error.TimedOut;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     defer retained.deinit(a);
     try t.expectEqual(pruned_through + 1, retained.sequences.items[0]);

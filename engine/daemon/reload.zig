@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const config = @import("../config/config.zig");
 const retry = @import("../detect/retry.zig");
 const resource = @import("../runtime/resource_budget.zig");
@@ -49,7 +50,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var diag: config.Diagnostic = .{};
             const file = std.fs.cwd().openFile(self.config_path, .{}) catch |err| return ReloadOutcome.single(.rejected, "config: open: {s}", .{@errorName(err)});
             defer file.close();
-            const stat = std.posix.fstat(file.handle) catch |err| return ReloadOutcome.single(.rejected, "config: stat: {s}", .{@errorName(err)});
+            const stat = sys.fstat(file.handle) catch |err| return ReloadOutcome.single(.rejected, "config: stat: {s}", .{@errorName(err)});
             config.Config.checkConfigPerms(stat.mode, stat.gid) catch |err| return ReloadOutcome.single(.rejected, "config: {s}", .{@errorName(err)});
             const bytes = file.readToEndAlloc(arena.allocator(), 16 * 1024 * 1024) catch |err| return ReloadOutcome.single(.rejected, "config: read: {s}", .{@errorName(err)});
             const proposed = arena.allocator().create(config.Config) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
@@ -88,7 +89,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 return ReloadOutcome.single(.rejected, "reload already in progress", .{});
             }
             self.reload_request = request;
-            var timer = std.time.Timer.start() catch null;
+            var timer = shared.clock.Timer.start() catch null;
             while (!request.done) {
                 const elapsed_ms: u64 = if (timer) |*t| t.read() / std.time.ns_per_ms else wait_ms;
                 if (elapsed_ms >= wait_ms) break;
@@ -167,7 +168,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     return ReloadOutcome.single(.rejected, "jails.{s}: retirement in progress; retry after completion", .{jail_cfg.name});
             };
             const removed = classification.jails.removedSlice();
-            var reservations: [max_jails]?resource.Token = [_]?resource.Token{null} ** max_jails;
+            var reservations: [max_jails]?resource.Token = @as([max_jails]?resource.Token, @splat(null));
             var reserved: usize = 0;
             defer for (reservations[0..reserved]) |pending| if (pending) |token| self.resources.release(token) catch |failure| {
                 std.log.err("native reload: jail reservation release failed: {s}", .{@errorName(failure)});
@@ -215,7 +216,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 count += 1;
             }
             var outcome = ReloadOutcome{ .kind = .applied, .generation = generation };
-            var custom_policies: [max_jails]?Coordinator.PreparedCustomPolicy = [_]?Coordinator.PreparedCustomPolicy{null} ** max_jails;
+            var custom_policies: [max_jails]?Coordinator.PreparedCustomPolicy = @as([max_jails]?Coordinator.PreparedCustomPolicy, @splat(null));
             defer for (&custom_policies) |*value| if (value.*) |*prepared| prepared.deinit(self);
             var custom_updates: [max_jails]durable.Store.ConfigConsumerUpdate = undefined;
             var custom_count: usize = 0;
@@ -234,9 +235,9 @@ pub fn Methods(comptime Coordinator: type) type {
             var fresh_self = self.readSelfAddresses();
             defer if (fresh_self) |*list| list.deinit(self.allocator);
             const fresh_own: []const shared.IpAddress = if (fresh_self) |list| list.addresses else &.{};
-            var next_lists: [max_jails]?*ignore_set.EffectiveIgnore = [_]?*ignore_set.EffectiveIgnore{null} ** max_jails;
+            var next_lists: [max_jails]?*ignore_set.EffectiveIgnore = @as([max_jails]?*ignore_set.EffectiveIgnore, @splat(null));
             defer for (next_lists) |pending| if (pending) |list| list.deinit(self.allocator);
-            var next_deadlines: [max_jails]?Coordinator.PreparedIgnoreDeadlines = [_]?Coordinator.PreparedIgnoreDeadlines{null} ** max_jails;
+            var next_deadlines: [max_jails]?Coordinator.PreparedIgnoreDeadlines = @as([max_jails]?Coordinator.PreparedIgnoreDeadlines, @splat(null));
             defer for (next_deadlines) |pending| if (pending) |deadlines| deadlines.deinit(self.allocator);
             var ignore_changes: usize = 0;
             for (self.jails, 0..) |*jail, i| {

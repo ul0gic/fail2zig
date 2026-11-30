@@ -112,16 +112,16 @@ pub fn Methods(comptime Store: type) type {
             self.rekeyed_owners = false;
             const now = try self.effectClock(clock);
             for (custom) |update| try self.applyConsumerInputTx(update.manifest, update.batch, false);
-            for (transitions) |change| try self.transitionJailGenerationTx(change, now);
+            for (transitions) |change| try transitionJailGenerationTx(self, change, now);
             for (ignores) |change| try self.applyConfigDeadlines(.ignoreip, change.jail, change.entries, record.committed_us, change.deadlines);
             if (self.rekeyed_owners) _ = try self.commitEffectClock(clock);
-            try self.bumpAdminRevisionTx();
+            try bumpAdminRevisionTx(self);
             const mutation_revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             var pinned = record;
             pinned.mutation_revision = @intCast(mutation_revision);
             pinned.published = true;
             try self.exec("UPDATE config_generations SET published=0 WHERE published=1;");
-            try self.recordConfigGenerationTx(pinned, jails);
+            try recordConfigGenerationTx(self, pinned, jails);
             _ = try self.applyRetentionPolicyTx(retention);
             try self.fault(.before_config_generation_commit);
             try self.commitEffectTransaction(self.rekeyed_owners);
@@ -167,7 +167,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginAdmissionWrite();
             errdefer self.rollback();
             if (self.schema_version < 22) return error.AdminStorageRequired;
-            try self.recordConfigGenerationTx(record, jails);
+            try recordConfigGenerationTx(self, record, jails);
             _ = try self.applyRetentionPolicyTx(retention);
             try self.fault(.before_config_generation_commit);
             try self.commitTransaction();
@@ -293,7 +293,7 @@ pub fn Methods(comptime Store: type) type {
             if (self.schema_version < 22) return error.AdminStorageRequired;
             if (@intFromEnum(record.kind) >= @intFromEnum(AdminKind.ignore_add) and self.schema_version < @import("store.zig").latest_schema) return error.AdminStorageRequired;
             if (record.admission_revision) |value| if (value > std.math.maxInt(i64)) return error.InvalidAdminRequest;
-            if (record.outcome != .rejected) try self.bumpAdminRevisionTx();
+            if (record.outcome != .rejected) try bumpAdminRevisionTx(self);
             const mutation_revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (mutation_revision < 0) return error.DatabaseFailure;
             {
@@ -362,7 +362,7 @@ pub fn Methods(comptime Store: type) type {
                     return null;
                 }
             }
-            try self.bumpAdminRevisionTx();
+            try bumpAdminRevisionTx(self);
             const revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (revision < 0) return error.DatabaseFailure;
             var update = try self.statement("UPDATE admin_requests SET outcome=?3,mutation_revision=?4,committed_us=?5,detail=?6 WHERE request_id=?1 AND kind=2 AND subject=CAST(?2 AS BLOB) AND outcome=?7;");

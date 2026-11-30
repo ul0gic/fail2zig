@@ -141,7 +141,7 @@ pub fn Methods(comptime Store: type) type {
                 _ = detection.Name.init(name) catch return error.InvalidRecord;
                 for (names[0..i]) |prior| if (std.mem.eql(u8, prior, name)) return error.InvalidRecord;
             }
-            try self.projectionClock(now_us);
+            try projectionClock(self, now_us);
             try self.exec("PRAGMA temp_store=MEMORY;");
             try self.beginWrite();
             errdefer self.rollback();
@@ -159,7 +159,7 @@ pub fn Methods(comptime Store: type) type {
             defer meta.deinit();
             try meta.int(1, now_us);
             try meta.done();
-            for (names, 0..) |name, i| try self.projectionInsertJail(name, @intCast(i), try self.retiredTotal(name));
+            for (names, 0..) |name, i| try projectionInsertJail(self, name, @intCast(i), try self.retiredTotal(name));
             try self.commitTransaction();
             self.retry_projection_initialized = true;
             self.retry_admission_target_hint = null;
@@ -168,13 +168,13 @@ pub fn Methods(comptime Store: type) type {
             if (self.reopen_required) return error.ReopenRequired;
             if (self.api.get_autocommit(self.db) != 0) return error.DatabaseFailure;
             if (!self.retry_projection_initialized) return;
-            if (!(try self.projectionMeta()).ready) return error.RetryEligibilityPending;
+            if (!(try projectionMeta(self)).ready) return error.RetryEligibilityPending;
         }
         pub fn admitRetryProjectionJailTx(self: *Store, jail: []const u8) Error!void {
             try self.requireRetryProjectionMutationTx();
             if (!self.retry_projection_initialized) return;
             _ = detection.Name.init(jail) catch return error.InvalidRecord;
-            var used = [_]bool{false} ** max_jails;
+            var used = @as([max_jails]bool, @splat(false));
             var rows = try self.statement("SELECT jail_id,jail FROM temp.retry_publication_jails ORDER BY jail_id;");
             defer rows.deinit();
             while (try rows.row()) {
@@ -190,23 +190,23 @@ pub fn Methods(comptime Store: type) type {
             defer prior.deinit();
             try prior.text(1, jail);
             if (try prior.row()) return error.InvalidRetryState;
-            try self.projectionInsertJail(jail, id, 0);
+            try projectionInsertJail(self, jail, id, 0);
         }
         pub fn changeRetryJailSummaryTx(self: *Store, jail: []const u8, removed: u64, added: u64) Error!void {
             try self.requireRetryProjectionMutationTx();
             if (!self.retry_projection_initialized) return;
-            var summary = try self.projectionSummaryTx(jail);
+            var summary = try projectionSummaryTx(self, jail);
             summary.decisions = std.math.sub(u64, summary.decisions, removed) catch return error.InvalidRetryState;
             summary.decisions = std.math.add(u64, summary.decisions, added) catch return error.StorageLimit;
             if (summary.revision == std.math.maxInt(i64)) return error.StorageLimit;
             summary.revision += 1;
-            try self.projectionWriteSummary(jail, summary);
+            try projectionWriteSummary(self, jail, summary);
         }
         pub fn retryJailSummary(self: *Store, jail: []const u8) Error!RetryJailSummary {
-            try self.projectionReadStart();
+            try projectionReadStart(self);
             errdefer self.rollback();
-            if (!(try self.projectionMeta()).ready) return error.RetryEligibilityPending;
-            const result = try self.projectionSummaryTx(jail);
+            if (!(try projectionMeta(self)).ready) return error.RetryEligibilityPending;
+            const result = try projectionSummaryTx(self, jail);
             try self.commitTransaction();
             return result;
         }
@@ -224,32 +224,32 @@ pub fn Methods(comptime Store: type) type {
         pub fn syncRetryProjectionRowTx(self: *Store, jail: []const u8, subject: *const detection.Subject) Error!void {
             try self.requireRetryProjectionMutationTx();
             if (!self.retry_projection_initialized) return;
-            const meta = try self.projectionMeta();
-            const id = try self.projectionJail(jail);
+            const meta = try projectionMeta(self);
+            const id = try projectionJail(self, jail);
             var row = try self.statement("SELECT last_processed_us,lease_kind,deadline_us FROM retry_states WHERE jail=?1 AND family=?2 AND subject=?3;");
             defer row.deinit();
             try row.text(1, jail);
             try Store.bindSubject(&row, subject);
             if (!try row.row()) return error.InvalidRetryState;
-            try self.projectionPut(id, subject, try projectionNarrow(&row, 0), meta.target_us orelse meta.as_of_us);
-            _ = try self.projectionMeta();
+            try projectionPut(self, id, subject, try projectionNarrow(&row, 0), meta.target_us orelse meta.as_of_us);
+            _ = try projectionMeta(self);
         }
         pub fn removeRetryProjectionRowTx(self: *Store, jail: []const u8, subject: *const detection.Subject) Error!void {
             try self.requireRetryProjectionMutationTx();
             if (!self.retry_projection_initialized) return;
-            const id = try self.projectionJail(jail);
+            const id = try projectionJail(self, jail);
             var row = try self.statement("DELETE FROM temp.retry_admission_rows WHERE jail_id=?1 AND family=?2 AND subject=?3;");
             defer row.deinit();
             try row.int(1, id);
             try Store.bindSubjectAt(&row, subject, 2);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
-            _ = try self.projectionMeta();
+            _ = try projectionMeta(self);
         }
         pub fn retireRetryProjectionJailTx(self: *Store, jail: []const u8) Error!void {
             try self.requireRetryProjectionMutationTx();
             if (!self.retry_projection_initialized) return;
-            const id = self.projectionJail(jail) catch |failure| {
+            const id = projectionJail(self, jail) catch |failure| {
                 if (failure == error.RetryAdmissionRequired) return;
                 return failure;
             };
@@ -263,17 +263,17 @@ pub fn Methods(comptime Store: type) type {
             try row.int(1, id);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
-            _ = try self.projectionMeta();
+            _ = try projectionMeta(self);
         }
         fn projectionCopyPage(self: *Store, initial: Meta, max_rows: u16) Error!bool {
             var cursor = initial.cursor;
-            var contributions = [_]u64{0} ** max_jails;
-            var touched = [_]bool{false} ** max_jails;
+            var contributions = @as([max_jails]u64, @splat(0));
+            var touched = @as([max_jails]bool, @splat(false));
             const floor = try self.readRetryClock();
             var examined: u16 = 0;
             var complete = false;
             while (examined < max_rows) : (examined += 1) {
-                const after_name: ?detection.Name = if (cursor) |after| try self.projectionJailName(after.jail_id) else null;
+                const after_name: ?detection.Name = if (cursor) |after| try projectionJailName(self, after.jail_id) else null;
                 var row = try self.statement(if (cursor == null)
                     "SELECT jail,family,subject,last_processed_us,lease_kind,deadline_us,decisions FROM retry_states ORDER BY jail,family,subject LIMIT 1;"
                 else
@@ -292,17 +292,17 @@ pub fn Methods(comptime Store: type) type {
                 const narrow = try projectionNarrow(&row, 3);
                 const decisions = try projectionInteger(&row, 6);
                 if (decisions < 0 or narrow.last_processed_us > (floor orelse return error.InvalidRetryState) or (narrow.lease != .absent and decisions == 0)) return error.InvalidRetryState;
-                const id = self.projectionJail(name.slice()) catch |failure| return if (failure == error.RetryAdmissionRequired) error.InvalidRetryState else failure;
-                try self.projectionPut(id, &subject, narrow, initial.as_of_us);
+                const id = projectionJail(self, name.slice()) catch |failure| return if (failure == error.RetryAdmissionRequired) error.InvalidRetryState else failure;
+                try projectionPut(self, id, &subject, narrow, initial.as_of_us);
                 contributions[id] = std.math.add(u64, contributions[id], @intCast(decisions)) catch return error.InvalidRetryState;
                 touched[id] = true;
                 cursor = .{ .jail_id = id, .subject = subject };
             }
             for (touched, 0..) |changed, i| if (changed) {
-                const name = try self.projectionJailName(@intCast(i));
-                var summary = try self.projectionSummaryTx(name.slice());
+                const name = try projectionJailName(self, @intCast(i));
+                var summary = try projectionSummaryTx(self, name.slice());
                 summary.decisions = std.math.add(u64, summary.decisions, contributions[i]) catch return error.InvalidRetryState;
-                try self.projectionWriteSummary(name.slice(), summary);
+                try projectionWriteSummary(self, name.slice(), summary);
             };
             var update = try self.statement("UPDATE temp.retry_admission_meta SET ready=?1,cursor_jail_id=?2,cursor_family=?3,cursor_subject=?4 WHERE id=1;");
             defer update.deinit();
@@ -312,7 +312,7 @@ pub fn Methods(comptime Store: type) type {
                 try Store.bindSubjectAt(&update, &last.subject, 3);
             }
             try update.done();
-            _ = try self.projectionMeta();
+            _ = try projectionMeta(self);
             return complete;
         }
         fn projectionFirstDeadline(self: *Store) Error!?i64 {
@@ -322,7 +322,7 @@ pub fn Methods(comptime Store: type) type {
         }
         fn projectionExact(self: *Store, meta: Meta, now_us: i64) Error!bool {
             if (!meta.ready or meta.target_us != null or now_us < meta.as_of_us) return false;
-            const deadline = try self.projectionFirstDeadline();
+            const deadline = try projectionFirstDeadline(self);
             return deadline == null or deadline.? > now_us;
         }
         fn projectionSetTarget(self: *Store, target: i64) Error!void {
@@ -343,7 +343,7 @@ pub fn Methods(comptime Store: type) type {
                 defer row.deinit();
                 try row.int(1, target);
                 if (!try row.row()) {
-                    try self.projectionFinishTime(target);
+                    try projectionFinishTime(self, target);
                     return true;
                 }
                 const id = try projectionId(try projectionInteger(&row, 0));
@@ -364,20 +364,20 @@ pub fn Methods(comptime Store: type) type {
             if (!self.retry_projection_initialized) return error.RetryEligibilityPending;
             try self.beginWrite();
             errdefer self.rollback();
-            const meta = try self.projectionMeta();
+            const meta = try projectionMeta(self);
             var complete: bool = undefined;
             if (!meta.ready) {
-                complete = try self.projectionCopyPage(meta, max_rows);
+                complete = try projectionCopyPage(self, meta, max_rows);
             } else if (meta.target_us orelse self.retry_admission_target_hint) |target| {
                 if (target <= meta.as_of_us and meta.target_us == null) {
                     complete = true;
                 } else {
-                    if (meta.target_us == null) try self.projectionSetTarget(target);
+                    if (meta.target_us == null) try projectionSetTarget(self, target);
                     var remaining = max_rows;
-                    complete = try self.projectionClockPage(target, &remaining);
+                    complete = try projectionClockPage(self, target, &remaining);
                 }
             } else complete = true;
-            const final = try self.projectionMeta();
+            const final = try projectionMeta(self);
             try self.commitTransaction();
             if (comptime build_options.diag) if (!meta.ready or meta.target_us != null or (self.retry_admission_target_hint != null and self.retry_admission_target_hint.? > meta.as_of_us)) diag.count(
                 .retry_projection_pages,
@@ -390,59 +390,65 @@ pub fn Methods(comptime Store: type) type {
             return if (complete) .ready else .progressed;
         }
         pub fn requireRetryAdmissionTimeTx(self: *Store, now_us: i64) Error!void {
-            errdefer |failure| if (comptime build_options.diag) {
-                if (failure == error.RetryEligibilityPending) diag.count(.retry_projection_pending, 1);
+            return requireRetryAdmissionTimeTxUnguarded(self, now_us) catch |failure| {
+                if (comptime build_options.diag) {
+                    if (failure == error.RetryEligibilityPending) diag.count(.retry_projection_pending, 1);
+                }
+                return failure;
             };
+        }
+
+        fn requireRetryAdmissionTimeTxUnguarded(self: *Store, now_us: i64) Error!void {
             if (self.reopen_required) return error.ReopenRequired;
             if (self.api.get_autocommit(self.db) != 0) return error.DatabaseFailure;
-            try self.projectionClock(now_us);
+            try projectionClock(self, now_us);
             if (!self.retry_projection_initialized) {
-                self.projectionHint(now_us);
+                projectionHint(self, now_us);
                 return error.RetryEligibilityPending;
             }
-            var meta = try self.projectionMeta();
+            var meta = try projectionMeta(self);
             if (!meta.ready or now_us < (meta.target_us orelse meta.as_of_us)) {
-                self.projectionHint(now_us);
+                projectionHint(self, now_us);
                 return error.RetryEligibilityPending;
             }
             while (true) {
-                if (try self.projectionExact(meta, now_us)) {
-                    try self.projectionFinishTime(now_us);
+                if (try projectionExact(self, meta, now_us)) {
+                    try projectionFinishTime(self, now_us);
                     return;
                 }
                 const target = meta.target_us orelse blk: {
                     const hint = self.retry_admission_target_hint;
                     const chosen = if (hint != null and hint.? > meta.as_of_us) hint.? else now_us;
                     if (chosen > now_us) return error.RetryEligibilityPending;
-                    try self.projectionSetTarget(chosen);
+                    try projectionSetTarget(self, chosen);
                     break :blk chosen;
                 };
-                if (!try self.projectionClockPage(target, &self.retry_admission_work_left)) {
-                    self.projectionHint(now_us);
+                if (!try projectionClockPage(self, target, &self.retry_admission_work_left)) {
+                    projectionHint(self, now_us);
                     return error.RetryEligibilityPending;
                 }
-                meta = try self.projectionMeta();
+                meta = try projectionMeta(self);
             }
         }
         pub fn retryAdmissionCountsTx(self: *Store) Error!struct { total: i64, live: i64 } {
-            const meta = try self.projectionMeta();
+            const meta = try projectionMeta(self);
             if (!meta.ready or meta.target_us != null) return error.RetryEligibilityPending;
             return .{ .total = meta.total, .live = meta.live };
         }
         pub fn retryPoolOccupancy(self: *Store, now_us: i64) Error!?RetryPoolSample {
             if (self.reopen_required) return error.ReopenRequired;
             if (!self.retry_projection_initialized) {
-                self.projectionHint(now_us);
+                projectionHint(self, now_us);
                 return null;
             }
-            try self.projectionReadStart();
+            try projectionReadStart(self);
             errdefer self.rollback();
-            try self.projectionClock(now_us);
-            const meta = try self.projectionMeta();
-            const exact = try self.projectionExact(meta, now_us);
+            try projectionClock(self, now_us);
+            const meta = try projectionMeta(self);
+            const exact = try projectionExact(self, meta, now_us);
             try self.commitTransaction();
             if (!exact) {
-                self.projectionHint(now_us);
+                projectionHint(self, now_us);
                 return null;
             }
             return .{
@@ -458,14 +464,14 @@ pub fn Methods(comptime Store: type) type {
         const LiveCursor = struct { last_processed_us: i64, subject: detection.Subject };
         const LivePage = struct { count: usize, last: ?LiveCursor };
         fn projectionLivePage(self: *Store, jail: []const u8, now_us: i64, after: ?LiveCursor, output: []Store.ActiveDecision) Error!LivePage {
-            try self.projectionReadStart();
+            try projectionReadStart(self);
             errdefer self.rollback();
-            try self.projectionClock(now_us);
-            if (!try self.projectionExact(try self.projectionMeta(), now_us)) {
-                self.projectionHint(now_us);
+            try projectionClock(self, now_us);
+            if (!try projectionExact(self, try projectionMeta(self), now_us)) {
+                projectionHint(self, now_us);
                 return error.RetryEligibilityPending;
             }
-            const id = try self.projectionJail(jail);
+            const id = try projectionJail(self, jail);
             var row = try self.statement(if (after == null)
                 "SELECT family,subject,last_processed_us,lease_kind,deadline_us FROM temp.retry_admission_rows WHERE jail_id=?1 AND live=1 ORDER BY last_processed_us,family,subject LIMIT ?2;"
             else
@@ -506,11 +512,11 @@ pub fn Methods(comptime Store: type) type {
             while (true) {
                 if (count == output.len) {
                     var probe: [1]Store.ActiveDecision = undefined;
-                    if ((try self.projectionLivePage(jail, now_us, after, &probe)).count != 0) return error.RetryCapacity;
+                    if ((try projectionLivePage(self, jail, now_us, after, &probe)).count != 0) return error.RetryCapacity;
                     break;
                 }
                 const want = @min(max_page, output.len - count);
-                const page = try self.projectionLivePage(jail, now_us, after, output[count..][0..want]);
+                const page = try projectionLivePage(self, jail, now_us, after, output[count..][0..want]);
                 count += page.count;
                 if (page.count < want) break;
                 after = page.last;
@@ -552,7 +558,7 @@ pub fn Methods(comptime Store: type) type {
             while (try jails.row()) {
                 if (count == heads.len) return error.InvalidRetryState;
                 const jail = Jail{ .id = try projectionId(try projectionInteger(&jails, 0)), .name = try projectionName(&jails, 1) };
-                heads[count] = .{ .jail_id = jail.id, .victim = try self.projectionHead(jail, null) };
+                heads[count] = .{ .jail_id = jail.id, .victim = try projectionHead(self, jail, null) };
                 count += 1;
             }
             var written: usize = 0;
@@ -565,7 +571,7 @@ pub fn Methods(comptime Store: type) type {
                 const victim = heads[selected].victim.?;
                 output[written] = victim;
                 written += 1;
-                heads[selected].victim = try self.projectionHead(.{ .id = heads[selected].jail_id, .name = victim.jail }, victim);
+                heads[selected].victim = try projectionHead(self, .{ .id = heads[selected].jail_id, .name = victim.jail }, victim);
             }
             return written;
         }

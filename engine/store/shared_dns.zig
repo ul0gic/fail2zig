@@ -127,7 +127,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginWrite();
             errdefer self.rollback();
             try self.requireManifestSchema();
-            var key = try self.firstSharedDnsManifest(null) orelse {
+            var key = try firstSharedDnsManifest(self, null) orelse {
                 var pin = try self.statement("SELECT 1 FROM consumer_requirements INDEXED BY consumer_requirement_identity WHERE kind=3 AND jail='@shared' LIMIT 1;");
                 defer pin.deinit();
                 if (try pin.row()) {
@@ -141,7 +141,7 @@ pub fn Methods(comptime Store: type) type {
                 return .done;
             };
             if (std.mem.eql(u8, key.source[0..key.len], "@resolver"))
-                key = try self.firstSharedDnsManifest("@resolver") orelse key;
+                key = try firstSharedDnsManifest(self, "@resolver") orelse key;
             const source = key.source[0..key.len];
             const authority = std.mem.eql(u8, source, "@resolver");
             var name: dns.Name = undefined;

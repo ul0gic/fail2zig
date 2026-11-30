@@ -131,7 +131,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var jails: [max_jails]readiness.Jail = undefined;
             self.mutex.lock();
             defer self.mutex.unlock();
-            return readiness.derive(self.readinessInputs(&jails));
+            return readiness.derive(readinessInputs(self, &jails));
         }
 
         pub fn initializeObservationCache(self: *Coordinator, admitted: bool, installation: effect.Installation) void {
@@ -178,7 +178,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     },
                     .action = if (self.jailEnforces(&jail)) self.published_backend else "log-only",
                     .enforce_configured = jail.policy.enforce,
-                    .enforcing = self.jailEnforces(&jail) and self.enforcementActive(observation, effect_ms),
+                    .enforcing = self.jailEnforces(&jail) and enforcementActive(self, observation, effect_ms),
                     .source = std.meta.activeTag(jail.plan),
                     .source_healthy = jail.healthy,
                     .source_paused = jailPaused(&jail),
@@ -237,12 +237,12 @@ pub fn Methods(comptime Coordinator: type) type {
                 .status => try self.statusPayload(&output, a, true),
                 .version => try std.json.stringify(.{ .daemon_version = version }, .{}, output.writer(a)),
                 .list => |selected| try self.writeBans(&output, a, selected.jail),
-                .list_jails => try self.writeJails(&output, a),
+                .list_jails => try writeJails(self, &output, a),
                 .ban, .unban => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy ban/unban are retired; use admin_v1") } },
                 .reload => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy reload is retired; use reload_v1") } },
                 .reload_v1, .admin_v1 => return error.MutationHandlerNotInstalled,
                 .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
-                .diag_v1 => |body| if (comptime build_options.diag) return self.diagResponse(a, body.slice()) else return .{ .err = .{
+                .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{
                     .code = 400,
                     .message = try a.dupe(u8, "diag commands need a diag build"),
                 } },

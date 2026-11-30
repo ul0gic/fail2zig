@@ -4,6 +4,8 @@
 // Holds: Each refusal case asserts a literal exit class and cause text, and the cases that retain state compare its bytes before and after.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
@@ -36,7 +38,7 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64) vo
     var waited: u64 = 0;
     while (waited < timeout_ms) : (waited += 10) {
         if (done.load(.acquire)) return;
-        std.time.sleep(10 * std.time.ns_per_ms);
+        shared.clock.sleep(10 * std.time.ns_per_ms);
     }
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
@@ -52,7 +54,7 @@ fn terminateAndReap(child: *std.process.Child) void {
     posix.kill(child.id, posix.SIG.KILL) catch {};
     _ = child.wait() catch {
         // Why: Child.wait returns a cached exec error without calling waitpid, so the child and its pipes are reaped here.
-        _ = posix.waitpid(child.id, 0);
+        _ = sys.waitpid(child.id, 0);
         child.id = undefined;
         if (child.stdout) |*file| file.close();
         if (child.stderr) |*file| file.close();
@@ -156,7 +158,7 @@ fn expectFaultCleansUp(fault: RunFault, expected: anyerror) !void {
     std.fs.accessAbsolute(sleep_path, .{}) catch return error.SkipZigTest;
 
     var pid: posix.pid_t = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     const result = runDaemonWithFault(
         testing.allocator,
         &.{ sleep_path, "30" },
@@ -185,7 +187,7 @@ test "startup harness deadline covers EOF before child exit" {
     std.fs.accessAbsolute(sleep_path, .{}) catch return error.SkipZigTest;
 
     var pid: posix.pid_t = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     var run = try runDaemonWithFault(
         testing.allocator,
         &.{ sleep_path, "30" },
@@ -443,7 +445,7 @@ test "integration: fail-closed (c') group-writable config with a non-root group 
         const text = try s.writeConfig(sock, "source = \"file\"", 0o660);
         defer a.free(text);
         const f = try std.fs.cwd().openFile(s.config_path, .{});
-        const st = try posix.fstat(f.handle);
+        const st = try sys.fstat(f.handle);
         f.close();
 
         var r = try s.run();
@@ -563,8 +565,8 @@ test "integration: unwritable persistence refuses startup then advances after re
     const addr = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
     var holder = try addr.listen(.{ .reuse_address = true });
     defer holder.deinit();
-    try posix.fchmod(storage.fd, 0o500);
-    defer posix.fchmod(storage.fd, 0o700) catch {};
+    try sys.fchmod(storage.fd, 0o500);
+    defer sys.fchmod(storage.fd, 0o700) catch {};
     {
         var r = try s.run();
         defer r.deinit(a);
@@ -573,7 +575,7 @@ test "integration: unwritable persistence refuses startup then advances after re
         try expectContains(r.stderr, state_path);
         try expectContains(r.stderr, "AccessDenied");
     }
-    try posix.fchmod(storage.fd, 0o700);
+    try sys.fchmod(storage.fd, 0o700);
     var repaired = try s.run();
     defer repaired.deinit(a);
     try expectFailClosed(&repaired);
@@ -661,7 +663,7 @@ fn requireJournalProfileHost() !void {
             else => return err,
         };
         defer file.close();
-        const stat = try posix.fstat(file.handle);
+        const stat = try sys.fstat(file.handle);
         try testing.expect(posix.S.ISREG(stat.mode));
         try testing.expectEqual(@as(u32, 0), stat.uid);
         try testing.expect(stat.mode & 0o022 == 0 and stat.mode & 0o111 != 0);
@@ -875,7 +877,7 @@ fn waitForFileText(dir: std.fs.Dir, name: []const u8, needle: []const u8, timeou
             defer testing.allocator.free(bytes);
             if (std.mem.indexOf(u8, bytes, needle) != null) return;
         }
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TestExpectedTextMissing;
 }
@@ -893,7 +895,7 @@ test "integration: a refused source at startup is paused and the daemon stays up
         defer log.close();
         try log.seekFromEnd(0);
         for (1..4) |i| try log.writer().print("sshd[123]: Failed password for root from 203.0.113.{d} port 22 ssh2\n", .{i});
-        std.time.sleep(2 * std.time.ns_per_s);
+        shared.clock.sleep(2 * std.time.ns_per_s);
         try stopDaemon(&child);
     }
     try s.tmp.dir.writeFile(.{ .sub_path = "auth.log", .data = "" });
@@ -915,17 +917,17 @@ const NotifyReceiver = struct {
     fd: posix.fd_t,
 
     fn bind(path: []const u8) !NotifyReceiver {
-        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
-        errdefer posix.close(fd);
+        const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+        errdefer sys.close(fd);
         var addr = try std.net.Address.initUnix(path);
-        try posix.bind(fd, &addr.any, addr.getOsSockLen());
+        try sys.bind(fd, &addr.any, addr.getOsSockLen());
         return .{ .fd = fd };
     }
 
     fn recv(self: NotifyReceiver, buf: []u8, timeout_ms: i32) !?[]const u8 {
         var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
         if (try posix.poll(&fds, timeout_ms) == 0) return null;
-        const n = try posix.recv(self.fd, buf, 0);
+        const n = try sys.recv(self.fd, buf, 0);
         return buf[0..n];
     }
 };
@@ -945,7 +947,7 @@ test "integration: startup notify extends the deadline through construction and 
     const socket_path = try std.fmt.allocPrint(a, "{s}/notify", .{s.root});
     defer a.free(socket_path);
     const rx = try NotifyReceiver.bind(socket_path);
-    defer posix.close(rx.fd);
+    defer sys.close(rx.fd);
     var env = try std.process.getEnvMap(a);
     defer env.deinit();
     try env.put("NOTIFY_SOCKET", socket_path);

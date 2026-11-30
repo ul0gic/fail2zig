@@ -4,6 +4,7 @@
 // Holds: A glob or discovery that would pass max_files fails with JournalSelectionLimit instead of returning a truncated list.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const config = @import("../config/fail2ban.zig");
 const matching = @import("durable_file_source.zig");
 const Allocator = std.mem.Allocator;
@@ -194,7 +195,7 @@ pub fn prepare(allocator: Allocator, options: Options, environment: Environment)
 }
 
 fn nativeReadable(path: []const u8, _: ?*anyopaque) !bool {
-    std.posix.access(path, std.posix.R_OK) catch return false;
+    sys.access(path, std.posix.R_OK) catch return false;
     return true;
 }
 fn sortedUnique(allocator: Allocator, input: [][]const u8) ![]const []const u8 {
@@ -275,7 +276,7 @@ fn globAt(allocator: Allocator, base: []const u8, remaining: []const u8, result:
                 try appendResult(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{next}), result, limit);
             } else try globAt(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{next}), rest, result, limit);
         } else {
-            _ = std.posix.fstatat(dir.fd, component, std.posix.AT.SYMLINK_NOFOLLOW) catch return;
+            _ = sys.fstatat(dir.fd, component, std.posix.AT.SYMLINK_NOFOLLOW) catch return;
             try appendResult(allocator, next, result, limit);
         }
         return;

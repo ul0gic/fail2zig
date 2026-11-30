@@ -62,7 +62,7 @@ pub const max_jail_name_len: usize = 64;
 const counter_order: std.builtin.AtomicOrder = .monotonic;
 
 pub const PerJail = struct {
-    name_buf: [max_jail_name_len]u8 = [_]u8{0} ** max_jail_name_len,
+    name_buf: [max_jail_name_len]u8 = @as([max_jail_name_len]u8, @splat(0)),
     name_len: u8 = 0,
     bans_total: Counter = .{},
     active_bans: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -146,7 +146,7 @@ pub const Metrics = struct {
     pool_tracked: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     pool_banned: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    jails: [max_jails]PerJail = [_]PerJail{.{}} ** max_jails,
+    jails: [max_jails]PerJail = @splat(.{}),
     jails_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn init() Metrics {

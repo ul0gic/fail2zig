@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const Parser = @import("parser.zig").Parser;
 pub const max_config_bytes: usize = 16 * 1024 * 1024;
 pub const max_supported_retry: usize = 128;
@@ -43,8 +44,8 @@ pub const Diagnostic = struct {
     hint: []const u8 = "",
     key_len: u8 = 0,
     section_len: u8 = 0,
-    key_buf: [max_name]u8 = [_]u8{0} ** max_name,
-    section_buf: [max_name]u8 = [_]u8{0} ** max_name,
+    key_buf: [max_name]u8 = @as([max_name]u8, @splat(0)),
+    section_buf: [max_name]u8 = @as([max_name]u8, @splat(0)),
 
     pub const max_name: usize = 64;
 
@@ -272,7 +273,7 @@ pub const Config = struct {
         };
         defer file.close();
 
-        const st = std.posix.fstat(file.handle) catch return error.ReadFailed;
+        const st = sys.fstat(file.handle) catch return error.ReadFailed;
         out.mode = st.mode & 0o7777;
         try checkConfigPerms(st.mode, st.gid);
         if (st.uid != 0) {

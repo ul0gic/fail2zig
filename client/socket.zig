@@ -6,6 +6,7 @@
 const std = @import("std");
 const posix = std.posix;
 const shared = @import("shared");
+const sys = shared.sys;
 
 pub const default_socket_path: []const u8 = "/run/fail2zig/fail2zig.sock";
 
@@ -23,7 +24,7 @@ pub const SocketClient = struct {
     fd: posix.socket_t,
     timeout_ms: u64,
     allocator: std.mem.Allocator,
-    err_buf: [256]u8 = [_]u8{0} ** 256,
+    err_buf: [256]u8 = @as([256]u8, @splat(0)),
     err_len: usize = 0,
 
     pub fn errorMessage(self: *const SocketClient) []const u8 {
@@ -41,7 +42,7 @@ pub const SocketClient = struct {
     }
 
     pub fn close(self: *SocketClient) void {
-        posix.close(self.fd);
+        sys.close(self.fd);
     }
 
     pub fn deinit(self: *SocketClient) void {
@@ -130,7 +131,7 @@ pub fn connect(
     @memset(&addr.path, 0);
     @memcpy(addr.path[0..path.len], path);
 
-    const fd = posix.socket(
+    const fd = sys.socket(
         posix.AF.UNIX,
         posix.SOCK.STREAM | posix.SOCK.CLOEXEC,
         0,
@@ -138,7 +139,7 @@ pub fn connect(
         diag.set("failed to create socket: {s}", .{@errorName(e)});
         return error.SocketError;
     };
-    errdefer posix.close(fd);
+    errdefer sys.close(fd);
 
     // Why: A Unix stream connect waits on a full listen backlog for up to SO_SNDTIMEO (net/unix/af_unix.c), so it is set first.
     const tv = timeoutToTimeval(timeout_ms);
@@ -152,7 +153,7 @@ pub fn connect(
     };
 
     const addr_len: posix.socklen_t = @intCast(@sizeOf(posix.sockaddr.un));
-    posix.connect(fd, @ptrCast(&addr), addr_len) catch |e| {
+    sys.connect(fd, @ptrCast(&addr), addr_len) catch |e| {
         switch (e) {
             error.FileNotFound, error.ConnectionRefused => {
                 diag.set(
@@ -193,7 +194,7 @@ pub fn connect(
 }
 
 pub const DiagBuf = struct {
-    buf: [256]u8 = [_]u8{0} ** 256,
+    buf: [256]u8 = @as([256]u8, @splat(0)),
     len: usize = 0,
 
     pub fn message(self: *const DiagBuf) []const u8 {
@@ -231,7 +232,7 @@ const SocketReadError = error{
 };
 
 fn socketRead(fd: posix.socket_t, buf: []u8) SocketReadError!usize {
-    return posix.recv(fd, buf, 0) catch |e| switch (e) {
+    return sys.recv(fd, buf, 0) catch |e| switch (e) {
         error.WouldBlock => error.WouldBlock,
         error.ConnectionResetByPeer => error.ConnectionResetByPeer,
         error.ConnectionRefused => error.ConnectionResetByPeer,
@@ -244,7 +245,7 @@ fn socketRead(fd: posix.socket_t, buf: []u8) SocketReadError!usize {
 fn writeAll(fd: posix.socket_t, data: []const u8) !void {
     var offset: usize = 0;
     while (offset < data.len) {
-        const n = try posix.send(fd, data[offset..], 0);
+        const n = try sys.send(fd, data[offset..], 0);
         if (n == 0) return error.BrokenPipe;
         offset += n;
     }

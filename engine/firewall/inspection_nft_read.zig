@@ -101,7 +101,7 @@ pub fn scopeBuildError(err: anyerror) Error {
         else => error.UnsupportedScope,
     };
 }
-pub fn dump(self: *Inspector, sock: *nl.NetlinkSocket, request_type: u16, response_type: u16, request: []const u8, timer: *std.time.Timer, reserved: usize) Error!Records {
+pub fn dump(self: *Inspector, sock: *nl.NetlinkSocket, request_type: u16, response_type: u16, request: []const u8, timer: *shared.clock.Timer, reserved: usize) Error!Records {
     var records = Records{ .allocator = self.allocator, .values = std.ArrayList([]u8).init(self.allocator) };
     errdefer records.deinit();
     try self.checkTime(timer);
@@ -220,7 +220,7 @@ pub fn decodeSetElement(value: []const u8, family_index: usize) Error!Entry {
     return .{ .address = address, .remaining_ms = remaining };
 }
 
-pub fn readNft(self: *Inspector, builder: *Builder, timer: *std.time.Timer) Error!void {
+pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) Error!void {
     var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
     defer sock.close();
     var name_buf: [28]u8 = undefined;

@@ -23,7 +23,7 @@ pub fn Methods(comptime Store: type) type {
             const schema = try self.integer("PRAGMA user_version;");
             if (schema < 0 or schema > latest_schema) return error.UnsupportedSchema;
             if (schema == 0) {
-                try self.createCurrentSchema(options.migration.history_max_matches);
+                try createCurrentSchema(self, options.migration.history_max_matches);
             } else if (schema == 25 or schema == 26 or schema == 27) {
                 if (schema == 27) {
                     const rows = try self.integer("SELECT count(*) FROM load_repair_migration;");
@@ -32,10 +32,10 @@ pub fn Methods(comptime Store: type) type {
                 if (try self.integer("SELECT count(*) FROM pending_receipts;") > options.maximum_pending) return error.ReceiptLimit;
                 _ = try self.readReceiptClock();
                 if (schema == 25) try self.enableParityState(options.migration, null);
-                try self.enableCurrentState(options.migration);
-                try self.enableOwedWork(options.migration);
+                try enableCurrentState(self, options.migration);
+                try enableOwedWork(self, options.migration);
             } else if (schema == 28) {
-                try self.enableOwedWork(options.migration);
+                try enableOwedWork(self, options.migration);
             } else if (schema != latest_schema) {
                 try self.enableLoadRepair(options.migration, options.progress);
                 try self.enableReceipts(options.maximum_pending);
@@ -60,8 +60,8 @@ pub fn Methods(comptime Store: type) type {
                 try self.enableMigrationState();
                 try self.enableLoadRepair(options.migration, options.progress);
                 try self.enableRuntimeState(options.migration, !self.load_repair_migrated);
-                try self.enableCurrentState(options.migration);
-                try self.enableOwedWork(options.migration);
+                try enableCurrentState(self, options.migration);
+                try enableOwedWork(self, options.migration);
             }
             try self.requireCurrentSchemaReady();
             if (schema != 25 and schema != 26 and schema != 27) {

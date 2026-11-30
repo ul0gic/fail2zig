@@ -6,6 +6,7 @@
 const std = @import("std");
 const mem = std.mem;
 const shared = @import("shared");
+const sys = shared.sys;
 const backend = @import("backend.zig");
 const iptables = @import("iptables.zig");
 
@@ -116,7 +117,7 @@ pub fn probeAvailable() bool {
 }
 
 fn binaryExists(name: []const u8) bool {
-    const path_env = std.posix.getenv("PATH") orelse return false;
+    const path_env = sys.getenv("PATH") orelse return false;
     var it = mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
@@ -126,7 +127,7 @@ fn binaryExists(name: []const u8) bool {
         @memcpy(stack_buf[0..dir.len], dir);
         stack_buf[dir.len] = '/';
         @memcpy(stack_buf[dir.len + 1 .. total_len], name);
-        std.posix.access(stack_buf[0..total_len], std.posix.X_OK) catch continue;
+        sys.access(stack_buf[0..total_len], std.posix.X_OK) catch continue;
         return true;
     }
     return false;

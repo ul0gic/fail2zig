@@ -4,6 +4,7 @@
 // Holds: A file resumes at its recorded offset only if its first-line digest matches and the offset is in range; lossless blocks all else.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const plan_mod = @import("plan.zig");
 const db = @import("fail2ban_db.zig");
 const file_source = @import("../source/durable_file_source.zig");
@@ -198,7 +199,7 @@ fn fileBoundary(group: []const u8, path: []const u8, logs: []const LogRow, reque
         return fallback(result, requested, replay, if (err == error.FileNotFound) "file-missing" else "file-unreadable");
     };
     defer file.close();
-    const stat = std.posix.fstat(file.handle) catch return fallback(result, requested, replay, "file-unreadable");
+    const stat = sys.fstat(file.handle) catch return fallback(result, requested, replay, "file-unreadable");
     if (!std.posix.S.ISREG(stat.mode) or stat.size < 0) return fallback(result, requested, replay, "not-a-regular-file");
     const size: u64 = @intCast(stat.size);
     result.observed.dev = @intCast(stat.dev);
@@ -270,7 +271,7 @@ fn digestRecognised(recorded: []const u8) bool {
 }
 
 fn buildResume(file: std.fs.File, size: u64, offset: u64) !file_source.Resume {
-    const stat = try std.posix.fstat(file.handle);
+    const stat = try sys.fstat(file.handle);
     const n: u8 = @intCast(@min(size, prefix_max_bytes));
     var bytes: [prefix_max_bytes]u8 = undefined;
     const got = try file.preadAll(bytes[0..n], 0);

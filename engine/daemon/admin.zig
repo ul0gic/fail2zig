@@ -78,7 +78,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.mutex.unlock();
                 return rejected;
             }
-            var timer = std.time.Timer.start() catch null;
+            var timer = shared.clock.Timer.start() catch null;
             while (request.phase != .done) {
                 const elapsed_ms: u64 = if (timer) |*t| t.read() / std.time.ns_per_ms else wait_ms;
                 if (elapsed_ms >= wait_ms) break;
@@ -110,7 +110,7 @@ pub fn Methods(comptime Coordinator: type) type {
             out.generation = self.published_generation;
             const now = self.clock.wallUs();
             const revision = self.store.finishAdminRequest(.{ .request_id = request.request_id, .kind = request.kind, .subject = request.jailName(), .outcome = view.outcome, .generation = self.published_generation, .committed_us = @max(0, now), .detail = view.reason.slice(), .admission_revision = request.expected_revision }, state) catch |err| {
-                self.recoverAdminStorageIfNeeded(err);
+                recoverAdminStorageIfNeeded(self, err);
                 std.log.err("native admin: outcome {s} could not be recorded: {s}", .{ @tagName(view.outcome), @errorName(err) });
                 return (out.withOutcome(.uncertain)).withReason("{s} outcome not recorded: {s}; inspect before retrying", .{ @tagName(view.outcome), @errorName(err) });
             };
@@ -256,7 +256,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                 .{},
                             );
                             const revision = self.store.finishAdminRequest(.{ .request_id = request.request_id, .kind = kind, .subject = jail.name, .outcome = .partial, .generation = self.published_generation, .committed_us = @max(0, now), .detail = partial.reason.slice(), .admission_revision = request.expected_revision }, state) catch |failure| {
-                                self.recoverAdminStorageIfNeeded(failure);
+                                recoverAdminStorageIfNeeded(self, failure);
                                 return base.withOutcome(.uncertain).withReason("disable acceptance not confirmed: {s}; inspect status and replay the same request", .{@errorName(failure)});
                             };
                             request.mutation_committed = true;
@@ -651,7 +651,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     const now = self.clock.wallUs();
                     if (request.expect_absent) {
                         const owner = self.store.currentOwner(request.scope_key, request.jailName()) catch |failure| {
-                            self.recoverAdminStorageIfNeeded(failure);
+                            recoverAdminStorageIfNeeded(self, failure);
                             view = (view.withOutcome(.uncertain)).withReason("owner release could not be verified: {s}", .{@errorName(failure)});
                             self.completeAdmin(request, self.adminDetail(request, view, request.pending_state));
                             return;

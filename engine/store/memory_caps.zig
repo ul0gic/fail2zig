@@ -17,9 +17,9 @@ pub const MemoryTable = enum { retired, summaries };
 const table_count = @typeInfo(MemoryTable).@"enum".fields.len;
 
 pub const Evictions = struct {
-    total: [table_count]u64 = [_]u64{0} ** table_count,
-    unreported: [table_count]u64 = [_]u64{0} ** table_count,
-    warned_us: [table_count]?i64 = [_]?i64{null} ** table_count,
+    total: [table_count]u64 = @as([table_count]u64, @splat(0)),
+    unreported: [table_count]u64 = @as([table_count]u64, @splat(0)),
+    warned_us: [table_count]?i64 = @as([table_count]?i64, @splat(null)),
 
     pub fn count(self: *const Evictions, table: MemoryTable) u64 {
         return self.total[@intFromEnum(table)];
@@ -50,7 +50,7 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         pub fn evictMemoryRows(self: *Store, table: MemoryTable, now_us: i64) Error!u32 {
             return switch (table) {
-                inline else => |known| self.evictMemoryRowsFrom(known, now_us),
+                inline else => |known| evictMemoryRowsFrom(self, known, now_us),
             };
         }
 
@@ -75,7 +75,7 @@ pub fn Methods(comptime Store: type) type {
             var evicted: u32 = 0;
             for (candidates[0..count]) |candidate| {
                 if (evicted == over) break;
-                if (try self.memoryRowHeld(installation, candidate.jail.slice(), candidate.subject)) {
+                if (try memoryRowHeld(self, installation, candidate.jail.slice(), candidate.subject)) {
                     var rotate = try self.statement("UPDATE " ++ name ++ " SET rowid=(SELECT max(rowid) FROM " ++ name ++ ")+1 WHERE rowid=?1;");
                     defer rotate.deinit();
                     try rotate.int(1, candidate.rowid);

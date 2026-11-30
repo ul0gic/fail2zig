@@ -78,7 +78,7 @@ pub fn Methods(comptime Store: type) type {
             if (try action.row()) return true;
             var decisions: [max_native_detections]retry.Decision = undefined;
             const decision_count = try self.retryDecisions(jail, source, occurrence, &decisions);
-            for (decisions[0..decision_count]) |decision| if (decision.lease.live(retention.now) or try self.decisionOwnerPresent(retention, jail, decision.subject)) return true;
+            for (decisions[0..decision_count]) |decision| if (decision.lease.live(retention.now) or try decisionOwnerPresent(self, retention, jail, decision.subject)) return true;
             return false;
         }
         fn orderedIdentity(row: *Stmt, jail: []const u8, source: []const u8, generation: [32]u8) Error!ReceiptIdentity {
@@ -147,12 +147,12 @@ pub fn Methods(comptime Store: type) type {
                     held = try internalHeld(retention, source, try row.boundedBytes(2, Limits.cursor_bytes));
                 }
                 // Why: The record source_cursors still names is never deleted, and this watermark sweep cannot skip it, so it stops there.
-                if (held or try self.recordIsCursorAnchor(jail, source, occurrence)) break;
+                if (held or try recordIsCursorAnchor(self, jail, source, occurrence)) break;
                 // Why: A pinned record keeps its row but drops its sequence, so the watermark can advance past it.
-                if (try self.recordCleanupPinned(retention, jail, source, occurrence)) {
-                    try self.detachRecord(jail, source, occurrence);
+                if (try recordCleanupPinned(self, retention, jail, source, occurrence)) {
+                    try detachRecord(self, jail, source, occurrence);
                 } else {
-                    _ = try self.deleteRecordGroup(jail, source, occurrence, max_group_rows) orelse return error.InvalidMaintenanceState;
+                    _ = try deleteRecordGroup(self, jail, source, occurrence, max_group_rows) orelse return error.InvalidMaintenanceState;
                     deleted += 1;
                 }
                 next.sweep_sequence = sequence;
@@ -160,22 +160,22 @@ pub fn Methods(comptime Store: type) type {
             if (next.sweep_sequence == current.sweep_sequence) return deleted;
             next.reject_below_sequence = @max(current.reject_below_sequence, next.sweep_sequence + 1);
             next.cleanup_revision = std.math.add(u64, current.cleanup_revision, 1) catch return error.StorageLimit;
-            try self.updateCleanupState(jail, source, generation, current, next);
+            try updateCleanupState(self, jail, source, generation, current, next);
             return deleted;
         }
         pub fn releasePreviousRecords(self: *Store, range: Store.SourceRange) Error!void {
             const internal = std.mem.eql(u8, range.source, recurrence.source_id);
             const retention = Retention{
                 .now = try self.readRetryClock() orelse std.math.minInt(i64),
-                .history = if (internal) try self.committedHistorySequence() else null,
+                .history = if (internal) try committedHistorySequence(self) else null,
                 .installation = try self.readInstallation(),
             };
-            const deleted = try self.sweepSourceRange(retention, range.jail, range.source, range.generation, range.cutoff, max_batch_records);
+            const deleted = try sweepSourceRange(self, retention, range.jail, range.source, range.generation, range.cutoff, max_batch_records);
             if (comptime build_options.diag) diag_mod.count(.coupled_cleanup_groups, deleted);
         }
         pub fn releaseHistoryRecords(self: *Store, internal: InternalSource) Error!void {
-            const retention = Retention{ .now = try self.readRetryClock() orelse std.math.minInt(i64), .history = try self.committedHistorySequence(), .installation = try self.readInstallation() };
-            const deleted = try self.sweepSourceRange(retention, internal.jail, recurrence.source_id, internal.generation, std.math.maxInt(u64), effect_history.max_page);
+            const retention = Retention{ .now = try self.readRetryClock() orelse std.math.minInt(i64), .history = try committedHistorySequence(self), .installation = try self.readInstallation() };
+            const deleted = try sweepSourceRange(self, retention, internal.jail, recurrence.source_id, internal.generation, std.math.maxInt(u64), effect_history.max_page);
             if (comptime build_options.diag) diag_mod.count(.history_cleanup_groups, deleted);
         }
         const RetiredStep = struct { deleted: usize, next: ?i64 };
@@ -219,7 +219,7 @@ pub fn Methods(comptime Store: type) type {
         }
         pub fn retireMaintenanceHeadersTx(self: *Store, jail: []const u8, max_rows: u8, clock: effects.Clock) Error!u16 {
             if (max_rows == 0 or max_rows > 64 or self.api.get_autocommit(self.db) != 0) return error.InvalidMaintenanceState;
-            if (try self.maintenanceHeadersHeld(jail, true)) return error.MaintenancePinned;
+            if (try maintenanceHeadersHeld(self, jail, true)) return error.MaintenancePinned;
             var deleted: u16 = 0;
             while (deleted < max_rows) : (deleted += 1) {
                 const id = blk: {
@@ -255,7 +255,7 @@ pub fn Methods(comptime Store: type) type {
                     if (self.api.column_type(row.ptr, 1) != 3) return error.InvalidMaintenanceState;
                     break :blk try copyColumn(&row, 1, &jail_buffer);
                 };
-                if (try self.maintenanceHeadersHeld(jail, false)) continue;
+                if (try maintenanceHeadersHeld(self, jail, false)) continue;
                 if (configured) |*head| {
                     var row = try self.statement("SELECT 1 FROM config_generation_jails WHERE generation=?1 AND jail=?2;");
                     defer row.deinit();
@@ -278,9 +278,9 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const now = try self.cleanupClock(clock);
             _ = try self.maintenanceRevision();
-            const headers: ?RetiredStep = if (self.schema_version < 28 or self.source_header_sweep_done) null else try self.orphanHeaderStep();
+            const headers: ?RetiredStep = if (self.schema_version < 28 or self.source_header_sweep_done) null else try orphanHeaderStep(self);
             const headers_deleted = if (headers) |step| step.deleted else 0;
-            const retention = Retention{ .now = now, .history = try self.committedHistorySequence(), .installation = try self.readInstallation() };
+            const retention = Retention{ .now = now, .history = try committedHistorySequence(self), .installation = try self.readInstallation() };
             var position = self.cleanup_cursor;
             var deleted: usize = 0;
             var examined: usize = 0;
@@ -319,11 +319,11 @@ pub fn Methods(comptime Store: type) type {
                     // Why: advanceSourceSequence requires the newest retained sequence to equal head, so the head record is kept.
                     if (sequenced.sequence == state.head_sequence) continue;
                 }
-                if (held or try self.recordIsCursorAnchor(jail, source, occurrence) or try self.recordCleanupPinned(retention, jail, source, occurrence)) continue;
-                _ = try self.deleteRecordGroup(jail, source, occurrence, max_group_rows) orelse return error.InvalidMaintenanceState;
+                if (held or try recordIsCursorAnchor(self, jail, source, occurrence) or try recordCleanupPinned(self, retention, jail, source, occurrence)) continue;
+                _ = try deleteRecordGroup(self, jail, source, occurrence, max_group_rows) orelse return error.InvalidMaintenanceState;
                 deleted += 1;
             }
-            const retired: ?RetiredStep = if (self.retired_sweep_done or self.work_remaining < cleanup_work_reserve) null else try self.zeroRetiredStep();
+            const retired: ?RetiredStep = if (self.retired_sweep_done or self.work_remaining < cleanup_work_reserve) null else try zeroRetiredStep(self);
             const retired_deleted = if (retired) |step| step.deleted else 0;
             if (deleted != 0 or retired_deleted != 0 or headers_deleted != 0) try self.finishCleanupClock(clock, now);
             try self.fault(.before_cleanup_commit);
@@ -364,12 +364,12 @@ pub fn Methods(comptime Store: type) type {
             return @intCast(count);
         }
         fn recordGroupRows(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8) Error!usize {
-            var rows = 1 + try self.countRecordChildren(jail, source, occurrence, "record_detections") + try self.countRecordChildren(jail, source, occurrence, "retry_decisions");
-            if (self.schema_version >= 18) rows += try self.countRecordChildren(jail, source, occurrence, "retry_decision_escalations");
+            var rows = 1 + try countRecordChildren(self, jail, source, occurrence, "record_detections") + try countRecordChildren(self, jail, source, occurrence, "retry_decisions");
+            if (self.schema_version >= 18) rows += try countRecordChildren(self, jail, source, occurrence, "retry_decision_escalations");
             return rows;
         }
         fn deleteRecordGroup(self: *Store, jail: []const u8, source: []const u8, occurrence_view: []const u8, budget: usize) Error!?usize {
-            const group_rows = try self.recordGroupRows(jail, source, occurrence_view);
+            const group_rows = try recordGroupRows(self, jail, source, occurrence_view);
             if (group_rows > budget) return null;
             var occurrence_buffer: [16384]u8 = undefined;
             @memcpy(occurrence_buffer[0..occurrence_view.len], occurrence_view);
@@ -471,16 +471,16 @@ pub fn Methods(comptime Store: type) type {
                     try action.text(3, occurrence);
                     if (try action.row()) return error.MaintenancePinned;
                 }
-                const group_rows = try self.recordGroupRows(jail, source, occurrence);
+                const group_rows = try recordGroupRows(self, jail, source, occurrence);
                 const bytes = jail.len + source.len + occurrence.len + cursor_len + 64;
                 if (bytes > 1024 * 1024 - keys or (progress.deleted_rows != 0 and group_rows > max_rows - progress.deleted_rows)) break;
-                progress.deleted_rows += @intCast(try self.deleteRecordGroup(jail, source, occurrence, group_rows) orelse return error.InvalidMaintenanceState);
+                progress.deleted_rows += @intCast(try deleteRecordGroup(self, jail, source, occurrence, group_rows) orelse return error.InvalidMaintenanceState);
                 if (state) |current| {
                     var next = current;
                     next.sweep_sequence = sequence;
                     next.reject_below_sequence = @max(current.reject_below_sequence, sequence + 1);
                     next.cleanup_revision = std.math.add(u64, current.cleanup_revision, 1) catch return error.StorageLimit;
-                    try self.updateCleanupState(jail, source, generation, current, next);
+                    try updateCleanupState(self, jail, source, generation, current, next);
                     try self.fault(.after_cleanup_mark);
                 }
                 keys += bytes;
@@ -568,7 +568,7 @@ pub fn Methods(comptime Store: type) type {
                 const source = try row.boundedBytes(1, Limits.source_bytes);
                 const generation = try Store.effectBlob(&row, 2, 32);
                 try Store.maintenanceKey(jail, source);
-                try self.validateMaintenanceHeader(jail, source, generation);
+                try validateMaintenanceHeader(self, jail, source, generation);
                 const bytes = jail.len + source.len + 104;
                 if (bytes > 1024 * 1024 - key_bytes) break;
                 key_bytes += bytes;

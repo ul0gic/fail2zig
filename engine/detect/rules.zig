@@ -14,7 +14,7 @@ pub const value_cap = 256;
 pub const Limits = struct { config_bytes: usize = 4096, record_bytes: usize = 2048, work: usize = 16384 };
 pub fn Text(comptime capacity: usize) type {
     return struct {
-        bytes: [capacity]u8 = [_]u8{0} ** capacity,
+        bytes: [capacity]u8 = @as([capacity]u8, @splat(0)),
         len: u16 = 0,
         pub fn init(value: []const u8) !@This() {
             if (value.len > capacity) return error.ValueTooLong;

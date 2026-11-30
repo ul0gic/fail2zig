@@ -4,6 +4,7 @@
 // Holds: A fetch from a saved cursor fails with ResumeLost unless its first line is that same entry; the cursor moves only after commit.
 
 const std = @import("std");
+const shared = @import("shared");
 const transport = @import("journal_transport.zig");
 const native = @import("source_processor.zig");
 const pipeline = @import("record_pipeline.zig");
@@ -19,7 +20,7 @@ const Position = struct {
     generation: [32]u8,
     start_us: i64,
     length: u16 = 0,
-    cursor_bytes: [transport.max_cursor_bytes]u8 = [_]u8{0} ** transport.max_cursor_bytes,
+    cursor_bytes: [transport.max_cursor_bytes]u8 = @as([transport.max_cursor_bytes]u8, @splat(0)),
     fn cursor(self: *const Position) []const u8 {
         return self.cursor_bytes[0..self.length];
     }
@@ -92,7 +93,7 @@ pub const RecoverySnapshot = struct {
     source_health: records.Health,
     last_error: ?anyerror,
     failure_diagnostic: ?FailureDiagnostic,
-    notices: std.time.Timer,
+    notices: shared.clock.Timer,
     expected_durable: bool,
     initial_proposal: ?Position,
     initial_tail_attempted: bool,
@@ -132,7 +133,7 @@ pub const Session = struct {
     failure_diagnostic: ?FailureDiagnostic = null,
     source_health: records.Health = .waiting,
     last_error: ?anyerror = null,
-    notices: std.time.Timer,
+    notices: shared.clock.Timer,
     source_repair: repair.Repair,
     admission_phase: enum { positions, anchor, pending, ready } = .positions,
     restore_after: ?[]const u8 = null,
@@ -211,7 +212,7 @@ pub const Session = struct {
         self.failure_diagnostic = null;
         self.source_health = .waiting;
         self.last_error = null;
-        self.notices = try std.time.Timer.start();
+        self.notices = try shared.clock.Timer.start();
         self.processor.monotonic_clock = .{ .read = monotonic, .context = self };
         self.source_repair = try repair.Repair.init(try repair.Binding.init(self.processor.generation, options.source_id), self.nowMs());
         self.admission_phase = .positions;

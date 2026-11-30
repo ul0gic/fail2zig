@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const cli = @import("cli");
 const posix = std.posix;
 
@@ -418,7 +419,7 @@ const Resolved = struct {
 };
 
 fn openSession(allocator: std.mem.Allocator, options: Options, report: *Report) Error!Session {
-    const now: time.Timestamp = .{ .us = options.now_us orelse std.time.microTimestamp() };
+    const now: time.Timestamp = .{ .us = options.now_us orelse shared.clock.microTimestamp() };
     var resolved = Resolved{ .timestamp = options.timestamp, .tz_offset_minutes = options.tz_offset_minutes, .time_zone = options.time_zone, .ignore = options.ignore };
     var timezone_root = options.timezone_root;
     if (options.config) |path| try resolveFromConfig(report.arena.allocator(), path, options, &resolved, &timezone_root);
@@ -574,7 +575,7 @@ fn processFileImpl(self: *Session, path: []const u8) Error!void {
         else => error.InputUnreadable,
     };
     defer file.close();
-    const st = posix.fstat(file.handle) catch return error.InputUnreadable;
+    const st = sys.fstat(file.handle) catch return error.InputUnreadable;
     if (!posix.S.ISREG(st.mode)) return error.InputNotRegular;
     if (st.size < 0 or @as(u64, @intCast(st.size)) > max_file_bytes) return error.InputTooLarge;
 
@@ -866,7 +867,7 @@ const Resolver = struct {
         };
         while (true) {
             const now_ms = monotonicMs();
-            const result = self.client.poll(now_ms, std.time.microTimestamp()) catch return .{ .failed = .unavailable };
+            const result = self.client.poll(now_ms, shared.clock.microTimestamp()) catch return .{ .failed = .unavailable };
             if (result) |r| {
                 if (r.answer.kind == .positive and r.answer.count > 0) return .{ .address = r.answer.addresses[0] };
                 return .{ .failed = if (r.answer.reason == .none) .incomplete else r.answer.reason };
@@ -876,13 +877,13 @@ const Resolver = struct {
                 self.client.deinit();
                 return .{ .failed = .timeout };
             }
-            std.time.sleep(5 * std.time.ns_per_ms);
+            shared.clock.sleep(5 * std.time.ns_per_ms);
         }
     }
 };
 
 fn monotonicMs() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch return 0;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return 0;
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 

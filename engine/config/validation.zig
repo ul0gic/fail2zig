@@ -129,10 +129,10 @@ pub const ValidationDiagnostic = struct {
     constraint: ValidationConstraint = .none,
     jail_len: u8 = 0,
     jail_truncated: bool = false,
-    jail_buf: [max_jail_bytes]u8 = [_]u8{0} ** max_jail_bytes,
+    jail_buf: [max_jail_bytes]u8 = @as([max_jail_bytes]u8, @splat(0)),
     entry_len: u16 = 0,
     entry_truncated: bool = false,
-    entry_buf: [max_entry_bytes]u8 = [_]u8{0} ** max_entry_bytes,
+    entry_buf: [max_entry_bytes]u8 = @as([max_entry_bytes]u8, @splat(0)),
 
     pub const max_jail_bytes: usize = shared.JailId.max_len;
     pub const max_entry_bytes: usize = 256;

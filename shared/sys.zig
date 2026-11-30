@@ -42,7 +42,6 @@ const SHUT = posix.SHUT;
 const F_OK = posix.F_OK;
 const R_OK = posix.R_OK;
 const W_OK = posix.W_OK;
-const X_OK = posix.X_OK;
 const openat = posix.openat;
 const FD_CLOEXEC = posix.FD_CLOEXEC;
 const iovec_const = posix.iovec_const;

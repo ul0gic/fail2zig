@@ -189,7 +189,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 const cell = ignoreCell(jail) orelse continue;
                 var due = if (cell.*.next_deadline_us) |deadline| deadline <= now else false;
                 for (changed[0..count]) |item| due = due or std.mem.eql(u8, item.jail[0..item.jail_len], jail.name);
-                if (due) try self.rebuildIgnoreList(jail, now);
+                if (due) try rebuildIgnoreList(self, jail, now);
             }
         }
     };

@@ -7,6 +7,7 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const shared = @import("shared");
+const sys = shared.sys;
 const build_options = @import("build_options");
 const cli = @import("cli");
 
@@ -458,7 +459,7 @@ fn ensureSocketDir(socket_path: []const u8) !void {
         },
     };
 
-    std.posix.fchmodat(std.posix.AT.FDCWD, dir, 0o750, 0) catch |err| {
+    sys.fchmodat(std.posix.AT.FDCWD, dir, 0o750, 0) catch |err| {
         std.log.warn(
             "ipc: chmod of socket parent dir '{s}' failed: {s}",
             .{ dir, @errorName(err) },

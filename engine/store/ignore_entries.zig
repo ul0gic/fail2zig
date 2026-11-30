@@ -165,7 +165,7 @@ pub fn Methods(comptime Store: type) type {
                     const jail = try rows.boundedBytes(0, max_jail_bytes);
                     if (jail.len == 0) return error.DatabaseFailure;
                     var item = IgnoreJailCount{
-                        .jail = [_]u8{0} ** max_jail_bytes,
+                        .jail = @as([max_jail_bytes]u8, @splat(0)),
                         .jail_len = @intCast(jail.len),
                         .count = std.math.cast(u16, try rows.signed(1)) orelse return error.DatabaseFailure,
                     };
@@ -204,7 +204,7 @@ pub fn Methods(comptime Store: type) type {
                     const jail = try rows.boundedBytes(0, max_jail_bytes);
                     if (jail.len == 0) return error.DatabaseFailure;
                     var item = IgnoreJailCount{
-                        .jail = [_]u8{0} ** max_jail_bytes,
+                        .jail = @as([max_jail_bytes]u8, @splat(0)),
                         .jail_len = @intCast(jail.len),
                         .count = std.math.cast(u16, try rows.signed(1)) orelse return error.DatabaseFailure,
                     };

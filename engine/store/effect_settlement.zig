@@ -29,7 +29,7 @@ pub fn Methods(comptime Store: type) type {
             try row.int(2, dispatch_us);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.StaleEffect;
-            try self.markActionTargetsTx(token.scope_key, dispatch_us);
+            try markActionTargetsTx(self, token.scope_key, dispatch_us);
         }
         fn markActionTargetsTx(self: *Store, scope_key: effects.Hash, dispatch_us: i64) Error!void {
             if (self.schema_version < 21) return;
@@ -44,7 +44,7 @@ pub fn Methods(comptime Store: type) type {
             var stamps: [16]u8 = undefined;
             std.mem.writeInt(i64, stamps[0..8], dispatch_us, .little);
             std.mem.writeInt(i64, stamps[8..16], observed_us, .little);
-            var observed_state: [10]u8 = [_]u8{0} ** 10;
+            var observed_state: [10]u8 = @as([10]u8, @splat(0));
             observed_state[0] = if (state) |lease| @intFromEnum(lease) else 3;
             if (state) |lease| if (lease == .finite) {
                 std.mem.writeInt(i64, observed_state[1..9], lease.finite, .little);
@@ -53,11 +53,11 @@ pub fn Methods(comptime Store: type) type {
             return effects.hashParts("fail2zig-native-effect-observation-v1", &.{ &intent_id, &stamps, &fingerprint, &observed_state });
         }
         fn settleTx(self: *Store, token: effects.Token, dispatch_us: i64, observation: effects.Observation, clock: effects.Clock) Error!SettledIntent {
-            const entry = try self.checkedEffectToken(token);
+            const entry = try checkedEffectToken(self, token);
             switch (entry.status) {
                 .pending => {
                     if (dispatch_us < entry.intent_us) return error.InvalidEffect;
-                    try self.markDispatchedTx(token, dispatch_us);
+                    try markDispatchedTx(self, token, dispatch_us);
                     try self.fault(.before_effect_dispatch_commit);
                 },
                 .dispatched, .applied, .absent, .expired => {},
@@ -119,14 +119,14 @@ pub fn Methods(comptime Store: type) type {
             try row.int(3, observation.observed_us);
             try row.blob(4, &observation.fingerprint);
             try row.done();
-            if (entry.status != .pending) try self.markActionTargetsTx(token.scope_key, dispatch_time);
+            if (entry.status != .pending) try markActionTargetsTx(self, token.scope_key, dispatch_time);
             if (status == .applied and self.schema_version >= store.load_repair_schema) {
                 var owners: [effects.max_page]effects.Owner = undefined;
                 const count = try self.readOwners(token.scope_key, &owners);
                 var subjects: [effects.max_page]detection.Subject = undefined;
                 var subject_count: usize = 0;
                 for (owners[0..count]) |owner| if (owner.lease.live(now)) {
-                    if (try self.confirmOwnerTx(token, owner, observation.observed_us)) |subject| {
+                    if (try confirmOwnerTx(self, token, owner, observation.observed_us)) |subject| {
                         var seen = false;
                         for (subjects[0..subject_count]) |previous| if (std.meta.eql(subject, previous)) {
                             seen = true;
@@ -220,7 +220,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn validateJailRetirementReconciliation(self: *Store, request: Store.JailRetirementReconciliation) Error!bool {
             try self.beginRead();
             errdefer self.rollback();
-            const valid = try self.jailRetirementFenceTx(request);
+            const valid = try jailRetirementFenceTx(self, request);
             try self.commitTransaction();
             return valid;
         }
@@ -233,11 +233,11 @@ pub fn Methods(comptime Store: type) type {
             ) or !std.mem.eql(u8, &observation.scope_key, &token.scope_key)) return error.IncompleteEffectObservation;
             try self.beginWrite();
             errdefer self.rollback();
-            if (!try self.jailRetirementFenceTx(request)) {
+            if (!try jailRetirementFenceTx(self, request)) {
                 try self.commitTransaction();
                 return null;
             }
-            const settled = try self.settleTx(token, dispatch_us, observation, clock);
+            const settled = try settleTx(self, token, dispatch_us, observation, clock);
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
             const final = try self.commitEffectClock(clock);
@@ -253,7 +253,7 @@ pub fn Methods(comptime Store: type) type {
             ) or !std.mem.eql(u8, &observation.scope_key, &token.scope_key)) return error.IncompleteEffectObservation;
             try self.beginWrite();
             errdefer self.rollback();
-            const settled = try self.settleTx(token, dispatch_us, observation, clock);
+            const settled = try settleTx(self, token, dispatch_us, observation, clock);
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
             const final = try self.commitEffectClock(clock);
@@ -274,7 +274,7 @@ pub fn Methods(comptime Store: type) type {
                     .qualification = .complete_owned,
                     .state = .absent,
                 };
-                const settled = try self.settleTx(token, observed_us, observation, clock);
+                const settled = try settleTx(self, token, observed_us, observation, clock);
                 if (settled.entry.desired != .absent or settled.settlement != .verified) return error.InvalidEffect;
             }
             try self.advanceEffectSnapshot();
@@ -298,7 +298,7 @@ pub fn Methods(comptime Store: type) type {
                     .qualification = .complete_owned,
                     .state = item.state,
                 };
-                _ = try self.settleTx(item.token, dispatch_us, observation, clock);
+                _ = try settleTx(self, item.token, dispatch_us, observation, clock);
             }
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
@@ -405,7 +405,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
             const now = try self.effectClock(clock);
-            const prepared = try self.prepareExpiryTx(installation, key, expected_revision, now);
+            const prepared = try prepareExpiryTx(self, installation, key, expected_revision, now);
             _ = try self.commitEffectClock(clock);
             try self.commitEffectTransaction(prepared.expired != 0);
             return prepared.entry;
@@ -418,7 +418,7 @@ pub fn Methods(comptime Store: type) type {
             const now = try self.effectClock(clock);
             var expired_scopes: usize = 0;
             for (items) |item| {
-                if ((try self.prepareExpiryTx(installation, item.key, item.revision, now)).expired != 0) expired_scopes += 1;
+                if ((try prepareExpiryTx(self, installation, item.key, item.revision, now)).expired != 0) expired_scopes += 1;
             }
             _ = try self.commitEffectClock(clock);
             try self.commitEffectTransaction(expired_scopes != 0);

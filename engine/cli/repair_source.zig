@@ -28,7 +28,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         return .success;
     };
     const options = parseArgs(args, stderr) orelse return usage(stderr);
-    return execute(allocator, options, std.time.microTimestamp(), stdout, stderr);
+    return execute(allocator, options, shared.clock.microTimestamp(), stdout, stderr);
 }
 
 fn parseArgs(args: []const []const u8, stderr: anytype) ?Options {

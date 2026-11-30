@@ -4,6 +4,7 @@
 // Holds: No message exceeds 512 bytes and no STATUS value carries a newline, so caller text cannot add another assignment.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -26,11 +27,11 @@ const sun_path_len: usize = 108;
 
 pub const Notifier = struct {
     fd: posix.fd_t = -1,
-    addr: linux.sockaddr.un = .{ .path = [_]u8{0} ** sun_path_len },
+    addr: linux.sockaddr.un = .{ .path = @as([sun_path_len]u8, @splat(0)) },
     addr_len: posix.socklen_t = 0,
 
     pub fn fromEnvironment() InitError!Notifier {
-        const path = posix.getenv("NOTIFY_SOCKET") orelse return .{};
+        const path = sys.getenv("NOTIFY_SOCKET") orelse return .{};
         if (path.len == 0) return .{};
         return initWithPath(path);
     }
@@ -43,7 +44,7 @@ pub const Notifier = struct {
         if (path[0] == '@') self.addr.path[0] = 0;
         self.addr_len = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + @as(usize, if (path[0] == '@') 0 else 1));
         const stype: u32 = posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-        self.fd = posix.socket(posix.AF.UNIX, stype, 0) catch return error.SocketCreateFailed;
+        self.fd = sys.socket(posix.AF.UNIX, stype, 0) catch return error.SocketCreateFailed;
         return self;
     }
 
@@ -52,7 +53,7 @@ pub const Notifier = struct {
     }
 
     pub fn deinit(self: *Notifier) void {
-        if (self.fd != -1) posix.close(self.fd);
+        if (self.fd != -1) sys.close(self.fd);
         self.* = .{};
     }
 
@@ -201,14 +202,14 @@ pub const Hook = struct {
 };
 
 fn monotonicClock(_: ?*anyopaque) ?u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch return null;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return null;
     const sec: u64 = @intCast(ts.sec);
     const nsec: u64 = @intCast(ts.nsec);
     return sec * std.time.us_per_s + nsec / std.time.ns_per_us;
 }
 
 fn monotonicUsec() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch return 0;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return 0;
     const sec: u64 = @intCast(ts.sec);
     const nsec: u64 = @intCast(ts.nsec);
     return sec * std.time.us_per_s + nsec / std.time.ns_per_us;

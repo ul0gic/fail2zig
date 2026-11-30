@@ -4,6 +4,7 @@
 // Holds: A whole-host all-port scope keys under the v1 domain over its 24-byte form; any other scope keys under v2 over its canonical form.
 
 const std = @import("std");
+const shared = @import("shared");
 const detection = @import("../detect/detection_record.zig");
 const canonical_scope = @import("../firewall/scope.zig");
 const native_lease = @import("lease.zig");
@@ -37,7 +38,7 @@ pub const Installation = struct {
     id: [16]u8,
     backend: Backend,
     selector_len: u16,
-    selector_bytes: [256]u8 = [_]u8{0} ** 256,
+    selector_bytes: [256]u8 = @as([256]u8, @splat(0)),
     pub fn init(id: [16]u8, backend: Backend, selector_value: []const u8) Error!Installation {
         if (std.mem.allEqual(u8, &id, 0) or selector_value.len == 0 or selector_value.len > 256 or std.mem.indexOfScalar(u8, selector_value, 0) != null) return error.InvalidEffect;
         var result = Installation{ .id = id, .backend = backend, .selector_len = @intCast(selector_value.len) };
@@ -97,7 +98,7 @@ pub const Scope = struct {
         try self.validate();
         if (self.canonical.subject.kind != .host or !self.canonical.protocols.isAll() or !self.canonical.ports.isAll())
             return error.EffectScopeNotRealized;
-        var bytes = [_]u8{0} ** encoded_bytes;
+        var bytes = @as([encoded_bytes]u8, @splat(0));
         bytes[0] = 1;
         bytes[1] = @intFromEnum(self.canonical.subject.family);
         bytes[2] = self.canonical.subject.prefix;
@@ -232,7 +233,7 @@ pub const Clock = struct {
     context: ?*anyopaque = null,
     read: *const fn (?*anyopaque) i64 = system,
     fn system(_: ?*anyopaque) i64 {
-        return std.time.microTimestamp();
+        return shared.clock.microTimestamp();
     }
     // Does:  Reads the clock and refuses a time earlier than prepared_us or the given floor as EffectClockReversed.
     pub fn checked(self: Clock, floor_us: ?i64) Error!i64 {
@@ -259,7 +260,7 @@ pub fn hashParts(domain: []const u8, parts: []const []const u8) Hash {
 pub fn intentId(installation: [16]u8, scope_key: Hash, decision_id: Hash, revision: u64, lease: Lease) Hash {
     var number: [8]u8 = undefined;
     std.mem.writeInt(u64, &number, revision, .little);
-    var deadline: [8]u8 = [_]u8{0} ** 8;
+    var deadline: [8]u8 = @as([8]u8, @splat(0));
     if (lease == .finite) std.mem.writeInt(i64, &deadline, lease.finite, .little);
     return hashParts("fail2zig-native-effect-intent-v1", &.{ &installation, &scope_key, &decision_id, &number, &.{@intFromEnum(lease)}, &deadline });
 }

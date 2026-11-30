@@ -4,6 +4,7 @@
 // Holds: A cursor is honoured only for the same process nonce, capture sequence and limit within 60 s of issue; a new capture voids it.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const inspection = @import("../firewall/inspection.zig");
 
 pub const max_entries: usize = 256;
@@ -247,7 +248,7 @@ fn decodeCursor(text: []const u8) error{BadCursor}!Cursor {
 }
 
 pub fn monotonicMs() ?u64 {
-    const ts = std.posix.clock_gettime(.MONOTONIC) catch return null;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return null;
     if (ts.sec < 0 or ts.nsec < 0 or ts.nsec >= std.time.ns_per_s) return null;
     const seconds = std.math.cast(u64, ts.sec) orelse return null;
     return std.math.add(u64, std.math.mul(u64, seconds, std.time.ms_per_s) catch return null, @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms) catch null;

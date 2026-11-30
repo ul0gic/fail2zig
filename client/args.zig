@@ -152,7 +152,7 @@ pub const Error = error{
 };
 
 pub const ParseDiag = struct {
-    buf: [256]u8 = [_]u8{0} ** 256,
+    buf: [256]u8 = @as([256]u8, @splat(0)),
     len: usize = 0,
 
     pub fn message(self: *const ParseDiag) []const u8 {

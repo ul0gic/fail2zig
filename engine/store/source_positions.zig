@@ -218,10 +218,10 @@ pub fn Methods(comptime Store: type) type {
             }
         };
         pub fn readPendingSource(self: *Store, a: std.mem.Allocator, jail: []const u8, source: []const u8) Error!?PendingSource {
-            return self.readPending(a, jail, source, false);
+            return readPending(self, a, jail, source, false);
         }
         pub fn readPendingPosition(self: *Store, a: std.mem.Allocator, jail: []const u8, after_source: ?[]const u8) Error!?PendingSource {
-            return self.readPending(a, jail, after_source, true);
+            return readPending(self, a, jail, after_source, true);
         }
         fn readPending(self: *Store, a: std.mem.Allocator, jail: []const u8, selected: ?[]const u8, after: bool) Error!?PendingSource {
             if (self.receipt_limit == null) return error.ReceiptStorageRequired;

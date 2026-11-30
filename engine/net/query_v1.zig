@@ -93,7 +93,7 @@ pub const Family = enum { v4, v6 };
 pub const SubjectKind = enum { host, network };
 pub const Protocol = enum { all, tcp, udp, icmp_v4, icmp_v6 };
 pub const ProtocolSet = struct {
-    values: [5]Protocol = [_]Protocol{.all} ** 5,
+    values: [5]Protocol = @as([5]Protocol, @splat(.all)),
     len: u8 = 1,
 
     pub fn slice(self: *const ProtocolSet) []const Protocol {
@@ -102,7 +102,7 @@ pub const ProtocolSet = struct {
 };
 pub const PortRange = struct { first: u16, last: u16 };
 pub const PortRanges = struct {
-    values: [canonical_scope.max_port_ranges]PortRange = [_]PortRange{.{ .first = 0, .last = 0 }} ** canonical_scope.max_port_ranges,
+    values: [canonical_scope.max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 }),
     len: u8 = 0,
 
     pub fn slice(self: *const PortRanges) []const PortRange {
@@ -183,7 +183,7 @@ pub fn projectScope(scope: canonical_scope.Scope) ScopeProjectionError!ScopeFiel
 
 pub const ItemKey = struct {
     len: u8 = 0,
-    bytes: [33]u8 = [_]u8{0} ** 33,
+    bytes: [33]u8 = @as([33]u8, @splat(0)),
 
     pub fn init(source: []const u8) ItemKey {
         var result = ItemKey{ .len = @intCast(source.len) };

@@ -24,7 +24,7 @@ const max_native_detections = store.max_native_detections;
 const eviction_warn_interval_us: i64 = 60 * 1_000_000;
 
 pub const Evictions = struct {
-    slots: [max_jail_slots]Slot = [_]Slot{.{}} ** max_jail_slots,
+    slots: [max_jail_slots]Slot = @splat(.{}),
     used: u8 = 0,
 
     const max_jail_slots = 64;
@@ -74,7 +74,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginAdmissionWrite();
             errdefer self.rollback();
             try self.admitRetryProjectionJailTx(jail);
-            if (!try self.checkRetryAdmission(jail, generation, policy)) {
+            if (!try checkRetryAdmission(self, jail, generation, policy)) {
                 const encoded = try policy.encode();
                 var insert = try self.statement("INSERT INTO retry_policies VALUES(?1,?2,?3);");
                 defer insert.deinit();
@@ -138,14 +138,14 @@ pub fn Methods(comptime Store: type) type {
             for (admissions, 0..) |binding, i| {
                 names[i] = binding.jail;
                 for (names[0..i]) |prior| if (std.mem.eql(u8, prior, binding.jail)) return error.InvalidRecord;
-                _ = try self.checkRetryAdmission(binding.jail, binding.generation, binding.policy);
+                _ = try checkRetryAdmission(self, binding.jail, binding.generation, binding.policy);
                 var pending = try self.statement("SELECT 1 FROM pending_receipts WHERE jail=?1 AND generation!=?2 LIMIT 1;");
                 defer pending.deinit();
                 try pending.text(1, binding.jail);
                 try pending.blob(2, &binding.generation);
                 if (try pending.row()) return error.SourceGenerationMismatch;
             }
-            try self.validateOwnerNamesTx(names[0..admissions.len]);
+            try validateOwnerNamesTx(self, names[0..admissions.len]);
             try self.requireManifestSchema();
             var manifests = try self.statement("SELECT jail,generation FROM consumer_manifests GROUP BY jail,generation;");
             defer manifests.deinit();
@@ -250,13 +250,13 @@ pub fn Methods(comptime Store: type) type {
             try row.text(1, jail);
             try bindSubject(&row, &subject);
             if (!try row.row()) return null;
-            const result = try self.decodeRetryState(&row, policy);
+            const result = try decodeRetryState(self, &row, policy);
             if (result.last_processed_us > ((try self.readRetryClock()) orelse return error.InvalidRetryState)) return error.InvalidRetryState;
             return result;
         }
 
         pub fn readRetryState(self: *Store, jail: []const u8, subject: detection.Subject, policy: retry.Policy) Error!?retry.State {
-            const working = try self.readWorkingRetryState(jail, subject, policy);
+            const working = try readWorkingRetryState(self, jail, subject, policy);
             const retired = try self.readRetired(jail, subject);
             if (working != null and retired != null) return error.InvalidRetryState;
             return working orelse retired;
@@ -285,7 +285,7 @@ pub fn Methods(comptime Store: type) type {
             if (names.len == 0 or names.len > 64) return error.InvalidRecord;
             try self.beginRead();
             errdefer self.rollback();
-            try self.validateOwnerNamesTx(names);
+            try validateOwnerNamesTx(self, names);
             try self.commitTransaction();
         }
         pub fn validateCustomSourceManifests(self: *Store, jail: []const u8) Error!void {
@@ -342,7 +342,7 @@ pub fn Methods(comptime Store: type) type {
                 }
             }
             if (try self.integer("SELECT EXISTS(SELECT 1 FROM consumer_checkpoints c WHERE NOT EXISTS(SELECT 1 FROM consumer_requirements r WHERE r.kind=c.kind AND r.jail=c.jail AND r.source=c.source AND r.rule=c.rule AND r.generation=c.generation AND r.format=c.format));") != 0) return error.ConsumerManifestMismatch;
-            try self.validateOwnerNamesTx(names);
+            try validateOwnerNamesTx(self, names);
             try self.commitTransaction();
         }
 
@@ -374,7 +374,7 @@ pub fn Methods(comptime Store: type) type {
             while (try row.row()) {
                 count += 1;
                 if (count > @as(usize, policy.max_subjects) + retry.max_pool_subjects) return error.RetryCapacity;
-                const state = try self.decodeRetryState(&row, policy);
+                const state = try decodeRetryState(self, &row, policy);
                 if (state.last_processed_us > (floor orelse return error.InvalidRetryState)) return error.InvalidRetryState;
                 _ = try self.decodeRetrySubject(&row, 5, 6);
             }
@@ -446,7 +446,7 @@ pub fn Methods(comptime Store: type) type {
                 break :history retry.EscalationHistoryInput{ .prior_confirmed = count, .latest_confirmed_us = latest };
             };
             if (decay.window_us == 0 or history.prior_confirmed == 0) return history;
-            const ban_end = try self.lastBanEnd(jail, subject, scope, now_us, history, policy) orelse return history;
+            const ban_end = try lastBanEnd(self, jail, subject, scope, now_us, history, policy) orelse return history;
             if (@as(i128, ban_end) >= @as(i128, now_us) - decay.window_us) return history;
             var forget = try self.statement(switch (scope) {
                 .per_jail => "DELETE FROM confirmed_policy_summaries WHERE jail=?1 AND family=?2 AND subject=?3;",
@@ -570,7 +570,7 @@ pub fn Methods(comptime Store: type) type {
             var next = try retry.advanceWithEvidence(admission.policy, previous, subject, current_attempt, now, record.retry_evidence);
             const new_row = previous == null or retired != null;
             const newly_banned = next.decision != null and !(if (previous) |prior| prior.lease.live(now) else false);
-            if (new_row or newly_banned) switch (try self.retryPoolPressure(now, new_row, newly_banned, admission.policy.max_subjects)) {
+            if (new_row or newly_banned) switch (try retryPoolPressure(self, now, new_row, newly_banned, admission.policy.max_subjects)) {
                 .none => {},
                 .banned => return error.RetryCapacity,
                 .tracking => if ((try self.evictIdleSubject(record.jail, now)).evicted == null) return error.RetryCapacity,
@@ -578,7 +578,7 @@ pub fn Methods(comptime Store: type) type {
             var escalation_selection: ?EscalationSelection = null;
             if (next.decision != null and admission.policy.escalation.enabled) {
                 if (self.schema_version < 18) return error.RetryStorageRequired;
-                const history = try self.readEscalationHistory(record.jail, subject, admission.policy.escalation.scope, admission.decay, now, admission.policy);
+                const history = try readEscalationHistory(self, record.jail, subject, admission.policy.escalation.scope, admission.decay, now, admission.policy);
                 var sampled_seconds: u64 = 0;
                 if (history.prior_confirmed > 0 and admission.policy.escalation.jitter_us > 0) {
                     const maximum: u64 = @intCast(@divExact(admission.policy.escalation.jitter_us, 1_000_000));
@@ -607,7 +607,7 @@ pub fn Methods(comptime Store: type) type {
             var prepared_context: ?action_context.Context = null;
             if (next.decision) |decision| {
                 const confirmed_history_count: ?u64 = if (self.schema_version >= 18)
-                    (try self.readEscalationHistory(record.jail, subject, .per_jail, .{}, now, admission.policy)).prior_confirmed
+                    (try readEscalationHistory(self, record.jail, subject, .per_jail, .{}, now, admission.policy)).prior_confirmed
                 else
                     null;
                 prepared_context = try action_context.fromRetry(

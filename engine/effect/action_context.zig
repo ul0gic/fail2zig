@@ -20,7 +20,7 @@ pub const Error = error{InvalidActionContext};
 
 fn FixedText(comptime maximum: usize, comptime Length: type) type {
     return struct {
-        bytes: [maximum]u8 = [_]u8{0} ** maximum,
+        bytes: [maximum]u8 = @as([maximum]u8, @splat(0)),
         len: Length,
 
         const Self = @This();
@@ -134,7 +134,7 @@ pub const Context = struct {
 
     pub fn encode(self: *const Context) Error![encoded_bytes]u8 {
         try self.validate();
-        var out = [_]u8{0} ** encoded_bytes;
+        var out = @as([encoded_bytes]u8, @splat(0));
         @memcpy(out[0..4], "F2AC");
         out[4] = version;
         if (self.enforcement != null) out[5] |= 1 << 0;

@@ -40,7 +40,7 @@ pub fn entryScope(entry: Entry) CanonicalScope {
 }
 // Holds: Equals bytes 0..32 of Scope.encode in scope.zig, so scopeOrder sorts scopes exactly as their encoded bytes compare.
 fn scopeHeader(scope: CanonicalScope) [32]u8 {
-    var bytes = [_]u8{0} ** 32;
+    var bytes = @as([32]u8, @splat(0));
     bytes[0] = canonical_scope.encoded_version;
     bytes[1] = @intFromEnum(scope.subject.family);
     bytes[2] = @intFromEnum(scope.subject.kind);

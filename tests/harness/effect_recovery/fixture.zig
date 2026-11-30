@@ -4,6 +4,8 @@
 // Holds: It refuses to run unless F2Z_NATIVE_PARENT_NETNS names a namespace other than the current network namespace.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const engine = @import("engine_test");
 const effects = engine.core.native_effect;
 const Store = engine.core.record_store.Store;
@@ -19,7 +21,7 @@ pub fn main() !void {
     const rollback = std.mem.eql(u8, args[1], "rollback");
     if (!legacy and !drift and !rollback and !std.mem.eql(u8, args[1], "reject")) return error.InvalidArguments;
     var ns: [std.fs.max_path_bytes]u8 = undefined;
-    const parent_ns = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.NamespaceRequired;
+    const parent_ns = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.NamespaceRequired;
     if (std.mem.eql(u8, try std.fs.readLinkAbsolute("/proc/self/ns/net", &ns), parent_ns)) return error.NamespaceRequired;
     var store = try Store.openExisting(allocator, args[2]);
     defer store.close();
@@ -38,16 +40,16 @@ pub fn main() !void {
     var admitted = try inspector.admitInstallation(.{ .installation = inspector.installation, .intent_id = entry.intent_id, .revision = entry.revision });
     defer admitted.deinit();
     if (admitted != .installed or admitted.installed.snapshot.state != .owned or admitted.installed.snapshot.entries.len != 0) return error.ExpectedEmptyOwnedFirewall;
-    const observed = std.time.microTimestamp();
+    const observed = shared.clock.microTimestamp();
     const fingerprint = admitted.installed.snapshot.fingerprint;
     // Why: The release intents must be created at a later microsecond than the observation, so the observation is stale when settled.
-    std.Thread.sleep(std.time.ns_per_ms);
+    shared.clock.sleep(std.time.ns_per_ms);
     var owners: [effects.max_page]effects.Owner = undefined;
     const count = try store.effectOwners(entry.scope_key, entry.revision, &owners);
     var released: usize = 0;
     for (owners[0..count]) |owner| {
         if (owner.lease == .absent) continue;
-        const now = std.time.microTimestamp();
+        const now = shared.clock.microTimestamp();
         entry = try store.transitionOwner(.{
             .scope = entry.scope.canonical,
             .jail = owner.jail.slice(),
@@ -68,7 +70,7 @@ pub fn main() !void {
         .observed_us = observed,
         .qualification = .complete_owned,
         .state = .absent,
-    }, .{ .prepared_us = std.time.microTimestamp() });
+    }, .{ .prepared_us = shared.clock.microTimestamp() });
     if (legacy) {
         if (try outcome != .verified) return error.ExpectedLegacySettlement;
         if (store.readEffect(entry.scope_key, installation)) |_| return error.ExpectedInvalidStoredEvidence else |failure| {
@@ -135,12 +137,12 @@ fn verifyDrift(store: *Store) !void {
         if (held.end_us >= observed) return error.CachedEvidenceBranchNotReached;
         var inspector = try inspection.Inspector.open(std.heap.page_allocator, manager.inspector.installation, .{});
         defer inspector.close();
-        var removed = try inspector.applyExact(.{ .installation = inspector.installation, .effect_id = entry.scope_key, .aggregate_revision = entry.revision, .scope = entry.scope.canonical, .operation = .ensure_absent }, .{ .wall_us = std.time.microTimestamp() });
+        var removed = try inspector.applyExact(.{ .installation = inspector.installation, .effect_id = entry.scope_key, .aggregate_revision = entry.revision, .scope = entry.scope.canonical, .operation = .ensure_absent }, .{ .wall_us = shared.clock.microTimestamp() });
         defer removed.deinit();
         if (removed != .verified or !removed.verified.changed) return error.ExpectedExternalRemoval;
-        std.Thread.sleep(2 * std.time.ns_per_ms);
+        shared.clock.sleep(2 * std.time.ns_per_ms);
         try advance(manager, bindings[0..count]);
-        if (!manager.appliedKey(entry.scope_key, std.time.microTimestamp())) return error.ProtectionNotRestored;
+        if (!manager.appliedKey(entry.scope_key, shared.clock.microTimestamp())) return error.ProtectionNotRestored;
         var restored = try inspector.inspect();
         defer restored.deinit();
         if (try restored.find(entry.scope.canonical) == null) return error.KernelBanNotRestored;
@@ -163,7 +165,7 @@ fn verifyOwnerRefusals(store: *Store, entry: effects.Entry) !void {
     const revision = try store.integer("SELECT revision FROM effect_clock;");
     var generation = owner.generation;
     generation[0] ^= 1;
-    const now = std.time.microTimestamp();
+    const now = shared.clock.microTimestamp();
     var change = effects.OwnerChange{ .scope = entry.scope, .jail = owner.jail.slice(), .generation = generation, .decision_id = effects.hashParts("effect-recovery-owner-refusal", &.{&entry.intent_id}), .expected_revision = owner.revision, .lease = owner.lease, .decided_us = now, .origin = .manual };
     if (store.setOwner(change, .{ .prepared_us = now })) |_| return error.LiveOwnerGenerationAccepted else |failure| {
         if (failure != error.EffectGenerationMismatch) return failure;
@@ -184,30 +186,30 @@ fn verifyOwnerRefusals(store: *Store, entry: effects.Entry) !void {
 
 fn verifyRepairRollback(store: *Store) !void {
     if (comptime @hasDecl(Store, "effectEvidencePage")) {
-        const before = try store.effectEvidencePage(null, false, .{ .prepared_us = std.time.microTimestamp() });
+        const before = try store.effectEvidencePage(null, false, .{ .prepared_us = shared.clock.microTimestamp() });
         if (before.eligible != 1 or !before.done) return error.ExpectedOneEligibleIntent;
         const observations = try store.integer("SELECT count(*) FROM effect_observations;");
         const revision = try store.integer("SELECT revision FROM effect_clock;");
         store.fail_at = .before_effect_receipt_commit;
-        const result = store.effectEvidencePage(null, true, .{ .prepared_us = std.time.microTimestamp() });
+        const result = store.effectEvidencePage(null, true, .{ .prepared_us = shared.clock.microTimestamp() });
         store.fail_at = null;
         if (result) |_| return error.ExpectedInjectedFailure else |failure| {
             if (failure != error.InjectedFailure) return failure;
         }
-        const after = try store.effectEvidencePage(null, false, .{ .prepared_us = std.time.microTimestamp() });
+        const after = try store.effectEvidencePage(null, false, .{ .prepared_us = shared.clock.microTimestamp() });
         if (!std.meta.eql(before, after) or observations != try store.integer("SELECT count(*) FROM effect_observations;") or revision != try store.integer("SELECT revision FROM effect_clock;")) return error.RollbackChangedEvidence;
         try std.io.getStdOut().writer().writeAll("repair_precommit_rollback=true\n");
     } else return error.RepairApiUnavailable;
 }
 
 fn advance(manager: anytype, bindings: anytype) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const slice = manager.runSlice(bindings, .{ .max_steps = 32 }, null);
         switch (slice.outcome) {
             .fatal => |failure| return failure,
             .stop => return error.UnexpectedStop,
-            .wait => std.Thread.sleep(100 * std.time.ns_per_ms),
+            .wait => shared.clock.sleep(100 * std.time.ns_per_ms),
             .idle, .progress => {},
         }
         if (manager.status.ready) return;

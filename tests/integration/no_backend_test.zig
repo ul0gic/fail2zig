@@ -4,6 +4,8 @@
 // Holds: No case changes the host firewall: each runs unprivileged, with an empty or stub PATH, or inside `unshare -Urn`.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const engine = @import("engine");
 const posix = std.posix;
@@ -47,7 +49,7 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool)) void {
     var waited: u64 = 0;
     while (waited < watchdog_timeout_ms) : (waited += 50) {
         if (done.load(.acquire)) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
@@ -226,7 +228,7 @@ const LiveDaemon = struct {
         while (waited < timeout_ms) : (waited += 25) {
             if (self.sink.contains(needle)) return true;
             if (!self.isAlive()) return self.sink.contains(needle);
-            std.time.sleep(25 * std.time.ns_per_ms);
+            shared.clock.sleep(25 * std.time.ns_per_ms);
         }
         return self.sink.contains(needle);
     }
@@ -241,10 +243,10 @@ const LiveDaemon = struct {
                 return error.DaemonExited;
             }
             if (dialOnce(socket_path)) |fd| {
-                posix.close(fd);
+                sys.close(fd);
                 return;
             } else |_| {}
-            std.time.sleep(10 * std.time.ns_per_ms);
+            shared.clock.sleep(10 * std.time.ns_per_ms);
         }
         return error.SocketNeverAppeared;
     }
@@ -275,14 +277,14 @@ const LiveDaemon = struct {
 };
 
 fn dialOnce(path: []const u8) !posix.fd_t {
-    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-    errdefer posix.close(fd);
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
     addr.path[path.len] = 0;
     const addr_len: posix.socklen_t = @intCast(@sizeOf(@TypeOf(addr.family)) + path.len + 1);
-    try posix.connect(fd, @ptrCast(&addr), addr_len);
+    try sys.connect(fd, @ptrCast(&addr), addr_len);
     return fd;
 }
 
@@ -455,7 +457,7 @@ const Scenario = struct {
             if (std.net.tcpConnectToAddress(addr)) |st| break st else |err| switch (err) {
                 error.ConnectionRefused => {
                     if (waited >= startup_timeout_ms) return error.TestHttpNeverListened;
-                    std.time.sleep(10 * std.time.ns_per_ms);
+                    shared.clock.sleep(10 * std.time.ns_per_ms);
                     waited += 10;
                 },
                 else => return err,
@@ -553,7 +555,7 @@ test "integration: no backend (b) on_no_backend = \"log-only\" stays up DEGRADED
     try expectLabeledValue(table, "Protection:", "DEGRADED (PermissionDenied)");
     try expectLabeledValue(table, "Backend:", "none");
 
-    std.time.sleep(settle_ms * std.time.ns_per_ms);
+    shared.clock.sleep(settle_ms * std.time.ns_per_ms);
     for (attacker_lines) |ln| try s.appendLogLine(ln);
 
     try testing.expect(d.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
@@ -603,7 +605,7 @@ test "integration: no backend (c) all-log-only config runs non-root with Protect
     try expectLabeledValue(table, "Backend:", "none");
     try expectNotContains(table, "DEGRADED");
 
-    std.time.sleep(settle_ms * std.time.ns_per_ms);
+    shared.clock.sleep(settle_ms * std.time.ns_per_ms);
     for (attacker_lines) |ln| try s.appendLogLine(ln);
     try testing.expect(d.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
     try testing.expect(d.isAlive());
@@ -717,7 +719,7 @@ test "integration: log-only backend fallback preserves retry generation across s
         defer first.destroy(a);
         try first.waitForSocket(s.socket_path, startup_timeout_ms);
         try testing.expect(first.waitForStderr("native: ready", log_wait_ms));
-        std.time.sleep(settle_ms * std.time.ns_per_ms);
+        shared.clock.sleep(settle_ms * std.time.ns_per_ms);
         for (attacker_lines) |line| try s.appendLogLine(line);
         try testing.expect(first.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
         try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, try first.stop());
@@ -751,7 +753,7 @@ test "integration: auto selection remains bound to persisted installation transp
 
     const state_path = try s.statePath();
     defer a.free(state_path);
-    const id = [_]u8{0x37} ** 16;
+    const id = @as([16]u8, @splat(0x37));
     const selector = try std.fmt.allocPrint(a, "/proc/{d}/ns/net", .{linux.getpid()});
     defer a.free(selector);
     const installation = try engine.native_effect_mod.Installation.init(id, .iptables, selector);
@@ -816,7 +818,7 @@ test "integration: forced backend (e) firewall = \"ipset\" off PATH + on_no_back
     try expectLabeledValue(table, "Protection:", "DEGRADED (IpsetUnavailable)");
     try expectLabeledValue(table, "Backend:", "none");
 
-    std.time.sleep(settle_ms * std.time.ns_per_ms);
+    shared.clock.sleep(settle_ms * std.time.ns_per_ms);
     for (attacker_lines) |ln| try s.appendLogLine(ln);
     try testing.expect(d.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
     try testing.expect(d.isAlive());

@@ -107,11 +107,15 @@ pub fn Methods(comptime Manager: type) type {
             return .progress;
         }
         pub fn expireDuringOutage(self: *Manager) !void {
-            self.status.ready = false;
-            errdefer |failure| {
+            return expireDuringOutageUnguarded(self) catch |failure| {
                 self.status.uncertain = true;
                 self.status.cause = failure;
-            }
+                return failure;
+            };
+        }
+
+        fn expireDuringOutageUnguarded(self: *Manager) !void {
+            self.status.ready = false;
             const clock_sample = try self.clock();
             self.status.overdue = 0;
             for (self.live[0..self.count]) |entry| if (entry.desired == .finite and !entry.desired.live(clock_sample.prepared_us)) {

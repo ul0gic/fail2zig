@@ -123,7 +123,7 @@ fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const 
 
     var root = ObjectMap.init(arena);
     try root.put("bundle_schema", .{ .integer = bundle_schema });
-    try root.put("created_utc", .{ .string = try utcStamp(arena, std.time.timestamp(), .iso) });
+    try root.put("created_utc", .{ .string = try utcStamp(arena, shared.clock.timestamp(), .iso) });
     try root.put("addresses", .{ .string = if (options.include_addresses) "included" else "hashed_per_bundle" });
     try root.put("client", try clientSection(arena, version));
 
@@ -150,7 +150,7 @@ fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const 
     var tree: Value = .{ .object = root };
     try redactor.value(arena, &tree);
 
-    const out_path = options.out orelse try std.fmt.allocPrint(arena, "fail2zig-support-{s}.json", .{try utcStamp(arena, std.time.timestamp(), .compact)});
+    const out_path = options.out orelse try std.fmt.allocPrint(arena, "fail2zig-support-{s}.json", .{try utcStamp(arena, shared.clock.timestamp(), .compact)});
     if (std.mem.eql(u8, out_path, "-")) {
         var buffered = std.io.bufferedWriter(stdout);
         try std.json.stringify(tree, .{ .whitespace = .indent_2 }, buffered.writer());

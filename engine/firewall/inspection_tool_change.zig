@@ -4,6 +4,7 @@
 // Holds: A mutating tool command that prints anything to stdout fails as UnknownState and is not counted as a mutation.
 
 const std = @import("std");
+const shared = @import("shared");
 const nft = @import("nftables.zig");
 const mem = @import("std").mem;
 const ClockSample = @import("inspection.zig").ClockSample;
@@ -30,7 +31,7 @@ pub fn Methods(comptime Inspector: type) type {
         const restore_line_bytes: usize = 128;
         // Why: iptables-nft sends one netlink batch per COMMIT; on 1.8.11 a 768-rule COMMIT failed with "Message too long" and 512 passed.
         const iptables_rules_per_commit: usize = 256;
-        pub fn installIpset(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, elapsed: *std.time.Timer, timer: *std.time.Timer, progress: *MutationProgress) Error!usize {
+        pub fn installIpset(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, elapsed: *shared.clock.Timer, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             const input = self.allocator.alloc(u8, tokens.len * restore_line_bytes) catch return error.OutOfMemory;
@@ -47,7 +48,7 @@ pub fn Methods(comptime Inspector: type) type {
             try self.restore(&.{ self.ipset_path, "restore" }, stream.getWritten(), timer, progress);
             return tokens.len;
         }
-        pub fn installIptables(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *std.time.Timer, progress: *MutationProgress) Error!usize {
+        pub fn installIptables(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             const input = self.allocator.alloc(u8, tokens.len * restore_line_bytes + restore_line_bytes) catch return error.OutOfMemory;
@@ -71,13 +72,13 @@ pub fn Methods(comptime Inspector: type) type {
             }
             return tokens.len;
         }
-        pub fn restore(self: *Inspector, argv: []const []const u8, input: []const u8, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn restore(self: *Inspector, argv: []const []const u8, input: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             const result = try self.runTool(argv, input, timer, progress);
             defer result.deinit(self.allocator);
             if (result.stdout.len != 0) return error.UnknownState;
             try self.afterMutation(1);
         }
-        pub fn mutateExact(self: *Inspector, token: DispatchToken, existing: ?Entry, units: u64, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn mutateExact(self: *Inspector, token: DispatchToken, existing: ?Entry, units: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             if (self.installation.transport == .nftables) {
@@ -109,7 +110,7 @@ pub fn Methods(comptime Inspector: type) type {
                 );
             }
         }
-        pub fn mutateFixedScoped(self: *Inspector, token: DispatchToken, name: []const u8, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn mutateFixedScoped(self: *Inspector, token: DispatchToken, name: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             const v6 = token.scope.subject.family == .v6;
             const binary = if (v6) self.ip6tables_path else self.iptables_path;
             const part_count = nft.scopeRulePartCount(token.scope) catch return error.UnsupportedScope;
@@ -135,14 +136,14 @@ pub fn Methods(comptime Inspector: type) type {
             }
             if (mutations == 0) return error.Changed;
         }
-        pub fn runFixedScoped(self: *Inspector, binary: []const u8, chain: []const u8, metadata: ScopedRuleMetadata, operation: FixedScopedOperation, timer: *std.time.Timer, mutations: *usize, progress: *MutationProgress) Error!void {
+        pub fn runFixedScoped(self: *Inspector, binary: []const u8, chain: []const u8, metadata: ScopedRuleMetadata, operation: FixedScopedOperation, timer: *shared.clock.Timer, mutations: *usize, progress: *MutationProgress) Error!void {
             var argv: [24][]const u8 = undefined;
             var subject_buf: [64]u8 = undefined;
             var port_buf: [16]u8 = undefined;
             var comment_buf: [scoped_comment_bytes]u8 = undefined;
             try self.mutateCommand(try buildFixedScopedArgv(&argv, &subject_buf, &port_buf, &comment_buf, binary, chain, metadata, operation), timer, mutations, progress);
         }
-        pub fn listFixedScoped(self: *Inspector, token: DispatchToken, name: []const u8, binary: []const u8, v6: bool, timer: *std.time.Timer) Error!FixedScopedVariants {
+        pub fn listFixedScoped(self: *Inspector, token: DispatchToken, name: []const u8, binary: []const u8, v6: bool, timer: *shared.clock.Timer) Error!FixedScopedVariants {
             const result = try self.run(&.{ binary, "-w", "1", "-S" }, timer);
             defer result.deinit(self.allocator);
             if (result.stdout.len == 0 or result.stdout[result.stdout.len - 1] != '\n') return error.Incomplete;
@@ -160,14 +161,14 @@ pub fn Methods(comptime Inspector: type) type {
             }
             return found;
         }
-        pub fn mutateCommand(self: *Inspector, argv: []const []const u8, timer: *std.time.Timer, count: *usize, progress: *MutationProgress) Error!void {
+        pub fn mutateCommand(self: *Inspector, argv: []const []const u8, timer: *shared.clock.Timer, count: *usize, progress: *MutationProgress) Error!void {
             const result = try self.runTracked(argv, timer, progress);
             defer result.deinit(self.allocator);
             if (result.stdout.len != 0) return error.UnknownState;
             count.* += 1;
             try self.afterMutation(count.*);
         }
-        pub fn createInstallation(self: *Inspector, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn createInstallation(self: *Inspector, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             var marker_buf: [44]u8 = undefined;

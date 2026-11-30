@@ -4,6 +4,8 @@
 // Holds: Virtual monotonic time never goes backwards; a real reading below the last one is counted as a regression and ignored.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const build_options = @import("build_options");
 const native_time = @import("time.zig");
 
@@ -11,19 +13,19 @@ pub const Clock = if (build_options.diag) VirtualClock else SystemClock;
 
 pub const SystemClock = struct {
     mutex: std.Thread.Mutex = .{},
-    timer: std.time.Timer,
+    timer: shared.clock.Timer,
 
     pub fn init() error{TimerUnsupported}!SystemClock {
-        return .{ .timer = try std.time.Timer.start() };
+        return .{ .timer = try shared.clock.Timer.start() };
     }
     pub inline fn wallUs(_: *SystemClock) i64 {
-        return std.time.microTimestamp();
+        return shared.clock.microTimestamp();
     }
     pub inline fn wallS(_: *SystemClock) i64 {
-        return std.time.timestamp();
+        return shared.clock.timestamp();
     }
     pub inline fn monotonicNs(self: *SystemClock) u64 {
-        // Why: std.time.Timer.read writes the timer's previous sample, so concurrent reads would race on it.
+        // Why: shared.clock.Timer.read writes the timer's previous sample, so concurrent reads would race on it.
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.timer.read();
@@ -55,11 +57,11 @@ pub const VirtualClock = struct {
 
     pub fn init() InitError!VirtualClock {
         const real = realNs() orelse return error.TimerUnsupported;
-        const selected_rate: u32 = if (std.posix.getenv("F2Z_DIAG_CLOCK_RATE")) |text| std.fmt.parseInt(u32, text, 10) catch return error.InvalidDiagClockRate else 1;
+        const selected_rate: u32 = if (sys.getenv("F2Z_DIAG_CLOCK_RATE")) |text| std.fmt.parseInt(u32, text, 10) catch return error.InvalidDiagClockRate else 1;
         if (selected_rate > max_rate) return error.InvalidDiagClockRate;
-        const origin_text = std.posix.getenv("F2Z_DIAG_CLOCK_ORIGIN") orelse "real";
+        const origin_text = sys.getenv("F2Z_DIAG_CLOCK_ORIGIN") orelse "real";
         const origin = std.meta.stringToEnum(Origin, origin_text) orelse return error.InvalidDiagClockOrigin;
-        return .{ .origin_real_ns = real, .origin_wall_us = std.time.microTimestamp(), .rate_value = selected_rate, .last_real_ns = real, .origin = origin };
+        return .{ .origin_real_ns = real, .origin_wall_us = shared.clock.microTimestamp(), .rate_value = selected_rate, .last_real_ns = real, .origin = origin };
     }
 
     pub fn raiseOriginTo(self: *VirtualClock, floor_us: i64) i64 {
@@ -125,7 +127,7 @@ pub const VirtualClock = struct {
             .rate = self.rate_value,
             .wall_us = self.wallLocked(virtual),
             .monotonic_ns = virtual,
-            .real_wall_us = std.time.microTimestamp(),
+            .real_wall_us = shared.clock.microTimestamp(),
             .regressions = self.regression_count,
         };
     }
@@ -147,7 +149,7 @@ pub const VirtualClock = struct {
         return self.offset_ns +| (self.last_real_ns - self.origin_real_ns) *| self.rate_value;
     }
     fn realNs() ?u64 {
-        const now = std.time.Instant.now() catch return null;
+        const now = shared.clock.Instant.now() catch return null;
         const seconds = std.math.cast(u64, now.timestamp.sec) orelse return null;
         const nanos = std.math.cast(u64, now.timestamp.nsec) orelse return null;
         return seconds *| std.time.ns_per_s +| nanos;

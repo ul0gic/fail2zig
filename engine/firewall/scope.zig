@@ -66,7 +66,7 @@ pub const Subject = struct {
             .family = if (address == .ipv4) .v4 else .v6,
             .kind = kind,
             .prefix = prefix,
-            .address = [_]u8{0} ** 16,
+            .address = @as([16]u8, @splat(0)),
         };
         switch (address) {
             .ipv4 => |value| std.mem.writeInt(u32, result.address[0..4], value, .big),
@@ -186,7 +186,7 @@ pub const PortRange = struct {
 };
 
 pub const Ports = struct {
-    ranges: [max_port_ranges]PortRange = [_]PortRange{.{ .first = 0, .last = 0 }} ** max_port_ranges,
+    ranges: [max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 }),
     len: u8 = 0,
     endpoint_units: u8 = 0,
 
@@ -197,7 +197,7 @@ pub const Ports = struct {
     pub fn list(values: []const PortRange) Error!Ports {
         if (values.len == 0) return error.InvalidPorts;
         if (values.len > max_port_ranges) return error.PortLimitExceeded;
-        var sorted: [max_port_ranges]PortRange = [_]PortRange{.{ .first = 0, .last = 0 }} ** max_port_ranges;
+        var sorted: [max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 });
         for (values, 0..) |value, index| {
             if (value.first == 0 or value.last < value.first) return error.InvalidPorts;
             sorted[index] = value;
@@ -310,7 +310,7 @@ pub const Scope = struct {
 
     pub fn encode(self: Scope) Error![encoded_bytes]u8 {
         try self.validate();
-        var bytes = [_]u8{0} ** encoded_bytes;
+        var bytes = @as([encoded_bytes]u8, @splat(0));
         bytes[0] = encoded_version;
         bytes[1] = @intFromEnum(self.subject.family);
         bytes[2] = @intFromEnum(self.subject.kind);

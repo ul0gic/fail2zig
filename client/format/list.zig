@@ -4,6 +4,7 @@
 // Holds: Ban IP, jail and matched-line text pass through renderDiagnostic or the escaping matched-line writer before reaching the terminal.
 
 const std = @import("std");
+const shared = @import("shared");
 const OutputFormat = @import("shared.zig").OutputFormat;
 const Color = @import("shared.zig").Color;
 const terminalColumns = @import("shared.zig").terminalColumns;
@@ -71,7 +72,7 @@ fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: anytype, pay
             };
             defer parsed.deinit();
 
-            const now = std.time.timestamp();
+            const now = shared.clock.timestamp();
             if (fmt == .plain) {
                 try writeListPlain(writer, parsed.value, now, details);
             } else {

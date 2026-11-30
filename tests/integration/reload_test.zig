@@ -4,6 +4,7 @@
 // Holds: A rejected or restart-required reload leaves the generation unchanged, and a rejected one leaves the ban list unchanged.
 
 const std = @import("std");
+const shared = @import("shared");
 const harness = @import("harness.zig");
 
 const t = std.testing;
@@ -72,34 +73,34 @@ fn generation(a: std.mem.Allocator, h: *harness.Harness) ![]u8 {
 }
 
 fn waitHealthy(h: *harness.Harness) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if (std.mem.indexOf(u8, s, "\"storage\":\"healthy\"") != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitListContains(h: *harness.Harness, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const listing = try h.queryList();
         defer t.allocator.free(listing);
         if (std.mem.indexOf(u8, listing, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitJailsContains(a: std.mem.Allocator, h: *harness.Harness, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const r = try client(a, h, "jails");
         defer r.deinit(a);
         if (r.code == 0 and std.mem.indexOf(u8, r.stdout, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }

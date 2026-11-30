@@ -48,7 +48,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.metrics_state.jailSetBansTotal(jail.name, jail.summary.decisions +| jail.manual_bans +| jail.config_bans);
             }
             const footprint = try self.store.stateFileFootprint();
-            const confirmations = try self.confirmedEvents();
+            const confirmations = try confirmedEvents(self);
             self.metrics_state.setStateFile(footprint.bytes, footprint.pages, footprint.used_pages);
             var waiting_sources: u32 = 0;
             for (self.jails) |*jail| waiting_sources += @intFromBool(capacityWaiting(jail));
@@ -283,7 +283,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const expected_epoch = manager.cached_epoch orelse return error.StaleEffect;
             const fatal = manager.status.uncertain and !(manager.status.cause != null and effect_runtime.transientCause(manager.status.cause.?));
             if (fatal or expected_epoch != self.store.effect_publication_epoch) return error.StaleEffect;
-            const mark = self.effectMark(true);
+            const mark = effectMark(self, true);
             const reread = self.owner_read_epoch != expected_epoch;
             if (self.owner_rebuild == null and !reread and std.meta.eql(self.published_owners_mark, mark)) return;
             const now = self.clock.wallUs();
@@ -293,8 +293,8 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             if (self.owner_rebuild == null and reread) {
                 var keys: [durable.Store.attribution_ring * durable.Store.attribution_batch][32]u8 = undefined;
-                if (self.changedOwnerKeys(expected_epoch, &keys)) |changed| {
-                    count = try self.replaceChangedOwners(keys[0..changed], now);
+                if (changedOwnerKeys(self, expected_epoch, &keys)) |changed| {
+                    count = try replaceChangedOwners(self, keys[0..changed], now);
                 } else {
                     self.owner_rebuild = .{ .epoch = expected_epoch };
                     self.mutex.lock();
@@ -326,11 +326,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 self.owner_rebuild = null;
             }
-            for (self.owner_scratch[0..count], 0..) |owner, i| self.owner_scratch_confirmed[i] = self.ownerConfirmed(owner, now);
+            for (self.owner_scratch[0..count], 0..) |owner, i| self.owner_scratch_confirmed[i] = ownerConfirmed(self, owner, now);
             if (expected_epoch != self.store.effect_publication_epoch or manager.cached_epoch == null or manager.cached_epoch.? != expected_epoch) return error.StaleEffect;
             self.mutex.lock();
             defer self.mutex.unlock();
-            self.publishOwnerRanges(count);
+            publishOwnerRanges(self, count);
             @memcpy(self.owner_active[0..count], self.owner_scratch[0..count]);
             @memcpy(self.owner_confirmed[0..count], self.owner_scratch_confirmed[0..count]);
             self.owner_count = count;
@@ -394,7 +394,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 _ = source.file.nextUnreportedContinuityFailure() orelse break;
             };
             try self.publishSource(jail);
-            try self.logPausedAtStartup(jail);
+            try logPausedAtStartup(self, jail);
             self.verify_jail += 1;
             return true;
         }
@@ -493,10 +493,10 @@ pub fn Methods(comptime Coordinator: type) type {
             const source = jail.session orelse return;
             var signature = sourceSignature(source);
             if (!jail.healthy and source != .internal and std.mem.allEqual(?anyerror, &signature.causes, null)) signature.stuck = jail.source_error;
-            if (sameSignature(jail.source_signature, signature)) return self.refreshReadingOffsets(jail);
+            if (sameSignature(jail.source_signature, signature)) return refreshReadingOffsets(self, jail);
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
-            const entries = try self.buildSourceStatus(jail, arena.allocator(), signature.stuck);
+            const entries = try buildSourceStatus(self, jail, arena.allocator(), signature.stuck);
             self.mutex.lock();
             const previous = jail.source_status_arena;
             jail.source_status = entries;
@@ -837,7 +837,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (self.notifier) |notifier| {
                         var text_buffer: [4 * sd_notify.max_status_bytes]u8 = undefined;
                         var stream = std.io.fixedBufferStream(&text_buffer);
-                        const paused = self.writePausedStatus(stream.writer()) catch |err| switch (err) {
+                        const paused = writePausedStatus(self, stream.writer()) catch |err| switch (err) {
                             error.NoSpaceLeft => true,
                         };
                         _ = (if (paused) notifier.readyWithStatus(stream.getWritten()) else notifier.ready()) catch |err| std.log.warn("sd_notify READY failed: {s}", .{@errorName(err)});

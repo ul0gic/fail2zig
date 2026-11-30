@@ -180,6 +180,17 @@ pub fn build(b: *std.Build) void {
     const load_fixture = b.addExecutable(.{ .name = "f2z-load-fixture", .root_module = load_fixture_mod });
     b.step("build-load-fixture", "Build the load reproduction state fixture generator").dependOn(&b.addInstallArtifact(load_fixture, .{}).step);
 
+    const sys_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/harness/sys_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sys_probe_mod.addImport("shared", shared_mod);
+    sys_probe_mod.linkLibrary(sqlite);
+    const sys_probe = b.addExecutable(.{ .name = "f2z-sys-probe", .root_module = sys_probe_mod });
+    b.step("build-sys-probe", "Build the system-call and clock probe").dependOn(&b.addInstallArtifact(sys_probe, .{}).step);
+
     const recovery_fixture_mod = b.createModule(.{
         .root_source_file = b.path("tests/harness/effect_recovery/fixture.zig"),
         .target = target,

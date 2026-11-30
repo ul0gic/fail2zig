@@ -4,6 +4,7 @@
 // Holds: The state file is opened NOFOLLOW and must be a regular euid-owned file with no group or other bits, locked before it is read.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const config = @import("config.zig");
 
@@ -23,11 +24,11 @@ fn same(a: std.mem.Allocator, left: []const u8, right: []const u8) !bool {
     const second = try canonical(a, right);
     defer a.free(second);
     if (std.mem.eql(u8, first, second)) return true;
-    const one = std.posix.fstatat(std.posix.AT.FDCWD, first, 0) catch |err| switch (err) {
+    const one = sys.fstatat(std.posix.AT.FDCWD, first, 0) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
-    const two = std.posix.fstatat(std.posix.AT.FDCWD, second, 0) catch |err| switch (err) {
+    const two = sys.fstatat(std.posix.AT.FDCWD, second, 0) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
@@ -36,14 +37,14 @@ fn same(a: std.mem.Allocator, left: []const u8, right: []const u8) !bool {
 pub fn validate(a: std.mem.Allocator, cfg: *const config.Config) !void {
     try config.validate(cfg);
     const socket = cfg.global.socket_path;
-    const stat = std.posix.fstatat(std.posix.AT.FDCWD, socket, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
+    const stat = sys.fstatat(std.posix.AT.FDCWD, socket, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
     if (stat) |value| if (!std.posix.S.ISSOCK(value.mode) or value.uid != std.os.linux.geteuid()) return error.UnsafeNativeSocket;
     var parent = try std.fs.cwd().openDir(std.fs.path.dirname(socket) orelse ".", .{ .no_follow = true });
     defer parent.close();
-    const parent_stat = try std.posix.fstat(parent.fd);
+    const parent_stat = try sys.fstat(parent.fd);
     if (parent_stat.uid != std.os.linux.geteuid() or parent_stat.mode & 0o022 != 0) return error.UnsafeNativeSocket;
     if (try same(a, socket, cfg.global.state_file)) return error.NativePathAlias;
     // Why: SQLite keeps -wal, -shm and -journal files beside the database, so the socket must not alias any of them either.
@@ -105,13 +106,13 @@ fn validateStateParent(path: []const u8) !void {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidNativePath;
     var parent = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .no_follow = true });
     defer parent.close();
-    const p = try std.posix.fstat(parent.fd);
+    const p = try sys.fstat(parent.fd);
     if (p.uid != std.os.linux.geteuid() or p.mode & 0o022 != 0) return error.UnsafePermissions;
 }
 
 fn validateAndLockState(file: std.fs.File) !std.fs.File {
     errdefer file.close();
-    const stat = try std.posix.fstat(file.handle);
+    const stat = try sys.fstat(file.handle);
     if (!std.posix.S.ISREG(stat.mode) or stat.uid != std.os.linux.geteuid() or stat.mode & 0o077 != 0) return error.UnsafePermissions;
     if (!try file.tryLock(.exclusive)) return error.NativeAuthorityAlreadyRunning;
     var header: [16]u8 = undefined;
@@ -123,8 +124,8 @@ fn validateAndLockState(file: std.fs.File) !std.fs.File {
 }
 
 pub fn stateMatchesAuthority(authority: std.fs.File, path: []const u8) bool {
-    const held = std.posix.fstat(authority.handle) catch return false;
-    const named = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch return false;
+    const held = sys.fstat(authority.handle) catch return false;
+    const named = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch return false;
     return held.dev == named.dev and held.ino == named.ino;
 }
 

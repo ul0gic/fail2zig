@@ -64,7 +64,7 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
     try output.appendSlice(policies ++ test_chain);
     for (0..2) |part| {
         const metadata = ScopedRuleMetadata{
-            .effect_id = [_]u8{0x6e} ** 32,
+            .effect_id = @as([32]u8, @splat(0x6e)),
             .part = @intCast(part),
             .count = 2,
             .deadline_us = 9_000_000,
@@ -90,14 +90,14 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
     try std.testing.expectEqual(@as(usize, 1), builder.entries.items.len);
     try std.testing.expectEqualDeep(scope, builder.entries.items[0].scope.?);
     try std.testing.expectEqual(@as(?i64, 9_000_000), builder.entries.items[0].deadline_us);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x6e} ** 32), &builder.entries.items[0].effect_id.?);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0x6e))), &builder.entries.items[0].effect_id.?);
 
-    var malformed = try (ScopedRuleMetadata{ .effect_id = [_]u8{0x6e} ** 32, .part = 0, .count = 2, .deadline_us = 9_000_000, .scope = scope }).encodeComment();
+    var malformed = try (ScopedRuleMetadata{ .effect_id = @as([32]u8, @splat(0x6e)), .part = 0, .count = 2, .deadline_us = 9_000_000, .scope = scope }).encodeComment();
     malformed[malformed.len - 1] = if (malformed[malformed.len - 1] == 'A') 'B' else 'A';
     try std.testing.expectError(error.UnknownState, ScopedRuleMetadata.decodeComment(&malformed));
 }
 
-const test_id = Installation{ .id = [_]u8{0x31} ** 16, .transport = .iptables };
+const test_id = Installation{ .id = @as([16]u8, @splat(0x31)), .transport = .iptables };
 const test_name = "f2z_313131313131313131313131";
 const test_marker = "fail2zig:v1:31313131313131313131313131313131";
 const policies = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n";

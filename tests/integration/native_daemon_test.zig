@@ -4,6 +4,8 @@
 // Holds: A daemon that enforces is started only after unsharing a network namespace distinct from the parent's; others run log-only.
 
 const std = @import("std");
+const shared_module = @import("shared");
+const sys = @import("shared").sys;
 const t = std.testing;
 const engine = @import("engine");
 const harness = @import("harness.zig");
@@ -24,7 +26,7 @@ extern "c" fn sqlite3_column_blob(*SqliteStatement, c_int) ?*const anyopaque;
 extern "c" fn sqlite3_column_bytes(*SqliteStatement, c_int) c_int;
 
 fn writeConfig(h: *harness.Harness) !void {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
     var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
     defer file.close();
     try file.writer().print(
@@ -76,7 +78,7 @@ fn writeEnforcingConfig(h: *harness.Harness, level: []const u8) ![]u8 {
     return daemon_log;
 }
 fn writePortSentryConfig(h: *harness.Harness) !void {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
     var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
     defer file.close();
     try file.writer().print(
@@ -99,7 +101,7 @@ fn writePortSentryConfig(h: *harness.Harness) !void {
     , .{ h.state_path, h.socket_path, h.log_path });
 }
 fn writeEscalationCleanupConfig(h: *harness.Harness) !void {
-    const enforcing = std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
+    const enforcing = sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
     var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
     defer file.close();
     try file.writer().print(
@@ -140,12 +142,12 @@ fn writeEscalationCleanupConfig(h: *harness.Harness) !void {
     , .{h.log_path});
 }
 fn waitStatus(h: *harness.Harness, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.queryStatus();
         defer t.allocator.free(result);
         if (std.mem.indexOf(u8, result, needle) != null) return;
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     const last = try h.queryStatus();
     defer t.allocator.free(last);
@@ -155,12 +157,12 @@ fn waitStatus(h: *harness.Harness, needle: []const u8) !void {
 
 fn waitReady(h: *harness.Harness) !void {
     const shared = @import("shared");
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") });
         defer t.allocator.free(result);
         if (std.mem.indexOf(u8, result, "\"ready\":true") != null) return;
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -183,7 +185,7 @@ fn waitLiveStats(h: *harness.Harness) !LiveStats {
         pending_live_dispatches: ?u64,
         accepted_readbacks: ?u64,
     };
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"stats\"}") });
         defer t.allocator.free(result);
@@ -203,34 +205,34 @@ fn waitLiveStats(h: *harness.Harness) !LiveStats {
                 .entries = stats.view_entries.?,
             };
         }
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitDaemonLog(path: []const u8, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 12 * std.time.ns_per_s) {
         const log = std.fs.cwd().readFileAlloc(t.allocator, path, 256 * 1024) catch |err| switch (err) {
             error.FileNotFound => {
-                std.time.sleep(50 * std.time.ns_per_ms);
+                shared_module.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             },
             else => return err,
         };
         defer t.allocator.free(log);
         if (std.mem.indexOf(u8, log, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitKernelAddresses(reader: *engine.firewall.inspection.Inspector, expected: []const @import("shared").IpAddress) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         var snapshot = reader.inspect() catch |cause| {
             if (cause == error.Changed) {
-                std.time.sleep(20 * std.time.ns_per_ms);
+                shared_module.clock.sleep(20 * std.time.ns_per_ms);
                 continue;
             }
             return cause;
@@ -251,13 +253,13 @@ fn waitKernelAddresses(reader: *engine.firewall.inspection.Inspector, expected: 
             }
             if (complete) return;
         }
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn enterNestedNetworkNamespace() !void {
-    const parent = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    const parent = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var current_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &current_buffer);
     try t.expect(!std.mem.eql(u8, parent, current));
@@ -285,12 +287,12 @@ fn expectContainsDiagnostic(context: []const u8, actual: []const u8, expected: [
     return error.TestExpectedContains;
 }
 fn waitRevision(h: *harness.Harness, expected: u32) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.sendCommand(.{ .list_jails = {} });
         defer t.allocator.free(result);
         if ((harness.parseJsonUintField(result, "revision") orelse 0) >= expected) return;
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     const last = try h.sendCommand(.{ .list_jails = {} });
     defer t.allocator.free(last);
@@ -385,8 +387,8 @@ fn expectActionTargets(path: []const u8) !void {
 }
 
 test "kernel: native daemon: enforcing source commits targets before ack and restart does not duplicate outcomes" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &buffer);
     try t.expect(!std.mem.eql(u8, prior, current));
@@ -434,7 +436,7 @@ test "native daemon: portsentry 2.x history file preserves whole record time and
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     try writePortSentryConfig(&h);
-    const positive_us = @divFloor(std.time.microTimestamp() - 5 * std.time.us_per_s, std.time.us_per_ms) * std.time.us_per_ms;
+    const positive_us = @divFloor(shared_module.clock.microTimestamp() - 5 * std.time.us_per_s, std.time.us_per_ms) * std.time.us_per_ms;
     const stamps_us = [_]i64{ positive_us, positive_us + std.time.us_per_s, positive_us + 2 * std.time.us_per_s, positive_us + 3 * std.time.us_per_s };
     var timestamp_buffers: [4][32]u8 = undefined;
     const positive = try std.fmt.allocPrint(t.allocator, "{s} {s}", .{ try formatPortSentryTimestamp(&timestamp_buffers[0], stamps_us[0]), portsentry_positive_body });
@@ -495,7 +497,7 @@ test "native daemon: file retry history and original decision deadline survive g
 }
 
 test "native daemon: ingests a new decision after obsolete detail capacity is reclaimed" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeEscalationCleanupConfig(&h);
@@ -512,12 +514,12 @@ test "native daemon: ingests a new decision after obsolete detail capacity is re
     try waitReady(&h);
     try h.writeLine(failure);
     try waitStatus(&h, "\"decisions_total\":1");
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     const reclaimed = while (timer.read() < 30 * std.time.ns_per_s) {
         var probe = try engine.native_store_mod.Store.openReadOnly(t.allocator, h.state_path);
         defer probe.close();
         if (try probe.inspectInteger("SELECT count(*) FROM retry_decision_details;") < 65536) break true;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     } else false;
     try t.expect(reclaimed);
     try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
@@ -698,20 +700,20 @@ fn malformedCursorsComplete(store: *engine.native_store_mod.Store, after_restart
 }
 
 fn waitMalformedCursors(path: []const u8, after_restart: bool) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         {
             var store = try engine.native_store_mod.Store.openReadOnly(t.allocator, path);
             defer store.close();
             if (try malformedCursorsComplete(&store, after_restart)) return;
         }
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 test "kernel: native daemon: malformed shared source advances durably and stays ready across restart" {
-    const enforcing = std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
+    const enforcing = sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
     if (enforcing) try enterNestedNetworkNamespace();
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
@@ -807,7 +809,7 @@ test "native daemon: oversized source isolates its jail while independent file d
     conf.close();
     try h.startDaemon();
     try waitStatus(&h, "\"state\":\"log-only\"");
-    try h.writeLine(&([_]u8{'x'} ** 2048));
+    try h.writeLine(&(@as([2048]u8, @splat('x'))));
     try waitStatus(&h, "\"state\":\"degraded\"");
     try good.writeAll(failure ++ "\n");
     try waitStatus(&h, "\"decisions_total\":1");

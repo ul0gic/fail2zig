@@ -4,6 +4,7 @@
 // Holds: Text passed through renderDiagnostic or writeEscaped carries no C0, DEL, C1 or bidirectional control codepoint to the terminal.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const args = @import("../args.zig");
 
 pub const OutputFormat = args.OutputFormat;
@@ -30,12 +31,12 @@ pub const Color = struct {
 pub fn shouldColor(allow_color: bool) bool {
     if (!allow_color) return false;
     const fd = std.io.getStdOut().handle;
-    return std.posix.isatty(fd);
+    return sys.isatty(fd);
 }
 
 pub fn terminalColumns() usize {
     const fd = std.io.getStdOut().handle;
-    if (!std.posix.isatty(fd)) return 80;
+    if (!sys.isatty(fd)) return 80;
     var winsize: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     const result = std.posix.system.ioctl(fd, std.posix.T.IOCGWINSZ, @intFromPtr(&winsize));
     if (std.posix.errno(result) != .SUCCESS or winsize.col == 0) return 80;

@@ -4,6 +4,8 @@
 // Holds: A child not yet reaped is killed and reaped on every return, and output past a cap fails the run instead of being cut short.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const backend = @import("backend.zig");
 
 pub const Result = struct {
@@ -51,31 +53,31 @@ fn runChild(allocator: std.mem.Allocator, argv: []const []const u8, input: ?[]co
     defer {
         if (!reaped) {
             std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-            _ = std.posix.waitpid(child.id, 0);
+            _ = sys.waitpid(child.id, 0);
         }
         if (child.stdin) |f| f.close();
         if (child.stdout) |f| f.close();
         if (child.stderr) |f| f.close();
-        if (child.err_pipe) |fd| std.posix.close(fd);
+        if (child.err_pipe) |fd| sys.close(fd);
     }
     const files = [_]std.fs.File{ child.stdout.?, child.stderr.? };
     var buffers = [_]std.ArrayList(u8){ std.ArrayList(u8).init(allocator), std.ArrayList(u8).init(allocator) };
     defer for (&buffers) |*b| b.deinit();
     for (files) |file| {
-        const flags = std.posix.fcntl(file.handle, std.posix.F.GETFL, 0) catch return error.SystemError;
-        _ = std.posix.fcntl(file.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))) catch return error.SystemError;
+        const flags = sys.fcntl(file.handle, std.posix.F.GETFL, 0) catch return error.SystemError;
+        _ = sys.fcntl(file.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))) catch return error.SystemError;
     }
     var pending: []const u8 = input orelse &.{};
     if (child.stdin) |stdin| {
-        const flags = std.posix.fcntl(stdin.handle, std.posix.F.GETFL, 0) catch return error.SystemError;
-        _ = std.posix.fcntl(stdin.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))) catch return error.SystemError;
+        const flags = sys.fcntl(stdin.handle, std.posix.F.GETFL, 0) catch return error.SystemError;
+        _ = sys.fcntl(stdin.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))) catch return error.SystemError;
     }
-    var timer = std.time.Timer.start() catch return error.SystemError;
+    var timer = shared.clock.Timer.start() catch return error.SystemError;
     var status: ?u32 = null;
     var eof = [_]bool{ false, false };
     while (true) {
         if (child.stdin) |stdin| {
-            const written = std.posix.write(stdin.handle, pending) catch |err| switch (err) {
+            const written = sys.write(stdin.handle, pending) catch |err| switch (err) {
                 error.WouldBlock => 0,
                 // Why: A child that exits without reading its input closes the pipe; its exit status decides the run.
                 error.BrokenPipe => pending.len,
@@ -105,7 +107,7 @@ fn runChild(allocator: std.mem.Allocator, argv: []const []const u8, input: ?[]co
             buffers[i].appendSliceAssumeCapacity(chunk[0..n]);
         }
         if (!reaped) {
-            const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+            const result = sys.waitpid(child.id, std.posix.W.NOHANG);
             if (result.pid != 0) {
                 status = result.status;
                 reaped = true;
@@ -130,8 +132,8 @@ fn runChild(allocator: std.mem.Allocator, argv: []const []const u8, input: ?[]co
 
 // Why: std.process.Child writes a failed exec's error as a little-endian u64 on err_pipe; EOF means exec succeeded.
 fn checkSpawnPipe(fd: std.posix.fd_t) BoundedError!void {
-    const flags = std.posix.fcntl(fd, std.posix.F.GETFL, 0) catch return error.SystemError;
-    _ = std.posix.fcntl(fd, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))) catch return error.SystemError;
+    const flags = sys.fcntl(fd, std.posix.F.GETFL, 0) catch return error.SystemError;
+    _ = sys.fcntl(fd, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))) catch return error.SystemError;
     var bytes: [9]u8 = undefined;
     const count = std.posix.read(fd, &bytes) catch return error.SpawnFailed;
     if (count == 0) return;

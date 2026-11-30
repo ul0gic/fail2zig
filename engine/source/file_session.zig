@@ -4,6 +4,8 @@
 // Holds: Read loss from truncation, replacement or removal with unread bytes is recorded in the store before reading resumes.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 // Why: F_DUPFD_CLOEXEC is F_LINUX_SPECIFIC_BASE + 6 = 1030 in include/uapi/linux/fcntl.h.
 const linux_dupfd_cloexec = 1030;
 const processing = @import("source_processor.zig");
@@ -92,7 +94,7 @@ pub const RecoverySnapshot = struct {
     max_sources: usize,
     entries: std.ArrayList(Retained),
     discovery_repair: repair.Repair,
-    notices: std.time.Timer,
+    notices: shared.clock.Timer,
 
     pub fn reservation(max_sources: usize) !RecoveryReservation {
         if (max_sources == 0 or max_sources > durable.Limits.pending_receipts) return error.InvalidSourceLimit;
@@ -136,7 +138,7 @@ fn cloneRetained(a: std.mem.Allocator, original: Retained) !Retained {
     result.pending = if (original.pending) |pending| try clonePending(a, pending) else null;
     errdefer if (result.pending) |pending| pending.deinit(a);
     // Why: The duplicate takes the lowest free descriptor from 3 up (fcntl(2)), so it never lands on stdin, stdout or stderr.
-    result.descriptor = if (original.descriptor) |file| .{ .handle = @intCast(try std.posix.fcntl(file.handle, linux_dupfd_cloexec, 3)) } else null;
+    result.descriptor = if (original.descriptor) |file| .{ .handle = @intCast(try sys.fcntl(file.handle, linux_dupfd_cloexec, 3)) } else null;
     return result;
 }
 pub const Session = struct {
@@ -146,7 +148,7 @@ pub const Session = struct {
     sources: files.FileSet,
     pipe: pipeline.Pipeline,
     next_source: usize = 0,
-    notices: std.time.Timer,
+    notices: shared.clock.Timer,
     consumer_sources: ?ConsumerSources,
     repair_states: []repair.Repair,
     repair_count: usize = 0,
@@ -214,7 +216,7 @@ pub const Session = struct {
         if (options.max_sources > admitted) return error.InvalidSourceLimit;
         if (options.processing.timestamp == .field and options.processing.timestamp.field.infer_year and store.schema_version < 5) return error.InferenceStorageRequired;
         if (options.processing.timestamp == .field and options.processing.timestamp.field.zone != null and store.schema_version < 11) return error.NativeTimeProvenanceRequired;
-        var receipt_clock = pipeline.ReceiptAdmission{ .generation = [_]u8{0} ** 32, .clock_context = options.clock_context };
+        var receipt_clock = pipeline.ReceiptAdmission{ .generation = @as([32]u8, @splat(0)), .clock_context = options.clock_context };
         if (options.clock) |read| receipt_clock.clock = read;
         const now = try receipt_clock.clock(receipt_clock.clock_context);
         const self = try allocator.create(Session);
@@ -260,7 +262,7 @@ pub const Session = struct {
         self.sources.initialize_userdata = self;
         for (specs) |spec| try self.sources.add(spec.pattern, spec.start);
         self.next_source = 0;
-        self.notices = try std.time.Timer.start();
+        self.notices = try shared.clock.Timer.start();
         self.processor.monotonic_clock = .{ .read = monotonic, .context = self };
         self.discovery_repair = try repair.Repair.init(try repair.Binding.init(self.processor.generation, self.sources.jail), self.nowMs());
         receipt_clock.generation = self.processor.generation;

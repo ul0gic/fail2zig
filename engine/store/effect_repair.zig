@@ -108,7 +108,7 @@ pub fn Methods(comptime Store: type) type {
             if (count != 0) {
                 const installation = try self.readInstallation() orelse return error.InstallationRequired;
                 for (keys[0..count]) |key| {
-                    const candidate = try self.effectEvidenceCandidate(key, installation) orelse continue;
+                    const candidate = try effectEvidenceCandidate(self, key, installation) orelse continue;
                     result.eligible += 1;
                     if (!repair) continue;
                     {

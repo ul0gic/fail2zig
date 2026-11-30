@@ -4,6 +4,8 @@
 // Holds: The source is opened only read-only, and a copy is kept only if the source path names the same device and inode after the copy.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const db = @import("fail2ban_db.zig");
 
 pub const Error = db.Error || error{
@@ -75,7 +77,7 @@ const SourceIdentity = struct { dev: u64, ino: u64, size: u64, mtime_us: i64 };
 pub const StagingDirError = error{ NotFound, AccessDenied, SymlinkRefused, NotDirectory, ForeignOwner, PermissiveMode, StorageIo };
 
 pub fn verifyStagingDir(path: []const u8) StagingDirError!void {
-    const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
+    const stat = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
         error.FileNotFound => error.NotFound,
         error.AccessDenied => error.AccessDenied,
         else => error.StorageIo,
@@ -97,7 +99,7 @@ pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_di
     };
     const identity = try statSource(source_path);
     if (identity.size > Limits.max_source_bytes) return error.SourceTooLarge;
-    std.posix.access(source_path, std.posix.R_OK) catch |err| return switch (err) {
+    sys.access(source_path, std.posix.R_OK) catch |err| return switch (err) {
         error.PermissionDenied => error.AccessDenied,
         error.FileNotFound => error.OpenFailed,
         else => error.StorageIo,
@@ -131,7 +133,7 @@ pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_di
     try db.validateSchema(source);
     _ = try db.readVersion(source);
 
-    const captured_us = std.time.microTimestamp();
+    const captured_us = shared.clock.microTimestamp();
     var staging = std.fs.cwd().openDir(staging_dir, .{}) catch return error.StagingUnavailable;
     defer staging.close();
     const destination_path = try createDestination(allocator, staging, staging_dir, captured_us);
@@ -200,7 +202,7 @@ pub fn sha256File(path: []const u8) Error![32]u8 {
 }
 
 fn statSource(path: []const u8) Error!SourceIdentity {
-    const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
+    const stat = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
         error.AccessDenied => error.AccessDenied,
         error.FileNotFound => error.OpenFailed,
         error.NameTooLong => error.PathTooLong,
@@ -277,7 +279,7 @@ fn runBackup(source: db.Connection, destination_z: [*:0]const u8, pages_per_step
             db.rc.busy, db.rc.locked => {
                 busy_retries += 1;
                 if (busy_retries > Limits.max_busy_retries) return error.Busy;
-                std.time.sleep(10 * std.time.ns_per_ms);
+                shared.clock.sleep(10 * std.time.ns_per_ms);
                 continue;
             },
             else => return db.sqliteError(code),

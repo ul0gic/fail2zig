@@ -47,7 +47,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .idle, .progress => return null,
                     .stop => if (stopRequested(self)) return error.NativeStartupStopped else return null,
                     .wait => {
-                        if (self.gate.snapshot().phase != .healthy) self.retirementWait();
+                        if (self.gate.snapshot().phase != .healthy) retirementWait(self);
                         return null;
                     },
                 },
@@ -65,7 +65,7 @@ pub fn Methods(comptime Coordinator: type) type {
             while (true) {
                 if (stopRequested(self)) return error.NativeStartupStopped;
                 if (cursor.phase == .finish) {
-                    const finished = self.finishRetirementTurn(intent, &withdrawal) catch |failure| {
+                    const finished = finishRetirementTurn(self, intent, &withdrawal) catch |failure| {
                         if (failure != error.StaleEffect) return failure;
                         cursor = .{};
                         withdrawal = .{};
@@ -107,8 +107,8 @@ pub fn Methods(comptime Coordinator: type) type {
                         switch (outcome) {
                             .idle => break,
                             .progress => {},
-                            .wait => self.retirementWait(),
-                            .stop => if (stopRequested(self)) return error.NativeStartupStopped else self.retirementWait(),
+                            .wait => retirementWait(self),
+                            .stop => if (stopRequested(self)) return error.NativeStartupStopped else retirementWait(self),
                             .fatal => |failure| return failure,
                         }
                     }
@@ -120,14 +120,14 @@ pub fn Methods(comptime Coordinator: type) type {
             );
             if (self.findJail(intent.jail.slice())) |jail| if (jail.retiring) {
                 const index = (@intFromPtr(jail) - @intFromPtr(self.jails.ptr)) / @sizeOf(Jail);
-                try self.removeJail(index);
+                try removeJail(self, index);
             };
         }
 
         pub fn retireUnconfiguredJails(self: *Coordinator) !void {
             var intents: [max_jails]durable.Store.JailRetirementIntent = undefined;
             const pending = try self.store.jailRetirements(&intents);
-            for (intents[0..pending]) |intent| try self.completeStartupRetirement(intent);
+            for (intents[0..pending]) |intent| try completeStartupRetirement(self, intent);
             const cfg = self.live_cfg;
             const names = try self.allocator.alloc([]const u8, cfg.jails.len + self.jails.len);
             defer self.allocator.free(names);
@@ -146,7 +146,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 const name = std.mem.sliceTo(raw, 0);
                 const disabled = if (findConfigJail(cfg, name)) |jail| !jail.enabled else false;
                 try self.store.beginJailRetirement(name, disabled);
-                try self.completeStartupRetirement((try self.store.jailRetirement(name)).?);
+                try completeStartupRetirement(self, (try self.store.jailRetirement(name)).?);
             }
             if (self.retirement_manager_only) self.destroyEffects();
         }
@@ -185,7 +185,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.effect_backlog = true;
                 const intent = try self.store.jailRetirement(jail.name) orelse return error.InvalidRecord;
                 if (jail.removal_cursor.phase == .finish) {
-                    const finished = self.finishRetirementTurn(intent, &jail.removal_withdrawal) catch |failure| {
+                    const finished = finishRetirementTurn(self, intent, &jail.removal_withdrawal) catch |failure| {
                         if (failure != error.StaleEffect) return failure;
                         jail.removal_cursor = .{};
                         jail.removal_withdrawal = .{};
@@ -193,7 +193,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                     if (finished == null) return false;
                     logJailRemoved(jail.name, jail.removal_bans_lifted);
-                    try self.removeJail(index);
+                    try removeJail(self, index);
                     return true;
                 }
                 const now = self.clock.wallUs();

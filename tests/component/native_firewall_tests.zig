@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const inspection = @import("engine_test").firewall.inspection;
 const nft = @import("engine_test").firewall.nftables;
 const nl = @import("engine_test").firewall.netlink;
@@ -13,9 +14,9 @@ const linux = std.os.linux;
 
 test "kernel: native firewall: isolated kernel complete empty and owned dual-family readback" {
     const transport = try isolatedTransport();
-    var reader = try inspection.Inspector.open(std.testing.allocator, .{ .id = [_]u8{0x31} ** 16, .transport = transport }, .{});
+    var reader = try inspection.Inspector.open(std.testing.allocator, .{ .id = @as([16]u8, @splat(0x31)), .transport = transport }, .{});
     defer reader.close();
-    if (std.posix.getenv("F2Z_NATIVE_IPSET_PATH")) |path| reader.ipset_path = path;
+    if (sys.getenv("F2Z_NATIVE_IPSET_PATH")) |path| reader.ipset_path = path;
     var snapshot = try reader.inspect();
     defer snapshot.deinit();
     try std.testing.expectEqual(.absent, snapshot.state);
@@ -67,11 +68,11 @@ test "kernel: native firewall: isolated kernel complete empty and owned dual-fam
 }
 
 fn isolatedTransport() !inspection.Transport {
-    const selected = std.posix.getenv("F2Z_NATIVE_FIREWALL_TRANSPORT") orelse return error.SkipZigTest;
+    const selected = sys.getenv("F2Z_NATIVE_FIREWALL_TRANSPORT") orelse return error.SkipZigTest;
     var current_buf: [std.fs.max_path_bytes]u8 = undefined;
     var init_buf: [std.fs.max_path_bytes]u8 = undefined;
     const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &current_buf);
-    const initial = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse try std.fs.readLinkAbsolute("/proc/1/ns/net", &init_buf);
+    const initial = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse try std.fs.readLinkAbsolute("/proc/1/ns/net", &init_buf);
     try std.testing.expect(!std.mem.eql(u8, current, initial));
     // Why: Each case enters its own fresh network namespace, so fixture rules never accumulate in the one the runner started in.
     if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
@@ -151,12 +152,12 @@ fn fixtureNft(name: []const u8, marker: []const u8) !void {
 }
 
 fn admissionReader(transport: inspection.Transport) !inspection.Inspector {
-    var reader = try inspection.Inspector.open(std.testing.allocator, .{ .id = [_]u8{0x51} ** 16, .transport = transport }, .{});
-    if (std.posix.getenv("F2Z_NATIVE_IPSET_PATH")) |path| reader.ipset_path = path;
+    var reader = try inspection.Inspector.open(std.testing.allocator, .{ .id = @as([16]u8, @splat(0x51)), .transport = transport }, .{});
+    if (sys.getenv("F2Z_NATIVE_IPSET_PATH")) |path| reader.ipset_path = path;
     return reader;
 }
 fn intentFor(reader: *const inspection.Inspector) inspection.DurableInstallationIntent {
-    return .{ .installation = reader.installation, .intent_id = [_]u8{0x61} ** 32, .revision = 1 };
+    return .{ .installation = reader.installation, .intent_id = @as([32]u8, @splat(0x61)), .revision = 1 };
 }
 fn fixtureMembers(reader: *inspection.Inspector, finite: bool) !void {
     var name_buf: [28]u8 = undefined;
@@ -330,7 +331,7 @@ test "kernel: native firewall: isolated admission interruption stays uncertain u
 }
 
 test "native firewall: invalid admission token and unavailable tool fail before mutation" {
-    var reader = try inspection.Inspector.open(std.testing.allocator, .{ .id = [_]u8{1} ** 16, .transport = .iptables }, .{});
+    var reader = try inspection.Inspector.open(std.testing.allocator, .{ .id = @as([16]u8, @splat(1)), .transport = .iptables }, .{});
     reader.iptables_path = "/nonexistent/fail2zig-fixture-iptables";
     defer reader.close();
     var intent = intentFor(&reader);
@@ -347,7 +348,7 @@ test "kernel: native firewall: isolated denied admission leaves kernel unchanged
     const before = try captureScaffold(&reader);
     defer std.testing.allocator.free(before);
     // Why: The capability is dropped in a forked child so the parent keeps CAP_NET_ADMIN for the before and after readbacks.
-    const child = try std.posix.fork();
+    const child = try sys.fork();
     if (child == 0) {
         // Why: 0x20080522 is _LINUX_CAPABILITY_VERSION_3 in linux/capability.h and prctl option 24 is PR_CAPBSET_DROP in linux/prctl.h.
         var header = std.mem.zeroes(linux.cap_user_header_t);
@@ -368,7 +369,7 @@ test "kernel: native firewall: isolated denied admission leaves kernel unchanged
             std.process.exit(if (err == error.PermissionDenied or err == error.UnknownState) @as(u8, 0) else 14);
         }
     }
-    const waited = std.posix.waitpid(child, 0);
+    const waited = sys.waitpid(child, 0);
     try std.testing.expect(std.posix.W.IFEXITED(waited.status));
     try std.testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(waited.status));
     const after = try captureScaffold(&reader);
@@ -377,11 +378,11 @@ test "kernel: native firewall: isolated denied admission leaves kernel unchanged
 }
 
 fn effectToken(reader: *const inspection.Inspector, v6: bool, operation: inspection.EffectOperation) !inspection.DispatchToken {
-    return .{ .installation = reader.installation, .effect_id = [_]u8{0x71} ** 32, .aggregate_revision = 1, .scope = .{ .subject = inspection.canonical_scope.Subject.host(try @import("shared").IpAddress.parse(if (v6) "2001:db8::7" else "192.0.2.7")) }, .operation = operation };
+    return .{ .installation = reader.installation, .effect_id = @as([32]u8, @splat(0x71)), .aggregate_revision = 1, .scope = .{ .subject = inspection.canonical_scope.Subject.host(try @import("shared").IpAddress.parse(if (v6) "2001:db8::7" else "192.0.2.7")) }, .operation = operation };
 }
 
 fn scopedEffectToken(reader: *const inspection.Inspector, identity: u8, scope: inspection.CanonicalScope, operation: inspection.EffectOperation) inspection.DispatchToken {
-    return .{ .installation = reader.installation, .effect_id = [_]u8{identity} ** 32, .aggregate_revision = 1, .scope = scope, .operation = operation };
+    return .{ .installation = reader.installation, .effect_id = @as([32]u8, @splat(identity)), .aggregate_revision = 1, .scope = scope, .operation = operation };
 }
 
 test "native firewall: nft scoped rule builder covers bounded network protocol and port parts" {
@@ -403,7 +404,7 @@ test "native firewall: nft scoped rule builder covers bounded network protocol a
         },
     };
     const expected_parts = [_]usize{ 1, 2, 1 };
-    const userdata = [_]u8{0x5a} ** 144;
+    const userdata = @as([144]u8, @splat(0x5a));
     for (scopes, expected_parts) |scope, expected| {
         try std.testing.expectEqual(expected, try nft.scopeRulePartCount(scope));
         for (0..expected) |part| {
@@ -427,7 +428,7 @@ test "native firewall: scoped rule metadata is canonical bounded and rejects mal
         .ports = try canonical.Ports.list(&.{ canonical.PortRange.one(35271), .{ .first = 35280, .last = 35282 } }),
     };
     const metadata = inspection.ScopedRuleMetadata{
-        .effect_id = [_]u8{0x6a} ** 32,
+        .effect_id = @as([32]u8, @splat(0x6a)),
         .part = 1,
         .count = 2,
         .deadline_us = 9_000_000,
@@ -442,7 +443,7 @@ test "native firewall: scoped rule metadata is canonical bounded and rejects mal
         try std.testing.expectError(error.UnknownState, inspection.ScopedRuleMetadata.decode(&malformed));
     }
     var unused_deadline = inspection.ScopedRuleMetadata{
-        .effect_id = [_]u8{0x6b} ** 32,
+        .effect_id = @as([32]u8, @splat(0x6b)),
         .part = 0,
         .count = 2,
         .deadline_us = null,
@@ -451,9 +452,9 @@ test "native firewall: scoped rule metadata is canonical bounded and rejects mal
     var noncanonical = try unused_deadline.encode();
     noncanonical[40] = 1;
     try std.testing.expectError(error.UnknownState, inspection.ScopedRuleMetadata.decode(&noncanonical));
-    unused_deadline.effect_id = [_]u8{0} ** 32;
+    unused_deadline.effect_id = @as([32]u8, @splat(0));
     try std.testing.expectError(error.UnsupportedScope, unused_deadline.encode());
-    unused_deadline.effect_id = [_]u8{0x6b} ** 32;
+    unused_deadline.effect_id = @as([32]u8, @splat(0x6b));
     unused_deadline.deadline_us = -1;
     try std.testing.expectError(error.UnsupportedDeadline, unused_deadline.encode());
 }
@@ -472,7 +473,7 @@ test "native firewall: richer scope never falls back when selected fixed-argv to
     try std.testing.expectError(error.ToolUnavailable, reader.applyExact(scopedEffectToken(&reader, 0x6c, scope, .{ .ensure_present = .permanent }), .{ .wall_us = 100 }));
 }
 fn applyVerified(reader: *inspection.Inspector, token: inspection.DispatchToken) !inspection.EffectResult {
-    var result = try reader.applyExact(token, .{ .wall_us = std.time.microTimestamp() });
+    var result = try reader.applyExact(token, .{ .wall_us = shared.clock.microTimestamp() });
     errdefer result.deinit();
     if (result == .uncertain) {
         std.debug.print("exact effect uncertain: {s}\n", .{@errorName(result.uncertain.cause)});
@@ -536,7 +537,7 @@ test "kernel: native firewall: isolated exact uncertain acknowledged mutation re
     defer admitted.deinit();
     const token = try effectToken(&reader, true, .{ .ensure_present = .permanent });
     reader.test_fault_after_mutations = 1;
-    var failed = try reader.applyExact(token, .{ .wall_us = std.time.microTimestamp() });
+    var failed = try reader.applyExact(token, .{ .wall_us = shared.clock.microTimestamp() });
     defer failed.deinit();
     try std.testing.expectEqual(.uncertain, std.meta.activeTag(failed));
     try std.testing.expectEqual(transport, failed.uncertain.backend);
@@ -554,13 +555,13 @@ test "kernel: native firewall: isolated finite retry retains original deadline a
     var reader = try admissionReader(transport);
     var admitted = try reader.admitInstallation(intentFor(&reader));
     defer admitted.deinit();
-    const deadline = std.time.microTimestamp() + 3_000_000;
+    const deadline = shared.clock.microTimestamp() + 3_000_000;
     for ([_]bool{ false, true }) |v6| {
         const token = try effectToken(&reader, v6, .{ .ensure_present = .{ .finite_deadline_us = deadline } });
         var result = try applyVerified(&reader, token);
         result.deinit();
     }
-    std.Thread.sleep(1_100_000_000);
+    shared.clock.sleep(1_100_000_000);
     for ([_]bool{ false, true }) |v6| {
         const token = try effectToken(&reader, v6, .{ .ensure_present = .{ .finite_deadline_us = deadline } });
         var retry = try applyVerified(&reader, token);
@@ -569,8 +570,8 @@ test "kernel: native firewall: isolated finite retry retains original deadline a
             try std.testing.expect(entry.remaining_ms.? <= 2000);
         };
     }
-    const remaining = deadline + 1_100_000 - std.time.microTimestamp();
-    if (remaining > 0) std.Thread.sleep(@as(u64, @intCast(remaining)) * 1000);
+    const remaining = deadline + 1_100_000 - shared.clock.microTimestamp();
+    if (remaining > 0) shared.clock.sleep(@as(u64, @intCast(remaining)) * 1000);
     var expired = try reader.inspect();
     defer expired.deinit();
     try std.testing.expectEqual(@as(usize, if (transport == .iptables) 2 else 0), expired.entries.len);
@@ -585,8 +586,8 @@ const BetweenReads = struct {
     var failed: bool = false;
     fn run(reader: *inspection.Inspector) void {
         if (!remove_v6) {
-            const delta = wait_until_us - std.time.microTimestamp();
-            if (delta > 0) std.Thread.sleep(@as(u64, @intCast(delta)) * std.time.ns_per_us);
+            const delta = wait_until_us - shared.clock.microTimestamp();
+            if (delta > 0) shared.clock.sleep(@as(u64, @intCast(delta)) * std.time.ns_per_us);
             return;
         }
         var name_buf: [28]u8 = undefined;
@@ -610,7 +611,7 @@ test "kernel: native firewall: isolated readback accepts kernel expiry between p
     defer reader.close();
     var admitted = try reader.admitInstallation(intentFor(&reader));
     admitted.deinit();
-    const deadline = std.time.microTimestamp() + 2_000_000;
+    const deadline = shared.clock.microTimestamp() + 2_000_000;
     var expiring = try applyVerified(&reader, try effectToken(&reader, false, .{ .ensure_present = .{ .finite_deadline_us = deadline } }));
     expiring.deinit();
     var lasting = try applyVerified(&reader, try effectToken(&reader, true, .{ .ensure_present = .{ .finite_deadline_us = deadline + 60_000_000 } }));
@@ -662,33 +663,33 @@ const PacketPeer = struct {
     control: std.posix.fd_t,
     ready: std.posix.fd_t,
     fn init() !PacketPeer {
-        const control = try std.posix.pipe2(.{ .CLOEXEC = true });
+        const control = try sys.pipe2(.{ .CLOEXEC = true });
         var parent_only = false;
         errdefer {
-            std.posix.close(control[1]);
-            if (!parent_only) std.posix.close(control[0]);
+            sys.close(control[1]);
+            if (!parent_only) sys.close(control[0]);
         }
-        const ready = try std.posix.pipe2(.{ .CLOEXEC = true });
+        const ready = try sys.pipe2(.{ .CLOEXEC = true });
         errdefer {
-            std.posix.close(ready[0]);
-            if (!parent_only) std.posix.close(ready[1]);
+            sys.close(ready[0]);
+            if (!parent_only) sys.close(ready[1]);
         }
-        const pid = try std.posix.fork();
+        const pid = try sys.fork();
         if (pid == 0) {
-            std.posix.close(control[1]);
-            std.posix.close(ready[0]);
+            sys.close(control[1]);
+            sys.close(ready[0]);
             packetPeerChild(control[0], ready[1]) catch |err| {
                 std.debug.print("packet peer: {s}\n", .{@errorName(err)});
                 linux.exit_group(41);
             };
             linux.exit_group(0);
         }
-        std.posix.close(control[0]);
-        std.posix.close(ready[1]);
+        sys.close(control[0]);
+        sys.close(ready[1]);
         parent_only = true;
         errdefer {
             std.posix.kill(pid, std.posix.SIG.KILL) catch {};
-            _ = std.posix.waitpid(pid, 0);
+            _ = sys.waitpid(pid, 0);
         }
         try expectPipeByte(ready[0], 1);
         try fixtureCommand(&.{ "/usr/sbin/ip", "link", "add", "target0", "type", "veth", "peer", "name", "peer0" });
@@ -696,21 +697,21 @@ const PacketPeer = struct {
         const pid_text = try std.fmt.bufPrint(&pid_buf, "{d}", .{pid});
         try fixtureCommand(&.{ "/usr/sbin/ip", "link", "set", "peer0", "netns", pid_text });
         try configurePeerInterface("target0", "192.0.2.1/24", "2001:db8::1/64");
-        try std.testing.expectEqual(@as(usize, 1), try std.posix.write(control[1], &.{1}));
+        try std.testing.expectEqual(@as(usize, 1), try sys.write(control[1], &.{1}));
         try expectPipeByte(ready[0], 2);
         return .{ .pid = pid, .control = control[1], .ready = ready[0] };
     }
     fn deinit(self: *PacketPeer) void {
-        std.posix.close(self.control);
-        std.posix.close(self.ready);
-        _ = std.posix.waitpid(self.pid, 0);
+        sys.close(self.control);
+        sys.close(self.ready);
+        _ = sys.waitpid(self.pid, 0);
     }
     fn exchange(self: *PacketPeer, v6: bool, sequence: u8, delivered: bool) !void {
         try self.exchangeUdp(v6, 35271, sequence, delivered);
     }
     fn exchangeUdp(self: *PacketPeer, v6: bool, port: u16, sequence: u8, delivered: bool) !void {
         const receiver = try packetSocket(v6, if (v6) "2001:db8::1" else "192.0.2.1", port);
-        defer std.posix.close(receiver);
+        defer sys.close(receiver);
         try self.send(.udp, v6, port, sequence);
         try expectPipeByte(self.ready, sequence);
         var fds = [_]std.posix.pollfd{.{ .fd = receiver, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -719,14 +720,14 @@ const PacketPeer = struct {
         try std.testing.expectEqual(@as(usize, @intFromBool(delivered)), count);
         if (delivered) {
             var byte: [16]u8 = undefined;
-            const length = try std.posix.recv(fds[0].fd, &byte, 0);
+            const length = try sys.recv(fds[0].fd, &byte, 0);
             try std.testing.expectEqual(@as(usize, 1), length);
             try std.testing.expectEqual(sequence, byte[0]);
         }
     }
     fn exchangeTcp(self: *PacketPeer, v6: bool, port: u16, sequence: u8, delivered: bool) !void {
         const listener = try tcpListener(v6, if (v6) "2001:db8::1" else "192.0.2.1", port);
-        defer std.posix.close(listener);
+        defer sys.close(listener);
         try self.send(.tcp, v6, port, sequence);
         try expectPipeByte(self.ready, sequence);
         var fds = [_]std.posix.pollfd{.{ .fd = listener, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -735,10 +736,10 @@ const PacketPeer = struct {
         try std.testing.expectEqual(@as(usize, @intFromBool(delivered)), count);
     }
     fn exchangeIcmpV6(self: *PacketPeer, sequence: u8, delivered: bool) !void {
-        const receiver = try std.posix.socket(std.posix.AF.INET6, std.posix.SOCK.RAW | std.posix.SOCK.CLOEXEC, 58);
-        defer std.posix.close(receiver);
+        const receiver = try sys.socket(std.posix.AF.INET6, std.posix.SOCK.RAW | std.posix.SOCK.CLOEXEC, 58);
+        defer sys.close(receiver);
         const address = try std.net.Address.parseIp("2001:db8::1", 0);
-        try std.posix.bind(receiver, &address.any, address.getOsSockLen());
+        try sys.bind(receiver, &address.any, address.getOsSockLen());
         try self.send(.icmp_v6, true, 0, sequence);
         try expectPipeByte(self.ready, sequence);
         var fds = [_]std.posix.pollfd{.{ .fd = receiver, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -748,7 +749,7 @@ const PacketPeer = struct {
     }
     const Kind = enum(u8) { udp = 1, tcp = 2, icmp_v6 = 3 };
     fn send(self: *PacketPeer, kind: Kind, v6: bool, port: u16, sequence: u8) !void {
-        try std.testing.expectEqual(@as(usize, 5), try std.posix.write(self.control, &.{ @intFromEnum(kind), @intFromBool(v6), sequence, @intCast(port >> 8), @truncate(port) }));
+        try std.testing.expectEqual(@as(usize, 5), try sys.write(self.control, &.{ @intFromEnum(kind), @intFromBool(v6), sequence, @intCast(port >> 8), @truncate(port) }));
     }
 };
 fn expectPipeByte(fd: std.posix.fd_t, expected: u8) !void {
@@ -764,28 +765,28 @@ fn configurePeerInterface(name: []const u8, v4: []const u8, v6: []const u8) !voi
     try fixtureCommand(&.{ "/usr/sbin/ip", "-6", "address", "add", v6, "dev", name, "nodad" });
 }
 fn packetSocket(v6: bool, host: []const u8, port: u16) !std.posix.fd_t {
-    const fd = try std.posix.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC, 0);
-    errdefer std.posix.close(fd);
+    const fd = try sys.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     const address = try std.net.Address.parseIp(host, port);
-    try std.posix.bind(fd, &address.any, address.getOsSockLen());
+    try sys.bind(fd, &address.any, address.getOsSockLen());
     return fd;
 }
 fn tcpListener(v6: bool, host: []const u8, port: u16) !std.posix.fd_t {
-    const fd = try std.posix.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
-    errdefer std.posix.close(fd);
+    const fd = try sys.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     const address = try std.net.Address.parseIp(host, port);
-    try std.posix.bind(fd, &address.any, address.getOsSockLen());
-    try std.posix.listen(fd, 1);
+    try sys.bind(fd, &address.any, address.getOsSockLen());
+    try sys.listen(fd, 1);
     return fd;
 }
 fn packetPeerChild(control: std.posix.fd_t, ready: std.posix.fd_t) !void {
     if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
-    _ = try std.posix.write(ready, &.{1});
+    _ = try sys.write(ready, &.{1});
     try expectPipeByte(control, 1);
     try configurePeerInterface("peer0", "192.0.2.7/24", "2001:db8::7/64");
     const senders = [_]std.posix.fd_t{ try packetSocket(false, "192.0.2.7", 0), try packetSocket(true, "2001:db8::7", 0) };
-    defer for (senders) |fd| std.posix.close(fd);
-    _ = try std.posix.write(ready, &.{2});
+    defer for (senders) |fd| sys.close(fd);
+    _ = try sys.write(ready, &.{2});
     while (true) {
         var bytes: [5]u8 = undefined;
         const count = try std.posix.read(control, &bytes);
@@ -797,29 +798,29 @@ fn packetPeerChild(control: std.posix.fd_t, ready: std.posix.fd_t) !void {
         const port = (@as(u16, bytes[3]) << 8) | bytes[4];
         const target = try std.net.Address.parseIp(if (v6) "2001:db8::1" else "192.0.2.1", port);
         switch (kind) {
-            .udp => _ = try std.posix.sendto(senders[@intFromBool(v6)], bytes[2..3], 0, &target.any, target.getOsSockLen()),
+            .udp => _ = try sys.sendto(senders[@intFromBool(v6)], bytes[2..3], 0, &target.any, target.getOsSockLen()),
             .tcp => {
-                const fd = try std.posix.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK, 0);
-                defer std.posix.close(fd);
+                const fd = try sys.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK, 0);
+                defer sys.close(fd);
                 const source = try std.net.Address.parseIp(if (v6) "2001:db8::7" else "192.0.2.7", 0);
-                try std.posix.bind(fd, &source.any, source.getOsSockLen());
-                std.posix.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
+                try sys.bind(fd, &source.any, source.getOsSockLen());
+                sys.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
                     error.WouldBlock => {},
                     else => return err,
                 };
             },
             .icmp_v6 => {
                 if (!v6 or port != 0) return error.PeerProtocol;
-                const fd = try std.posix.socket(std.posix.AF.INET6, std.posix.SOCK.RAW | std.posix.SOCK.CLOEXEC, 58);
-                defer std.posix.close(fd);
+                const fd = try sys.socket(std.posix.AF.INET6, std.posix.SOCK.RAW | std.posix.SOCK.CLOEXEC, 58);
+                defer sys.close(fd);
                 const source = try std.net.Address.parseIp("2001:db8::7", 0);
-                try std.posix.bind(fd, &source.any, source.getOsSockLen());
+                try sys.bind(fd, &source.any, source.getOsSockLen());
                 const request = [_]u8{ 128, 0, 0, 0, 0, bytes[2], 0, bytes[2] };
-                _ = try std.posix.sendto(fd, &request, 0, &target.any, target.getOsSockLen());
+                _ = try sys.sendto(fd, &request, 0, &target.any, target.getOsSockLen());
             },
         }
-        _ = try std.posix.write(ready, bytes[2..3]);
-        if (kind == .tcp) std.Thread.sleep(300 * std.time.ns_per_ms);
+        _ = try sys.write(ready, bytes[2..3]);
+        if (kind == .tcp) shared.clock.sleep(300 * std.time.ns_per_ms);
     }
 }
 test "kernel: native firewall: isolated benign namespace peer packets verify IPv4 IPv6 exact drop and release" {
@@ -859,13 +860,13 @@ test "kernel: native firewall: isolated nftables realizes the frozen scoped pack
     defer peer.deinit();
     const canonical = inspection.canonical_scope;
 
-    const host_deadline = std.time.microTimestamp() + 1_500_000;
+    const host_deadline = shared.clock.microTimestamp() + 1_500_000;
     const host = try effectToken(&reader, false, .{ .ensure_present = .{ .finite_deadline_us = host_deadline } });
     var host_applied = try applyVerified(&reader, host);
     host_applied.deinit();
     try peer.exchangeUdp(false, 35271, 40, false);
-    const host_wait = host_deadline + 100_000 - std.time.microTimestamp();
-    if (host_wait > 0) std.Thread.sleep(@as(u64, @intCast(host_wait)) * std.time.ns_per_us);
+    const host_wait = host_deadline + 100_000 - shared.clock.microTimestamp();
+    if (host_wait > 0) shared.clock.sleep(@as(u64, @intCast(host_wait)) * std.time.ns_per_us);
     try peer.exchangeUdp(false, 35271, 41, true);
 
     const network_tcp = canonical.Scope{
@@ -888,7 +889,7 @@ test "kernel: native firewall: isolated nftables realizes the frozen scoped pack
         .protocols = try canonical.Protocols.one(.udp),
         .ports = try canonical.Ports.list(&.{ canonical.PortRange.one(35271), .{ .first = 35280, .last = 35282 } }),
     };
-    const udp_deadline = std.time.microTimestamp() + 30 * std.time.us_per_s;
+    const udp_deadline = shared.clock.microTimestamp() + 30 * std.time.us_per_s;
     const network_udp_token = scopedEffectToken(&reader, 0x73, network_udp, .{ .ensure_present = .{ .finite_deadline_us = udp_deadline } });
     var network_udp_applied = try applyVerified(&reader, network_udp_token);
     network_udp_applied.deinit();
@@ -911,10 +912,10 @@ test "kernel: native firewall: isolated nftables realizes the frozen scoped pack
 
     var reopened = try admissionReader(.nftables);
     defer reopened.close();
-    var tcp_observed = try reopened.observeExact(network_tcp_token, .{ .wall_us = std.time.microTimestamp() });
+    var tcp_observed = try reopened.observeExact(network_tcp_token, .{ .wall_us = shared.clock.microTimestamp() });
     defer tcp_observed.deinit();
     try std.testing.expect(tcp_observed.matches_desired);
-    var udp_observed = try reopened.observeExact(network_udp_token, .{ .wall_us = std.time.microTimestamp() });
+    var udp_observed = try reopened.observeExact(network_udp_token, .{ .wall_us = shared.clock.microTimestamp() });
     defer udp_observed.deinit();
     try std.testing.expect(udp_observed.matches_desired);
 
@@ -922,14 +923,14 @@ test "kernel: native firewall: isolated nftables realizes the frozen scoped pack
         .subject = try canonical.Subject.parseHost("2001:db8::7"),
         .protocols = try canonical.Protocols.one(.icmp_v6),
     };
-    const icmp_finite = scopedEffectToken(&reader, 0x75, icmp_v6, .{ .ensure_present = .{ .finite_deadline_us = std.time.microTimestamp() + 30 * std.time.us_per_s } });
+    const icmp_finite = scopedEffectToken(&reader, 0x75, icmp_v6, .{ .ensure_present = .{ .finite_deadline_us = shared.clock.microTimestamp() + 30 * std.time.us_per_s } });
     const icmp_token = scopedEffectToken(&reader, 0x75, icmp_v6, .{ .ensure_present = .permanent });
     try peer.exchangeIcmpV6(54, true);
     var finite_icmp_applied = try applyVerified(&reader, icmp_finite);
     finite_icmp_applied.deinit();
     try peer.exchangeIcmpV6(55, false);
     reader.test_fault_after_mutations = 1;
-    var uncertain = try reader.applyExact(icmp_token, .{ .wall_us = std.time.microTimestamp() });
+    var uncertain = try reader.applyExact(icmp_token, .{ .wall_us = shared.clock.microTimestamp() });
     defer uncertain.deinit();
     try std.testing.expect(uncertain == .uncertain);
     try std.testing.expectEqual(reader.installation.transport, uncertain.uncertain.backend);
@@ -966,13 +967,13 @@ test "kernel: native firewall: isolated fixed argv realizes the frozen scoped pa
     defer peer.deinit();
     const canonical = inspection.canonical_scope;
 
-    const host_deadline = std.time.microTimestamp() + 1_500_000;
+    const host_deadline = shared.clock.microTimestamp() + 1_500_000;
     const host = try effectToken(&reader, false, .{ .ensure_present = .{ .finite_deadline_us = host_deadline } });
     var host_applied = try applyVerified(&reader, host);
     host_applied.deinit();
     try peer.exchangeUdp(false, 35271, 60, false);
-    const host_wait = host_deadline + (if (transport == .ipset) @as(i64, 1_100_000) else 100_000) - std.time.microTimestamp();
-    if (host_wait > 0) std.Thread.sleep(@as(u64, @intCast(host_wait)) * std.time.ns_per_us);
+    const host_wait = host_deadline + (if (transport == .ipset) @as(i64, 1_100_000) else 100_000) - shared.clock.microTimestamp();
+    if (host_wait > 0) shared.clock.sleep(@as(u64, @intCast(host_wait)) * std.time.ns_per_us);
     // Why: The iptables rule has no kernel expiry, so only ipset is expected to deliver the packet after the deadline.
     try peer.exchangeUdp(false, 35271, 61, transport == .ipset);
     var host_removed = try applyVerified(&reader, try effectToken(&reader, false, .ensure_absent));
@@ -998,7 +999,7 @@ test "kernel: native firewall: isolated fixed argv realizes the frozen scoped pa
         .protocols = try canonical.Protocols.one(.udp),
         .ports = try canonical.Ports.list(&.{ canonical.PortRange.one(35271), .{ .first = 35280, .last = 35282 } }),
     };
-    const network_udp_token = scopedEffectToken(&reader, 0x83, network_udp, .{ .ensure_present = .{ .finite_deadline_us = std.time.microTimestamp() + 30 * std.time.us_per_s } });
+    const network_udp_token = scopedEffectToken(&reader, 0x83, network_udp, .{ .ensure_present = .{ .finite_deadline_us = shared.clock.microTimestamp() + 30 * std.time.us_per_s } });
     var network_udp_applied = try applyVerified(&reader, network_udp_token);
     network_udp_applied.deinit();
     try peer.exchangeUdp(false, 35271, 65, false);
@@ -1019,10 +1020,10 @@ test "kernel: native firewall: isolated fixed argv realizes the frozen scoped pa
 
     var reopened = try admissionReader(transport);
     defer reopened.close();
-    var tcp_observed = try reopened.observeExact(network_tcp_token, .{ .wall_us = std.time.microTimestamp() });
+    var tcp_observed = try reopened.observeExact(network_tcp_token, .{ .wall_us = shared.clock.microTimestamp() });
     defer tcp_observed.deinit();
     try std.testing.expect(tcp_observed.matches_desired);
-    var udp_observed = try reopened.observeExact(network_udp_token, .{ .wall_us = std.time.microTimestamp() });
+    var udp_observed = try reopened.observeExact(network_udp_token, .{ .wall_us = shared.clock.microTimestamp() });
     defer udp_observed.deinit();
     try std.testing.expect(udp_observed.matches_desired);
 
@@ -1030,7 +1031,7 @@ test "kernel: native firewall: isolated fixed argv realizes the frozen scoped pa
         .subject = try canonical.Subject.parseHost("2001:db8::7"),
         .protocols = try canonical.Protocols.one(.icmp_v6),
     };
-    const icmp_finite = scopedEffectToken(&reader, 0x85, icmp_v6, .{ .ensure_present = .{ .finite_deadline_us = std.time.microTimestamp() + 30 * std.time.us_per_s } });
+    const icmp_finite = scopedEffectToken(&reader, 0x85, icmp_v6, .{ .ensure_present = .{ .finite_deadline_us = shared.clock.microTimestamp() + 30 * std.time.us_per_s } });
     const icmp_permanent = scopedEffectToken(&reader, 0x85, icmp_v6, .{ .ensure_present = .permanent });
     var icmp_applied = try applyVerified(&reader, icmp_finite);
     icmp_applied.deinit();
@@ -1044,7 +1045,7 @@ test "kernel: native firewall: isolated fixed argv realizes the frozen scoped pa
     icmp_removed.deinit();
     try peer.exchangeIcmpV6(72, true);
     reader.test_fault_after_mutations = 1;
-    var uncertain = try reader.applyExact(icmp_permanent, .{ .wall_us = std.time.microTimestamp() });
+    var uncertain = try reader.applyExact(icmp_permanent, .{ .wall_us = shared.clock.microTimestamp() });
     defer uncertain.deinit();
     try std.testing.expect(uncertain == .uncertain);
     try std.testing.expectEqual(transport, uncertain.uncertain.backend);
@@ -1063,7 +1064,7 @@ test "kernel: native firewall: isolated fixed argv realizes the frozen scoped pa
         .ports = try canonical.Ports.list(&.{ canonical.PortRange.one(35301), canonical.PortRange.one(35303) }),
     };
     reader.test_fault_after_mutations = 1;
-    var partial = try reader.applyExact(scopedEffectToken(&reader, 0x86, partial_scope, .{ .ensure_present = .permanent }), .{ .wall_us = std.time.microTimestamp() });
+    var partial = try reader.applyExact(scopedEffectToken(&reader, 0x86, partial_scope, .{ .ensure_present = .permanent }), .{ .wall_us = shared.clock.microTimestamp() });
     defer partial.deinit();
     try std.testing.expect(partial == .uncertain);
     try std.testing.expectEqual(transport, partial.uncertain.backend);
@@ -1085,7 +1086,7 @@ fn failedEffectAllocation(allocator: std.mem.Allocator, stable: *inspection.Insp
     remove.deinit();
     var reader = try inspection.Inspector.open(allocator, stable.installation, .{});
     reader.ipset_path = stable.ipset_path;
-    var result = try reader.applyExact(try effectToken(&reader, false, .{ .ensure_present = .permanent }), .{ .wall_us = std.time.microTimestamp() });
+    var result = try reader.applyExact(try effectToken(&reader, false, .{ .ensure_present = .permanent }), .{ .wall_us = shared.clock.microTimestamp() });
     defer result.deinit();
     if (result == .uncertain) return result.uncertain.cause;
     try std.testing.expectEqual(@as(usize, 1), result.verified.snapshot.entries.len);
@@ -1107,18 +1108,18 @@ test "kernel: native firewall: isolated read-only exact observation reconciles m
     var admitted = try reader.admitInstallation(intentFor(&reader));
     defer admitted.deinit();
     const token = try effectToken(&reader, false, .{ .ensure_present = .permanent });
-    var missing = try reader.observeExact(token, .{ .wall_us = std.time.microTimestamp() });
+    var missing = try reader.observeExact(token, .{ .wall_us = shared.clock.microTimestamp() });
     defer missing.deinit();
     try std.testing.expect(!missing.matches_desired);
     var present = try applyVerified(&reader, token);
     present.deinit();
     const before = try captureScaffold(&reader);
     defer std.testing.allocator.free(before);
-    var observed = try reader.observeExact(token, .{ .wall_us = std.time.microTimestamp() });
+    var observed = try reader.observeExact(token, .{ .wall_us = shared.clock.microTimestamp() });
     defer observed.deinit();
     try std.testing.expect(observed.matches_desired);
     const expired = try effectToken(&reader, false, .{ .ensure_present = .{ .finite_deadline_us = 1 } });
-    var past = try reader.observeExact(expired, .{ .wall_us = std.time.microTimestamp() });
+    var past = try reader.observeExact(expired, .{ .wall_us = shared.clock.microTimestamp() });
     defer past.deinit();
     try std.testing.expect(!past.matches_desired);
     const after = try captureScaffold(&reader);
@@ -1135,7 +1136,7 @@ test "native firewall: snapshot classifier validates ownership interval scope an
         .v4 => .{ .ipv4 = std.mem.readInt(u32, token.scope.subject.address[0..4], .big) },
         .v6 => .{ .ipv6 = std.mem.readInt(u128, &token.scope.subject.address, .big) },
     } }};
-    var snapshot = inspection.Snapshot{ .allocator = std.testing.allocator, .installation = reader.installation, .state = .owned, .entries = &entries, .fingerprint = [_]u8{1} ** 32, .observed_start_ns = 1000, .observed_end_ns = 2000 };
+    var snapshot = inspection.Snapshot{ .allocator = std.testing.allocator, .installation = reader.installation, .state = .owned, .entries = &entries, .fingerprint = @as([32]u8, @splat(1)), .observed_start_ns = 1000, .observed_end_ns = 2000 };
     try std.testing.expect(try reader.matchesSnapshot(&snapshot, token, 100, 102));
     var wrong = token;
     wrong.scope = (try effectToken(&reader, true, .{ .ensure_present = .permanent })).scope;
@@ -1188,7 +1189,7 @@ test "native firewall: scoped snapshot requires exact scope effect identity and 
         .installation = reader.installation,
         .state = .owned,
         .entries = &entries,
-        .fingerprint = [_]u8{2} ** 32,
+        .fingerprint = @as([32]u8, @splat(2)),
         .observed_start_ns = 1000,
         .observed_end_ns = 2000,
     };
@@ -1219,7 +1220,7 @@ test "native firewall: sorted scope lookup matches the linear lookup it replaced
     const t = std.testing;
     const access = inspection.TestAccess;
     const canonical = inspection.canonical_scope;
-    const installation = inspection.Installation{ .id = [_]u8{0x52} ** 16, .transport = .nftables };
+    const installation = inspection.Installation{ .id = @as([16]u8, @splat(0x52)), .transport = .nftables };
     const host = struct {
         fn scope(text: []const u8) !inspection.CanonicalScope {
             return .{ .subject = try canonical.Subject.parseHost(text) };
@@ -1231,8 +1232,8 @@ test "native firewall: sorted scope lookup matches the linear lookup it replaced
         .ports = try canonical.Ports.list(&.{canonical.PortRange.one(22)}),
     };
     const network = inspection.CanonicalScope{ .subject = try canonical.Subject.parseNetwork("198.51.100.0/24") };
-    const ssh_id = [_]u8{0xa1} ** 32;
-    const network_id = [_]u8{0xa2} ** 32;
+    const ssh_id = @as([32]u8, @splat(0xa1));
+    const network_id = @as([32]u8, @splat(0xa2));
     var builder = access.builderInit(t.allocator, installation, .{});
     defer access.builderDeinit(&builder);
     for ([_][]const u8{ "203.0.113.200", "192.0.2.9", "10.0.0.1", "2001:db8::7" }) |text| {
@@ -1248,7 +1249,7 @@ test "native firewall: sorted scope lookup matches the linear lookup it replaced
     wider.subject = try canonical.Subject.parseNetwork("198.51.0.0/16");
     var noncanonical = network;
     noncanonical.subject.address[3] = 1;
-    const any_id = [_]u8{0xee} ** 32;
+    const any_id = @as([32]u8, @splat(0xee));
     const queries = [_]struct { scope: inspection.CanonicalScope, id: [32]u8 }{
         .{ .scope = try host.scope("192.0.2.9"), .id = any_id },
         .{ .scope = try host.scope("203.0.113.200"), .id = any_id },

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const build_options = @import("build_options");
 
 pub const args = @import("args.zig");
@@ -214,7 +215,7 @@ fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, std
         },
     };
     defer self.deinit(allocator);
-    switch (guard.check(target, self, std.posix.getenv("SSH_CONNECTION"))) {
+    switch (guard.check(target, self, sys.getenv("SSH_CONNECTION"))) {
         .allowed => return null,
         .protected => |protected| {
             const reason = switch (protected.reason) {
@@ -373,7 +374,7 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
     var generation_len: usize = 0;
     var cursor: ?[]const u8 = null;
     var first_entry = true;
-    const now_us = std.time.microTimestamp();
+    const now_us = shared.clock.microTimestamp();
     const page_limit = if (details) @as(u32, 64) else list_page_limit;
     // Why: Detail pages hold fewer rows, so the page bound grows in proportion and the row ceiling stays the same.
     const page_bound = max_list_pages * (list_page_limit / page_limit);

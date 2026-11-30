@@ -67,7 +67,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginWrite();
             errdefer self.rollback();
             var next = self.reclaim;
-            const page = try self.reclaimPageTx(next.phase, next.cursor, reclaim_window);
+            const page = try reclaimPageTx(self, next.phase, next.cursor, reclaim_window);
             next.found = next.found or page.deleted;
             var idle = false;
             if (page.high >= page.maximum) {
@@ -92,7 +92,7 @@ pub fn Methods(comptime Store: type) type {
         fn reclaimCustomCompatibilityAttempt(self: *Store, cursor: store.ReclaimCursor, window: u16) Error!ReclaimPage {
             errdefer self.rollback();
             try self.beginAdmissionWrite();
-            const page = try self.reclaimPageTx(cursor.phase, cursor.cursor, window);
+            const page = try reclaimPageTx(self, cursor.phase, cursor.cursor, window);
             try self.commitTransaction();
             return page;
         }
@@ -104,7 +104,7 @@ pub fn Methods(comptime Store: type) type {
             while (true) {
                 const prior_rollback = self.rollback_error_code;
                 self.rollback_error_code = null;
-                const page = self.reclaimCustomCompatibilityAttempt(cursor.*, window.*) catch |failure| {
+                const page = reclaimCustomCompatibilityAttempt(self, cursor.*, window.*) catch |failure| {
                     const clean = self.rollback_error_code == null and self.startupAdmissionActive();
                     if (self.rollback_error_code == null) self.rollback_error_code = prior_rollback;
                     if (failure != error.Interrupted or !clean) return failure;
@@ -134,9 +134,9 @@ pub fn Methods(comptime Store: type) type {
             var scopes: usize = 0;
             var after = self.prune_after;
             while (scopes < max_scopes) {
-                const outcome = self.pruneSpentScopeTx(&deleted, &after) catch |failure| {
+                const outcome = pruneSpentScopeTx(self, &deleted, &after) catch |failure| {
                     if (failure != error.Interrupted) return failure;
-                    return self.yieldPrune(max_scopes);
+                    return yieldPrune(self, max_scopes);
                 };
                 if (outcome == .none) break;
                 scopes += 1;

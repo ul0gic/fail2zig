@@ -253,7 +253,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.mem.lessThan(u8, a, b);
         }
         fn ignoreNetwork(network: Cidr) shared.types.IgnoreEntry {
-            var address = [_]u8{0} ** 16;
+            var address = @as([16]u8, @splat(0));
             return switch (network) {
                 .v4 => |value| blk: {
                     std.mem.writeInt(u32, address[0..4], value.net, .big);
@@ -402,11 +402,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 for (self.jails) |*jail| {
                     if (jail.retiring and jail.custom_plan != null and findConfigJail(self.live_cfg, jail.name) == null) continue;
                     if (jail_filter) |name| if (!std.mem.eql(u8, name, jail.name)) continue;
-                    captures[count] = try self.copyIgnoreJail(&memory, jail.name, jail);
+                    captures[count] = try copyIgnoreJail(self, &memory, jail.name, jail);
                     count += 1;
                 }
                 if (jail_filter) |name| if (count == 0) {
-                    captures[0] = try self.copyIgnoreJail(&memory, name, null);
+                    captures[0] = try copyIgnoreJail(self, &memory, name, null);
                     count = 1;
                     fallback = true;
                 };

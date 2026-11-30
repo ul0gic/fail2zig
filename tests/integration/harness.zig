@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const posix = std.posix;
 
 const shared = @import("shared");
+const sys = shared.sys;
 
 const protocol = shared.protocol;
 
@@ -61,7 +62,7 @@ pub const Harness = struct {
     pub fn init(allocator: std.mem.Allocator, initial_options: Options) !Harness {
         var options = initial_options;
         if (std.mem.eql(u8, options.daemon_path, default_daemon_path)) {
-            if (std.posix.getenv("F2Z_TEST_DAEMON")) |candidate| {
+            if (sys.getenv("F2Z_TEST_DAEMON")) |candidate| {
                 if (!std.fs.path.isAbsolute(candidate)) return error.DaemonBinaryMissing;
                 try std.fs.cwd().access(candidate, .{});
                 options.daemon_path = candidate;
@@ -242,7 +243,7 @@ pub const Harness = struct {
             const active = self.queryActiveBans() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    std.time.sleep(step_ms * std.time.ns_per_ms);
+                    shared.clock.sleep(step_ms * std.time.ns_per_ms);
                     continue;
                 },
             };
@@ -250,7 +251,7 @@ pub const Harness = struct {
                 const found = self.queryListContains(ip) catch false;
                 if (found) return;
             }
-            std.time.sleep(step_ms * std.time.ns_per_ms);
+            shared.clock.sleep(step_ms * std.time.ns_per_ms);
         }
         return error.TimedOut;
     }
@@ -261,11 +262,11 @@ pub const Harness = struct {
         while (waited < timeout_ms) : (waited += step_ms) {
             if (std.fs.cwd().access(self.socket_path, .{})) |_| {
                 if (dialOnce(self.socket_path)) |fd| {
-                    posix.close(fd);
+                    sys.close(fd);
                     return;
                 } else |_| {}
             } else |_| {}
-            std.time.sleep(step_ms * std.time.ns_per_ms);
+            shared.clock.sleep(step_ms * std.time.ns_per_ms);
         }
         return error.SocketNeverAppeared;
     }
@@ -275,7 +276,7 @@ pub const Harness = struct {
             error.FileNotFound => return error.SocketNeverAppeared,
             else => return error.UnexpectedResponse,
         };
-        defer posix.close(sock);
+        defer sys.close(sock);
 
         var wire: [4096]u8 = undefined;
         var ws = std.io.fixedBufferStream(&wire);
@@ -283,7 +284,7 @@ pub const Harness = struct {
         const framed = ws.getWritten();
         var written: usize = 0;
         while (written < framed.len) {
-            const n = posix.write(sock, framed[written..]) catch return error.UnexpectedResponse;
+            const n = sys.write(sock, framed[written..]) catch return error.UnexpectedResponse;
             if (n == 0) return error.UnexpectedResponse;
             written += n;
         }
@@ -294,7 +295,7 @@ pub const Harness = struct {
         while (attempts < 200) : (attempts += 1) {
             const n = posix.read(sock, rbuf[total..]) catch |err| switch (err) {
                 error.WouldBlock => {
-                    std.time.sleep(5 * std.time.ns_per_ms);
+                    shared.clock.sleep(5 * std.time.ns_per_ms);
                     continue;
                 },
                 else => return error.UnexpectedResponse,
@@ -345,14 +346,14 @@ pub const Harness = struct {
 };
 
 fn dialOnce(path: []const u8) !posix.fd_t {
-    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-    errdefer posix.close(fd);
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
     addr.path[path.len] = 0;
     const addr_len: posix.socklen_t = @intCast(@sizeOf(@TypeOf(addr.family)) + path.len + 1);
-    try posix.connect(fd, @ptrCast(&addr), addr_len);
+    try sys.connect(fd, @ptrCast(&addr), addr_len);
     return fd;
 }
 

@@ -137,7 +137,7 @@ pub fn currentEnvironment() Error!Environment {
 pub const Plan = struct {
     live: Cost = .{ .bytes = @sizeOf(Ledger), .allocations = 1 },
     restore_overlap: Cost = .{},
-    workspaces: [6]Cost = [_]Cost{.{}} ** 6,
+    workspaces: [6]Cost = @splat(.{}),
     detached: Cost = .{},
     helper_os_allowance_bytes: usize = 0,
     pub fn include(self: *Plan, component: Component) Error!void {
@@ -295,7 +295,7 @@ pub const Token = struct { owner: *const Ledger, slot: u16, serial: u64 };
 const Slot = struct { serial: u64 = 0, active: bool = false, category: Category = .other, cost: Cost = .{} };
 pub const Ledger = struct {
     mutex: std.Thread.Mutex = .{},
-    slots: [max_reservations]Slot = [_]Slot{.{}} ** max_reservations,
+    slots: [max_reservations]Slot = @splat(.{}),
     limit_bytes: usize,
     limit_fds: usize,
     used_bytes: usize = 0,

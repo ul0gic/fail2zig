@@ -59,7 +59,7 @@ fn scan(store: *durable.Store, repair: bool) !Summary {
     var summary = Summary{};
     var after: ?effects.Hash = null;
     while (true) {
-        const page = try store.effectEvidencePage(after, repair, .{ .prepared_us = std.time.microTimestamp() });
+        const page = try store.effectEvidencePage(after, repair, .{ .prepared_us = shared.clock.microTimestamp() });
         summary.examined += page.examined;
         summary.eligible += page.eligible;
         summary.repaired += page.repaired;

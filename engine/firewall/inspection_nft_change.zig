@@ -98,7 +98,7 @@ pub fn Methods(comptime Inspector: type) type {
             self.retained_bytes = snapshot.entries.len * @sizeOf(Entry);
             return delta;
         }
-        pub fn withdrawNft(self: *Inspector, present: []const DispatchToken, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn withdrawNft(self: *Inspector, present: []const DispatchToken, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
@@ -115,7 +115,7 @@ pub fn Methods(comptime Inspector: type) type {
                 const request = nft.buildTablePayload(&request_buf, nl.NFPROTO.INET, name) catch |err| return netlinkError(err);
                 var rules = try dump(self, &sock, nft.NFT_MSG.GETRULE, nft.NFT_MSG.NEWRULE, request, timer, 0);
                 defer rules.deinit();
-                var per_token = [_]usize{0} ** max_withdraw_messages;
+                var per_token = @as([max_withdraw_messages]usize, @splat(0));
                 var collected: usize = 0;
                 for (rules.values.items) |payload| {
                     const attributes = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 6, 7, 8 });
@@ -181,7 +181,7 @@ pub fn Methods(comptime Inspector: type) type {
             try self.afterMutation(1);
         }
         // Why: NLM_F_EXCL refuses an element already present, so one found in the baseline is deleted first in the same batch.
-        pub fn installNft(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, baseline: *const Snapshot, elapsed: *std.time.Timer, timer: *std.time.Timer, progress: *MutationProgress) Error!usize {
+        pub fn installNft(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, baseline: *const Snapshot, elapsed: *shared.clock.Timer, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             const sock = self.installSocket() catch |err| return netlinkError(err);
@@ -239,11 +239,11 @@ pub fn Methods(comptime Inspector: type) type {
             try self.afterMutation(1);
             return consumed;
         }
-        pub fn mutateNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn mutateNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             if (legacyAddress(token.scope)) |_| return self.mutateLegacyNft(token, name, existed, timeout_ms, timer, progress) else |_| {}
             return self.mutateScopedNft(token, name, timer, progress);
         }
-        pub fn mutateLegacyNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn mutateLegacyNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
             defer sock.close();
             var key_buf: [16]u8 = undefined;
@@ -289,7 +289,7 @@ pub fn Methods(comptime Inspector: type) type {
             nl.receiveAcknowledgments(&sock, related[count .. count + 1], related[0 .. count + 1], @min(try self.remainingMs(timer), 2000)) catch |err| return rejectedBatch(err, progress);
         }
 
-        pub fn mutateScopedNft(self: *Inspector, token: DispatchToken, name: []const u8, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn mutateScopedNft(self: *Inspector, token: DispatchToken, name: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             const part_count = nft.scopeRulePartCount(token.scope) catch |err| return scopeBuildError(err);
             if (part_count > nft.max_scope_rule_parts) return error.LimitExceeded;
             var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
@@ -355,7 +355,7 @@ pub fn Methods(comptime Inspector: type) type {
             nl.receiveAcknowledgments(&sock, related[count .. count + 1], related[0 .. count + 1], @min(try self.remainingMs(timer), 2000)) catch |err| return rejectedBatch(err, progress);
         }
         // Holds: readNft accepts only these values (hook 1 NF_INET_LOCAL_IN, priority -1, policy 1 NF_ACCEPT), so the two change together.
-        pub fn createNft(self: *Inspector, name: []const u8, marker: []const u8, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+        pub fn createNft(self: *Inspector, name: []const u8, marker: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
             defer sock.close();
             var payloads: [6][1024]u8 align(4) = undefined;

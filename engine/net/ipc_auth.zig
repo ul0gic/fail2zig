@@ -4,6 +4,7 @@
 // Holds: Only uid 0 or the daemon's own uid is admin; no group membership and nothing a peer sends grants mutation.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -149,9 +150,9 @@ pub fn inspectBindPath(path: []const u8) BindPathError!BindPathState {
     if (!posix.S.ISSOCK(st.mode)) return error.NotSocket;
 
     const stype: u32 = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-    const fd = posix.socket(posix.AF.UNIX, stype, 0) catch return error.ProbeFailed;
-    defer posix.close(fd);
-    var addr: linux.sockaddr.un = .{ .path = [_]u8{0} ** max_path };
+    const fd = sys.socket(posix.AF.UNIX, stype, 0) catch return error.ProbeFailed;
+    defer sys.close(fd);
+    var addr: linux.sockaddr.un = .{ .path = @as([max_path]u8, @splat(0)) };
     @memcpy(addr.path[0..path.len], path);
     const addr_len: posix.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
     const rc = linux.connect(fd, @ptrCast(&addr), addr_len);

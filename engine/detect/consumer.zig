@@ -4,6 +4,7 @@
 // Holds: A batch over 16 deltas, 16 dependencies or 1 MiB is refused, as is one that repeats a key or expects two revisions for one key.
 
 const std = @import("std");
+const shared = @import("shared");
 
 pub const max_deltas = 16;
 pub const max_dependencies = 16;
@@ -106,7 +107,7 @@ pub const Batch = struct {
     admission: ?*const fn (?*anyopaque) Error!void = null,
 
     fn systemClock(_: ?*anyopaque) i64 {
-        return std.time.microTimestamp();
+        return shared.clock.microTimestamp();
     }
 
     pub fn checkedTime(self: Batch, floor_us: ?i64) Error!i64 {

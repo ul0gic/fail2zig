@@ -65,7 +65,7 @@ pub const Snapshot = struct {
         errdefer allocator.destroy(owner);
         var bytes = std.ArrayList(u8).init(allocator);
         errdefer bytes.deinit();
-        var header = [_]u8{0} ** 80;
+        var header = @as([80]u8, @splat(0));
         @memcpy(header[0..4], "F2NI");
         std.mem.writeInt(u16, header[4..6], format_version, .little);
         header[6] = @intFromBool(options.self_required);

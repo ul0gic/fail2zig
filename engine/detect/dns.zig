@@ -4,6 +4,7 @@
 // Holds: A reply counts only if its id, question name and type match the query; answers are cached at most 300 s, or 30 s if negative.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 pub const Name = @import("rules.zig").Hostname;
 const Text = @import("rules.zig").Text;
 pub const Ip = @import("shared").IpAddress;
@@ -286,7 +287,7 @@ pub const Client = struct {
         self.phase = .idle;
     }
     fn closeSocket(self: *Client) void {
-        if (self.socket) |fd| std.posix.close(fd);
+        if (self.socket) |fd| sys.close(fd);
         self.socket = null;
     }
     pub fn begin(self: *Client, request: Request, now_ms: u64) !void {
@@ -322,7 +323,7 @@ pub const Client = struct {
         self.rx_len = 0;
         self.tcp_expected = null;
         self.attempt_deadline_ms = @min(self.deadline_ms, std.math.add(u64, now_ms, 2000) catch return error.DnsClockOverflow);
-        self.socket = try std.posix.socket(self.server.any.family, std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+        self.socket = try sys.socket(self.server.any.family, std.posix.SOCK.DGRAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
         self.phase = .udp_send;
     }
     fn unknown(self: *Client, reason: Reason, now_us: i64) void {
@@ -369,7 +370,7 @@ pub const Client = struct {
         const fd = self.socket orelse return error.DnsNotStarted;
         switch (self.phase) {
             .udp_send => {
-                const sent = try std.posix.sendto(fd, self.tx[2 .. 2 + self.tx_len], 0, &self.server.any, self.server.getOsSockLen());
+                const sent = try sys.sendto(fd, self.tx[2 .. 2 + self.tx_len], 0, &self.server.any, self.server.getOsSockLen());
                 if (sent != self.tx_len) return error.InvalidDnsPacket;
                 self.phase = .udp_receive;
             },
@@ -377,32 +378,32 @@ pub const Client = struct {
                 var sender: std.net.Address = undefined;
                 var length: std.posix.socklen_t = @sizeOf(std.net.Address);
                 // Why: With MSG_TRUNC recvfrom returns the datagram's real length (recv(2)), so an oversized reply is refused.
-                const count = try std.posix.recvfrom(fd, self.rx[0..max_udp], std.posix.MSG.TRUNC, &sender.any, &length);
+                const count = try sys.recvfrom(fd, self.rx[0..max_udp], std.posix.MSG.TRUNC, &sender.any, &length);
                 if (length != self.server.getOsSockLen() or sender.any.family != self.server.any.family or !sender.eql(self.server)) return error.DnsRequestMismatch;
                 if (count > max_udp) return error.InvalidDnsPacket;
                 const answer = try parseReply(self.rx[0..count], self.query_name, self.question, self.query_id);
                 // Why: TC marks a truncated reply (RFC 1035 section 4.1.1), so the same query is repeated over TCP.
                 if (answer.kind == .unknown and answer.reason == .truncated) {
                     self.closeSocket();
-                    self.socket = try std.posix.socket(self.server.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+                    self.socket = try sys.socket(self.server.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
                     self.phase = .tcp_connect;
-                    std.posix.connect(self.socket.?, &self.server.any, self.server.getOsSockLen()) catch |err| if (err != error.WouldBlock and err != error.ConnectionPending) return err;
+                    sys.connect(self.socket.?, &self.server.any, self.server.getOsSockLen()) catch |err| if (err != error.WouldBlock and err != error.ConnectionPending) return err;
                     std.mem.writeInt(u16, self.tx[0..2], @intCast(self.tx_len), .big);
                 } else try self.accept(answer, now_ms, now_us);
             },
             .tcp_connect => {
                 var ready = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
                 if (try std.posix.poll(&ready, 0) == 0) return;
-                try std.posix.getsockoptError(fd);
+                try sys.getsockoptError(fd);
                 self.phase = .tcp_send;
             },
             .tcp_send => {
-                self.tx_sent += try std.posix.send(fd, self.tx[self.tx_sent .. self.tx_len + 2], std.posix.MSG.NOSIGNAL);
+                self.tx_sent += try sys.send(fd, self.tx[self.tx_sent .. self.tx_len + 2], std.posix.MSG.NOSIGNAL);
                 if (self.tx_sent == self.tx_len + 2) self.phase = .tcp_receive;
             },
             .tcp_receive => {
                 const wanted = self.tcp_expected orelse 2;
-                const count = try std.posix.recv(fd, self.rx[self.rx_len..wanted], 0);
+                const count = try sys.recv(fd, self.rx[self.rx_len..wanted], 0);
                 if (count == 0) return error.InvalidDnsPacket;
                 self.rx_len += count;
                 if (self.tcp_expected == null and self.rx_len == 2) {

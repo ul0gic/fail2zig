@@ -262,7 +262,7 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
             };
         };
     }
-    var built = plan_mod.plan(allocator, .{ .source_dir = source_dir, .source_db = parsed.source_db, .snapshot = if (captured) |*value| value else null, .continuity = parsed.continuity, .replay_window_s = parsed.replay_window_s, .now_us = std.time.microTimestamp(), .host_id = journal.localHostId(), .tool_version = tool_version, .runtime_socket = parsed.runtime_socket }) catch |err| {
+    var built = plan_mod.plan(allocator, .{ .source_dir = source_dir, .source_db = parsed.source_db, .snapshot = if (captured) |*value| value else null, .continuity = parsed.continuity, .replay_window_s = parsed.replay_window_s, .now_us = shared.clock.microTimestamp(), .host_id = journal.localHostId(), .tool_version = tool_version, .runtime_socket = parsed.runtime_socket }) catch |err| {
         stderr.print("migrate plan: {s}: {s}\n", .{ source_dir, @errorName(err) }) catch {};
         return .usage;
     };
@@ -288,7 +288,7 @@ fn runValidate(allocator: std.mem.Allocator, parsed: Parsed, stdout: anytype, st
         return .usage;
     };
     defer loaded.deinit();
-    var validation = plan_mod.validate(allocator, &loaded, .{ .now_us = std.time.microTimestamp(), .source_dir = parsed.source_dir, .snapshot_path = parsed.snapshot_path }) catch |err| {
+    var validation = plan_mod.validate(allocator, &loaded, .{ .now_us = shared.clock.microTimestamp(), .source_dir = parsed.source_dir, .snapshot_path = parsed.snapshot_path }) catch |err| {
         stderr.print("migrate validate: {s}\n", .{@errorName(err)}) catch {};
         return .usage;
     };

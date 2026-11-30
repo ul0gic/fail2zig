@@ -296,7 +296,7 @@ pub fn Methods(comptime Store: type) type {
             return !try row.row();
         }
         fn customDeleteTx(self: *Store, key: *const consumers.Key) Error!void {
-            if (!try self.customUnreferencedTx(key)) return error.ConsumerManifestMismatch;
+            if (!try customUnreferencedTx(self, key)) return error.ConsumerManifestMismatch;
             var row = try self.statement("DELETE FROM consumer_checkpoints WHERE kind=?1 AND jail=?2 AND source=?3 AND rule=?4 AND generation=?5;");
             defer row.deinit();
             try Store.bindConsumerKey(&row, key);
@@ -315,7 +315,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginAdmissionWrite();
             errdefer self.rollback();
             if (try self.consumerRevision() != target.expected_consumer_revision) return error.StaleConsumerCheckpoint;
-            try self.customEvidenceFenceTx(target);
+            try customEvidenceFenceTx(self, target);
             // Why: Every probe below searches a jail-leading primary key or the named index prefix, so none scans its table.
             for ([_][:0]const u8{
                 "SELECT 1 FROM checkpoints WHERE jail=?1 LIMIT 1;",
@@ -382,17 +382,17 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn stageCustomIgnoreRebind(self: *Store, target: *const CustomRebindTarget, change: CustomCheckpointRebind) Error!u64 {
-            try self.customStartup(target, target.expected_consumer_revision);
+            try customStartup(self, target, target.expected_consumer_revision);
             errdefer self.rollback();
             try customChangeShape(&change);
             if (!consumers.Key.eql(change.old_key, customIgnoreKey(target, true)) or !consumers.Key.eql(change.new_key, customIgnoreKey(target, false)) or change.revision != target.old_ignore_revision or !same(
                 change.old_payload_sha256,
                 target.old_ignore_sha256,
             ) or change.valid_until_us != null or change.old_format != 1 or change.new_format != 2) return error.ConsumerManifestMismatch;
-            try self.customCheckpointFenceTx(target);
-            try self.customEvidenceFenceTx(target);
-            try self.customCheckOldTx(&change);
-            try self.customInsertTx(&change);
+            try customCheckpointFenceTx(self, target);
+            try customEvidenceFenceTx(self, target);
+            try customCheckOldTx(self, &change);
+            try customInsertTx(self, &change);
             try self.bumpConsumerRevision();
             const revision = try self.consumerRevision();
             try self.fault(.before_consumer_input_commit);
@@ -401,7 +401,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn rebindCustomSource(self: *Store, target: *const CustomRebindTarget, source: CustomSourceRebind) Error!u64 {
-            try self.customStartup(target, source.expected_consumer_revision);
+            try customStartup(self, target, source.expected_consumer_revision);
             errdefer self.rollback();
             const old = source.old_manifest;
             const new = source.new_manifest;
@@ -468,8 +468,8 @@ pub fn Methods(comptime Store: type) type {
             if (try self.checkManifest(old) != source.status) return error.StaleConsumerCheckpoint;
             for (old.required) |required| try self.checkRequiredState(required, false);
             for (source.checkpoints) |*change| {
-                try self.customCheckOldTx(change);
-                try self.customInsertTx(change);
+                try customCheckOldTx(self, change);
+                try customInsertTx(self, change);
             }
             {
                 var row = try self.statement("DELETE FROM consumer_requirements WHERE manifest_jail=?1 AND manifest_source=?2;");
@@ -500,7 +500,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
                 if (self.api.changes(self.db) != 1) return error.ConsumerManifestMismatch;
             }
-            for (source.checkpoints) |*change| try self.customDeleteTx(&change.old_key);
+            for (source.checkpoints) |*change| try customDeleteTx(self, &change.old_key);
             try self.bumpConsumerRevision();
             const revision = try self.consumerRevision();
             try self.fault(.before_consumer_input_commit);
@@ -561,7 +561,7 @@ pub fn Methods(comptime Store: type) type {
                 saved = try self.allocator.dupe(u8, try row.boundedBytes(2, store.Limits.cursor_bytes));
             }
             defer self.allocator.free(saved);
-            const converted = try self.customCursor(target, saved);
+            const converted = try customCursor(self, target, saved);
             defer self.allocator.free(converted);
             if (converted.len > store.Limits.cursor_bytes) return error.InvalidRecord;
             var row = try self.statement(if (pending)
@@ -586,7 +586,7 @@ pub fn Methods(comptime Store: type) type {
                 break :blk try self.allocator.dupe(u8, try row.boundedBytes(0, store.Limits.cursor_bytes));
             };
             defer self.allocator.free(saved);
-            const converted = try self.customCursor(target, saved);
+            const converted = try customCursor(self, target, saved);
             defer self.allocator.free(converted);
             if (converted.len > store.Limits.cursor_bytes) return error.InvalidRecord;
             var row = try self.statement("UPDATE source_cursors SET cursor=?2 WHERE rowid=?1;");
@@ -706,7 +706,7 @@ pub fn Methods(comptime Store: type) type {
             var count: usize = 0;
             var raw: usize = 0;
             while (raw < maximum) : (raw += 1) {
-                const next = try self.customRawNextTx(.owners, cursor.after_rowid, target.jail.slice()) orelse {
+                const next = try customRawNextTx(self, .owners, cursor.after_rowid, target.jail.slice()) orelse {
                     cursor.phase = .policies;
                     cursor.after_rowid = null;
                     break;
@@ -734,21 +734,21 @@ pub fn Methods(comptime Store: type) type {
         }
         pub fn customIdentityStep(self: *Store, target: *const CustomRebindTarget, cursor: CustomIdentityCursor, max_rows: u8) Error!CustomIdentityProgress {
             if (max_rows == 0 or max_rows > 64) return error.InvalidConsumer;
-            try self.customStartup(target, cursor.expected_consumer_revision);
+            try customStartup(self, target, cursor.expected_consumer_revision);
             errdefer self.rollback();
             try self.exec("PRAGMA defer_foreign_keys=ON;");
             var next = cursor;
             if (cursor.phase == .owners) {
-                try self.customOwnerPageTx(target, &next, max_rows);
+                try customOwnerPageTx(self, target, &next, max_rows);
             } else if (cursor.phase == .checkpoint or cursor.phase == .policies) {
-                const changed = if (cursor.phase == .checkpoint) try self.customJailCheckpointTx(target) else try self.customPoliciesTx(target);
+                const changed = if (cursor.phase == .checkpoint) try customJailCheckpointTx(self, target) else try customPoliciesTx(self, target);
                 if (changed) next.changed = std.math.add(u64, next.changed, 1) catch return error.ConsumerCapacity;
                 next.phase = if (cursor.phase == .checkpoint) .source_maintenance else .orphan_check;
                 next.after_rowid = null;
             } else if (cursor.phase != .done) {
                 var examined: u8 = 0;
                 while (examined < max_rows) : (examined += 1) {
-                    const raw = try self.customRawNextTx(cursor.phase, next.after_rowid, target.jail.slice()) orelse {
+                    const raw = try customRawNextTx(self, cursor.phase, next.after_rowid, target.jail.slice()) orelse {
                         next.phase = switch (cursor.phase) {
                             .records => .pending_receipts,
                             .pending_receipts => .source_cursors,
@@ -764,12 +764,12 @@ pub fn Methods(comptime Store: type) type {
                     next.examined = std.math.add(u64, next.examined, 1) catch return error.ConsumerCapacity;
                     if (!raw.matches) continue;
                     const changed = switch (cursor.phase) {
-                        .records => try self.customRecordTx(target, raw.rowid, false),
-                        .pending_receipts => try self.customRecordTx(target, raw.rowid, true),
-                        .source_cursors => try self.customSourceCursorTx(target, raw.rowid),
-                        .source_maintenance => try self.customGenerationRowTx(target, raw.rowid),
+                        .records => try customRecordTx(self, target, raw.rowid, false),
+                        .pending_receipts => try customRecordTx(self, target, raw.rowid, true),
+                        .source_cursors => try customSourceCursorTx(self, target, raw.rowid),
+                        .source_maintenance => try customGenerationRowTx(self, target, raw.rowid),
                         .orphan_check => blk: {
-                            try self.customOrphanTx(target, raw.rowid);
+                            try customOrphanTx(self, target, raw.rowid);
                             break :blk false;
                         },
                         else => return error.InvalidConsumer,
@@ -787,7 +787,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn finishCustomRebind(self: *Store, target: *const CustomRebindTarget, expected_revision: u64, sources: u16, old_source_proof_sha256: [32]u8) Error!u64 {
-            try self.customStartup(target, expected_revision);
+            try customStartup(self, target, expected_revision);
             errdefer self.rollback();
             if (sources != target.source_count or !same(old_source_proof_sha256, target.source_proof_sha256)) return error.CustomLegacyIdentityMismatch;
             {
@@ -797,7 +797,7 @@ pub fn Methods(comptime Store: type) type {
                 if (!try row.row() or !same(try Store.effectBlob(&row, 0, 32), target.new_generation)) return error.RetryGenerationMismatch;
             }
             const old_ignore = customIgnoreKey(target, true);
-            try self.customDeleteTx(&old_ignore);
+            try customDeleteTx(self, &old_ignore);
             try self.bumpConsumerRevision();
             const revision = try self.consumerRevision();
             try self.fault(.before_consumer_input_commit);

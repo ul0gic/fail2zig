@@ -4,6 +4,7 @@
 // Holds: Before the gate has ever been healthy, a tick failure other than the named pending or clock causes drains the log and exits.
 
 const std = @import("std");
+const shared = @import("shared");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const pipeline = @import("../source/record_pipeline.zig");
@@ -66,7 +67,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
                 self.mutex.unlock();
                 self.effect_backlog = false;
-                self.tick() catch |failure| pending: {
+                tick(self) catch |failure| pending: {
                     if (failure == error.NativeStartupStopped and stopRequested(self)) break :pending;
                     if (failure == error.RetryEligibilityPending) {
                         self.retryPublicationPending(null);
@@ -102,7 +103,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 const stopped = self.stopping;
                 self.stop_mutex.unlock();
                 if (stopped) {
-                    self.drainHistoryForStop();
+                    drainHistoryForStop(self);
                     self.leaveRealizedEffects();
                     return;
                 }
@@ -117,15 +118,15 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 var recovery_driver = self.driver();
                 _ = try recovery_driver.poll();
-                if (self.fullStateFile()) try self.reclaimUnderPressure();
+                if (fullStateFile(self)) try reclaimUnderPressure(self);
                 return;
             }
-            if (self.store.intake_closed) try self.reclaimUnderPressure();
+            if (self.store.intake_closed) try reclaimUnderPressure(self);
             var view_idle = self.effects == null;
             if (self.effects) |manager| {
                 view_idle = try self.effectSlice(manager);
                 if (!view_idle and stopRequested(self)) return;
-                self.reportViewProgress(manager);
+                reportViewProgress(self, manager);
             }
             if (self.store.retry_admission_target_hint != null) {
                 if (try self.store.retryAdmissionStep(256) == .progressed) {
@@ -168,7 +169,7 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             if (try self.retireRemovedJail()) return;
             try self.advanceDisabledJails();
-            try self.applyBanLists();
+            try applyBanLists(self);
             const now_ms = monotonic(self);
             try self.expireIgnoreEntries(now_ms);
             const committed = self.gate.snapshot().committed_records;
@@ -250,12 +251,12 @@ pub fn Methods(comptime Coordinator: type) type {
             if (slow_due and self.fairness.maintenanceDue(now_ms)) {
                 self.gates.due += 1;
                 self.fairness.maintained(now_ms);
-                self.maintenanceTurn() catch |failure| switch (failure) {
+                maintenanceTurn(self) catch |failure| switch (failure) {
                     error.MaintenancePinned, error.StaleMaintenance => {},
                     else => return failure,
                 };
             }
-            if (slow_due) self.reportMaintenanceGates(now_ms);
+            if (slow_due) reportMaintenanceGates(self, now_ms);
             if (slow_due) {
                 if (try self.store.admissionClock()) |floor| {
                     self.mutex.lock();
@@ -346,7 +347,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn drainHistoryForStop(self: *Coordinator) void {
             if (self.gate.snapshot().phase != .healthy or !self.store_open or self.store.reopen_required) return;
-            var timer = std.time.Timer.start() catch |failure| {
+            var timer = shared.clock.Timer.start() catch |failure| {
                 std.log.warn("native: stop left the history consumer behind the head: {s}; the next start resumes it", .{@errorName(failure)});
                 return;
             };
@@ -367,7 +368,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn cleanupRecords(self: *Coordinator) !void {
             const now_ms = monotonic(self);
-            if (std.meta.eql(self.records_idle, try self.maintenanceMark()) and now_ms -| self.records_idle_since_ms < maintenance_idle_ms) {
+            if (std.meta.eql(self.records_idle, try maintenanceMark(self)) and now_ms -| self.records_idle_since_ms < maintenance_idle_ms) {
                 self.gates.records_parked += 1;
                 return;
             }
@@ -380,7 +381,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
                 .scanned => self.maintenance_progress = true,
                 .idle => {
-                    self.records_idle = try self.maintenanceMark();
+                    self.records_idle = try maintenanceMark(self);
                     self.records_idle_since_ms = now_ms;
                 },
             }
@@ -404,7 +405,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 else => return failure,
             };
             if (cleanup == .idle) _ = try self.store.shedStep(self.clock.wallUs(), effects_usable, &self.shed);
-            self.noteShedding(now_ms);
+            noteShedding(self, now_ms);
         }
 
         fn noteShedding(self: *Coordinator, now_ms: u64) void {
@@ -445,15 +446,15 @@ pub fn Methods(comptime Coordinator: type) type {
                 1_000_000,
             ) catch return error.InvalidApplicationHistoryQuery;
             if (self.history_page == null and self.history_caught_up and self.history_wait == null) _ = try self.consumeHistory();
-            try self.cleanupRecords();
+            try cleanupRecords(self);
             const caught_up = if (self.history_page) |page| page.after_sequence == page.head_sequence and page.last_sequence == page.head_sequence else self.history_consumer == null;
             const effects_usable = if (self.effects) |manager| !manager.status.uncertain and !self.store.reopen_required else true;
             const now_ms = monotonic(self);
-            const step_idle = !self.store.intake_closed and std.meta.eql(self.maintenance_idle, try self.maintenanceMark()) and now_ms -| self.maintenance_idle_since_ms < maintenance_idle_ms;
+            const step_idle = !self.store.intake_closed and std.meta.eql(self.maintenance_idle, try maintenanceMark(self)) and now_ms -| self.maintenance_idle_since_ms < maintenance_idle_ms;
             var record_idle = false;
             // Why: The mark is taken after this turn's own writes, so only changes made elsewhere end the idle period.
             defer if (record_idle or step_idle) {
-                self.maintenance_idle = self.maintenanceMark() catch null;
+                self.maintenance_idle = maintenanceMark(self) catch null;
                 if (record_idle) self.maintenance_idle_since_ms = now_ms;
             };
             if (!step_idle) self.maintenance_idle = null;
@@ -473,7 +474,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
                 .idle => record_idle = !step_idle and caught_up,
             }
-            self.noteShedding(now_ms);
+            noteShedding(self, now_ms);
         }
 
         pub fn stop(self: *Coordinator) void {

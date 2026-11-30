@@ -4,6 +4,7 @@
 // Holds: A discovered path whose source id, pending path, or device and inode at that same path is already held is not admitted again.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const records = @import("source_record.zig");
 const config = @import("../config/config.zig");
 const durable = @import("durable_file_source.zig");
@@ -132,11 +133,15 @@ pub const FileSet = struct {
     }
 
     pub fn discoverTurn(self: *FileSet) !DiscoveryStatus {
-        errdefer |err| {
+        return discoverTurnUnguarded(self) catch |err| {
             self.setPresence(self.discovery_spec, .failed);
             self.health = if (err == error.AccessDenied) .permission_denied else .read_failed;
             self.cancelDiscovery();
-        }
+            return err;
+        };
+    }
+
+    fn discoverTurnUnguarded(self: *FileSet) !DiscoveryStatus {
         if (self.discovery_spec == self.specs.items.len) {
             self.cancelDiscovery();
             self.health = if (self.sources.items.len == 0) .missing else .healthy;
@@ -177,7 +182,7 @@ pub const FileSet = struct {
         };
         var owns_descriptor = true;
         defer if (owns_descriptor) f.close();
-        const stat = try std.posix.fstat(f.handle);
+        const stat = try sys.fstat(f.handle);
         const id = try std.fmt.allocPrint(self.allocator, "{s}:{s}:{d}:{d}", .{ self.jail, path, stat.dev, stat.ino });
         defer self.allocator.free(id);
         var found = false;
@@ -192,7 +197,7 @@ pub const FileSet = struct {
                         found = true;
                         break;
                     }
-                    const current = std.posix.fstatat(std.fs.cwd().fd, source.path, 0) catch |err| {
+                    const current = sys.fstatat(std.fs.cwd().fd, source.path, 0) catch |err| {
                         if (err == error.FileNotFound or err == error.NotDir) {
                             found = true;
                             break;

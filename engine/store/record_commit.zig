@@ -351,7 +351,7 @@ pub fn Methods(comptime Store: type) type {
                 const count = try self.retryDecisions(record.jail, record.source, record.occurrence, &decisions);
                 for (decisions[0..count]) |decision| if (decision.enforce and !decision.lease.live(now)) return error.EffectExpired;
             }
-            return .{ .result = .committed, .effect_changed = if (record.native_retry != null) try self.hasEnforcingDecision(record.*) else false };
+            return .{ .result = .committed, .effect_changed = if (record.native_retry != null) try hasEnforcingDecision(self, record.*) else false };
         }
         fn hasEnforcingDecision(self: *Store, record: Record) Error!bool {
             var row = try self.statement("SELECT EXISTS(SELECT 1 FROM retry_decisions WHERE jail=?1 AND source=?2 AND occurrence=?3 AND enforce=1);");

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const durable = @import("../store/store.zig");
@@ -41,10 +42,10 @@ const max_readback_wait_turns: u16 = 255;
 // Why: With events subscribed, an audit starts this long before the verify interval ends, so a dump at the ceiling finishes inside it.
 pub const audit_lead_ns: u64 = 5 * std.time.ns_per_s;
 fn systemWall(_: ?*anyopaque) i64 {
-    return std.time.microTimestamp();
+    return shared.clock.microTimestamp();
 }
 fn systemMonotonic(_: ?*anyopaque) ?u64 {
-    const ts = std.posix.clock_gettime(.MONOTONIC) catch return null;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return null;
     const seconds = std.math.cast(u64, ts.sec) orelse return null;
     const nanos = std.math.cast(u64, ts.nsec) orelse return null;
     return std.math.add(u64, std.math.mul(u64, seconds, std.time.ns_per_s) catch return null, nanos) catch null;
@@ -159,7 +160,7 @@ pub const Manager = struct {
     events_healthy: bool = false,
     events_dirty: bool = false,
     last_generation: ?u32 = null,
-    own_ports: [64]u32 = [_]u32{0} ** 64,
+    own_ports: [64]u32 = @as([64]u32, @splat(0)),
     own_port_cursor: u8 = 0,
     view_revision: u64 = 0,
     last_readback_wall_us: ?i64 = null,
@@ -217,7 +218,7 @@ pub const Manager = struct {
             .staged_matched = staged_matched,
             .owner_deadline_us = owner_deadline_us,
             .staged_owner_deadline_us = staged_owner_deadline_us,
-            .last_wall_us = std.time.microTimestamp(),
+            .last_wall_us = shared.clock.microTimestamp(),
         };
         return self;
     }
@@ -340,11 +341,15 @@ pub const Manager = struct {
         return .{ .prepared_us = now, .context = self.wall_context, .read = self.wall };
     }
     pub fn admit(self: *Manager) !void {
-        errdefer |failure| {
+        return admitUnguarded(self) catch |failure| {
             self.status.ready = false;
             self.status.uncertain = true;
             self.status.cause = failure;
-        }
+            return failure;
+        };
+    }
+
+    fn admitUnguarded(self: *Manager) !void {
         self.dropInventory();
         const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
         if (!std.meta.eql(saved, self.installation)) return error.InstallationMismatch;
@@ -413,14 +418,18 @@ pub const Manager = struct {
         return slice;
     }
     fn stepInner(self: *Manager, bindings: []const Binding) !Step {
-        if (self.view_authority == .retirement_observation or self.staged_authority == .retirement_observation) self.discardViewAuthority();
-        errdefer |failure| {
+        return stepInnerUnguarded(self, bindings) catch |failure| {
             if (!transientReadback(failure)) std.log.warn("native: effect runtime stopped at cursor {d} of {d}: {s}", .{ self.cursor, self.count, @errorName(failure) });
             self.dropInventory();
             self.status.ready = false;
             self.status.uncertain = true;
             self.status.cause = failure;
-        }
+            return failure;
+        };
+    }
+
+    fn stepInnerUnguarded(self: *Manager, bindings: []const Binding) !Step {
+        if (self.view_authority == .retirement_observation or self.staged_authority == .retirement_observation) self.discardViewAuthority();
         if (self.withdrawn) return self.withdrawnReadback();
         if (self.store.effect_publication_epoch == std.math.maxInt(u64)) return error.EffectCapacity;
         const sampled = try self.clock();
@@ -657,21 +666,84 @@ pub const Manager = struct {
         return .idle;
     }
 
-    pub usingnamespace @import("effect_view.zig").Methods(@This());
+    const EffectViewMethods = @import("effect_view.zig").Methods(@This());
+    pub const refreshTurn = EffectViewMethods.refreshTurn;
+    pub const catchUp = EffectViewMethods.catchUp;
+    pub const replaceAt = EffectViewMethods.replaceAt;
+    pub const insertAt = EffectViewMethods.insertAt;
+    pub const removeAt = EffectViewMethods.removeAt;
+    pub const findLive = EffectViewMethods.findLive;
+    pub const insertionPoint = EffectViewMethods.insertionPoint;
+    pub const validateViewOwners = EffectViewMethods.validateViewOwners;
+    pub const beginJailRetirementObservation = EffectViewMethods.beginJailRetirementObservation;
+    pub const discardViewAuthority = EffectViewMethods.discardViewAuthority;
+    pub const validateOwners = EffectViewMethods.validateOwners;
+    pub const ownerDeadline = EffectViewMethods.ownerDeadline;
+    pub const readScope = EffectViewMethods.readScope;
+    pub const attributeCommit = EffectViewMethods.attributeCommit;
+    pub const writeFailed = EffectViewMethods.writeFailed;
 
-    pub usingnamespace @import("effect_inventory.zig").Methods(@This());
+    const EffectInventoryMethods = @import("effect_inventory.zig").Methods(@This());
+    pub const validateInventory = EffectInventoryMethods.validateInventory;
+    pub const keepInventory = EffectInventoryMethods.keepInventory;
+    pub const dropInventory = EffectInventoryMethods.dropInventory;
+    pub const inventoryFreshForRetirement = EffectInventoryMethods.inventoryFreshForRetirement;
+    pub const inventoryCurrent = EffectInventoryMethods.inventoryCurrent;
+    pub const refreshMatch = EffectInventoryMethods.refreshMatch;
+    pub const recount = EffectInventoryMethods.recount;
+    pub const evaluateInventory = EffectInventoryMethods.evaluateInventory;
+    pub const readback = EffectInventoryMethods.readback;
+    pub const unownedElementSeen = EffectInventoryMethods.unownedElementSeen;
 
-    pub usingnamespace @import("effect_retirement.zig").Methods(@This());
+    const EffectRetirementMethods = @import("effect_retirement.zig").Methods(@This());
+    pub const reconcileJailRetirement = EffectRetirementMethods.reconcileJailRetirement;
+    pub const retirementObservationTurn = EffectRetirementMethods.retirementObservationTurn;
+    pub const reconcileJailRetirementInner = EffectRetirementMethods.reconcileJailRetirementInner;
+    pub const retirementScope = EffectRetirementMethods.retirementScope;
+    pub const processRetirementKeys = EffectRetirementMethods.processRetirementKeys;
+    pub const withdrawJailRetirement = EffectRetirementMethods.withdrawJailRetirement;
+    pub const withdrawJailRetirementInner = EffectRetirementMethods.withdrawJailRetirementInner;
 
-    pub usingnamespace @import("effect_expiry.zig").Methods(@This());
+    const EffectExpiryMethods = @import("effect_expiry.zig").Methods(@This());
+    pub const expiryDeadline = EffectExpiryMethods.expiryDeadline;
+    pub const expiryDue = EffectExpiryMethods.expiryDue;
+    pub const settleExpiredBatch = EffectExpiryMethods.settleExpiredBatch;
+    pub const forgetExpired = EffectExpiryMethods.forgetExpired;
+    pub const expire = EffectExpiryMethods.expire;
+    pub const expireDuringOutage = EffectExpiryMethods.expireDuringOutage;
 
-    pub usingnamespace @import("effect_dispatch.zig").Methods(@This());
+    const EffectDispatchMethods = @import("effect_dispatch.zig").Methods(@This());
+    pub const installPending = EffectDispatchMethods.installPending;
+    pub const applyAcknowledged = EffectDispatchMethods.applyAcknowledged;
+    pub const tokenFingerprint = EffectDispatchMethods.tokenFingerprint;
+    pub const dispatch = EffectDispatchMethods.dispatch;
+    pub const withdrawPending = EffectDispatchMethods.withdrawPending;
+    pub const withdrawTokens = EffectDispatchMethods.withdrawTokens;
 
-    pub usingnamespace @import("effect_settlement.zig").Methods(@This());
+    const EffectSettlementMethods = @import("effect_settlement.zig").Methods(@This());
+    pub const settleBatch = EffectSettlementMethods.settleBatch;
+    pub const attributeBatch = EffectSettlementMethods.attributeBatch;
+    pub const settleMarker = EffectSettlementMethods.settleMarker;
+    pub const settleLegacy = EffectSettlementMethods.settleLegacy;
+    pub const settlementReadback = EffectSettlementMethods.settlementReadback;
+    pub const settleLegacyTargets = EffectSettlementMethods.settleLegacyTargets;
+    pub const refreshSettled = EffectSettlementMethods.refreshSettled;
+    pub const settle = EffectSettlementMethods.settle;
 
-    pub usingnamespace @import("effect_stop.zig").Methods(@This());
+    const EffectStopMethods = @import("effect_stop.zig").Methods(@This());
+    pub const withdrawStep = EffectStopMethods.withdrawStep;
+    pub const stopFailure = EffectStopMethods.stopFailure;
+    pub const stopStepInner = EffectStopMethods.stopStepInner;
+    pub const withdrawnReadback = EffectStopMethods.withdrawnReadback;
+    pub const Residual = EffectStopMethods.Residual;
+    pub const residualInstalled = EffectStopMethods.residualInstalled;
 
-    pub usingnamespace @import("effect_events.zig").Methods(@This());
+    const EffectEventsMethods = @import("effect_events.zig").Methods(@This());
+    pub const drainEvents = EffectEventsMethods.drainEvents;
+    pub const discardEvents = EffectEventsMethods.discardEvents;
+    pub const rememberOwnPort = EffectEventsMethods.rememberOwnPort;
+    pub const ownPort = EffectEventsMethods.ownPort;
+    pub const loseEvents = EffectEventsMethods.loseEvents;
 };
 
 pub fn transportInstallation(value: effect.Installation) firewall.Installation {

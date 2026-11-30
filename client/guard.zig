@@ -20,8 +20,8 @@ pub const GuardVerdict = union(enum) {
 const Loopback = struct { range: IgnoreEntry, address: IpAddress };
 
 const loopbacks = [_]Loopback{
-    .{ .range = .{ .family = .v4, .address = .{ 127, 0, 0, 0 } ++ .{0} ** 12, .prefix = 8 }, .address = .{ .ipv4 = 0x7f00_0001 } },
-    .{ .range = .{ .family = .v6, .address = .{0} ** 15 ++ .{1}, .prefix = 128 }, .address = .{ .ipv6 = 1 } },
+    .{ .range = .{ .family = .v4, .address = .{ 127, 0, 0, 0 } ++ @as([12]u8, @splat(0)), .prefix = 8 }, .address = .{ .ipv4 = 0x7f00_0001 } },
+    .{ .range = .{ .family = .v6, .address = @as([15]u8, @splat(0)) ++ .{1}, .prefix = 128 }, .address = .{ .ipv6 = 1 } },
 };
 
 pub fn check(target: IgnoreEntry, self: SelfAddresses, ssh_connection: ?[]const u8) GuardVerdict {

@@ -51,7 +51,7 @@ pub const Kind = enum(u8) {
     origin_transport,
 };
 pub const Name = struct {
-    bytes: [64]u8 = [_]u8{0} ** 64,
+    bytes: [64]u8 = @as([64]u8, @splat(0)),
     len: u8,
     pub fn init(value: []const u8) !Name {
         if (value.len == 0 or value.len > 64) return error.InvalidDetection;

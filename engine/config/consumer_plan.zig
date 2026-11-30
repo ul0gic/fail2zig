@@ -4,6 +4,7 @@
 // Holds: A rule or ignore file is read only if regular, root- or euid-owned, not group or world writable, and unchanged across the read.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const native = @import("config.zig");
 const rules = @import("../detect/rules.zig");
 const ignore = @import("../detect/ignore.zig");
@@ -155,10 +156,10 @@ const ReadHook = struct { context: ?*anyopaque, call: *const fn (?*anyopaque) an
 fn readProtected(a: std.mem.Allocator, path: []const u8, cap: usize, hook: ?ReadHook) ![]u8 {
     try validatePath(path);
     // Why: A read-only nonblocking open of a FIFO returns at once (fifo(7)), so the fstat below can refuse it instead of hanging.
-    const fd = try std.posix.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    const fd = try sys.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
     const file = std.fs.File{ .handle = fd };
     defer file.close();
-    const before = try std.posix.fstat(fd);
+    const before = try sys.fstat(fd);
     if (!std.posix.S.ISREG(before.mode) or before.mode & 0o022 != 0 or (before.uid != 0 and before.uid != std.os.linux.geteuid())) return error.UntrustedConsumerFile;
     if (before.size < 0 or before.size > cap) return error.ConsumerFileLimit;
     const bytes = try a.alloc(u8, @intCast(before.size));
@@ -168,7 +169,7 @@ fn readProtected(a: std.mem.Allocator, path: []const u8, cap: usize, hook: ?Read
     var extra: [1]u8 = undefined;
     if (try file.read(&extra) != 0) return error.ConsumerFileChanged;
     if (hook) |observer| try observer.call(observer.context);
-    const after = try std.posix.fstat(fd);
+    const after = try sys.fstat(fd);
     if (before.dev != after.dev or before.ino != after.ino or before.mode != after.mode or before.uid != after.uid or before.gid != after.gid or before.size != after.size or !std.meta.eql(
         before.mtim,
         after.mtim,

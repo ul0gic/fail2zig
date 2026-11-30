@@ -4,6 +4,8 @@
 // Holds: A wait helper succeeds only by passing the same strict check a direct call makes, and falling through on timeout fails it.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const posix = std.posix;
 
@@ -47,7 +49,7 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64) vo
     var waited: u64 = 0;
     while (waited < timeout_ms) : (waited += 25) {
         if (done.load(.acquire)) return;
-        std.Thread.sleep(25 * std.time.ns_per_ms);
+        shared.clock.sleep(25 * std.time.ns_per_ms);
     }
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
@@ -157,17 +159,17 @@ const Client = struct {
     }
 
     fn waitListCount(self: Client, args: []const []const u8, expected: usize) !void {
-        var timer = try std.time.Timer.start();
+        var timer = try shared.clock.Timer.start();
         while (timer.read() < confirmation_timeout_ms * std.time.ns_per_ms) {
             var response = self.callWithReport(args, false) catch {
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+                shared.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             };
             defer response.deinit(self.a);
             if (response.parsed.value == .array and response.parsed.value.array.items.len == expected) {
                 return self.expectListCount(args, expected);
             }
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            shared.clock.sleep(50 * std.time.ns_per_ms);
         }
         return self.expectListCount(args, expected);
     }
@@ -191,10 +193,10 @@ const Client = struct {
     }
 
     fn waitInteger(self: Client, args: []const []const u8, field: []const u8, expected: i64) !void {
-        var timer = try std.time.Timer.start();
+        var timer = try shared.clock.Timer.start();
         while (timer.read() < confirmation_timeout_ms * std.time.ns_per_ms) {
             var response = self.callWithReport(args, false) catch {
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+                shared.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             };
             defer response.deinit(self.a);
@@ -205,7 +207,7 @@ const Client = struct {
             if (value) |candidate| if (candidate == .integer and candidate.integer == expected) {
                 return self.expectInteger(args, field, expected);
             };
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            shared.clock.sleep(50 * std.time.ns_per_ms);
         }
         return self.expectInteger(args, field, expected);
     }
@@ -223,10 +225,10 @@ const Client = struct {
     }
 
     fn waitString(self: Client, args: []const []const u8, field: []const u8, expected: []const u8) !void {
-        var timer = try std.time.Timer.start();
+        var timer = try shared.clock.Timer.start();
         while (timer.read() < confirmation_timeout_ms * std.time.ns_per_ms) {
             var response = self.callWithReport(args, false) catch {
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+                shared.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             };
             defer response.deinit(self.a);
@@ -237,7 +239,7 @@ const Client = struct {
             if (value) |candidate| if (candidate == .string and std.mem.eql(u8, candidate.string, expected)) {
                 return self.expectString(args, field, expected);
             };
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            shared.clock.sleep(50 * std.time.ns_per_ms);
         }
         return self.expectString(args, field, expected);
     }
@@ -301,10 +303,10 @@ const Listener = struct {
 
     fn init(ip: []const u8) !Listener {
         const address = try std.net.Address.parseIp(ip, test_port);
-        const fd = try posix.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
-        errdefer posix.close(fd);
-        try posix.bind(fd, &address.any, address.getOsSockLen());
-        try posix.listen(fd, 16);
+        const fd = try sys.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+        errdefer sys.close(fd);
+        try sys.bind(fd, &address.any, address.getOsSockLen());
+        try sys.listen(fd, 16);
         return .{ .fd = fd };
     }
 
@@ -315,9 +317,9 @@ const Listener = struct {
 
     fn serve(self: *Listener) void {
         while (!self.stop_requested.load(.acquire)) {
-            const peer = posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |err| switch (err) {
+            const peer = sys.accept(self.fd, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |err| switch (err) {
                 error.WouldBlock => {
-                    std.Thread.sleep(10 * std.time.ns_per_ms);
+                    shared.clock.sleep(10 * std.time.ns_per_ms);
                     continue;
                 },
                 error.ConnectionAborted, error.ConnectionResetByPeer => continue,
@@ -326,14 +328,14 @@ const Listener = struct {
                     return;
                 },
             };
-            posix.close(peer);
+            sys.close(peer);
         }
     }
 
     fn deinit(self: *Listener) void {
         self.stop_requested.store(true, .release);
         if (self.thread) |thread| thread.join();
-        posix.close(self.fd);
+        sys.close(self.fd);
         self.* = undefined;
     }
 };
@@ -353,21 +355,21 @@ fn expectedBlockedError(err: anyerror) bool {
 
 fn tcpConnects(source_ip: ?[]const u8, target_ip: []const u8, port: u16) !bool {
     const target = try std.net.Address.parseIp(target_ip, port);
-    const fd = try posix.socket(target.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
-    defer posix.close(fd);
+    const fd = try sys.socket(target.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    defer sys.close(fd);
     if (source_ip) |source_text| {
         const source = try std.net.Address.parseIp(source_text, 0);
-        try posix.bind(fd, &source.any, source.getOsSockLen());
+        try sys.bind(fd, &source.any, source.getOsSockLen());
     }
 
-    posix.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
+    sys.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock, error.ConnectionPending => {},
         else => if (expectedBlockedError(err)) return false else return err,
     };
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
     // Why: A dropped SYN gets no reply, so a connect still pending after tcp_probe_timeout_ms counts as blocked.
     if (try posix.poll(&fds, tcp_probe_timeout_ms) == 0) return false;
-    posix.getsockoptError(fd) catch |err| {
+    sys.getsockoptError(fd) catch |err| {
         if (expectedBlockedError(err)) return false;
         return err;
     };
@@ -375,34 +377,34 @@ fn tcpConnects(source_ip: ?[]const u8, target_ip: []const u8, port: u16) !bool {
 }
 
 fn dialUnix(path: []const u8) !posix.socket_t {
-    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-    errdefer posix.close(fd);
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     var address: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
     if (path.len >= address.path.len) return error.NameTooLong;
     @memcpy(address.path[0..path.len], path);
     address.path[path.len] = 0;
     const length: posix.socklen_t = @intCast(@sizeOf(@TypeOf(address.family)) + path.len + 1);
-    try posix.connect(fd, @ptrCast(&address), length);
+    try sys.connect(fd, @ptrCast(&address), length);
     return fd;
 }
 
 fn waitDaemonReady(socket_path: []const u8, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if (dialUnix(socket_path)) |fd| {
-            posix.close(fd);
+            sys.close(fd);
             return;
         } else |_| {}
-        std.Thread.sleep(25 * std.time.ns_per_ms);
+        shared.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.DaemonDidNotBecomeReady;
 }
 
 fn waitConnectivity(source_ip: []const u8, target_ip: []const u8, expected: bool, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if ((try tcpConnects(source_ip, target_ip, test_port)) == expected) return;
-        std.Thread.sleep(100 * std.time.ns_per_ms);
+        shared.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.ConnectivityDidNotSettle;
 }
@@ -510,7 +512,7 @@ fn runOverlapLifecycle(client: Client, daemon: *Daemon) !void {
     try client.waitListCount(&.{"list"}, 2);
     try client.waitInteger(&.{"status"}, "active_bans", 1);
     // Why: The 20 s sshd ban expires while the 40 s other-jail ban is still active, so the address must stay blocked.
-    std.Thread.sleep(21 * std.time.ns_per_s);
+    shared.clock.sleep(21 * std.time.ns_per_s);
     try require(!(try tcpConnects("192.0.2.42", "127.0.0.1", test_port)), "short expiry preserves longer overlapping ownership");
     try client.waitListCount(&.{"list"}, 1);
     try daemon.stop();
@@ -606,7 +608,7 @@ fn runLifecycle(a: std.mem.Allocator, executable: []const u8, backend: []const u
     try client.waitListCount(&.{"list"}, 0);
     try client.waitString(&.{"status"}, "protection", "active");
 
-    const default_ban_started_us = std.time.microTimestamp();
+    const default_ban_started_us = shared.clock.microTimestamp();
     try client.discard(&.{ "ban", "192.0.2.42", "--jail", "sshd", "--force" });
     try client.waitListCount(&.{ "list", "--jail", "sshd" }, 1);
     {
@@ -669,7 +671,7 @@ fn program(a: std.mem.Allocator) !void {
         usage();
         return error.AbsoluteExecutablePathRequired;
     }
-    try posix.access(executable, posix.X_OK);
+    try sys.access(executable, posix.X_OK);
     if (!std.mem.eql(u8, backend, "nftables") and
         !std.mem.eql(u8, backend, "iptables") and
         !std.mem.eql(u8, backend, "ipset"))

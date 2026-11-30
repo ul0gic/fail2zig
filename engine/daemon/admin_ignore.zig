@@ -124,7 +124,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                 } else {
                     const decision = jail.active[item.index];
-                    slot.* = .{ .canonical = decisionScope(decision.subject), .key = [_]u8{0} ** 32, .deadline_us = leaseDeadline(decision.lease), .confirmed = false, .relation = item.relation };
+                    slot.* = .{ .canonical = decisionScope(decision.subject), .key = @as([32]u8, @splat(0)), .deadline_us = leaseDeadline(decision.lease), .confirmed = false, .relation = item.relation };
                 }
             }
         }
@@ -353,7 +353,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (request.unban) self.liftIgnoredBans(request, jail);
             if (ignore_state.lifting) {
                 request.expect_absent = true;
-                request.scope_key = [_]u8{0} ** 32;
+                request.scope_key = @as([32]u8, @splat(0));
                 request.phase = .awaiting;
                 request.deadline_ms = monotonic(self) + ignore_lift_settle_ms;
                 return .{ .outcome = .applied, .kind = request.kind, .generation = self.published_generation };

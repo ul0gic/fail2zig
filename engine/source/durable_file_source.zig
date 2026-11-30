@@ -4,6 +4,8 @@
 // Holds: A checkpoint advances only after the callback acknowledges its record; a file resumes only if device, inode and prefix hash match.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 // Why: F_DUPFD_CLOEXEC is F_LINUX_SPECIFIC_BASE + 6 = 1030 in include/uapi/linux/fcntl.h.
 const linux_dupfd_cloexec = 1030;
 const records = @import("source_record.zig");
@@ -31,7 +33,7 @@ pub const WallClock = struct {
     }
 };
 fn systemWallUs(_: ?*anyopaque) i64 {
-    return std.time.microTimestamp();
+    return shared.clock.microTimestamp();
 }
 pub const Start = enum { head, tail };
 pub const discovery_entries_per_turn: usize = 256;
@@ -155,8 +157,8 @@ pub fn restartedIncarnation(file: std.fs.File, committed: Resume) !Resume {
 pub fn openRegularAt(directory: std.fs.Dir, path: []const u8) !std.fs.File {
     // Why: O_NONBLOCK lets the open of a FIFO at the path return at once (fifo(7)), so the regular-file check can refuse it.
     const fd = try std.posix.openat(directory.fd, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
-    errdefer std.posix.close(fd);
-    const stat = try std.posix.fstat(fd);
+    errdefer sys.close(fd);
+    const stat = try sys.fstat(fd);
     if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
     return .{ .handle = fd };
 }
@@ -285,7 +287,7 @@ pub const FileSource = struct {
     }
 
     fn newResume(f: std.fs.File, offset: u64, framing: Framing, start: Start) !Resume {
-        const stat = try std.posix.fstat(f.handle);
+        const stat = try sys.fstat(f.handle);
         var incarnation: [16]u8 = undefined;
         std.crypto.random.bytes(&incarnation);
         const n: u8 = @intCast(@min(@as(u64, @intCast(stat.size)), 64));
@@ -304,7 +306,7 @@ pub const FileSource = struct {
 
     const Observed = struct { size: ?u64, device: u64, inode: u64 };
 
-    fn observe(stat: std.posix.Stat) Observed {
+    fn observe(stat: sys.Stat) Observed {
         return .{ .size = std.math.cast(u64, stat.size), .device = @intCast(stat.dev), .inode = @intCast(stat.ino) };
     }
 
@@ -386,7 +388,7 @@ pub const FileSource = struct {
     fn restartOnReplacement(self: *FileSource) !std.fs.File {
         const f = try openRegularAt(std.fs.cwd(), self.path);
         errdefer f.close();
-        const stat = try std.posix.fstat(f.handle);
+        const stat = try sys.fstat(f.handle);
         const committed = self.committed.?;
         if (stat.dev == committed.device and stat.ino == committed.inode) return f;
         const observed = observe(stat);
@@ -410,7 +412,7 @@ pub const FileSource = struct {
         if (direct == null and self.awaiting_path and self.resume_search == null and self.wall_clock.seconds() == self.awaiting_checked_s) return null;
         var replacement: ?Observed = null;
         if (direct) |f| {
-            const stat = std.posix.fstat(f.handle) catch |err| {
+            const stat = sys.fstat(f.handle) catch |err| {
                 f.close();
                 return err;
             };
@@ -440,7 +442,7 @@ pub const FileSource = struct {
             };
             if (search.visited >= discovery_entries_per_episode) return error.DiscoveryEntryLimit;
             search.visited += 1;
-            const observed = std.posix.fstatat(search.directory.fd, entry.name, 0) catch |err| {
+            const observed = sys.fstatat(search.directory.fd, entry.name, 0) catch |err| {
                 if (err == error.FileNotFound) continue;
                 return err;
             };
@@ -449,7 +451,7 @@ pub const FileSource = struct {
                 if (err == error.FileNotFound or err == error.NotRegularFile) continue;
                 return err;
             };
-            const stat = std.posix.fstat(f.handle) catch |err| {
+            const stat = sys.fstat(f.handle) catch |err| {
                 f.close();
                 return err;
             };
@@ -489,7 +491,7 @@ pub const FileSource = struct {
 
     pub fn acceptDescriptor(self: *FileSource, f: std.fs.File) !void {
         errdefer f.close();
-        const stat = try std.posix.fstat(f.handle);
+        const stat = try sys.fstat(f.handle);
         if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
         if (self.committed) |r| {
             const observed = observe(stat);
@@ -522,7 +524,7 @@ pub const FileSource = struct {
     pub fn attachRetained(self: *FileSource, retained: std.fs.File) !void {
         if (self.file != null) return;
         if (self.committed == null) return error.MissingFileCheckpoint;
-        const fd = try std.posix.fcntl(retained.handle, linux_dupfd_cloexec, 3);
+        const fd = try sys.fcntl(retained.handle, linux_dupfd_cloexec, 3);
         try self.acceptDescriptor(.{ .handle = @intCast(fd) });
     }
 
@@ -543,7 +545,7 @@ pub const FileSource = struct {
         if (!try self.attachTurn()) return false;
         const file = self.file.?;
         const r = self.committed.?;
-        const stat = std.posix.fstat(file.handle) catch |err| {
+        const stat = sys.fstat(file.handle) catch |err| {
             self.health = .read_failed;
             return err;
         };
@@ -568,7 +570,7 @@ pub const FileSource = struct {
         const now = self.wall_clock.seconds();
         if (self.named_checked_s == now) return;
         self.named_checked_s = now;
-        _ = std.posix.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| {
+        _ = sys.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| {
             if ((err == error.FileNotFound or err == error.NotDir) and self.named_path == .present) self.named_path = .absent;
             return;
         };
@@ -622,7 +624,7 @@ pub const FileSource = struct {
             return err;
         };
         defer current.close();
-        const stat = try std.posix.fstat(current.handle);
+        const stat = try sys.fstat(current.handle);
         const r = self.committed.?;
         return stat.dev != r.device or stat.ino != r.inode;
     }
@@ -631,12 +633,12 @@ pub const FileSource = struct {
         const f = self.file orelse return false;
         const r = self.committed orelse return false;
         if (!self.baseline_committed or self.pending_loss != null) return false;
-        const held = try std.posix.fstat(f.handle);
+        const held = try sys.fstat(f.handle);
         if (held.nlink != 0 or @as(u64, @intCast(held.size)) != r.offset) {
             self.unlinked_idle = null;
             return false;
         }
-        const named = std.posix.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| switch (err) {
+        const named = sys.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| switch (err) {
             error.FileNotFound => {
                 const idle = self.unlinked_idle orelse return self.startUnlinkedIdle(r.offset, now_ms);
                 if (idle.size != r.offset) return self.startUnlinkedIdle(r.offset, now_ms);
@@ -793,7 +795,7 @@ pub const FileSource = struct {
             defer self.allocator.free(cursor);
             var id_buf: [128]u8 = undefined;
             const id = try std.fmt.bufPrint(&id_buf, "file:baseline:{s}:{d}", .{ std.fmt.fmtSliceHexLower(&r.incarnation), r.offset });
-            callback(.{ .kind = .checkpoint, .source = self.source_id, .source_path = self.path, .occurrence = id, .cursor = cursor, .message = "", .raw_hash = [_]u8{0} ** 32 }, userdata) catch |err| {
+            callback(.{ .kind = .checkpoint, .source = self.source_id, .source_path = self.path, .occurrence = id, .cursor = cursor, .message = "", .raw_hash = @as([32]u8, @splat(0)) }, userdata) catch |err| {
                 self.health = .commit_failed;
                 return err;
             };

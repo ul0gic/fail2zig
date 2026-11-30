@@ -4,6 +4,8 @@
 // Holds: push never waits on the destination: a line over 4096 bytes is cut with a marker, and a full 256-line ring drops it.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const LogFormat = @import("../config/config.zig").LogFormat;
 const logger = @import("logger.zig");
@@ -45,7 +47,7 @@ pub const Sink = struct {
     write_mutex: std.Thread.Mutex = .{},
     mutex: std.Thread.Mutex = .{},
     ring: []u8,
-    lens: [ring_capacity]u16 = [_]u16{0} ** ring_capacity,
+    lens: [ring_capacity]u16 = @as([ring_capacity]u16, @splat(0)),
     head: usize = 0,
     count: usize = 0,
     dropped_total: u64 = 0,
@@ -72,7 +74,7 @@ pub const Sink = struct {
 
     pub fn deinit(self: *Sink) void {
         self.write_mutex.lock();
-        if (self.owns_fd and self.fd != -1) posix.close(self.fd);
+        if (self.owns_fd and self.fd != -1) sys.close(self.fd);
         self.write_mutex.unlock();
         self.allocator.free(self.ring);
         self.* = undefined;
@@ -87,7 +89,7 @@ pub const Sink = struct {
         const fresh = try openLogFile(path);
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
-        if (self.owns_fd and self.fd != -1) posix.close(self.fd);
+        if (self.owns_fd and self.fd != -1) sys.close(self.fd);
         self.fd = fresh;
         self.owns_fd = true;
     }
@@ -139,7 +141,7 @@ pub const Sink = struct {
         defer self.write_mutex.unlock();
         var written: usize = 0;
         while (written < line.len) {
-            const n = posix.write(self.fd, line[written..]) catch |err| {
+            const n = sys.write(self.fd, line[written..]) catch |err| {
                 self.noteFailure(err);
                 return;
             };
@@ -172,7 +174,7 @@ pub const Sink = struct {
         if (self.fd == posix.STDERR_FILENO) return;
         var buf: [256]u8 = undefined;
         const notice = std.fmt.bufPrint(&buf, "fail2zig: log destination unavailable ({s}); lines are being dropped\n", .{@errorName(err)}) catch return;
-        _ = posix.write(posix.STDERR_FILENO, notice) catch {};
+        _ = sys.write(posix.STDERR_FILENO, notice) catch {};
     }
 
     pub fn stats(self: *Sink) Stats {
@@ -328,7 +330,7 @@ fn jsonLine(buf: *[max_line_bytes]u8, comptime level: []const u8, comptime scope
     var line = JsonLine{ .buf = buf };
     var ts_buf: [32]u8 = undefined;
     _ = line.raw("{\"ts\":\"");
-    _ = line.raw(rfc3339Millis(&ts_buf, std.time.milliTimestamp()));
+    _ = line.raw(rfc3339Millis(&ts_buf, shared.clock.milliTimestamp()));
     _ = line.raw("\",\"level\":\"" ++ level ++ "\",\"scope\":\"" ++ scope ++ "\",\"msg\":\"");
     line.stringBody(msg_stream.getWritten());
     line.reserved("\"");
@@ -386,8 +388,8 @@ pub fn openLogFile(path: []const u8) OpenError!posix.fd_t {
         error.NoDevice => error.NotRegularFile,
         else => error.OpenFailed,
     };
-    errdefer posix.close(fd);
-    const st = posix.fstat(fd) catch return error.OpenFailed;
+    errdefer sys.close(fd);
+    const st = sys.fstat(fd) catch return error.OpenFailed;
     if (!posix.S.ISREG(st.mode)) return error.NotRegularFile;
     return fd;
 }

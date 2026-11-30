@@ -65,7 +65,7 @@ pub fn Methods(comptime Coordinator: type) type {
             request.committed_count = activated;
             try self.store.finishMigrationStep(run_id, seq, .success, "", .activating, self.clock.wallUs());
             request.verify_seq = try self.store.beginMigrationStep(run_id, .verify_protection, "", self.clock.wallUs());
-            request.scope_key = [_]u8{0} ** 32;
+            request.scope_key = @as([32]u8, @splat(0));
             request.phase = .awaiting;
             request.deadline_ms = monotonic(self) + 5000;
             return base;
@@ -98,7 +98,7 @@ pub fn Methods(comptime Coordinator: type) type {
             _ = self.store.releaseMigrationOwners(run_id, clock) catch |err| {
                 return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("release failed: {s}", .{@errorName(err)}), null);
             };
-            request.scope_key = [_]u8{0} ** 32;
+            request.scope_key = @as([32]u8, @splat(0));
             request.phase = .awaiting;
             request.deadline_ms = monotonic(self) + 5000;
             return base;

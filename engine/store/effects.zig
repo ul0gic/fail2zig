@@ -19,7 +19,8 @@ pub const origin_schema: i64 = 26;
 
 pub fn Methods(comptime Store: type) type {
     return struct {
-        pub usingnamespace @import("memory_caps.zig").Methods(Store);
+        const MemoryCapsMethods = @import("memory_caps.zig").Methods(Store);
+        pub const evictMemoryRows = MemoryCapsMethods.evictMemoryRows;
         pub fn enableEffects(self: *Store) Error!void {
             try self.beginWrite();
             errdefer self.rollback();
@@ -255,7 +256,7 @@ pub fn Methods(comptime Store: type) type {
             return missing;
         }
         pub fn reconcileLiveOwners(self: *Store) Error!?LiveOwnerRecount {
-            if (self.schema_version >= store.load_repair_schema and try self.ownersWithoutRevisions() != 0) return error.InvalidEffect;
+            if (self.schema_version >= store.load_repair_schema and try ownersWithoutRevisions(self) != 0) return error.InvalidEffect;
             try self.beginAdmissionWrite();
             errdefer self.rollback();
             if (self.schema_version < store.load_repair_schema) {
@@ -269,7 +270,7 @@ pub fn Methods(comptime Store: type) type {
                 if (!try row.row() or !std.mem.eql(u8, try row.bytes(0), trigger.sql) or try row.row()) return error.LiveOwnerCounterInvalid;
             }
             if (try self.integer("SELECT count(*) FROM effect_owner_live;") != 1) return error.LiveOwnerCounterInvalid;
-            if (self.schema_version >= budget.owed_work_schema) try self.reconcileOwedWork();
+            if (self.schema_version >= budget.owed_work_schema) try reconcileOwedWork(self);
             const stored = try self.integer("SELECT live FROM effect_owner_live WHERE id=1;");
             const streak = try self.integer("SELECT mismatch_streak FROM effect_owner_live WHERE id=1;");
             if (streak < 0) return error.LiveOwnerCounterInvalid;
@@ -377,7 +378,7 @@ pub fn Methods(comptime Store: type) type {
                 else
                     "SELECT e.scope_key,e.scope,e.revision,e.lease_kind,e.deadline_us,e.intent_id,i.status,i.decision_id,i.revision,i.lease_kind,i.deadline_us,i.created_us,i.dispatch_us,i.observed_us,i.fingerprint FROM native_effects e LEFT JOIN effect_intents i ON i.intent_id=e.intent_id WHERE e.scope_key>?1 ORDER BY e.scope_key LIMIT ?2;"));
             defer row.deinit();
-            const after_key = after orelse ([_]u8{0} ** 32);
+            const after_key = after orelse (@as([32]u8, @splat(0)));
             if (after != null) try row.blob(1, &after_key);
             try row.int(if (after == null) 1 else 2, @intCast(output.len + 1));
             var count: usize = 0;
@@ -492,11 +493,11 @@ pub fn Methods(comptime Store: type) type {
                         }
                         while (try row.row()) {
                             const jail = try row.boundedBytes(2, 64);
-                            last_raw = .{ .jail = [_]u8{0} ** 64, .jail_len = jail.len, .key = try effectBlob(&row, 0, 32) };
+                            last_raw = .{ .jail = @as([64]u8, @splat(0)), .jail_len = jail.len, .key = try effectBlob(&row, 0, 32) };
                             @memcpy(last_raw.jail[0..jail.len], jail);
                             scanned += 1;
                             if (!(try effectLease(&row, 4, 5)).live(now_us)) continue;
-                            output[count] = try self.decodeOperatorOwner(&row, installation, if (floor) |value| value.us else null, now_us);
+                            output[count] = try decodeOperatorOwner(self, &row, installation, if (floor) |value| value.us else null, now_us);
                             count += 1;
                             // Why: Later rows are left for the next call, which resumes after this live row.
                             if (count == output.len) break;
@@ -553,7 +554,7 @@ pub fn Methods(comptime Store: type) type {
             var count: usize = 0;
             while (try row.row()) {
                 if (count == output.len) return error.EffectCapacity;
-                output[count] = try self.decodeOperatorOwner(&row, installation, if (floor) |value| value.us else null, now_us);
+                output[count] = try decodeOperatorOwner(self, &row, installation, if (floor) |value| value.us else null, now_us);
                 count += 1;
             }
             try self.commitTransaction();

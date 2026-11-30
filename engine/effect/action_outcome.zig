@@ -44,7 +44,7 @@ pub const Target = struct {
     dispatch_us: ?i64,
     settled_us: ?i64,
     metadata_len: u16,
-    metadata_bytes: [max_metadata_bytes]u8 = [_]u8{0} ** max_metadata_bytes,
+    metadata_bytes: [max_metadata_bytes]u8 = @as([max_metadata_bytes]u8, @splat(0)),
 
     pub fn metadata(self: *const Target) []const u8 {
         return self.metadata_bytes[0..self.metadata_len];

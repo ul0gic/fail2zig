@@ -4,6 +4,8 @@
 // Holds: Behaviour is observed only by running the built zig-out/bin/fail2zig as a child process, against exit codes fixed here.
 
 const std = @import("std");
+const shared_module = @import("shared");
+const sys = @import("shared").sys;
 const harness = @import("harness.zig");
 
 const testing = std.testing;
@@ -29,12 +31,12 @@ fn run(a: std.mem.Allocator, argv: []const []const u8) !Run {
 }
 
 fn waitStatusContains(a: std.mem.Allocator, h: *harness.Harness, needle: []const u8) !Run {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const result = try run(a, &.{ exe, "--socket", h.socket_path, "--timeout", "2000", "--output", "json", "status" });
         if (result.code == 0 and std.mem.indexOf(u8, result.stdout, needle) != null) return result;
         result.deinit(a);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -391,11 +393,11 @@ test "cli entry: migrate inspect and snapshot are read-only preparation with exa
     const staging = try std.fs.path.join(a, &.{ root, "staging" });
     defer a.free(staging);
     try std.fs.cwd().makeDir(staging);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
+    try sys.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
     const loose = try std.fs.path.join(a, &.{ root, "loose" });
     defer a.free(loose);
     try std.fs.cwd().makeDir(loose);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, loose, 0o750, 0);
+    try sys.fchmodat(std.posix.AT.FDCWD, loose, 0o750, 0);
     try engine.migration_fixture_mod.build(db_path, .{});
     const before = try engine.migration_snapshot_mod.sha256File(db_path);
     const refused = try run(a, &.{ exe, "migrate", "snapshot", "--source-db", db_path, "--staging-dir", loose });
@@ -490,12 +492,12 @@ test "cli entry: no systemd socket unit ships and no activation promise remains 
 }
 
 fn waitHealthy(h: *harness.Harness) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer testing.allocator.free(s);
         if (std.mem.indexOf(u8, s, "\"storage\":\"healthy\"") != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -528,7 +530,7 @@ test "cli entry: migrate cutover stages the destination offline, resumes by run 
     const staging = try std.fs.path.join(a, &.{ root, "staging" });
     defer a.free(staging);
     try std.fs.cwd().makeDir(staging);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
+    try sys.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
     const plan_path = try std.fs.path.join(a, &.{ root, "plan.json" });
     defer a.free(plan_path);
 
@@ -638,12 +640,12 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
     }
     try h.startDaemon();
     defer _ = h.stopDaemon() catch {};
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer a.free(s);
         if (std.mem.indexOf(u8, s, "\"storage\":\"healthy\"") != null) break;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
 
     const config = try run(a, &.{ exe, "--socket", h.socket_path, "--output", "json", "config" });
@@ -664,7 +666,7 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
 
     const shared = @import("shared");
     var ready = false;
-    var ready_wait = try std.time.Timer.start();
+    var ready_wait = try shared_module.clock.Timer.start();
     while (ready_wait.read() < 10 * std.time.ns_per_s) {
         const health = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") });
         defer a.free(health);
@@ -673,7 +675,7 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
             ready = true;
             break;
         }
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     try testing.expect(ready);
     const scopes = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"scopes\"}") });
@@ -684,8 +686,8 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
     const sock_dir = std.fs.path.dirname(h.socket_path).?;
     const before = (try std.fs.cwd().statFile(sock_dir)).mode & 0o7777;
     // Why: A 0777 socket directory must make the daemon refuse connections, and this defer restores the mode on any exit.
-    defer std.posix.fchmodat(std.posix.AT.FDCWD, sock_dir, before, 0) catch {};
-    try std.posix.fchmodat(std.posix.AT.FDCWD, sock_dir, 0o777, 0);
+    defer sys.fchmodat(std.posix.AT.FDCWD, sock_dir, before, 0) catch {};
+    try sys.fchmodat(std.posix.AT.FDCWD, sock_dir, 0o777, 0);
     const refused = try run(a, &.{ exe, "--socket", h.socket_path, "--timeout", "2000", "--output", "json", "status" });
     defer refused.deinit(a);
     try testing.expect(refused.code != 0);
@@ -694,9 +696,9 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
     try testing.expect(std.mem.indexOf(u8, degraded, "503") != null);
     try testing.expect(std.mem.indexOf(u8, degraded, "\"ready\":false") != null);
     try testing.expect(std.mem.indexOf(u8, degraded, "administrative socket refusing new connections") != null);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, sock_dir, before, 0);
+    try sys.fchmodat(std.posix.AT.FDCWD, sock_dir, before, 0);
     var recovered = false;
-    var recover_wait = try std.time.Timer.start();
+    var recover_wait = try shared_module.clock.Timer.start();
     while (recover_wait.read() < 5 * std.time.ns_per_s) {
         const again = try run(a, &.{ exe, "--socket", h.socket_path, "--timeout", "2000", "--output", "json", "status" });
         defer again.deinit(a);
@@ -704,7 +706,7 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
             recovered = true;
             break;
         }
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     try testing.expect(recovered);
     const health_after = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") });
@@ -718,19 +720,19 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
     try std.fs.cwd().rename(log_file, rotated);
     try std.posix.kill(h.child.?.id, std.posix.SIG.USR1);
     var reopened = false;
-    var wait = try std.time.Timer.start();
+    var wait = try shared_module.clock.Timer.start();
     while (wait.read() < 5 * std.time.ns_per_s) {
         const poke = try run(a, &.{ exe, "--socket", h.socket_path, "--output", "json", "reload" });
         poke.deinit(a);
         stat = std.fs.cwd().statFile(log_file) catch {
-            std.time.sleep(100 * std.time.ns_per_ms);
+            shared_module.clock.sleep(100 * std.time.ns_per_ms);
             continue;
         };
         if (stat.size > 0) {
             reopened = true;
             break;
         }
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     try testing.expect(reopened);
 }

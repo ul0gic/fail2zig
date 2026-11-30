@@ -108,13 +108,13 @@ pub fn Methods(comptime Store: type) type {
         pub fn retireRetrySubject(self: *Store, fence: CleanupFence, candidate: RetryRetirementCandidate) Error!bool {
             try self.beginWrite();
             errdefer self.rollback();
-            const now = try self.checkRetirementFence(fence);
+            const now = try checkRetirementFence(self, fence);
             const admission = try self.readRetryPolicy(fence.jail) orelse return error.RetryAdmissionRequired;
-            if (try self.retireOneTx(fence, admission.policy, candidate, now) != .retired) {
+            if (try retireOneTx(self, fence, admission.policy, candidate, now) != .retired) {
                 try self.commitTransaction();
                 return false;
             }
-            try self.finishRetirementTx(fence, now);
+            try finishRetirementTx(self, fence, now);
             try self.commitTransaction();
             return true;
         }
@@ -136,7 +136,7 @@ pub fn Methods(comptime Store: type) type {
             if (max == 0 or max > max_retirement_batch) return error.InvalidRetryState;
             const prior_rollback = self.rollback_error_code;
             self.rollback_error_code = null;
-            const batch = self.retireRetrySubjectsTx(fence, after, now_us, window_us, max) catch |failure| {
+            const batch = retireRetrySubjectsTx(self, fence, after, now_us, window_us, max) catch |failure| {
                 // Why: The errdefer in retireRetrySubjectsTx has already rolled back, so only a clean rollback lets an interruption yield.
                 const clean = !self.reopen_required and self.rollback_error_code == null and self.api.get_autocommit(self.db) != 0;
                 if (self.rollback_error_code == null) self.rollback_error_code = prior_rollback;
@@ -157,7 +157,7 @@ pub fn Methods(comptime Store: type) type {
         fn retireRetrySubjectsTx(self: *Store, fence: CleanupFence, after: ?detection.Subject, now_us: i64, window_us: i64, max: usize) Error!RetirementBatch {
             try self.beginWrite();
             errdefer self.rollback();
-            const now = try self.checkRetirementFence(fence);
+            const now = try checkRetirementFence(self, fence);
             const admission = try self.readRetryPolicy(fence.jail) orelse return error.RetryAdmissionRequired;
             var batch = RetirementBatch{};
             var cursor = after;
@@ -172,7 +172,7 @@ pub fn Methods(comptime Store: type) type {
                 const outcome = if (candidate.last_processed_us >= now_us -| window_us or candidate.lease.live(now_us))
                     Retirement.pinned_state
                 else
-                    try self.retireOneTx(fence, admission.policy, candidate, now);
+                    try retireOneTx(self, fence, admission.policy, candidate, now);
                 switch (outcome) {
                     .retired => batch.retired += 1,
                     .pinned_state => {
@@ -184,7 +184,7 @@ pub fn Methods(comptime Store: type) type {
                     .pinned_effect => batch.pinned_effect += 1,
                 }
             }
-            if (batch.retired != 0) try self.finishRetirementTx(fence, now);
+            if (batch.retired != 0) try finishRetirementTx(self, fence, now);
             const retry_revision = try self.integer("SELECT revision FROM policy_summary_clock WHERE id=1;");
             if (retry_revision <= 0) return error.InvalidPolicySummary;
             batch.retry_revision = @intCast(retry_revision);
@@ -209,7 +209,7 @@ pub fn Methods(comptime Store: type) type {
             if (state.last_processed_us != candidate.last_processed_us or state.decisions != candidate.decisions) return error.StaleMaintenance;
             const logical = (try retry.prune(policy, state, now)).state;
             if (logical.lease != .absent or logical.count != 0) return .pinned_state;
-            if (try self.subjectEffectPinned(candidate.subject)) return .pinned_effect;
+            if (try subjectEffectPinned(self, candidate.subject)) return .pinned_effect;
             if (state.decisions != 0) {
                 try self.changeRetiredTotal(fence.jail, state.decisions, true);
                 var saved = try self.statement("INSERT INTO retry_retired VALUES(?1,?2,?3,?4,?5,?6);");

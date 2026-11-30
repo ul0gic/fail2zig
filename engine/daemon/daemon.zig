@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const config = @import("../config/config.zig");
 const projection = @import("../config/file_detection.zig");
 const retry_config = @import("../config/retry_policy.zig");
@@ -256,7 +257,7 @@ pub const SourceSignature = struct {
     configured: usize = 0,
     presence_revision: u64 = 0,
     presence_known: bool = true,
-    causes: [max_sources_per_jail + 1]?anyerror = [_]?anyerror{null} ** (max_sources_per_jail + 1),
+    causes: [max_sources_per_jail + 1]?anyerror = @as([(max_sources_per_jail + 1)]?anyerror, @splat(null)),
     loss_sequence: u64 = 0,
     stuck: ?anyerror = null,
     built: bool = false,
@@ -358,8 +359,8 @@ pub fn lockFirewallNamespace(cfg: *const config.Config) !std.fs.File {
     errdefer file.close();
     const current = try std.fs.openFileAbsolute("/proc/self/ns/net", .{});
     defer current.close();
-    const selected = try std.posix.fstat(file.handle);
-    const active = try std.posix.fstat(current.handle);
+    const selected = try sys.fstat(file.handle);
+    const active = try sys.fstat(current.handle);
     if (selected.dev != active.dev or selected.ino != active.ino) return error.FirewallNamespaceMismatch;
     // Why: The exclusive lock on the namespace file refuses a second daemon enforcing in the same network namespace.
     if (!try file.tryLock(.exclusive)) return error.NativeNamespaceAlreadyRunning;
@@ -452,7 +453,7 @@ pub const Coordinator = struct {
     retirement_namespace_only: bool = false,
     effects: ?*effect_runtime.Manager = null,
     dns: ?*consumer_runtime.DnsRuntime = null,
-    dns_generation: [32]u8 = [_]u8{0} ** 32,
+    dns_generation: [32]u8 = @as([32]u8, @splat(0)),
     dns_server: ?std.net.Address = null,
     history_consumer: ?history.Consumer = null,
     history_page: ?history.PageToken = null,
@@ -462,7 +463,7 @@ pub const Coordinator = struct {
     published_view: PublishedView = .{},
     published_stats: query_v1.Stats = .{},
     stats_published_ms: ?u64 = null,
-    stats_generation: [32]u8 = [_]u8{0} ** 32,
+    stats_generation: [32]u8 = @as([32]u8, @splat(0)),
     published_backend: []const u8 = "none",
     startup_backend: ?effect.Backend = null,
     startup_installation: ?effect.Installation = null,
@@ -560,8 +561,8 @@ pub const Coordinator = struct {
     readiness_history_head: ?u64 = null,
     history_reader: ?durable.Store = null,
     admin_serving: ?*const std.atomic.Value(bool) = null,
-    published_generation: [32]u8 = [_]u8{0} ** 32,
-    published_config_digest: [32]u8 = [_]u8{0} ** 32,
+    published_generation: [32]u8 = @as([32]u8, @splat(0)),
+    published_config_digest: [32]u8 = @as([32]u8, @splat(0)),
     generation_admitted: bool = false,
     jail_storage: []Jail = &.{},
     self_addresses: ?shared.self_addresses.SelfAddresses = null,
@@ -575,7 +576,7 @@ pub const Coordinator = struct {
     pub const ReloadKind = enum { applied, noop, rejected, restart_required, uncertain, partial };
     pub const ReloadOutcome = struct {
         kind: ReloadKind,
-        generation: [32]u8 = [_]u8{0} ** 32,
+        generation: [32]u8 = @as([32]u8, @splat(0)),
         reasons: [reload_mod.max_reasons]reload_mod.Reason = undefined,
         reason_count: u8 = 0,
         pub fn single(kind: ReloadKind, comptime fmt: []const u8, args: anytype) ReloadOutcome {
@@ -608,7 +609,7 @@ pub const Coordinator = struct {
     pub const AdminOutcomeView = struct {
         outcome: durable.Store.AdminOutcome,
         kind: durable.Store.AdminKind,
-        generation: [32]u8 = [_]u8{0} ** 32,
+        generation: [32]u8 = @as([32]u8, @splat(0)),
         mutation_revision: u64 = 0,
         enforced: bool = false,
         reason: reload_mod.Reason = .{},
@@ -639,7 +640,7 @@ pub const Coordinator = struct {
         expected_revision: u64,
         phase: AdminPhase = .staged,
         deadline_ms: u64 = 0,
-        scope_key: [32]u8 = [_]u8{0} ** 32,
+        scope_key: [32]u8 = @as([32]u8, @splat(0)),
         expect_absent: bool = false,
         pending_state: ?durable.Store.JailAdminState = null,
         mutation_committed: bool = false,
@@ -663,9 +664,53 @@ pub const Coordinator = struct {
             return self.jail[0..self.jail_len];
         }
     };
-    pub usingnamespace @import("admin.zig").Methods(@This());
-    pub usingnamespace @import("admin_ignore.zig").Methods(@This());
-    pub usingnamespace @import("admin_migration.zig").Methods(@This());
+    const AdminMethods = @import("admin.zig").Methods(@This());
+    pub const max_listed_bans = AdminMethods.max_listed_bans;
+    pub const freeAdminRequest = AdminMethods.freeAdminRequest;
+    pub const Staged = AdminMethods.Staged;
+    pub const enqueueAdminLocked = AdminMethods.enqueueAdminLocked;
+    pub const expireAdminWaitLocked = AdminMethods.expireAdminWaitLocked;
+    pub const adminWorkLocked = AdminMethods.adminWorkLocked;
+    pub const stageAdmin = AdminMethods.stageAdmin;
+    pub const completeAdmin = AdminMethods.completeAdmin;
+    pub const adminDetail = AdminMethods.adminDetail;
+    pub const adminScope = AdminMethods.adminScope;
+    pub const executeAdmin = AdminMethods.executeAdmin;
+    pub const executeAdminInner = AdminMethods.executeAdminInner;
+    pub const executeRepairSource = AdminMethods.executeRepairSource;
+    pub const hostSubject = AdminMethods.hostSubject;
+    pub const noteIgnoredTarget = AdminMethods.noteIgnoredTarget;
+    pub const formatAdminTarget = AdminMethods.formatAdminTarget;
+    pub const withdrawFirewall = AdminMethods.withdrawFirewall;
+    pub const advanceDisabledJails = AdminMethods.advanceDisabledJails;
+    pub const settleAdmin = AdminMethods.settleAdmin;
+    pub const auditCommand = AdminMethods.auditCommand;
+    pub const auditAdmin = AdminMethods.auditAdmin;
+    pub const adminResponse = AdminMethods.adminResponse;
+    pub const writeIgnoreEntries = AdminMethods.writeIgnoreEntries;
+    pub const writeIgnoreFields = AdminMethods.writeIgnoreFields;
+    const AdminIgnoreMethods = @import("admin_ignore.zig").Methods(@This());
+    pub const ignoreRefusal = AdminIgnoreMethods.ignoreRefusal;
+    pub const ignoreUncertain = AdminIgnoreMethods.ignoreUncertain;
+    pub const recordConfiguredCover = AdminIgnoreMethods.recordConfiguredCover;
+    pub const entryLess = AdminIgnoreMethods.entryLess;
+    pub const subjectEntry = AdminIgnoreMethods.subjectEntry;
+    pub const banRelation = AdminIgnoreMethods.banRelation;
+    pub const relatedLess = AdminIgnoreMethods.relatedLess;
+    pub const collectRelatedBans = AdminIgnoreMethods.collectRelatedBans;
+    pub const leaseDeadline = AdminIgnoreMethods.leaseDeadline;
+    pub const decisionScope = AdminIgnoreMethods.decisionScope;
+    pub const liftIgnoredBans = AdminIgnoreMethods.liftIgnoredBans;
+    pub const settleIgnoreLifts = AdminIgnoreMethods.settleIgnoreLifts;
+    pub const finishIgnoreAdd = AdminIgnoreMethods.finishIgnoreAdd;
+    pub const executeIgnoreAdd = AdminIgnoreMethods.executeIgnoreAdd;
+    pub const executeIgnoreRemove = AdminIgnoreMethods.executeIgnoreRemove;
+    const AdminMigrationMethods = @import("admin_migration.zig").Methods(@This());
+    pub const activateMigration = AdminMigrationMethods.activateMigration;
+    pub const rollbackMigration = AdminMigrationMethods.rollbackMigration;
+    pub const closeInterruptedMigrationStep = AdminMigrationMethods.closeInterruptedMigrationStep;
+    pub const settleMigration = AdminMigrationMethods.settleMigration;
+    pub const finishMigrationVerify = AdminMigrationMethods.finishMigrationVerify;
     pub const max_lifted_bans = 256;
     const max_wider_bans = 128;
     pub const IgnoreEntryState = enum { added, present, removed, config_only, absent, not_recorded, not_removed };
@@ -758,7 +803,7 @@ pub const Coordinator = struct {
         return self.clock.wallUs();
     }
     pub fn observationMs() ?u64 {
-        const sample = std.posix.clock_gettime(.MONOTONIC) catch return null;
+        const sample = sys.clock_gettime(.MONOTONIC) catch return null;
         if (sample.sec < 0 or sample.nsec < 0 or sample.nsec >= std.time.ns_per_s) return null;
         return std.math.cast(u64, @as(i128, sample.sec) * 1000 + @divTrunc(sample.nsec, std.time.ns_per_ms));
     }
@@ -807,7 +852,7 @@ pub const Coordinator = struct {
         self.worker_observation.publication(observationMs(), self.observationWall(), null, false);
     }
     fn resolverGeneration(server: ?std.net.Address) ![32]u8 {
-        const selected = server orelse return [_]u8{0} ** 32;
+        const selected = server orelse return @as([32]u8, @splat(0));
         var bytes: [128]u8 = undefined;
         const canonical = try std.fmt.bufPrint(&bytes, "{}", .{selected});
         return effect.hashParts("fail2zig-native-resolver-udp-v1", &.{canonical});
@@ -894,7 +939,20 @@ pub const Coordinator = struct {
             try plan.include(try resource.consumerCost(try consumer_runtime.JailRuntime.capacityPlan(jail.rule_files.len, capacity), 64 + capacity * (8 + jail.rule_files.len * 2)));
         }
     }
-    pub usingnamespace @import("reload.zig").Methods(@This());
+    const ReloadMethods = @import("reload.zig").Methods(@This());
+    pub const jailReservationCost = ReloadMethods.jailReservationCost;
+    pub const stageReload = ReloadMethods.stageReload;
+    pub const applyReload = ReloadMethods.applyReload;
+    pub const notifyReloadReady = ReloadMethods.notifyReloadReady;
+    pub const namedIn = ReloadMethods.namedIn;
+    pub const applyReloadInner = ReloadMethods.applyReloadInner;
+    pub const hasAllowlistFiles = ReloadMethods.hasAllowlistFiles;
+    pub const inspectPublicationLocked = ReloadMethods.inspectPublicationLocked;
+    pub const classifyReloadLocked = ReloadMethods.classifyReloadLocked;
+    pub const replaceLiveConfigLocked = ReloadMethods.replaceLiveConfigLocked;
+    pub const ignoreFilePath = ReloadMethods.ignoreFilePath;
+    pub const auditReload = ReloadMethods.auditReload;
+    pub const reloadResponse = ReloadMethods.reloadResponse;
     fn releaseResources(self: *Coordinator) void {
         if (self.resource_reservation) |reservation| self.resources.release(reservation) catch |failure| {
             std.log.err("native resource reservation release failed: {s}", .{@errorName(failure)});
@@ -1110,7 +1168,7 @@ pub const Coordinator = struct {
             if (admitted_state.receipt_clock_floor_us != null) return error.ReceiptClockReversed;
             return error.NativeRecoveryLimit;
         }
-        var policies: [max_jails]?PreparedCustomPolicy = [_]?PreparedCustomPolicy{null} ** max_jails;
+        var policies: [max_jails]?PreparedCustomPolicy = @as([max_jails]?PreparedCustomPolicy, @splat(null));
         defer for (&policies) |*value| if (value.*) |*policy| policy.deinit(self);
         for (self.jails, 0..) |*jail, i| {
             policies[i] = try self.prepareCustomPolicy(jail, self.live_cfg, self.clock.wallUs(), true);
@@ -1142,7 +1200,7 @@ pub const Coordinator = struct {
         selected_cfg.jails = @constCast((&selected)[0..1]);
         const assets = if (selected.rule_files.len != 0) try consumer_plan.Prepared.create(a, &selected_cfg, 0, self.dns_generation) else null;
         errdefer if (assets) |value| value.destroy();
-        const parent_generation = if (assets) |value| value.parent_generation else [_]u8{0} ** 32;
+        const parent_generation = if (assets) |value| value.parent_generation else @as([32]u8, @splat(0));
         if (selected.timezone != null and (selected.source != .file or selected.timestamp != .syslog or selected.timezone_offset_minutes != null)) return error.InvalidNativeTimezone;
         if (selected.timezone_ambiguity != null and selected.timezone == null) return error.UnusedTimezoneAmbiguity;
         const zone = if (selected.timezone) |id| try loadZone(a, cfg.global.timezone_root, id, selected.timezone_ambiguity orelse .reject) else null;
@@ -1327,10 +1385,42 @@ pub const Coordinator = struct {
         for (jail.source_status) |entry| if (entry.state == .paused) return true;
         return false;
     }
-    pub usingnamespace @import("query.zig").Methods(@This());
-    pub usingnamespace @import("query_status.zig").Methods(@This());
-    pub usingnamespace @import("query_bans.zig").Methods(@This());
-    pub usingnamespace @import("query_history.zig").Methods(@This());
+    const QueryMethods = @import("query.zig").Methods(@This());
+    pub const redacted_text = QueryMethods.redacted_text;
+    pub const captureBan = QueryMethods.captureBan;
+    pub const readExpired = QueryMethods.readExpired;
+    pub const beginConfigRead = QueryMethods.beginConfigRead;
+    pub const unchanged = QueryMethods.unchanged;
+    pub const expiredKey = QueryMethods.expiredKey;
+    pub const expiredIndex = QueryMethods.expiredIndex;
+    pub const expiredScopeItem = QueryMethods.expiredScopeItem;
+    pub const jailNameLess = QueryMethods.jailNameLess;
+    pub const firewallOrigin = QueryMethods.firewallOrigin;
+    pub const firewallRead = QueryMethods.firewallRead;
+    pub const queryResponse = QueryMethods.queryResponse;
+    pub const decisionKey = QueryMethods.decisionKey;
+    pub const keysetStart = QueryMethods.keysetStart;
+    const QueryStatusMethods = @import("query_status.zig").Methods(@This());
+    pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
+    pub const ageMs = QueryStatusMethods.ageMs;
+    pub const metrics = QueryStatusMethods.metrics;
+    pub const sourceState = QueryStatusMethods.sourceState;
+    pub const healthView = QueryStatusMethods.healthView;
+    pub const StatusQuery = QueryStatusMethods.StatusQuery;
+    pub const statusCallback = QueryStatusMethods.statusCallback;
+    pub const healthCallback = QueryStatusMethods.healthCallback;
+    pub const lossJson = QueryStatusMethods.lossJson;
+    pub const statusPayload = QueryStatusMethods.statusPayload;
+    pub const statusPayloadLimit = QueryStatusMethods.statusPayloadLimit;
+    const QueryBansMethods = @import("query_bans.zig").Methods(@This());
+    pub const writeBans = QueryBansMethods.writeBans;
+    pub const writeIgnoreJail = QueryBansMethods.writeIgnoreJail;
+    pub const hostnameLess = QueryBansMethods.hostnameLess;
+    pub const ignoreRender = QueryBansMethods.ignoreRender;
+    const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
+    pub const continuityRender = QueryHistoryMethods.continuityRender;
+    pub const HistoryQuery = QueryHistoryMethods.HistoryQuery;
+    pub const historyRead = QueryHistoryMethods.historyRead;
     pub const quiet_interval_ms: u64 = 1000;
     pub const maintenance_idle_ms: u64 = 30 * quiet_interval_ms;
     pub const verify_interval_ns: u64 = 5 * std.time.ns_per_s;
@@ -1385,13 +1475,74 @@ pub const Coordinator = struct {
         cause: ?anyerror,
         diagnostic: ?journal_sessions.FailureDiagnostic,
     };
-    pub usingnamespace @import("startup.zig").Methods(@This());
-    pub usingnamespace @import("retirement.zig").Methods(@This());
-    pub usingnamespace @import("ignore.zig").Methods(@This());
-    pub usingnamespace @import("recovery.zig").Methods(@This());
-    pub usingnamespace @import("publish.zig").Methods(@This());
-    pub usingnamespace @import("worker.zig").Methods(@This());
-    pub usingnamespace @import("command.zig").Methods(@This());
+    const StartupMethods = @import("startup.zig").Methods(@This());
+    pub const reportStartup = StartupMethods.reportStartup;
+    pub const reportReadinessProgress = StartupMethods.reportReadinessProgress;
+    pub const prepareStore = StartupMethods.prepareStore;
+    pub const admitStore = StartupMethods.admitStore;
+    pub const readAdminState = StartupMethods.readAdminState;
+    pub const validatePreflightInstallation = StartupMethods.validatePreflightInstallation;
+    pub const admitConfigGeneration = StartupMethods.admitConfigGeneration;
+    pub const validateAdmission = StartupMethods.validateAdmission;
+    pub const plannedGeneration = StartupMethods.plannedGeneration;
+    const RetirementMethods = @import("retirement.zig").Methods(@This());
+    pub const retireUnconfiguredJails = RetirementMethods.retireUnconfiguredJails;
+    pub const retireUnusedSharedDns = RetirementMethods.retireUnusedSharedDns;
+    pub const retireRemovedJail = RetirementMethods.retireRemovedJail;
+    pub const retirementStep = RetirementMethods.retirementStep;
+    pub const releaseJail = RetirementMethods.releaseJail;
+    const IgnoreMethods = @import("ignore.zig").Methods(@This());
+    pub const ignoreCell = IgnoreMethods.ignoreCell;
+    pub const prepareCustomPolicy = IgnoreMethods.prepareCustomPolicy;
+    pub const configuredIgnoreDeadlines = IgnoreMethods.configuredIgnoreDeadlines;
+    pub const prepareIgnoreDeadlines = IgnoreMethods.prepareIgnoreDeadlines;
+    pub const selfAddressList = IgnoreMethods.selfAddressList;
+    pub const readSelfAddresses = IgnoreMethods.readSelfAddresses;
+    pub const effectiveIgnore = IgnoreMethods.effectiveIgnore;
+    pub const effectiveIgnoreWithDeadlines = IgnoreMethods.effectiveIgnoreWithDeadlines;
+    pub const previewIgnoreDeadlines = IgnoreMethods.previewIgnoreDeadlines;
+    pub const replaceIgnoreList = IgnoreMethods.replaceIgnoreList;
+    pub const applyIgnoreDeadlines = IgnoreMethods.applyIgnoreDeadlines;
+    pub const rebuildIgnoreLists = IgnoreMethods.rebuildIgnoreLists;
+    pub const ignoreSourceText = IgnoreMethods.ignoreSourceText;
+    pub const expireIgnoreEntries = IgnoreMethods.expireIgnoreEntries;
+    const RecoveryMethods = @import("recovery.zig").Methods(@This());
+    pub const driver = RecoveryMethods.driver;
+    pub const effectBindings = RecoveryMethods.effectBindings;
+    pub const verifyStateIdentity = RecoveryMethods.verifyStateIdentity;
+    pub const destroyEffects = RecoveryMethods.destroyEffects;
+    pub const ensureRetirementEffects = RecoveryMethods.ensureRetirementEffects;
+    pub const dropRuntimeJail = RecoveryMethods.dropRuntimeJail;
+    pub const destroyRuntime = RecoveryMethods.destroyRuntime;
+    pub const prepareRetryProjection = RecoveryMethods.prepareRetryProjection;
+    pub const clearRetryPublication = RecoveryMethods.clearRetryPublication;
+    pub const consumeHistory = RecoveryMethods.consumeHistory;
+    const PublishMethods = @import("publish.zig").Methods(@This());
+    pub const publishPool = PublishMethods.publishPool;
+    pub const publishJail = PublishMethods.publishJail;
+    pub const retryPublicationPending = PublishMethods.retryPublicationPending;
+    pub const publishOwners = PublishMethods.publishOwners;
+    pub const publishSource = PublishMethods.publishSource;
+    pub const publishBlocked = PublishMethods.publishBlocked;
+    pub const startupSourceRefusal = PublishMethods.startupSourceRefusal;
+    pub const refreshSourceStatus = PublishMethods.refreshSourceStatus;
+    pub const journalFailureDetail = PublishMethods.journalFailureDetail;
+    pub const logJournalFailure = PublishMethods.logJournalFailure;
+    pub const publishHealth = PublishMethods.publishHealth;
+    const WorkerMethods = @import("worker.zig").Methods(@This());
+    pub const start = WorkerMethods.start;
+    pub const stop = WorkerMethods.stop;
+    const CommandMethods = @import("command.zig").Methods(@This());
+    pub const status = CommandMethods.status;
+    pub const knowledge = CommandMethods.knowledge;
+    pub const confirmationKnown = CommandMethods.confirmationKnown;
+    pub const confirmedCount = CommandMethods.confirmedCount;
+    pub const formatListSubject = CommandMethods.formatListSubject;
+    pub const commandAuth = CommandMethods.commandAuth;
+    pub const readinessReport = CommandMethods.readinessReport;
+    pub const initializeObservationCache = CommandMethods.initializeObservationCache;
+    pub const findConfigJail = CommandMethods.findConfigJail;
+    pub const command = CommandMethods.command;
 };
 
 const Shutdown = struct { loop: *loop_mod.EventLoop, coordinator: *Coordinator };

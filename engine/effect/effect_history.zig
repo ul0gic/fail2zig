@@ -95,7 +95,7 @@ pub const Checkpoint = struct {
     last_sequence: u64 = 0,
     total_confirmed: u64 = 0,
     confirmed_watermark_us: i64 = 0,
-    rolling_digest: [32]u8 = [_]u8{0} ** 32,
+    rolling_digest: [32]u8 = @as([32]u8, @splat(0)),
 
     pub fn validate(self: Checkpoint) Error!void {
         if (std.mem.allEqual(u8, &self.generation, 0) or std.mem.allEqual(u8, &self.installation, 0) or

@@ -144,7 +144,7 @@ pub const EffectiveIgnore = struct {
     }
 
     fn hostEntry(address: shared.IpAddress) types.IgnoreEntry {
-        var bytes = [_]u8{0} ** 16;
+        var bytes = @as([16]u8, @splat(0));
         return switch (address) {
             .ipv4 => |bits| blk: {
                 std.mem.writeInt(u32, bytes[0..4], bits, .big);

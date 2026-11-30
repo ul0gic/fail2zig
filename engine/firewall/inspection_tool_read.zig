@@ -349,7 +349,7 @@ pub fn parseIpset(builder: *Builder, output: []const u8, v6: bool) Error!bool {
     return created;
 }
 
-pub fn readTools(self: *Inspector, builder: *Builder, timer: *std.time.Timer) Error!void {
+pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) Error!void {
     defer self.live_bytes = 0;
     var presence: [2]bool = undefined;
     for ([_][]const u8{ self.iptables_path, self.ip6tables_path }, 0..) |binary, index| {

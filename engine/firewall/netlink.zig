@@ -4,6 +4,8 @@
 // Holds: A dump completes only on NLMSG_DONE for its own sequence; NLM_F_DUMP_INTR or a changed generation fails it as interrupted.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const native_endian = @import("builtin").cpu.arch.endian();
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -129,7 +131,7 @@ pub fn sendKernel(sock: *NetlinkSocket, bytes: []const u8, timeout_ms: u64) Erro
     const value = posix.timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast((timeout_ms % 1000) * 1000) };
     posix.setsockopt(sock.fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, mem.asBytes(&value)) catch return error.SocketFailed;
     var address = linux.sockaddr.nl{ .pid = 0, .groups = 0 };
-    const sent = posix.sendto(sock.fd, bytes, 0, @ptrCast(&address), @sizeOf(linux.sockaddr.nl)) catch |err| return switch (err) {
+    const sent = sys.sendto(sock.fd, bytes, 0, @ptrCast(&address), @sizeOf(linux.sockaddr.nl)) catch |err| return switch (err) {
         error.WouldBlock => error.Timeout,
         else => error.SendFailed,
     };
@@ -232,7 +234,7 @@ pub const Acknowledgments = struct {
 pub fn receiveAcknowledgments(sock: *NetlinkSocket, required: []const u32, related: []const u32, timeout_ms: u64) Error!void {
     if (timeout_ms == 0 or timeout_ms > 2000) return error.InvalidArgument;
     var state = try Acknowledgments.init(required, related, sock.port_id);
-    var timer = std.time.Timer.start() catch return error.SocketFailed;
+    var timer = shared.clock.Timer.start() catch return error.SocketFailed;
     var bytes: [8192]u8 = undefined;
     var datagrams: usize = 0;
     while (!state.complete()) {
@@ -272,7 +274,7 @@ pub const NetlinkSocket = struct {
 
     pub fn init(protocol: u32) Error!NetlinkSocket {
         const flags = posix.SOCK.RAW | posix.SOCK.CLOEXEC;
-        const fd = posix.socket(posix.AF.NETLINK, flags, @intCast(protocol)) catch |err| switch (err) {
+        const fd = sys.socket(posix.AF.NETLINK, flags, @intCast(protocol)) catch |err| switch (err) {
             error.ProtocolNotSupported,
             error.AddressFamilyNotSupported,
             error.ProtocolFamilyNotAvailable,
@@ -280,16 +282,16 @@ pub const NetlinkSocket = struct {
             error.PermissionDenied => return error.PermissionDenied,
             else => return error.SocketFailed,
         };
-        errdefer posix.close(fd);
+        errdefer sys.close(fd);
 
         var addr: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
-        posix.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
+        sys.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
             return error.SocketFailed;
         };
 
         var sa: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
         var sa_len: posix.socklen_t = @sizeOf(linux.sockaddr.nl);
-        posix.getsockname(fd, @ptrCast(&sa), &sa_len) catch {
+        sys.getsockname(fd, @ptrCast(&sa), &sa_len) catch {
             return error.SocketFailed;
         };
 
@@ -314,7 +316,7 @@ pub const NetlinkSocket = struct {
     }
 
     pub fn close(self: *NetlinkSocket) void {
-        posix.close(self.fd);
+        sys.close(self.fd);
         self.fd = -1;
     }
 
@@ -326,7 +328,7 @@ pub const NetlinkSocket = struct {
 
     pub fn send(self: *NetlinkSocket, msg: []const u8) Error!void {
         var addr: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
-        const n = posix.sendto(
+        const n = sys.sendto(
             self.fd,
             msg,
             0,
@@ -339,7 +341,7 @@ pub const NetlinkSocket = struct {
     }
 
     pub fn recv(self: *NetlinkSocket, buf: []u8) Error![]u8 {
-        const n = posix.recv(self.fd, buf, 0) catch |err| switch (err) {
+        const n = sys.recv(self.fd, buf, 0) catch |err| switch (err) {
             error.WouldBlock => return error.Timeout,
             else => return error.RecvFailed,
         };
@@ -378,7 +380,7 @@ pub const NetlinkSocket = struct {
         if (use_bitset) {
             bits = if (expected_seqs.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(expected_seqs.len)) - 1;
         }
-        var done_flags = [_]bool{false} ** 256;
+        var done_flags = @as([256]bool, @splat(false));
 
         while (true) {
             const anyPending = if (use_bitset) bits != 0 else blk: {

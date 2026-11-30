@@ -4,6 +4,8 @@
 // Holds: Generated states and result files are never overwritten: an existing one is refused, and new ones are created owner-only.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const engine = @import("engine_test");
 const durable = engine.core.record_store;
 const effects = engine.core.native_effect;
@@ -141,12 +143,12 @@ const SqliteApi = struct {
     const Stat = struct { calls: u64 = 0, ns: u64 = 0 };
     var original: Api = undefined;
     var totals: struct { prepare: Stat = .{}, step: Stat = .{}, finalize: Stat = .{}, exec: Stat = .{} } = .{};
-    var timer: std.time.Timer = undefined;
+    var timer: shared.clock.Timer = undefined;
     var installed = false;
 
     fn install(api: *Api) !void {
         if (!installed) {
-            timer = try std.time.Timer.start();
+            timer = try shared.clock.Timer.start();
             original = api.*;
             installed = true;
         }
@@ -348,7 +350,7 @@ const Gen = struct {
         const path = try std.fmt.allocPrint(allocator, "{s}/fail2zig.sqlite", .{dir});
         errdefer allocator.free(path);
         try std.fs.cwd().access(path, .{});
-        const placeholder = try effects.Installation.init([_]u8{1} ** 16, .nftables, "attach");
+        const placeholder = try effects.Installation.init(@as([16]u8, @splat(1)), .nftables, "attach");
         const self = try allocator.create(Gen);
         self.* = .{ .allocator = allocator, .path = path, .options = options, .installation = placeholder, .consumer = try history.Consumer.init(placeholder, historyPolicyGeneration()), .jails = std.ArrayList(Jail).init(allocator), .leases = std.ArrayList(Lease).init(allocator), .phases = std.ArrayList(Phase).init(allocator), .maintenance = options.normalize };
         return self;
@@ -745,7 +747,7 @@ const Gen = struct {
     // Holds: The clock starts at or above every persisted floor and never lowers one; a floor past wall time is reported, not repaired.
     fn scheduleClock(self: *Gen) !void {
         const schedule = &self.report.schedule;
-        const wall = std.time.microTimestamp();
+        const wall = shared.clock.microTimestamp();
         if (try self.stored("Store.receiptClock", self.store.receiptClock())) |floor| schedule.receipt_floor_us = floor.us;
         if (try self.stored("Store.admissionClock", self.store.admissionClock())) |floor| schedule.admission_floor_us = floor.us;
         const floor = @max(schedule.receipt_floor_us orelse wall, schedule.admission_floor_us orelse wall);
@@ -754,7 +756,7 @@ const Gen = struct {
         self.clock.now = schedule.start_us;
     }
     fn appendBans(self: *Gen) !void {
-        var sample = try std.time.Timer.start();
+        var sample = try shared.clock.Timer.start();
         _ = try self.cacheSample();
         while (self.cycle < self.options.count) {
             self.syncClock();
@@ -770,10 +772,10 @@ const Gen = struct {
         report.history.checkpoint = self.consumer.live.last_sequence;
         report.history.backlog = report.history.head -| report.history.checkpoint;
         report.schedule.end_us = self.clock.now;
-        report.schedule.wall_end_us = std.time.microTimestamp();
+        report.schedule.wall_end_us = shared.clock.microTimestamp();
     }
     fn syncClock(self: *Gen) void {
-        self.clock.now = @max(self.clock.now, std.time.microTimestamp());
+        self.clock.now = @max(self.clock.now, shared.clock.microTimestamp());
     }
     fn cacheSample(self: *Gen) !struct { hits: i64, misses: i64 } {
         var hits: i64 = 0;
@@ -783,7 +785,7 @@ const Gen = struct {
         if (sqlite3_db_status64(@ptrCast(self.store.db), sqlite_dbstatus_cache_miss, &misses, &highwater, 1) != 0) return error.FixtureCacheStatus;
         return .{ .hits = hits, .misses = misses };
     }
-    fn sampleChunk(self: *Gen, timer: *std.time.Timer) !void {
+    fn sampleChunk(self: *Gen, timer: *shared.clock.Timer) !void {
         const cache = try self.cacheSample();
         try self.report.chunks.append(self.allocator, .{ .cycle = self.cycle, .elapsed_ns = timer.lap(), .cache_hits = cache.hits, .cache_misses = cache.misses });
     }
@@ -879,7 +881,7 @@ fn runPinned(gen: *Gen) !void {
 }
 fn runAttach(gen: *Gen) !void {
     const report = &gen.report;
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     try gen.openStore();
     gen.installation = try gen.stored("Store.readInstallation", gen.store.readInstallation()) orelse return error.FixtureMissingInstallation;
     gen.consumer = try history.Consumer.init(gen.installation, historyPolicyGeneration());
@@ -1266,7 +1268,7 @@ fn runCase(gen: *Gen, body: anytype, args: anytype) !Outcome {
             gen.refusal = .{ .cycle = gen.cycle, .operation = gen.store_failure.?.operation, .error_name = @errorName(failure) };
         } else outcome.harness_failure = @errorName(failure);
     };
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     gen.closeStore();
     gen.report.timings.close = timer.read();
     return outcome;
@@ -1379,7 +1381,7 @@ fn writeAddress(ws: anytype, index: u64) !void {
 // Holds: Pool and history runs only record observations; their complete event states acceptance_claimed = false.
 const PoolLog = struct {
     file: std.fs.File,
-    timer: std.time.Timer,
+    timer: shared.clock.Timer,
     overall_peak: i64 = 0,
     const memoryUsed = @extern(*const fn () callconv(.c) i64, .{ .name = "sqlite3_memory_used" });
     const memoryHighwater = @extern(*const fn (c_int) callconv(.c) i64, .{ .name = "sqlite3_memory_highwater" });
@@ -1394,7 +1396,7 @@ const PoolLog = struct {
     fn memory(self: *PoolLog, gen: ?*Gen, label: []const u8) !void {
         const peak = memoryHighwater(1);
         self.overall_peak = @max(self.overall_peak, peak);
-        var values = [_]i64{0} ** 5;
+        var values = @as([5]i64, @splat(0));
         if (gen) |g| {
             for ([_]c_int{ 1, 2, 3, 7, 8 }, &values) |op, *value| {
                 var unused: i64 = 0;
@@ -1492,7 +1494,7 @@ fn poolPolicy(maxretry: u16, limit: u32, permanent: bool, enforce: bool) retry.P
 }
 fn poolSubject(index: u64, ipv6: bool) detection.Subject {
     if (!ipv6) return host(198, 19, @truncate(index >> 8), @truncate(index));
-    var address = [_]u8{0} ** 16;
+    var address = @as([16]u8, @splat(0));
     address[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
     std.mem.writeInt(u64, address[8..16], index, .big);
     return .{ .v6 = address };
@@ -1846,7 +1848,7 @@ fn poolOrder(log: *PoolLog, allocator: std.mem.Allocator, dir: []const u8) !void
     const gen = try poolNew(allocator, dir, "pool-order");
     defer gen.destroy();
     for (0..64) |i| {
-        var name = [_]u8{'x'} ** 64;
+        var name = @as([64]u8, @splat('x'));
         _ = try std.fmt.bufPrint(name[0..8], "pool-{d:0>2}-", .{63 - i});
         _ = try poolJail(gen, &name, poolPolicy(2, 17, false, false));
     }
@@ -2104,7 +2106,7 @@ fn poolResource(log: *PoolLog, allocator: std.mem.Allocator, dir: []const u8) !v
     const gen = try poolNew(allocator, dir, "pool-resource");
     defer gen.destroy();
     for (0..64) |i| {
-        var name = [_]u8{'x'} ** 64;
+        var name = @as([64]u8, @splat('x'));
         _ = try std.fmt.bufPrint(name[0..8], "pool-{d:0>2}-", .{63 - i});
         _ = try poolJail(gen, &name, poolPolicy(if (i < 32) 2 else 1, 65536, false, i >= 32));
     }
@@ -2168,12 +2170,12 @@ fn runPoolContract(allocator: std.mem.Allocator, dir: []const u8, options: []con
     if (options.len != 0 and !resource) return error.InvalidOption;
     _ = std.c.umask(0o077);
     try std.fs.cwd().makePath(dir);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
+    try sys.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
     const path = try std.fmt.allocPrint(allocator, "{s}/pool-contract.jsonl", .{dir});
     defer allocator.free(path);
     const file = try std.fs.cwd().createFile(path, .{ .exclusive = true, .mode = 0o600 });
     defer file.close();
-    var log = PoolLog{ .file = file, .timer = try std.time.Timer.start() };
+    var log = PoolLog{ .file = file, .timer = try shared.clock.Timer.start() };
     const exe = try std.fs.selfExePathAlloc(allocator);
     defer allocator.free(exe);
     var exe_hash: [64]u8 = undefined;
@@ -2219,7 +2221,7 @@ const HistoryAttach = struct {
         var stream = try gen.store.statement("SELECT revision,head,retained_from FROM confirmed_history_stream WHERE id=1;");
         defer stream.deinit();
         if (!try stream.row()) return error.FixtureUnexpectedValue;
-        try self.log.emit(.{ .event = "history_progress", .label = label, .round = self.round, .chunk = self.chunk, .requested_rounds = self.rounds, .completed_rounds = self.completed_rounds, .committed_fixture_records = self.records, .stream_revision = try stream.signed(0), .head = try stream.signed(1), .retained_from = try stream.signed(2), .saved_checkpoint = gen.consumer.live.last_sequence, .saved_checkpoint_revision = gen.consumer.revision, .backlog = @as(u64, @intCast(try stream.signed(1))) -| gen.consumer.live.last_sequence, .pending_receipts = try gen.store.integer("SELECT count(*) FROM pending_receipts;"), .clock_us = gen.clock.now, .wall_us = std.time.microTimestamp(), .floors = try self.floors(), .elapsed_ns = self.log.timer.read(), .autocommit = gen.store.api.get_autocommit(gen.store.db), .inline_work_left = gen.store.retry_admission_work_left, .target_hint = gen.store.retry_admission_target_hint, .reopen_required = gen.store.reopen_required, .rollback_error_code = gen.store.rollback_error_code });
+        try self.log.emit(.{ .event = "history_progress", .label = label, .round = self.round, .chunk = self.chunk, .requested_rounds = self.rounds, .completed_rounds = self.completed_rounds, .committed_fixture_records = self.records, .stream_revision = try stream.signed(0), .head = try stream.signed(1), .retained_from = try stream.signed(2), .saved_checkpoint = gen.consumer.live.last_sequence, .saved_checkpoint_revision = gen.consumer.revision, .backlog = @as(u64, @intCast(try stream.signed(1))) -| gen.consumer.live.last_sequence, .pending_receipts = try gen.store.integer("SELECT count(*) FROM pending_receipts;"), .clock_us = gen.clock.now, .wall_us = shared.clock.microTimestamp(), .floors = try self.floors(), .elapsed_ns = self.log.timer.read(), .autocommit = gen.store.api.get_autocommit(gen.store.db), .inline_work_left = gen.store.retry_admission_work_left, .target_hint = gen.store.retry_admission_target_hint, .reopen_required = gen.store.reopen_required, .rollback_error_code = gen.store.rollback_error_code });
     }
     fn facts(self: *HistoryAttach, label: []const u8) !void {
         const gen = self.gen;
@@ -2232,7 +2234,7 @@ const HistoryAttach = struct {
         var retention = try gen.store.statement("SELECT generation,max_matches,state,sweep_cursor,retry_evidence_sweep_cursor,history_subject_sweep_cursor FROM retention_policy WHERE id=1;");
         defer retention.deinit();
         if (!try retention.row()) return error.FixtureUnexpectedValue;
-        const wall = std.time.microTimestamp();
+        const wall = shared.clock.microTimestamp();
         const observed_floors = try self.floors();
         try self.log.emit(.{ .event = "history_facts", .label = label, .round = self.round, .completed_rounds = self.completed_rounds, .table_names = key_tables, .counts = counts, .record_detections = try gen.store.integer("SELECT count(*) FROM record_detections;"), .original_source_cursors_sha256 = cursors[0..], .checkpoint_payloads_sha256 = checkpoints[0..], .retention_generation = try retention.signed(0), .retention_max_matches = try retention.signed(1), .retention_state = try retention.signed(2), .retention_sweep = try retention.signed(3), .retry_evidence_sweep = try retention.optionalSigned(4), .history_subject_sweep = try retention.optionalSigned(5), .main_pages = try gen.store.integer("PRAGMA page_count;"), .free_pages = try gen.store.integer("PRAGMA freelist_count;"), .page_size = try gen.store.integer("PRAGMA page_size;"), .cache_size = try gen.store.integer("PRAGMA cache_size;"), .synchronous = try gen.store.integer("PRAGMA synchronous;"), .clock_us = gen.clock.now, .wall_us = wall, .floors = observed_floors, .future_dated = gen.clock.now > wall or (observed_floors.admission_us orelse gen.clock.now) > wall });
         var buffer: [128]u8 = undefined;
@@ -2281,7 +2283,7 @@ const HistoryAttach = struct {
         }
         self.records += 4;
         gen.cycle = self.records;
-        const indices = [_]usize{0} ** 64;
+        const indices = @as([64]usize, @splat(0));
         try gen.settleChunk(&keys, &indices);
         try self.log.memory(gen, "history-chunk");
         try self.progress("chunk");
@@ -2360,7 +2362,7 @@ const HistoryAttach = struct {
             try self.facts("round");
         }
         try self.facts("final");
-        const wall = std.time.microTimestamp();
+        const wall = shared.clock.microTimestamp();
         const observed_floors = try self.floors();
         try self.log.emit(.{ .event = "complete", .requested_rounds = self.rounds, .completed_rounds = self.completed_rounds, .committed_fixture_records = self.records, .ceiling_requested = self.rounds == 64, .qualification_only = self.rounds < 64, .clock_us = gen.clock.now, .wall_us = wall, .floors = observed_floors, .daemon_startable_clock = gen.clock.now <= wall and (observed_floors.admission_us orelse gen.clock.now) <= wall, .elapsed_ns = self.log.timer.read(), .acceptance_claimed = false });
     }
@@ -2389,7 +2391,7 @@ fn runHistoryAttach(allocator: std.mem.Allocator, dir: []const u8, arguments: []
     defer allocator.free(path);
     const file = try std.fs.cwd().createFile(path, .{ .exclusive = true, .mode = 0o600 });
     defer file.close();
-    var log = PoolLog{ .file = file, .timer = try std.time.Timer.start() };
+    var log = PoolLog{ .file = file, .timer = try shared.clock.Timer.start() };
     const exe = try std.fs.selfExePathAlloc(allocator);
     defer allocator.free(exe);
     var binary: [64]u8 = undefined;
@@ -2457,7 +2459,7 @@ pub fn main() !u8 {
     const dir = argv[2];
     if (shape != .attach) {
         try std.fs.cwd().makePath(dir);
-        try std.posix.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
+        try sys.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
     }
     const manifest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, if (shape == .attach) "fixture-attach.json" else "manifest.json" });
     defer allocator.free(manifest_path);
@@ -2502,7 +2504,7 @@ pub fn main() !u8 {
     try ws.write(if (options.sync == .off) "OFF on the generator connection (construction speed only; not a durability or timing result)" else "FULL (runtime default)");
 
     var failed = false;
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     if (shape == .@"oracle-cases") {
         try ws.objectField("states");
         try ws.beginArray();
@@ -2558,7 +2560,7 @@ pub fn main() !u8 {
             try writeAttach(&ws, gen, &publication);
             if (publication.claimed and !publication.ok()) failed = true;
         }
-        var audit_timer = try std.time.Timer.start();
+        var audit_timer = try shared.clock.Timer.start();
         try ws.objectField("state");
         if (options.audit == .full) try writeState(&ws, gen, "final", gen.path) else try ws.write(null);
         gen.report.timings.audit = audit_timer.read();

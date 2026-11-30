@@ -4,6 +4,8 @@
 // Holds: Output past the caller's buffer, stderr past 4 KiB or a run past timeout_ms fails it; an unreaped child is killed and reaped.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const records = @import("source_record.zig");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
@@ -120,18 +122,18 @@ pub fn execute(a: std.mem.Allocator, args: []const []const u8, output: []u8, dia
     defer {
         if (!reaped) {
             std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-            _ = std.posix.waitpid(child.id, 0);
+            _ = sys.waitpid(child.id, 0);
         }
         if (child.stdout) |file| file.close();
         if (child.stderr) |file| file.close();
-        if (child.err_pipe) |fd| std.posix.close(fd);
+        if (child.err_pipe) |fd| sys.close(fd);
     }
     const pipes = [_]std.fs.File{ child.stdout.?, child.stderr.? };
     for (pipes) |file| {
-        const flags = try std.posix.fcntl(file.handle, std.posix.F.GETFL, 0);
-        _ = try std.posix.fcntl(file.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        const flags = try sys.fcntl(file.handle, std.posix.F.GETFL, 0);
+        _ = try sys.fcntl(file.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
     }
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     var eof = [_]bool{ false, false };
     var used: usize = 0;
     var status: u32 = 0;
@@ -159,7 +161,7 @@ pub fn execute(a: std.mem.Allocator, args: []const []const u8, output: []u8, dia
             }
         }
         if (!reaped) {
-            const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+            const result = sys.waitpid(child.id, std.posix.W.NOHANG);
             if (result.pid != 0) {
                 status = result.status;
                 reaped = true;
