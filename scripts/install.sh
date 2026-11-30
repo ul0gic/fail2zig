@@ -105,23 +105,13 @@ fi
 
 
 detect_target() {
-  local arch endian
+  local arch
   arch="$(uname -m)"
   case "${arch}" in
     x86_64|amd64) echo "x86_64-linux-musl" ;;
     aarch64|arm64) echo "aarch64-linux-musl" ;;
-    armv7l|armv8l) echo "arm-linux-musleabihf" ;;
-    mips|mipsel)
-      require_cmd od
-      # Why: ELF header byte 5 is EI_DATA: 1 is little-endian, 2 big-endian (/usr/include/elf.h).
-      endian="$(od -An -tu1 -j5 -N1 /proc/self/exe)"
-      case "${endian//[[:space:]]/}" in
-        1) echo "mipsel-linux-musleabi" ;;
-        2) echo "mips-linux-musleabi" ;;
-        *) die "cannot determine MIPS ELF endianness" ;;
-      esac ;;
     *)
-      die "unsupported architecture: ${arch}"
+      die "unsupported architecture: ${arch}. fail2zig is built for x86_64 and aarch64 only; nothing was installed"
       ;;
   esac
 }

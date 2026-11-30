@@ -98,12 +98,6 @@ jobs:
             cpu: baseline
           - target: aarch64-linux-musl
             cpu: baseline
-          - target: arm-linux-musleabihf
-            cpu: baseline
-          - target: mips-linux-musleabi
-            cpu: mips32r2
-          - target: mipsel-linux-musleabi
-            cpu: mips32r2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
