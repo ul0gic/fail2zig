@@ -208,7 +208,7 @@ pub const ScopeItem = struct {
     match: ?[]const u8 = null,
 };
 
-// Does:  One jail's items as a window: items is the slice that starts at offset, count is the jail's total.
+// Does:  One jail's items as a window: items starts at offset; count is the jail's total, or its live rows when the page ends inside them.
 pub const JailScopes = struct {
     name: []const u8,
     items: []const ScopeItem,

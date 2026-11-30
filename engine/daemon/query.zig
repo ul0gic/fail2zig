@@ -349,6 +349,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (selected != null and selected.? != i) break;
                 var live: usize = undefined;
                 var start: usize = 0;
+                var live_fills = false;
                 var ban: BanCapture = undefined;
                 {
                     self.mutex.lockUncancelable(shared.runtime.io());
@@ -364,9 +365,11 @@ pub fn Methods(comptime Coordinator: type) type {
                         jails[i].count = live;
                         break;
                     }
-                    ban = try self.captureBan(memory, jails[i].name);
+                    // Why: Live rows that run past the page fill it and prove another page exists, so configured bans are not read.
+                    live_fills = live > start and live - start > storage.len - filled;
+                    if (!live_fills) ban = try self.captureBan(memory, jails[i].name);
                 }
-                const expired_count = try readExpired(reader, ban, now, &expired);
+                const expired_count = if (live_fills) 0 else try readExpired(reader, ban, now, &expired);
                 const total = live + expired_count;
                 if (start > total) return error.InvalidatedCursor;
                 const take = @min(storage.len - filled, total - start);
