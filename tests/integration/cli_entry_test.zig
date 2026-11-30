@@ -71,6 +71,31 @@ test "cli entry: only one executable is installed" {
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "zig-out/bin/fail2zig-client", .{}));
 }
 
+test "cli entry: operator help exits successfully when its stdout pipe has no reader" {
+    const posix = std.posix;
+    const linux = std.os.linux;
+    // Why: Closing the reader before fork makes the first write fail regardless of scheduling.
+    const pipe = try sys.pipe2(.{});
+    sys.close(pipe[0]);
+    defer sys.close(pipe[1]);
+
+    const child = try sys.fork();
+    if (child == 0) {
+        // Why: A supervisor may ignore or block SIGPIPE, so the child resets both and the executable alone must handle it.
+        posix.sigaction(.PIPE, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        var signals = posix.sigemptyset();
+        posix.sigaddset(&signals, .PIPE);
+        posix.sigprocmask(posix.SIG.UNBLOCK, &signals, null);
+        if (linux.errno(linux.dup2(pipe[1], posix.STDOUT_FILENO)) != .SUCCESS) linux.exit_group(126);
+        if (pipe[1] != posix.STDOUT_FILENO) sys.close(pipe[1]);
+        _ = linux.execve(exe, &.{ exe, "help", "ban", null }, &.{null});
+        linux.exit_group(127);
+    }
+    const result = sys.waitpid(child, 0);
+    try testing.expect(posix.W.IFEXITED(result.status));
+    try testing.expectEqual(@as(u8, 0), posix.W.EXITSTATUS(result.status));
+}
+
 test "cli entry: local help and version come from the same artifact and never name a second binary" {
     const a = testing.allocator;
     std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
