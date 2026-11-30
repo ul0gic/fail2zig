@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds the fail2zig executable with SQLite compiled in, and defines the test, probe, fixture and diagnostic-marker check steps.
+// Does:  Builds the fail2zig executable with SQLite compiled in, and defines the check, test, probe, fixture and marker-check steps.
 // Holds: -Ddiag=true is refused when -Dstrip, RELEASE_TAG or a tag ref marks a release build.
 
 const std = @import("std");
@@ -90,6 +90,13 @@ pub fn build(b: *std.Build) void {
         .root_module = engine_mod,
     });
     b.installArtifact(engine_exe);
+
+    // Why: A compile step that nothing installs or runs emits no binary, so this reports compile errors without LLVM code generation.
+    const engine_check = b.addExecutable(.{
+        .name = "fail2zig-check",
+        .root_module = engine_mod,
+    });
+    b.step("check", "Report compile errors in the executable without building it").dependOn(&engine_check.step);
 
     const release_lifecycle_mod = b.createModule(.{
         .root_source_file = b.path("tests/e2e/ban_lifecycle.zig"),
