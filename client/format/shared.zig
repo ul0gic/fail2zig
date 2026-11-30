@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Provides the colour, terminal width, table cell, escaping, number and time text, query and plain-line helpers formatters share.
+// Does:  Provides colour, terminal width, table cell, escaping, number and time text, query, plain-line and buffer helpers for formatters.
 // Holds: Text passed through renderDiagnostic or writeEscaped carries no C0, DEL, C1 or bidirectional control codepoint to the terminal.
 
 const std = @import("std");
@@ -266,6 +266,22 @@ fn writeMatchedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, co
     column.* += chunk.len;
 }
 
+// Does:  Holds writes in a buffer and passes the buffered bytes and the next write to the wrapped writer in one call per fill.
+pub const Forwarding = struct {
+    out: *std.Io.Writer,
+    interface: std.Io.Writer,
+
+    pub fn init(out: *std.Io.Writer, buffer: []u8) Forwarding {
+        return .{ .out = out, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Forwarding = @fieldParentPtr("interface", w);
+        const n = try self.out.writeSplatHeader(w.buffered(), data, splat);
+        return w.consume(n);
+    }
+};
+
 pub fn writeMatchedLine(writer: *std.Io.Writer, matches: ?[]const []const u8, columns: usize) !void {
     const out = writer;
     const label = "  Matched: ";
@@ -420,7 +436,12 @@ pub fn formatQuery(
                 return;
             };
             defer parsed.deinit();
-            if (fmt == .plain) try plain(writer, parsed.value) else try table(writer, parsed.value, color);
+            // Why: Rows go out a cell and a padding byte at a time and stdout has no buffer, so without this each one is its own write.
+            var buffer: [4096]u8 = undefined;
+            var forwarding = Forwarding.init(writer, &buffer);
+            const out = &forwarding.interface;
+            if (fmt == .plain) try plain(out, parsed.value) else try table(out, parsed.value, color);
+            try out.flush();
         },
     }
 }

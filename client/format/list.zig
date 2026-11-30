@@ -13,6 +13,7 @@ const renderDiagnostic = @import("shared.zig").renderDiagnostic;
 const repeatChar = @import("shared.zig").repeatChar;
 const matchedText = @import("shared.zig").matchedText;
 const writeMatchedLine = @import("shared.zig").writeMatchedLine;
+const Forwarding = @import("shared.zig").Forwarding;
 const padRightPrint = @import("shared.zig").padRightPrint;
 const formatRemaining = @import("shared.zig").formatRemaining;
 const formatOptU32Local = @import("shared.zig").formatOptU32Local;
@@ -73,11 +74,16 @@ fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writ
             defer parsed.deinit();
 
             const now = shared.clock.timestamp();
+            // Why: Rows go out a cell and a padding byte at a time and stdout has no buffer, so without this each one is its own write.
+            var buffer: [4096]u8 = undefined;
+            var forwarding = Forwarding.init(writer, &buffer);
+            const out = &forwarding.interface;
             if (fmt == .plain) {
-                try writeListPlain(writer, parsed.value, now, details);
+                try writeListPlain(out, parsed.value, now, details);
             } else {
-                try writeListTable(writer, parsed.value, color, now, columns, details);
+                try writeListTable(out, parsed.value, color, now, columns, details);
             }
+            try out.flush();
         },
     }
 }
