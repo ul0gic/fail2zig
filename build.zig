@@ -89,6 +89,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    release_lifecycle_mod.addImport("shared", shared_mod);
     const release_lifecycle_exe = b.addExecutable(.{
         .name = "fail2zig-release-lifecycle",
         .root_module = release_lifecycle_mod,
