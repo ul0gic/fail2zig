@@ -292,8 +292,10 @@ SERVICE_UID="$(id -u "$SYSTEM_USER" 2>/dev/null || :)"
 SOCKET_PATH=/run/fail2zig/fail2zig.sock
 if [ -f "$CONFIG_DIR/config.toml" ]; then
   [ ! -L "$CONFIG_DIR/config.toml" ] || die "refusing symlink configuration"
-  effective="$("$DAEMON_STAGED" --config "$CONFIG_DIR/config.toml" --test-config 2>/dev/null)" ||
-    die "configuration does not validate with this release; run: ${DAEMON_STAGED} --config ${CONFIG_DIR}/config.toml --test-config"
+  # Why: curl creates the verified release file without execute permission, and dry-run also runs this check.
+  chmod 0700 "$DAEMON_STAGED"
+  effective="$("$DAEMON_STAGED" --config "$CONFIG_DIR/config.toml" --test-config)" ||
+    die "staged fail2zig could not check ${CONFIG_DIR}/config.toml (exit $?)"
   STATE_FILE="$(printf '%s\n' "$effective" | sed -n 's/^config: state_file=//p')"
   SOCKET_PATH="$(printf '%s\n' "$effective" | sed -n 's/^config: socket_path=//p')"
   for path in "$STATE_FILE" "$SOCKET_PATH"; do
