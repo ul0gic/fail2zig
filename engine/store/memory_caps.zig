@@ -14,7 +14,7 @@ pub const max_examined_rows: usize = 32;
 const warn_interval_us: i64 = 60 * 1_000_000;
 
 pub const MemoryTable = enum { retired, summaries };
-const table_count = @typeInfo(MemoryTable).@"enum".fields.len;
+const table_count = @typeInfo(MemoryTable).@"enum".field_names.len;
 
 pub const Evictions = struct {
     total: [table_count]u64 = @as([table_count]u64, @splat(0)),
@@ -22,11 +22,11 @@ pub const Evictions = struct {
     warned_us: [table_count]?i64 = @as([table_count]?i64, @splat(null)),
 
     pub fn count(self: *const Evictions, table: MemoryTable) u64 {
-        return self.total[@intFromEnum(table)];
+        return self.total[@backingInt(table)];
     }
 
     fn note(self: *Evictions, table: MemoryTable, evicted: u32, now_us: i64) void {
-        const index = @intFromEnum(table);
+        const index = @backingInt(table);
         self.total[index] +|= evicted;
         self.unreported[index] +|= evicted;
         if (self.warned_us[index]) |last| if (now_us - last < warn_interval_us) return;

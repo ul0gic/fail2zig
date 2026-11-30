@@ -28,25 +28,33 @@ pub const ExitCode = enum(u8) {
     uncertain_effect = 5,
 };
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    shared.runtime.set(init.io);
+    const allocator = init.gpa;
 
-    const raw_argv = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, raw_argv);
+    const raw_argv = try init.minimal.args.toSlice(init.arena.allocator());
     const argv: []const []const u8 = if (raw_argv.len > 0) raw_argv[1..] else raw_argv;
 
-    const code = run(allocator, argv, null, std.io.getStdOut().writer(), std.io.getStdErr().writer());
-    std.process.exit(@intFromEnum(code));
+    // Why: Both streams write straight to their descriptors so stdout and stderr lines keep their relative order.
+    var stdout_writer = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
+    var stderr_writer = std.Io.File.stderr().writerStreaming(shared.runtime.io(), &.{});
+    const code = run(allocator, argv, null, &stdout_writer.interface, &stderr_writer.interface);
+    std.process.exit(@backingInt(code));
+}
+
+// Does:  Returns the stdout file's own write error behind a WriteFailed, so a closed pipe still reads as BrokenPipe.
+fn outputError(err: anyerror, stdout: *std.Io.Writer) anyerror {
+    if (err != error.WriteFailed or stdout.vtable != std.Io.File.Writer.initInterface(&.{}).vtable) return err;
+    const file_writer: *std.Io.File.Writer = @alignCast(@fieldParentPtr("interface", stdout));
+    return file_writer.err orelse err;
 }
 
 pub fn run(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
     configured_socket: ?[]const u8,
-    stdout: anytype,
-    stderr: anytype,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
 ) ExitCode {
     var diag: args.ParseDiag = .{};
     var parsed = args.parse(argv, &diag) catch {
@@ -169,7 +177,7 @@ pub fn run(
 
 const ScopeSpec = struct { address: []const u8, prefix: ?u8 };
 
-fn scopeSpec(ip: []const u8, scope: ?args.Command.ScopeArgs, stderr: anytype) !ScopeSpec {
+fn scopeSpec(ip: []const u8, scope: ?args.Command.ScopeArgs, stderr: *std.Io.Writer) !ScopeSpec {
     const value = scope orelse return .{ .address = ip, .prefix = null };
     switch (value.kind) {
         .host => return .{ .address = ip, .prefix = null },
@@ -201,7 +209,7 @@ fn scopeSpec(ip: []const u8, scope: ?args.Command.ScopeArgs, stderr: anytype) !S
     }
 }
 
-fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, stderr: anytype) ?ExitCode {
+fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, stderr: *std.Io.Writer) ?ExitCode {
     const target = shared.types.IgnoreEntry.parse(target_text) catch {
         stderr.print("error: invalid ban target '{s}'\n", .{target_text}) catch {};
         return .client_error;
@@ -223,21 +231,21 @@ fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, std
                 .host_address => "this host's address",
                 .ssh_peer => "your SSH peer address",
             };
-            stderr.print("error: refusing to ban {s}: {s} {}; use --force to override\n", .{ target_text, reason, protected.matched }) catch {};
+            stderr.print("error: refusing to ban {s}: {s} {f}; use --force to override\n", .{ target_text, reason, protected.matched }) catch {};
             return .daemon_error;
         },
     }
 }
 
-fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, color: format.Color, kind: []const u8, jail: ?[]const u8, limit: ?u32, cursor: ?[]const u8, details: bool, comptime formatter: anytype) ExitCode {
+fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, kind: []const u8, jail: ?[]const u8, limit: ?u32, cursor: ?[]const u8, details: bool, comptime formatter: anytype) ExitCode {
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
-    std.json.stringify(
+    var stream: std.Io.Writer = .fixed(&body_bytes);
+    std.json.Stringify.value(
         .{ .schema_version = @as(u32, 1), .kind = kind, .jail = jail, .limit = limit, .cursor = cursor, .details = @as(?bool, if (details) true else null) },
         .{ .emit_null_optional_fields = false },
-        stream.writer(),
+        &stream,
     ) catch return .client_error;
-    const body = shared.Command.Body.init(stream.getWritten()) catch return .client_error;
+    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
     return doRequestWithHint(
         allocator,
         globals,
@@ -265,7 +273,7 @@ fn continuityUnavailable(arena: std.mem.Allocator, exit: ExitCode, message: []co
     return .{ .report = .{ .unavailable = arena.dupe(u8, message) catch "out of memory" }, .exit = exit };
 }
 
-fn doStatusDetails(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, color: format.Color) ExitCode {
+fn doStatusDetails(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color) ExitCode {
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
         stderr.print("error: {s}\n", .{diag.message()}) catch {};
@@ -289,7 +297,8 @@ fn doStatusDetails(allocator: std.mem.Allocator, globals: args.Globals, stdout: 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const result = pageContinuity(allocator, arena.allocator(), globals);
-    format.formatStatusWithLoss(allocator, stdout, payload, globals.output, color, result.report) catch |e| {
+    format.formatStatusWithLoss(allocator, stdout, payload, globals.output, color, result.report) catch |format_err| {
+        const e = outputError(format_err, stdout);
         if (e == error.BrokenPipe) return .success;
         stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
         return .client_error;
@@ -303,10 +312,10 @@ fn pageContinuity(allocator: std.mem.Allocator, arena: std.mem.Allocator, global
     var pages: usize = 0;
     while (pages < max_continuity_pages) : (pages += 1) {
         var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&body_bytes);
-        std.json.stringify(.{ .schema_version = @as(u32, 1), .kind = "continuity", .limit = continuity_page_limit, .cursor = cursor }, .{ .emit_null_optional_fields = false }, stream.writer()) catch
+        var stream: std.Io.Writer = .fixed(&body_bytes);
+        std.json.Stringify.value(.{ .schema_version = @as(u32, 1), .kind = "continuity", .limit = continuity_page_limit, .cursor = cursor }, .{ .emit_null_optional_fields = false }, &stream) catch
             return continuityUnavailable(arena, .client_error, "could not encode the continuity request");
-        const body = shared.Command.Body.init(stream.getWritten()) catch
+        const body = shared.Command.Body.init(stream.buffered()) catch
             return continuityUnavailable(arena, .client_error, "could not encode the continuity request");
 
         var diag: socket.DiagBuf = .{};
@@ -363,7 +372,7 @@ const ListScopePage = struct {
     next_cursor: ?[]const u8 = null,
 };
 
-fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8, origin_filter: ?shared.types.Origin, details: bool, stdout: anytype, stderr: anytype, color: format.Color, comptime formatter: anytype) ExitCode {
+fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8, origin_filter: ?shared.types.Origin, details: bool, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, comptime formatter: anytype) ExitCode {
     var page_arena = std.heap.ArenaAllocator.init(allocator);
     defer page_arena.deinit();
     var payload: std.ArrayListUnmanaged(u8) = .empty;
@@ -383,13 +392,13 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
         _ = page_arena.reset(.retain_capacity);
         const arena = page_arena.allocator();
         var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&body_bytes);
-        std.json.stringify(
+        var stream: std.Io.Writer = .fixed(&body_bytes);
+        std.json.Stringify.value(
             .{ .schema_version = @as(u32, 1), .kind = "scopes", .jail = jail, .limit = page_limit, .cursor = cursor, .details = @as(?bool, if (details) true else null) },
             .{ .emit_null_optional_fields = false },
-            stream.writer(),
+            &stream,
         ) catch return .client_error;
-        const body = shared.Command.Body.init(stream.getWritten()) catch return .client_error;
+        const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
 
         var diag: socket.DiagBuf = .{};
         var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
@@ -433,57 +442,62 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
             stderr.print("error: list stopped at page {d}: the daemon generation changed during the walk (restart or configuration change), rerun the command\n", .{pages + 1}) catch {};
             return .daemon_error;
         }
-        const writer = payload.writer(allocator);
-        for (page.items) |item| {
-            const scope = item.scope orelse continue;
-            const address = scope.address orelse continue;
-            if (origin_filter) |wanted| {
-                const origin = item.origin orelse continue;
-                if (!std.mem.eql(u8, origin, @tagName(wanted))) continue;
-            }
-            const expired = item.expired orelse false;
-            const permanent = if (item.lease) |lease| std.mem.eql(u8, lease, "permanent") else false;
-            if (!permanent and !expired) if (item.deadline_us) |deadline| if (deadline <= now_us) continue;
-            var subject_buffer: [64]u8 = undefined;
-            const network = if (scope.subject_kind) |kind| std.mem.eql(u8, kind, "network") else false;
-            const subject = (if (network)
-                std.fmt.bufPrint(&subject_buffer, "{s}/{d}", .{ address, scope.prefix orelse 0 })
-            else
-                std.fmt.bufPrint(&subject_buffer, "{s}", .{address})) catch continue;
-            const expiry_us: ?i64 = if (permanent) null else item.deadline_us;
-            if (!first_entry) writer.writeByte(',') catch return walkOutOfMemory(stderr);
-            first_entry = false;
-            const entry = .{
-                .ip = subject,
-                .jail = item.jail,
-                .origin = item.origin,
-                .expired = expired,
-                .expiry_us = expiry_us,
-                .ban_expiry = if (expiry_us) |value| @divFloor(value, 1_000_000) else null,
-                .permanent = permanent,
-                .ban_count = item.ban_count,
-                .enforced = item.confirmed,
-                .confirmed = item.confirmed,
-            };
-            if (details) {
-                var json = std.json.writeStream(writer, .{});
-                json.beginObject() catch return walkOutOfMemory(stderr);
-                inline for (std.meta.fields(@TypeOf(entry))) |field| {
-                    json.objectField(field.name) catch return walkOutOfMemory(stderr);
-                    json.write(@field(entry, field.name)) catch return walkOutOfMemory(stderr);
+        {
+            var payload_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &payload);
+            defer payload = payload_writer.toArrayList();
+            const writer = &payload_writer.writer;
+            for (page.items) |item| {
+                const scope = item.scope orelse continue;
+                const address = scope.address orelse continue;
+                if (origin_filter) |wanted| {
+                    const origin = item.origin orelse continue;
+                    if (!std.mem.eql(u8, origin, @tagName(wanted))) continue;
                 }
-                json.objectField("matches") catch return walkOutOfMemory(stderr);
-                json.write(item.matches orelse &.{}) catch return walkOutOfMemory(stderr);
-                json.endObject() catch return walkOutOfMemory(stderr);
-            } else std.json.stringify(entry, .{}, writer) catch return walkOutOfMemory(stderr);
-            if (payload.items.len > max_list_payload_bytes) {
-                stderr.writeAll("error: list exceeds its 64 MiB client bound; page the bans with the scopes command and --cursor\n") catch {};
-                return .client_error;
+                const expired = item.expired orelse false;
+                const permanent = if (item.lease) |lease| std.mem.eql(u8, lease, "permanent") else false;
+                if (!permanent and !expired) if (item.deadline_us) |deadline| if (deadline <= now_us) continue;
+                var subject_buffer: [64]u8 = undefined;
+                const network = if (scope.subject_kind) |kind| std.mem.eql(u8, kind, "network") else false;
+                const subject = (if (network)
+                    std.fmt.bufPrint(&subject_buffer, "{s}/{d}", .{ address, scope.prefix orelse 0 })
+                else
+                    std.fmt.bufPrint(&subject_buffer, "{s}", .{address})) catch continue;
+                const expiry_us: ?i64 = if (permanent) null else item.deadline_us;
+                if (!first_entry) writer.writeByte(',') catch return walkOutOfMemory(stderr);
+                first_entry = false;
+                const entry = .{
+                    .ip = subject,
+                    .jail = item.jail,
+                    .origin = item.origin,
+                    .expired = expired,
+                    .expiry_us = expiry_us,
+                    .ban_expiry = if (expiry_us) |value| @divFloor(value, 1_000_000) else null,
+                    .permanent = permanent,
+                    .ban_count = item.ban_count,
+                    .enforced = item.confirmed,
+                    .confirmed = item.confirmed,
+                };
+                if (details) {
+                    var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
+                    json.beginObject() catch return walkOutOfMemory(stderr);
+                    inline for (@typeInfo(@TypeOf(entry)).@"struct".field_names) |field_name| {
+                        json.objectField(field_name) catch return walkOutOfMemory(stderr);
+                        json.write(@field(entry, field_name)) catch return walkOutOfMemory(stderr);
+                    }
+                    json.objectField("matches") catch return walkOutOfMemory(stderr);
+                    json.write(item.matches orelse &.{}) catch return walkOutOfMemory(stderr);
+                    json.endObject() catch return walkOutOfMemory(stderr);
+                } else std.json.Stringify.value(entry, .{}, writer) catch return walkOutOfMemory(stderr);
+                if (payload_writer.written().len > max_list_payload_bytes) {
+                    stderr.writeAll("error: list exceeds its 64 MiB client bound; page the bans with the scopes command and --cursor\n") catch {};
+                    return .client_error;
+                }
             }
         }
         const next = page.next_cursor orelse {
             payload.append(allocator, ']') catch return walkOutOfMemory(stderr);
-            formatter(allocator, stdout, payload.items, globals.output, color) catch |e| {
+            formatter(allocator, stdout, payload.items, globals.output, color) catch |format_err| {
+                const e = outputError(format_err, stdout);
                 if (e == error.BrokenPipe) return .success;
                 stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
                 return .client_error;
@@ -501,20 +515,20 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
     return .client_error;
 }
 
-fn walkOutOfMemory(stderr: anytype) ExitCode {
+fn walkOutOfMemory(stderr: *std.Io.Writer) ExitCode {
     stderr.writeAll("error: out of memory while collecting bans\n") catch {};
     return .client_error;
 }
 
-fn doFirewallQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, color: format.Color, query: args.Command.FirewallArgs) ExitCode {
+fn doFirewallQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, query: args.Command.FirewallArgs) ExitCode {
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
-    std.json.stringify(
+    var stream: std.Io.Writer = .fixed(&body_bytes);
+    std.json.Stringify.value(
         .{ .schema_version = @as(u32, 1), .kind = "firewall", .limit = query.limit, .cursor = query.cursor },
         .{ .emit_null_optional_fields = false },
-        stream.writer(),
+        &stream,
     ) catch return .client_error;
-    const body = shared.Command.Body.init(stream.getWritten()) catch return .client_error;
+    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
 
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
@@ -530,7 +544,7 @@ fn doFirewallQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: 
     return renderFirewallResponse(allocator, response, globals.output, stdout, stderr, color, query.details);
 }
 
-fn renderFirewallResponse(allocator: std.mem.Allocator, response: shared.Response, output: format.OutputFormat, stdout: anytype, stderr: anytype, color: format.Color, details: bool) ExitCode {
+fn renderFirewallResponse(allocator: std.mem.Allocator, response: shared.Response, output: format.OutputFormat, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, details: bool) ExitCode {
     if (response == .err and response.err.code == 400 and std.mem.indexOf(u8, response.err.message, "unknown query kind") != null) {
         format.formatError(stderr, response.err.code, "daemon does not support firewall inspection; upgrade and restart the fail2zig daemon", output, color) catch {};
         return .daemon_error;
@@ -552,7 +566,7 @@ pub const AdminSpec = struct {
 
 const StatusHead = struct { generation: []const u8 = "", mutation_revision: u64 = 0 };
 
-pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, spec: AdminSpec) ExitCode {
+pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, spec: AdminSpec) ExitCode {
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
         stderr.print("error: {s}\n", .{diag.message()}) catch {};
@@ -583,8 +597,8 @@ pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: anyt
         return .connection_failed;
     };
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
-    std.json.stringify(
+    var stream: std.Io.Writer = .fixed(&body_bytes);
+    std.json.Stringify.value(
         .{
             .schema_version = @as(u32, 1),
             .kind = spec.kind,
@@ -599,11 +613,11 @@ pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: anyt
             .expected_mutation_revision = head.value.mutation_revision,
         },
         .{ .emit_null_optional_fields = false },
-        stream.writer(),
+        &stream,
     ) catch return .client_error;
-    const body = shared.Command.Body.init(stream.getWritten()) catch return .client_error;
+    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
     var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
-    std.crypto.random.bytes(&request_id);
+    shared.runtime.io().random(&request_id);
     const resp = client.sendCommand(.{ .admin_v1 = .{ .request_id = request_id, .body = body } }) catch {
         stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
         return .connection_failed;
@@ -618,7 +632,8 @@ pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: anyt
         format.formatError(stderr, resp.err.code, payload, globals.output, .{ .enabled = false }) catch {};
         return adminExit(resp);
     }
-    writeAdminOutcome(allocator, stdout, payload, globals.output) catch |e| {
+    writeAdminOutcome(allocator, stdout, payload, globals.output) catch |format_err| {
+        const e = outputError(format_err, stdout);
         if (e != error.BrokenPipe) stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
     };
     return adminExit(resp);
@@ -643,7 +658,7 @@ fn adminExit(resp: shared.Response) ExitCode {
 
 const ignore_unsupported = "daemon does not support ignore commands; upgrade and restart the fail2zig daemon";
 
-fn finishIgnoreAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, resp: shared.Response) ExitCode {
+fn finishIgnoreAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, resp: shared.Response) ExitCode {
     const payload: []const u8 = switch (resp) {
         .ok => |o| o.payload,
         .err => |e| if (std.mem.startsWith(u8, e.message, "{")) e.message else {
@@ -652,13 +667,14 @@ fn finishIgnoreAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout
             return adminExit(resp);
         },
     };
-    format.formatIgnoreOutcome(allocator, stdout, payload, globals.output) catch |e| {
+    format.formatIgnoreOutcome(allocator, stdout, payload, globals.output) catch |format_err| {
+        const e = outputError(format_err, stdout);
         if (e != error.BrokenPipe) stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
     };
     return adminExit(resp);
 }
 
-fn doIgnore(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, color: format.Color, ignore: args.Command.IgnoreArgs) ExitCode {
+fn doIgnore(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, ignore: args.Command.IgnoreArgs) ExitCode {
     if (ignore.jail) |name| _ = parseJailIdRequired(name, stderr) catch return .client_error;
     if (ignore.action == .list) return doIgnoreList(allocator, globals, stdout, stderr, color, ignore.jail);
     const jail = ignore.jail orelse {
@@ -686,11 +702,11 @@ fn doIgnore(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype
     });
 }
 
-fn doIgnoreList(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, color: format.Color, jail: ?[]const u8) ExitCode {
+fn doIgnoreList(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, jail: ?[]const u8) ExitCode {
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
-    std.json.stringify(.{ .schema_version = @as(u32, 1), .kind = "ignore", .jail = jail }, .{ .emit_null_optional_fields = false }, stream.writer()) catch return .client_error;
-    const body = shared.Command.Body.init(stream.getWritten()) catch return .client_error;
+    var stream: std.Io.Writer = .fixed(&body_bytes);
+    std.json.Stringify.value(.{ .schema_version = @as(u32, 1), .kind = "ignore", .jail = jail }, .{ .emit_null_optional_fields = false }, &stream) catch return .client_error;
+    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
         stderr.print("error: {s}\n", .{diag.message()}) catch {};
@@ -703,7 +719,8 @@ fn doIgnoreList(allocator: std.mem.Allocator, globals: args.Globals, stdout: any
     };
     defer resp.deinit(allocator);
     switch (resp) {
-        .ok => |o| format.formatIgnoreList(allocator, stdout, o.payload, globals.output, color, jail) catch |e| {
+        .ok => |o| format.formatIgnoreList(allocator, stdout, o.payload, globals.output, color, jail) catch |format_err| {
+            const e = outputError(format_err, stdout);
             if (e == error.BrokenPipe) return .success;
             stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
             return .client_error;
@@ -732,7 +749,7 @@ const AdminOutcome = struct {
     warning: ?[]const u8 = null,
 };
 
-fn writeAdminOutcome(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat) !void {
+fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat) !void {
     if (fmt == .json) {
         try writer.writeAll(payload);
         if (payload.len == 0 or payload[payload.len - 1] != '\n') try writer.writeAll("\n");
@@ -753,9 +770,9 @@ fn writeAdminOutcome(allocator: std.mem.Allocator, writer: anytype, payload: []c
     }
 }
 
-fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype) ExitCode {
+fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitCode {
     var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
-    std.crypto.random.bytes(&request_id);
+    shared.runtime.io().random(&request_id);
     const body = shared.Command.Body.init("{\"schema_version\":1}") catch return .client_error;
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
@@ -772,7 +789,8 @@ fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype
         .ok => |o| o.payload,
         .err => |e| e.message,
     };
-    writeReloadOutcome(allocator, stdout, payload, globals.output) catch |e| {
+    writeReloadOutcome(allocator, stdout, payload, globals.output) catch |format_err| {
+        const e = outputError(format_err, stdout);
         if (e != error.BrokenPipe) stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
     };
     return switch (resp) {
@@ -787,7 +805,7 @@ fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype
 
 const ReloadOutcome = struct { schema_version: u32 = 0, outcome: []const u8 = "", generation: []const u8 = "", reasons: []const []const u8 = &.{} };
 
-fn writeReloadOutcome(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat) !void {
+fn writeReloadOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat) !void {
     if (fmt == .json) {
         try writer.writeAll(payload);
         if (payload.len == 0 or payload[payload.len - 1] != '\n') try writer.writeAll("\n");
@@ -806,8 +824,8 @@ fn doRequest(
     allocator: std.mem.Allocator,
     globals: args.Globals,
     cmd: shared.Command,
-    stdout: anytype,
-    stderr: anytype,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
     color: format.Color,
     comptime formatter: anytype,
 ) ExitCode {
@@ -818,8 +836,8 @@ fn doRequestWithHint(
     allocator: std.mem.Allocator,
     globals: args.Globals,
     cmd: shared.Command,
-    stdout: anytype,
-    stderr: anytype,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
     color: format.Color,
     comptime formatter: anytype,
     unsupported_hint: ?[]const u8,
@@ -850,14 +868,15 @@ fn renderResponse(
     allocator: std.mem.Allocator,
     resp: shared.Response,
     output: format.OutputFormat,
-    stdout: anytype,
-    stderr: anytype,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
     color: format.Color,
     comptime formatter: anytype,
 ) ExitCode {
     switch (resp) {
         .ok => |o| {
-            formatter(allocator, stdout, o.payload, output, color) catch |e| {
+            formatter(allocator, stdout, o.payload, output, color) catch |format_err| {
+                const e = outputError(format_err, stdout);
                 if (e == error.BrokenPipe) return .success;
                 stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
                 return .client_error;
@@ -873,7 +892,7 @@ fn renderResponse(
 
 fn formatStatusCmd(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload: []const u8,
     fmt: format.OutputFormat,
     color: format.Color,
@@ -883,7 +902,7 @@ fn formatStatusCmd(
 
 fn formatListCmd(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload: []const u8,
     fmt: format.OutputFormat,
     color: format.Color,
@@ -891,17 +910,17 @@ fn formatListCmd(
     return format.formatList(allocator, writer, payload, fmt, color);
 }
 
-fn formatListDetailsCmd(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
+fn formatListDetailsCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
     return format.formatListDetailed(allocator, writer, payload, fmt, color);
 }
 
-fn formatSortedListCmd(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
+fn formatSortedListCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
     const sorted = try list_order.sortPayload(allocator, payload);
     defer allocator.free(sorted);
     try format.formatList(allocator, writer, sorted, fmt, color);
 }
 
-fn formatSortedListDetailsCmd(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
+fn formatSortedListDetailsCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
     const sorted = try list_order.sortPayload(allocator, payload);
     defer allocator.free(sorted);
     try format.formatListDetailed(allocator, writer, sorted, fmt, color);
@@ -909,7 +928,7 @@ fn formatSortedListDetailsCmd(allocator: std.mem.Allocator, writer: anytype, pay
 
 fn formatJailsCmd(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload: []const u8,
     fmt: format.OutputFormat,
     color: format.Color,
@@ -917,24 +936,24 @@ fn formatJailsCmd(
     return format.formatJails(allocator, writer, payload, fmt, color);
 }
 
-fn formatJailsDetailsCmd(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
+fn formatJailsDetailsCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
     return format.formatJailsDetailed(allocator, writer, payload, fmt, color);
 }
 
-fn formatFirewallDetailsCmd(allocator: std.mem.Allocator, writer: anytype, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
+fn formatFirewallDetailsCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
     return format.formatFirewallDetailed(allocator, writer, payload, fmt, color);
 }
 
-fn doDiagClock(allocator: std.mem.Allocator, globals: args.Globals, stdout: anytype, stderr: anytype, color: format.Color, request: args.Command.DiagClockArgs) ExitCode {
+fn doDiagClock(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, request: args.Command.DiagClockArgs) ExitCode {
     var body_bytes: [128]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
+    var stream: std.Io.Writer = .fixed(&body_bytes);
     const written = switch (request) {
-        .show => std.json.stringify(.{ .op = "show" }, .{}, stream.writer()),
-        .rate => |value| std.json.stringify(.{ .op = "rate", .rate = value }, .{}, stream.writer()),
-        .advance => |seconds| std.json.stringify(.{ .op = "advance", .us = seconds * std.time.us_per_s }, .{}, stream.writer()),
+        .show => std.json.Stringify.value(.{ .op = "show" }, .{}, &stream),
+        .rate => |value| std.json.Stringify.value(.{ .op = "rate", .rate = value }, .{}, &stream),
+        .advance => |seconds| std.json.Stringify.value(.{ .op = "advance", .us = seconds * std.time.us_per_s }, .{}, &stream),
     };
     written catch return .client_error;
-    const body = shared.Command.Body.init(stream.getWritten()) catch return .client_error;
+    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
     return doRequest(allocator, globals, .{ .diag_v1 = body }, stdout, stderr, color, formatDiagClockCmd);
 }
 
@@ -949,7 +968,7 @@ const DiagClockPayload = struct {
 
 fn formatDiagClockCmd(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload: []const u8,
     fmt: format.OutputFormat,
     _: format.Color,
@@ -958,7 +977,7 @@ fn formatDiagClockCmd(
     defer parsed.deinit();
     const clock = parsed.value;
     switch (fmt) {
-        .json => try std.json.stringify(clock, .{}, writer),
+        .json => try std.json.Stringify.value(clock, .{}, writer),
         .plain => try writer.print(
             "mode\t{s}\nrate\t{d}\nwall_us\t{d}\nreal_wall_us\t{d}\nmonotonic_ns\t{d}\nregressions\t{d}",
             .{ @tagName(clock.mode), clock.rate, clock.wall_us, clock.real_wall_us, clock.monotonic_ns, clock.regressions },
@@ -973,7 +992,7 @@ fn formatDiagClockCmd(
 
 fn formatVersionCmd(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload: []const u8,
     fmt: format.OutputFormat,
     color: format.Color,
@@ -981,7 +1000,7 @@ fn formatVersionCmd(
     return format.formatVersion(allocator, writer, client_version, payload, fmt, color);
 }
 
-fn parseIp(s: []const u8, stderr: anytype) !shared.IpAddress {
+fn parseIp(s: []const u8, stderr: *std.Io.Writer) !shared.IpAddress {
     return shared.IpAddress.parse(s) catch {
         stderr.print(
             "error: Invalid IP address: '{s}'. Expected IPv4 (1.2.3.4) or IPv6 (::1).\n",
@@ -991,12 +1010,12 @@ fn parseIp(s: []const u8, stderr: anytype) !shared.IpAddress {
     };
 }
 
-fn parseJailId(opt: ?[]const u8, stderr: anytype) !?shared.JailId {
+fn parseJailId(opt: ?[]const u8, stderr: *std.Io.Writer) !?shared.JailId {
     const s = opt orelse return null;
     return try parseJailIdRequired(s, stderr);
 }
 
-fn parseJailIdRequired(s: []const u8, stderr: anytype) !shared.JailId {
+fn parseJailIdRequired(s: []const u8, stderr: *std.Io.Writer) !shared.JailId {
     return shared.JailId.fromSlice(s) catch |e| {
         switch (e) {
             error.JailIdEmpty => stderr.writeAll("error: jail name cannot be empty\n") catch {},

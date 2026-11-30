@@ -12,6 +12,6 @@ pub const ExitClass = enum(u8) {
     uncertain = 5,
 
     pub fn code(self: ExitClass) u8 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };

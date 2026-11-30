@@ -149,12 +149,12 @@ pub const EventLoop = struct {
 
     pub fn addSignalHandler(
         self: *EventLoop,
-        signo: u6,
+        signo: linux.SIG,
         callback: SignalCallback,
         userdata: ?*anyopaque,
     ) Error!void {
-        var mask = linux.empty_sigset;
-        sigaddset(&mask, @as(u32, signo));
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, signo);
         // Why: An unblocked signal is handled by its default disposition instead of being read from the signalfd (signalfd(2)).
         posix.sigprocmask(linux.SIG.BLOCK, &mask, null);
 
@@ -217,12 +217,12 @@ pub const EventLoop = struct {
         });
 
         self.next_timer_id += 1;
-        const handle: TimerHandle = @enumFromInt(@as(u64, @intCast(tfd)));
+        const handle: TimerHandle = @fromBackingInt(@intCast(@as(u64, @intCast(tfd))));
         return handle;
     }
 
     pub fn cancelTimer(self: *EventLoop, handle: TimerHandle) Error!void {
-        const raw: u64 = @intFromEnum(handle);
+        const raw: u64 = @backingInt(handle);
         if (raw == 0) return error.UnknownFd;
         const tfd: posix.fd_t = @intCast(raw);
 
@@ -304,11 +304,4 @@ fn dispatchTimer(
     };
     if (n != buf.len) return;
     cb(expirations, userdata);
-}
-
-fn sigaddset(set: *linux.sigset_t, signo: u32) void {
-    const s = signo - 1;
-    const word = s / 32;
-    const bit = @as(u32, 1) << @intCast(s & 31);
-    set[word] |= bit;
 }

@@ -4,6 +4,7 @@
 // Holds: A glob or discovery that would pass max_files fails with JournalSelectionLimit instead of returning a truncated list.
 
 const std = @import("std");
+const shared = @import("shared");
 const sys = @import("shared").sys;
 const config = @import("../config/fail2ban.zig");
 const matching = @import("durable_file_source.zig");
@@ -132,7 +133,7 @@ fn boolValue(value: []const u8) bool {
 
 pub fn splitFiles(allocator: Allocator, text: []const u8) ![]const []const u8 {
     try validateString(text);
-    var result = std.ArrayList([]const u8).init(allocator);
+    var result = std.array_list.Managed([]const u8).init(allocator);
     var view = try std.unicode.Utf8View.init(text);
     var it = view.iterator();
     var start: ?usize = null;
@@ -165,7 +166,7 @@ pub fn prepare(allocator: Allocator, options: Options, environment: Environment)
     };
     if (options.files) |patterns| {
         if (patterns.len > environment.max_files) return error.JournalSelectionLimit;
-        var files = std.ArrayList([]const u8).init(allocator);
+        var files = std.array_list.Managed([]const u8).init(allocator);
         for (patterns) |pattern| {
             try validateString(pattern);
             try appendGlob(allocator, pattern, &files, environment.max_files);
@@ -204,14 +205,14 @@ fn sortedUnique(allocator: Allocator, input: [][]const u8) ![]const []const u8 {
             return std.mem.lessThan(u8, a, b);
         }
     }.less);
-    var result = std.ArrayList([]const u8).init(allocator);
+    var result = std.array_list.Managed([]const u8).init(allocator);
     for (input) |path| {
         if (result.items.len == 0 or !std.mem.eql(u8, path, result.items[result.items.len - 1])) try result.append(path);
     }
     return result.toOwnedSlice();
 }
 fn discover(allocator: Allocator, flags: ?u8, path: ?[]const u8, environment: Environment) !?[]const []const u8 {
-    var files = std.ArrayList([]const u8).init(allocator);
+    var files = std.array_list.Managed([]const u8).init(allocator);
     if (truth(path)) {
         try addJournals(allocator, path.?, flags, environment.effective_uid, &files, environment.max_files);
     } else {
@@ -223,14 +224,14 @@ fn discover(allocator: Allocator, flags: ?u8, path: ?[]const u8, environment: En
         try addJournals(allocator, base, flags, environment.effective_uid, &files, environment.max_files);
     }
     const unique = try sortedUnique(allocator, files.items);
-    var accepted = std.ArrayList([]const u8).init(allocator);
+    var accepted = std.array_list.Managed([]const u8).init(allocator);
     for (unique) |file| {
         if (environment.effective_uid != 0 and !try environment.readable(file, environment.context)) continue;
         try accepted.append(file);
     }
     return if (accepted.items.len == 0) null else try accepted.toOwnedSlice();
 }
-fn addJournals(allocator: Allocator, path: []const u8, flags: ?u8, uid: u32, files: *std.ArrayList([]const u8), limit: usize) !void {
+fn addJournals(allocator: Allocator, path: []const u8, flags: ?u8, uid: u32, files: *std.array_list.Managed([]const u8), limit: usize) !void {
     if (flags == null or flags.? & system_only != 0) try appendJournalPattern(allocator, path, "system.journal", files, limit);
     if (flags != null and flags.? & current_user != 0) {
         const pattern = try std.fmt.allocPrint(allocator, "user-{d}.journal", .{uid});
@@ -238,8 +239,8 @@ fn addJournals(allocator: Allocator, path: []const u8, flags: ?u8, uid: u32, fil
     }
     if (flags == null or flags.? & (system_only | current_user) == 0) try appendJournalPattern(allocator, path, "*.journal", files, limit);
 }
-fn appendJournalPattern(allocator: Allocator, path: []const u8, leaf: []const u8, files: *std.ArrayList([]const u8), limit: usize) !void {
-    var matches = std.ArrayList([]const u8).init(allocator);
+fn appendJournalPattern(allocator: Allocator, path: []const u8, leaf: []const u8, files: *std.array_list.Managed([]const u8), limit: usize) !void {
+    var matches = std.array_list.Managed([]const u8).init(allocator);
     try appendGlob(allocator, try std.fs.path.join(allocator, &.{ path, leaf }), &matches, limit);
     for (matches.items) |match| {
         if (std.mem.indexOfScalar(u8, std.fs.path.basename(match), '@') != null) continue;
@@ -248,53 +249,53 @@ fn appendJournalPattern(allocator: Allocator, path: []const u8, leaf: []const u8
     }
 }
 
-fn appendGlob(allocator: Allocator, pattern: []const u8, result: *std.ArrayList([]const u8), limit: usize) !void {
+fn appendGlob(allocator: Allocator, pattern: []const u8, result: *std.array_list.Managed([]const u8), limit: usize) !void {
     if (pattern.len == 0) return;
-    const remaining = std.mem.trimLeft(u8, pattern, "/");
+    const remaining = std.mem.trimStart(u8, pattern, "/");
     const prefix = pattern[0 .. pattern.len - remaining.len];
     if (remaining.len == 0) {
-        var directory = std.fs.cwd().openDir(pattern, .{}) catch return;
-        directory.close();
+        var directory = std.Io.Dir.cwd().openDir(shared.runtime.io(), pattern, .{}) catch return;
+        directory.close(shared.runtime.io());
         return appendResult(allocator, pattern, result, limit);
     }
     try globAt(allocator, prefix, remaining, result, limit);
 }
-fn globAt(allocator: Allocator, base: []const u8, remaining: []const u8, result: *std.ArrayList([]const u8), limit: usize) !void {
+fn globAt(allocator: Allocator, base: []const u8, remaining: []const u8, result: *std.array_list.Managed([]const u8), limit: usize) !void {
     const slash = std.mem.indexOfScalar(u8, remaining, '/');
     const component = if (slash) |index| remaining[0..index] else remaining;
     const rest = if (slash) |index| remaining[index + 1 ..] else "";
     const directory = if (base.len == 0) "." else base;
-    var dir = std.fs.cwd().openDir(directory, .{ .iterate = true }) catch return;
-    defer dir.close();
+    var dir = std.Io.Dir.cwd().openDir(shared.runtime.io(), directory, .{ .iterate = true }) catch return;
+    defer dir.close(shared.runtime.io());
     const magic = std.mem.indexOfAny(u8, component, "*?[") != null;
     if (!magic) {
         const next = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, component });
         if (slash != null) {
             if (rest.len == 0) {
-                var child = std.fs.cwd().openDir(next, .{}) catch return;
-                child.close();
+                var child = std.Io.Dir.cwd().openDir(shared.runtime.io(), next, .{}) catch return;
+                child.close(shared.runtime.io());
                 try appendResult(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{next}), result, limit);
             } else try globAt(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{next}), rest, result, limit);
         } else {
-            _ = sys.fstatat(dir.fd, component, std.posix.AT.SYMLINK_NOFOLLOW) catch return;
+            _ = sys.fstatat(dir.handle, component, std.posix.AT.SYMLINK_NOFOLLOW) catch return;
             try appendResult(allocator, next, result, limit);
         }
         return;
     }
     var it = dir.iterate();
-    while (it.next() catch null) |entry| {
+    while (it.next(shared.runtime.io()) catch null) |entry| {
         if (!matching.matchComponent(component, entry.name)) continue;
         const next = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, entry.name });
         if (slash != null) {
             if (rest.len == 0) {
-                var child = std.fs.cwd().openDir(next, .{}) catch continue;
-                child.close();
+                var child = std.Io.Dir.cwd().openDir(shared.runtime.io(), next, .{}) catch continue;
+                child.close(shared.runtime.io());
                 try appendResult(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{next}), result, limit);
             } else try globAt(allocator, try std.fmt.allocPrint(allocator, "{s}/", .{next}), rest, result, limit);
         } else try appendResult(allocator, next, result, limit);
     }
 }
-fn appendResult(allocator: Allocator, path: []const u8, result: *std.ArrayList([]const u8), limit: usize) !void {
+fn appendResult(allocator: Allocator, path: []const u8, result: *std.array_list.Managed([]const u8), limit: usize) !void {
     if (result.items.len >= limit) return error.JournalSelectionLimit;
     try result.append(try allocator.dupe(u8, path));
 }

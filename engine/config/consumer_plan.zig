@@ -4,7 +4,8 @@
 // Holds: A rule or ignore file is read only if regular, root- or euid-owned, not group or world writable, and unchanged across the read.
 
 const std = @import("std");
-const sys = @import("shared").sys;
+const shared = @import("shared");
+const sys = shared.sys;
 const native = @import("config.zig");
 const rules = @import("../detect/rules.zig");
 const ignore = @import("../detect/ignore.zig");
@@ -57,11 +58,14 @@ pub const Prepared = struct {
         var hash = Hash.init();
         try hash.part("fail2zig-native-consumer-plan-v3");
         try hash.part(&resolver_generation);
-        try std.json.stringify(.{
+        var hash_writer = hash.writer();
+        std.json.Stringify.value(.{
             .jail_name = jail.name,
             .filter = jail.filter,
             .resolved_source = source,
-        }, .{}, hash.writer());
+        }, .{}, &hash_writer.interface) catch |err| switch (err) {
+            error.WriteFailed => return error.ConsumerConfigLimit,
+        };
         var hostname_rules: usize = 0;
         for (jail.rule_files) |path| {
             const bytes = try readProtected(a, path, max_rule_bytes, null);
@@ -157,17 +161,18 @@ fn readProtected(a: std.mem.Allocator, path: []const u8, cap: usize, hook: ?Read
     try validatePath(path);
     // Why: A read-only nonblocking open of a FIFO returns at once (fifo(7)), so the fstat below can refuse it instead of hanging.
     const fd = try sys.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
-    const file = std.fs.File{ .handle = fd };
-    defer file.close();
+    const io = shared.runtime.io();
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
     const before = try sys.fstat(fd);
     if (!std.posix.S.ISREG(before.mode) or before.mode & 0o022 != 0 or (before.uid != 0 and before.uid != std.os.linux.geteuid())) return error.UntrustedConsumerFile;
     if (before.size < 0 or before.size > cap) return error.ConsumerFileLimit;
     const bytes = try a.alloc(u8, @intCast(before.size));
     errdefer a.free(bytes);
-    if (try file.readAll(bytes) != bytes.len) return error.ConsumerFileChanged;
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.ConsumerFileChanged;
     // Why: One more byte past the fstat size means the file grew during the read.
     var extra: [1]u8 = undefined;
-    if (try file.read(&extra) != 0) return error.ConsumerFileChanged;
+    if (try file.readPositional(io, &.{&extra}, bytes.len) != 0) return error.ConsumerFileChanged;
     if (hook) |observer| try observer.call(observer.context);
     const after = try sys.fstat(fd);
     if (before.dev != after.dev or before.ino != after.ino or before.mode != after.mode or before.uid != after.uid or before.gid != after.gid or before.size != after.size or !std.meta.eql(
@@ -188,8 +193,20 @@ const Hash = struct {
         self.state.update(bytes);
         return bytes.len;
     }
-    fn writer(self: *Hash) std.io.Writer(*Hash, error{ConsumerConfigLimit}, write) {
-        return .{ .context = self };
+    const Writer = struct {
+        hash: *Hash,
+        interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+        // Why: The only failure of Hash.write is the byte limit, which the caller restores as ConsumerConfigLimit.
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Writer = @fieldParentPtr("interface", w);
+            var consumed: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| consumed += self.hash.write(bytes) catch return error.WriteFailed;
+            for (0..splat) |_| consumed += self.hash.write(data[data.len - 1]) catch return error.WriteFailed;
+            return consumed;
+        }
+    };
+    fn writer(self: *Hash) Writer {
+        return .{ .hash = self };
     }
     // Why: Each part is prefixed with its 64-bit length, so splitting the same bytes differently yields a different generation.
     fn part(self: *Hash, bytes: []const u8) !void {

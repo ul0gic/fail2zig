@@ -90,7 +90,7 @@ pub fn Methods(comptime Store: type) type {
                 return null;
             }
             if (try row.optionalSigned(4) == null or try row.optionalSigned(5) == null) return error.InvalidRecord;
-            const ambiguity = std.meta.intToEnum(@FieldType(native_record.Provenance, "ambiguity"), try row.signed(2)) catch return error.InvalidRecord;
+            const ambiguity = std.enums.fromInt(@FieldType(native_record.Provenance, "ambiguity"), try row.signed(2)) orelse return error.InvalidRecord;
             const fold = try row.signed(3);
             if (fold < 0 or fold > 1) return error.InvalidRecord;
             const result = native_record.Provenance{

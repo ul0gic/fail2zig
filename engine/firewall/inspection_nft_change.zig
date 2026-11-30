@@ -185,7 +185,7 @@ pub fn Methods(comptime Inspector: type) type {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             const sock = self.installSocket() catch |err| return netlinkError(err);
-            const batch_bytes = self.allocator.alignedAlloc(u8, 4, install_batch_bytes) catch return error.OutOfMemory;
+            const batch_bytes = self.allocator.alignedAlloc(u8, .@"4", install_batch_bytes) catch return error.OutOfMemory;
             defer self.allocator.free(batch_bytes);
             const related = self.allocator.alloc(u32, 2 * max_install_messages + 2) catch return error.OutOfMemory;
             defer self.allocator.free(related);

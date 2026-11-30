@@ -14,7 +14,7 @@ const effects = @import("../effect/effect.zig");
 const Options = struct { config_path: []const u8 = "/etc/fail2zig/config.toml", apply: bool = false };
 const Summary = struct { examined: usize = 0, eligible: usize = 0, repaired: usize = 0 };
 
-pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) shared.ExitClass {
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) shared.ExitClass {
     for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
         stdout.writeAll(cli.args.help_repair_effect_evidence) catch return .rejected;
         return .success;
@@ -69,13 +69,13 @@ fn scan(store: *durable.Store, repair: bool) !Summary {
     }
 }
 
-fn execute(allocator: std.mem.Allocator, options: Options, stdout: anytype) !void {
+fn execute(allocator: std.mem.Allocator, options: Options, stdout: *std.Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const cfg = try config.Config.loadFile(arena.allocator(), options.config_path);
     const state_path = cfg.global.state_file;
     const authority = try paths.lockStateIfPresent(state_path) orelse return error.FileNotFound;
-    defer authority.close();
+    defer authority.close(shared.runtime.io());
     // Why: The lock is held on a descriptor, so each open by path is checked to still name the locked device and inode.
     if (!paths.stateMatchesAuthority(authority, state_path)) return error.OpenFailed;
     const checked = blk: {
@@ -94,7 +94,7 @@ fn execute(allocator: std.mem.Allocator, options: Options, stdout: anytype) !voi
     var backup_path: [std.fs.max_path_bytes]u8 = undefined;
     var partial_path: [std.fs.max_path_bytes]u8 = undefined;
     const backup = try store.takeEffectEvidenceBackup(state_path, &backup_path, &partial_path);
-    try stdout.print("repair-effect-evidence: backup={} sha256={s}\n", .{ std.zig.fmtEscapes(backup.path), std.fmt.fmtSliceHexLower(&backup.sha256) });
+    try stdout.print("repair-effect-evidence: backup={f} sha256={x}\n", .{ shared.types.fmtEscapes(backup.path), &backup.sha256 });
     if (!paths.stateMatchesAuthority(authority, state_path)) return error.OpenFailed;
     const applied = try scan(&store, true);
     if (applied.repaired != checked.eligible or applied.examined != checked.examined) return error.StaleEffect;

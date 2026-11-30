@@ -266,12 +266,13 @@ pub const Config = struct {
 
     pub fn loadFileDiag(arena: std.mem.Allocator, path: []const u8, out: *Diagnostic) Error!Config {
         out.* = .{};
-        const file = std.fs.cwd().openFile(path, .{}) catch |err| return switch (err) {
+        const io = shared.runtime.io();
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return switch (err) {
             error.FileNotFound => error.FileNotFound,
             error.AccessDenied => error.AccessDenied,
             else => error.ReadFailed,
         };
-        defer file.close();
+        defer file.close(io);
 
         const st = sys.fstat(file.handle) catch return error.ReadFailed;
         out.mode = st.mode & 0o7777;
@@ -280,9 +281,10 @@ pub const Config = struct {
             std.log.warn("config: {s} is owned by uid {d}, not root", .{ path, st.uid });
         }
 
-        const bytes = file.readToEndAlloc(arena, max_config_bytes) catch |err| return switch (err) {
+        var reader = file.reader(io, &.{});
+        const bytes = reader.interface.allocRemaining(arena, .limited(max_config_bytes)) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.FileTooBig => error.FileTooLarge,
+            error.StreamTooLong => error.FileTooLarge,
             else => error.ReadFailed,
         };
         return parseDiag(arena, bytes, out);
@@ -320,7 +322,7 @@ pub const journalctl_path: []const u8 = "/usr/bin/journalctl";
 pub fn anyLogpathExists(logpath: []const []const u8) bool {
     for (logpath) |lp| {
         if (lp.len == 0) continue;
-        std.fs.cwd().access(lp, .{ .mode = .read_only }) catch continue;
+        std.Io.Dir.cwd().access(shared.runtime.io(), lp, .{}) catch continue;
         return true;
     }
     return false;
@@ -331,6 +333,6 @@ pub fn filterSupportsJournald(filter: []const u8) bool {
 }
 
 pub fn journalctlPresent() bool {
-    std.fs.cwd().access(journalctl_path, .{ .mode = .read_only }) catch return false;
+    std.Io.Dir.cwd().access(shared.runtime.io(), journalctl_path, .{}) catch return false;
     return true;
 }

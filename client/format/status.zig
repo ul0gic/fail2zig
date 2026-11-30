@@ -34,7 +34,7 @@ const writeLossTable = @import("status_sources.zig").writeLossTable;
 
 pub fn formatStatus(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload_json: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -42,17 +42,17 @@ pub fn formatStatus(
     try formatStatusWithDetails(allocator, writer, payload_json, fmt, color, false, null);
 }
 
-pub fn formatStatusWithLoss(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, loss: LossReport) !void {
+pub fn formatStatusWithLoss(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, loss: LossReport) !void {
     try formatStatusWithDetails(allocator, writer, payload_json, fmt, color, true, loss);
 }
 
-fn formatStatusWithDetails(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool, loss: ?LossReport) !void {
+fn formatStatusWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool, loss: ?LossReport) !void {
     try formatStatusReport(allocator, writer, payload_json, fmt, color, terminalColumns(), details, loss);
 }
 
 fn formatStatusReport(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload_json: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -92,7 +92,7 @@ fn formatStatusReport(
 }
 
 // Does:  Adds loss_events to the daemon's status object by writing it before the closing brace; the daemon's bytes are not re-encoded.
-fn writeStatusJsonWithLoss(writer: anytype, payload_json: []const u8, report: LossReport) !void {
+fn writeStatusJsonWithLoss(writer: *std.Io.Writer, payload_json: []const u8, report: LossReport) !void {
     const object = std.mem.trim(u8, payload_json, " \t\r\n");
     if (object.len < 2 or object[0] != '{' or object[object.len - 1] != '}') return error.InvalidStatusPayload;
     const members = std.mem.trim(u8, object[1 .. object.len - 1], " \t\r\n");
@@ -101,17 +101,17 @@ fn writeStatusJsonWithLoss(writer: anytype, payload_json: []const u8, report: Lo
     switch (report) {
         .events => |events| {
             try writer.writeAll("\"loss_events\":");
-            try std.json.stringify(events, .{}, writer);
+            try std.json.Stringify.value(events, .{}, writer);
         },
         .unavailable => |message| {
             try writer.writeAll("\"loss_events\":null,\"loss_events_unavailable\":");
-            try std.json.encodeJsonString(message, .{}, writer);
+            try std.json.Stringify.encodeJsonString(message, .{}, writer);
         },
     }
     try writer.writeAll("}\n");
 }
 
-fn writeStatusPlain(writer: anytype, s: StatusPayload) !void {
+fn writeStatusPlain(writer: *std.Io.Writer, s: StatusPayload) !void {
     var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
     if (s.version) |v| try writer.print("version\t{s}\n", .{renderDiagnostic(&diagnostic_buffer, v)});
     if (s.uptime_seconds) |u| try writer.print("uptime_seconds\t{d}\n", .{u});
@@ -170,7 +170,7 @@ fn writeStatusPlain(writer: anytype, s: StatusPayload) !void {
     for (s.sources orelse &.{}) |source| try writeSourcePlain(writer, source);
 }
 
-fn writeStatusTable(writer: anytype, s: StatusPayload, color: Color, columns: usize, details: bool) !void {
+fn writeStatusTable(writer: *std.Io.Writer, s: StatusPayload, color: Color, columns: usize, details: bool) !void {
     if (!details) return writeStatusSummary(writer, s, color, columns);
     const width = statusWidth(s);
     if (width > columns) return writeStatusNarrow(writer, s, color, columns);
@@ -237,7 +237,7 @@ fn writeStatusTable(writer: anytype, s: StatusPayload, color: Color, columns: us
     try drawBotLine(writer, width);
 }
 
-fn writeStatusSummary(writer: anytype, s: StatusPayload, color: Color, columns: usize) !void {
+fn writeStatusSummary(writer: *std.Io.Writer, s: StatusPayload, color: Color, columns: usize) !void {
     var protection: [diagnostic_max_bytes + 16]u8 = undefined;
     var diagnostic: [diagnostic_max_bytes]u8 = undefined;
     var backend: [diagnostic_max_bytes]u8 = undefined;
@@ -293,7 +293,7 @@ fn writeStatusSummary(writer: anytype, s: StatusPayload, color: Color, columns: 
     if (formatTrackingPool(&summary, s)) |value| try writeStatusNarrowRow(writer, tracking_pool_label, value, columns);
 }
 
-fn writeStatusNarrow(writer: anytype, s: StatusPayload, color: Color, columns: usize) !void {
+fn writeStatusNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color, columns: usize) !void {
     var version_buffer: [diagnostic_max_bytes]u8 = undefined;
     try color.on(writer, Color.bold);
     try writer.writeAll("fail2zig");
@@ -532,24 +532,24 @@ fn statusHeadingLen(version: ?[]const u8) usize {
     return "fail2zig".len + version_len + " — status".len;
 }
 
-fn drawTopLine(writer: anytype, width: usize) !void {
+fn drawTopLine(writer: *std.Io.Writer, width: usize) !void {
     try writer.writeAll("+");
     try repeatChar(writer, '-', width - 2);
     try writer.writeAll("+\n");
 }
 
-fn drawMidLine(writer: anytype, width: usize) !void {
+fn drawMidLine(writer: *std.Io.Writer, width: usize) !void {
     try writer.writeAll("+");
     try repeatChar(writer, '-', width - 2);
     try writer.writeAll("+\n");
 }
 
-fn drawBotLine(writer: anytype, width: usize) !void {
+fn drawBotLine(writer: *std.Io.Writer, width: usize) !void {
     try writer.writeAll("+");
     try repeatChar(writer, '-', width - 2);
     try writer.writeAll("+\n");
 }
 
-fn padTo(writer: anytype, used: usize, target: usize) !void {
+fn padTo(writer: *std.Io.Writer, used: usize, target: usize) !void {
     if (used < target) try writeSpaces(writer, target - used);
 }

@@ -88,10 +88,10 @@ pub fn Methods(comptime Store: type) type {
             return if (self.schema_version >= origin_schema) head ++ column ++ tail else head ++ "1" ++ tail;
         }
         pub fn storedOrigin(row: *Stmt, column: c_int) Error!effects.Origin {
-            return std.meta.intToEnum(effects.Origin, try row.signed(column)) catch error.InvalidEffect;
+            return std.enums.fromInt(effects.Origin, try row.signed(column)) orelse error.InvalidEffect;
         }
         pub fn bindEffectLease(row: *Stmt, index: c_int, lease: effects.Lease) Error!void {
-            try row.int(index, @intFromEnum(lease));
+            try row.int(index, @backingInt(lease));
             if (lease == .finite) try row.int(index + 1, lease.finite) else try row.store.check(row.store.api.bind_null(row.ptr, index + 1));
         }
         pub fn readInstallation(self: *Store) Error!?effects.Installation {
@@ -100,7 +100,7 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             if (!try row.row()) return null;
             if (try row.signed(0) != 1 or self.api.column_type(row.ptr, 3) != 3) return error.InvalidEffect;
-            const backend = std.meta.intToEnum(effects.Backend, try row.signed(2)) catch return error.InvalidEffect;
+            const backend = std.enums.fromInt(effects.Backend, try row.signed(2)) orelse return error.InvalidEffect;
             const result = try effects.Installation.init(try effectBlob(&row, 1, 16), backend, try row.boundedBytes(3, 256));
             if (try row.row()) return error.InvalidEffect;
             return result;
@@ -119,7 +119,7 @@ pub fn Methods(comptime Store: type) type {
                 var row = try self.statement("INSERT INTO effect_installation VALUES(1,?1,?2,?3);");
                 defer row.deinit();
                 try row.blob(1, &installation.id);
-                try row.int(2, @intFromEnum(installation.backend));
+                try row.int(2, @backingInt(installation.backend));
                 try row.text(3, installation.selector());
                 try row.done();
             }
@@ -297,7 +297,7 @@ pub fn Methods(comptime Store: type) type {
             if (effect_revision <= 0 or effect_revision != try row.signed(8)) return error.InvalidEffect;
             const desired = try effectLease(row, 3, 4);
             const intent_id = try effectBlob(row, 5, 32);
-            const status = std.meta.intToEnum(effects.Status, try row.signed(6)) catch return error.InvalidEffect;
+            const status = std.enums.fromInt(effects.Status, try row.signed(6)) orelse return error.InvalidEffect;
             const decision_id = try effectBlob(row, 7, 32);
             if (!effects.Lease.eql(desired, try effectLease(row, 9, 10)) or !std.mem.eql(
                 u8,

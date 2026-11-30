@@ -1713,7 +1713,7 @@ pub fn getsockoptError(sockfd: fd_t) ConnectError!void {
     const rc = system.getsockopt(sockfd, SOL.SOCKET, SO.ERROR, @ptrCast(&err_code), &size);
     assert(size == 4);
     switch (errno(rc)) {
-        .SUCCESS => switch (@as(E, @enumFromInt(err_code))) {
+        .SUCCESS => switch (@as(E, @fromBackingInt(@intCast(err_code)))) {
             .SUCCESS => return,
             .ACCES => return error.PermissionDenied,
             .PERM => return error.PermissionDenied,

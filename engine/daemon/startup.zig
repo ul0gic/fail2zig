@@ -37,7 +37,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var verified: u64 = 0;
             var pending: ?readiness.Component = null;
             for (report.components, 0..) |state, i| {
-                if (state == .ok) verified += 1 else if (pending == null) pending = @enumFromInt(i);
+                if (state == .ok) verified += 1 else if (pending == null) pending = @fromBackingInt(@intCast(i));
             }
             const done = verified +| self.readiness_history_pages +| if (self.effects) |manager| manager.counters.install_batches else 0;
             const now = shared.clock.nanoTimestamp();
@@ -87,11 +87,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 var state: durable.Store.JailAdminState = undefined;
                 if (try self.store.jailAdminState(jail.name, &state)) {
                     jail.disable_progress = if (state.enabled) null else .{ .request_id = state.request_id };
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     jail.admin_paused = state.paused;
                     jail.admin_enabled = state.enabled;
                     jail.disable_cleanup_pending = !state.enabled;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                 }
             }
         }
@@ -151,8 +151,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 const repair = try self.store.completeGenerationRekey(jail.name);
                 if (repair.receipts == 0 and repair.cursors == 0) continue;
                 std.log.info(
-                    "native storage: generation rekey completed: jail={} receipts={d} cursors={d}; left by an earlier policy reload; no ban, deadline, checkpoint position or record changed",
-                    .{ std.zig.fmtEscapes(jail.name), repair.receipts, repair.cursors },
+                    "native storage: generation rekey completed: jail={f} receipts={d} cursors={d}; left by an earlier policy reload; no ban, deadline, checkpoint position or record changed",
+                    .{ shared.types.fmtEscapes(jail.name), repair.receipts, repair.cursors },
                 );
             }
         }

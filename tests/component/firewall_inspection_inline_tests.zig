@@ -59,7 +59,7 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
         .protocols = try canonical_scope.Protocols.one(.udp),
         .ports = try canonical_scope.Ports.list(&.{ canonical_scope.PortRange.one(35271), .{ .first = 35280, .last = 35282 } }),
     };
-    var output = std.ArrayList(u8).init(std.testing.allocator);
+    var output = std.array_list.Managed(u8).init(std.testing.allocator);
     defer output.deinit();
     try output.appendSlice(policies ++ test_chain);
     for (0..2) |part| {
@@ -81,7 +81,7 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
         try std.testing.expectEqualStrings("-I", command_argv[3]);
         try std.testing.expectEqualStrings("198.51.100.0/24", command_argv[7]);
         try std.testing.expectEqualStrings(if (part == 0) "35271" else "35280:35282", command_argv[13]);
-        try output.writer().print("-A {s} -s 198.51.100.0/24 -p udp -m udp --dport {s} -m comment --comment \"{s}\" -j DROP\n", .{ test_name, if (part == 0) "35271" else "35280:35282", &comment });
+        try output.print("-A {s} -s 198.51.100.0/24 -p udp -m udp --dport {s} -m comment --comment \"{s}\" -j DROP\n", .{ test_name, if (part == 0) "35271" else "35280:35282", &comment });
     }
     try output.appendSlice(test_end);
     var builder = access.builderInit(std.testing.allocator, test_id, .{});

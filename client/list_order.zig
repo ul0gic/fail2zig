@@ -61,15 +61,15 @@ pub fn sortPayload(allocator: std.mem.Allocator, payload_json: []const u8) ![]u8
     // Why: Rows are re-serialized with fields this client does not know, so a fixed buffer at the 1 MiB limit bounds the output.
     const buffer = try allocator.alloc(u8, max_payload);
     defer allocator.free(buffer);
-    var stream = std.io.fixedBufferStream(buffer);
-    const writer = stream.writer();
+    var stream: std.Io.Writer = .fixed(buffer);
+    const writer = &stream;
     writer.writeByte('[') catch return error.PayloadTooLarge;
     for (entries, 0..) |entry, index| {
         if (index != 0) writer.writeByte(',') catch return error.PayloadTooLarge;
-        std.json.stringify(entry.row, .{}, writer) catch return error.PayloadTooLarge;
+        std.json.Stringify.value(entry.row, .{}, writer) catch return error.PayloadTooLarge;
     }
     writer.writeByte(']') catch return error.PayloadTooLarge;
-    return allocator.dupe(u8, stream.getWritten());
+    return allocator.dupe(u8, stream.buffered());
 }
 
 const Scope = struct {

@@ -4,6 +4,7 @@
 // Holds: A run reopens only with the host, source database, source configuration, plan and generation it was created with.
 
 const std = @import("std");
+const shared = @import("shared");
 const durable = @import("../store/store.zig");
 
 pub const Store = durable.Store;
@@ -57,9 +58,10 @@ pub fn hostId(machine_id: []const u8, hostname: []const u8) [32]u8 {
 pub fn localHostId() [32]u8 {
     var machine: [64]u8 = undefined;
     const machine_id = blk: {
-        const file = std.fs.openFileAbsolute("/etc/machine-id", .{}) catch break :blk "";
-        defer file.close();
-        const n = file.readAll(&machine) catch break :blk "";
+        const io = shared.runtime.io();
+        const file = std.Io.Dir.openFileAbsolute(io, "/etc/machine-id", .{}) catch break :blk "";
+        defer file.close(io);
+        const n = file.readPositionalAll(io, &machine, 0) catch break :blk "";
         break :blk machine[0..n];
     };
     var name_buffer: [std.posix.HOST_NAME_MAX]u8 = undefined;
@@ -376,8 +378,8 @@ pub const Report = struct {
         self.* = undefined;
     }
 
-    pub fn writeJson(self: *const Report, writer: anytype) !void {
-        var out = std.json.writeStream(writer, .{});
+    pub fn writeJson(self: *const Report, writer: *std.Io.Writer) !void {
+        var out: std.json.Stringify = .{ .writer = writer };
         try out.beginObject();
         try out.objectField("report_version");
         try out.write(self.report_version);

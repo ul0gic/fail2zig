@@ -60,8 +60,8 @@ pub fn Methods(comptime Coordinator: type) type {
             var generation: [32]u8 = undefined;
             var now: i64 = undefined;
             {
-                self.mutex.lock();
-                defer self.mutex.unlock();
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
                 generation = self.published_generation;
                 const sampled_wall = self.observationWall();
                 const observation = self.worker_observation.read(observationMs(), sampled_wall);
@@ -156,25 +156,25 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = legacy_allowance };
             const writer = sink.writer();
-            writer.writeByte('[') catch |failure| switch (failure) {
+            writer.writeByte('[') catch |raw| switch (sink.failure orelse raw) {
                 error.ResponseTooLarge => return error.SnapshotLimit,
-                else => return failure,
+                else => |failure| return failure,
             };
             for (items[0..count], 0..) |item, index| {
-                if (index != 0) writer.writeByte(',') catch |failure| switch (failure) {
+                if (index != 0) writer.writeByte(',') catch |raw| switch (sink.failure orelse raw) {
                     error.ResponseTooLarge => return error.SnapshotLimit,
-                    else => return failure,
+                    else => |failure| return failure,
                 };
                 var buffer: [64]u8 = undefined;
                 const formatted = try formatListSubject(item.scope.subject, &buffer);
-                std.json.stringify(.{ .ip = formatted, .jail = names[item.jail_slot], .origin = @tagName(item.origin), .expired = item.expired, .expiry_us = item.expiry_us, .ban_expiry = if (item.expiry_us) |value| @as(?i64, @divFloor(value, 1_000_000)) else null, .permanent = item.permanent, .ban_count = item.ordinal, .enforced = item.confirmed, .confirmed = item.confirmed }, .{}, writer) catch |failure| switch (failure) {
+                std.json.Stringify.value(.{ .ip = formatted, .jail = names[item.jail_slot], .origin = @tagName(item.origin), .expired = item.expired, .expiry_us = item.expiry_us, .ban_expiry = if (item.expiry_us) |value| @as(?i64, @divFloor(value, 1_000_000)) else null, .permanent = item.permanent, .ban_count = item.ordinal, .enforced = item.confirmed, .confirmed = item.confirmed }, .{}, writer) catch |raw| switch (sink.failure orelse raw) {
                     error.ResponseTooLarge => return error.SnapshotLimit,
-                    else => return failure,
+                    else => |failure| return failure,
                 };
             }
-            writer.writeByte(']') catch |failure| switch (failure) {
+            writer.writeByte(']') catch |raw| switch (sink.failure orelse raw) {
                 error.ResponseTooLarge => return error.SnapshotLimit,
-                else => return failure,
+                else => |failure| return failure,
             };
         }
         pub fn writeIgnoreJail(out: *query_v1.JsonStream, name: []const u8, enabled: bool, ignore_file: ?[]const u8, items: []const ignore_set.Item, hostnames: []const []const u8, limit: ?u16, redact: bool, now_us: i64) !void {
@@ -325,7 +325,7 @@ pub fn Methods(comptime Coordinator: type) type {
             std.sort.pdq(ignore_set.Item, projection.items, {}, struct {
                 fn less(_: void, x: ignore_set.Item, y: ignore_set.Item) bool {
                     const order = x.entry.order(y.entry);
-                    return if (order == .eq) @intFromEnum(x.source) < @intFromEnum(y.source) else order == .lt;
+                    return if (order == .eq) @backingInt(x.source) < @backingInt(y.source) else order == .lt;
                 }
             }.less);
             var count: usize = 0;
@@ -391,8 +391,8 @@ pub fn Methods(comptime Coordinator: type) type {
             var now: i64 = undefined;
             var fallback = false;
             {
-                self.mutex.lock();
-                defer self.mutex.unlock();
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
                 generation = self.published_generation;
                 revision = self.published_revision;
                 now = self.observationWall() orelse self.start_us;

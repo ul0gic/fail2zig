@@ -162,7 +162,7 @@ pub const EffectiveIgnore = struct {
         if (prior.source == .self or item.source == .self) return false;
         if (prior.expires_us != null or item.expires_us != null) return false;
         // Why: config and runtime are bit flags 1 and 2, so or-ing them gives both (3).
-        prior.source = @enumFromInt(@intFromEnum(prior.source) | @intFromEnum(item.source));
+        prior.source = @fromBackingInt(@intCast(@backingInt(prior.source) | @backingInt(item.source)));
         return true;
     }
 

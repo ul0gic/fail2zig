@@ -59,13 +59,13 @@ const Retained = struct {
     expected_durable: bool,
     incarnation: ?[16]u8,
     pending: ?durable.Store.PendingSource = null,
-    descriptor: ?std.fs.File = null,
+    descriptor: ?std.Io.File = null,
     proposal: ?files.Resume = null,
     continuity: ?files.ContinuityFailure = null,
     continuity_reported: bool = false,
     fn deinit(self: Retained, a: std.mem.Allocator) void {
         if (self.pending) |value| value.deinit(a);
-        if (self.descriptor) |value| value.close();
+        if (self.descriptor) |value| value.close(shared.runtime.io());
         a.free(self.path);
         a.free(self.source);
     }
@@ -92,7 +92,7 @@ pub const RecoverySnapshot = struct {
     generation: [32]u8,
     jail: []u8,
     max_sources: usize,
-    entries: std.ArrayList(Retained),
+    entries: std.array_list.Managed(Retained),
     discovery_repair: repair.Repair,
     notices: shared.clock.Timer,
 
@@ -138,7 +138,7 @@ fn cloneRetained(a: std.mem.Allocator, original: Retained) !Retained {
     result.pending = if (original.pending) |pending| try clonePending(a, pending) else null;
     errdefer if (result.pending) |pending| pending.deinit(a);
     // Why: The duplicate takes the lowest free descriptor from 3 up (fcntl(2)), so it never lands on stdin, stdout or stderr.
-    result.descriptor = if (original.descriptor) |file| .{ .handle = @intCast(try sys.fcntl(file.handle, linux_dupfd_cloexec, 3)) } else null;
+    result.descriptor = if (original.descriptor) |file| .{ .handle = @intCast(try sys.fcntl(file.handle, linux_dupfd_cloexec, 3)), .flags = file.flags } else null;
     return result;
 }
 pub const Session = struct {
@@ -153,7 +153,7 @@ pub const Session = struct {
     repair_states: []repair.Repair,
     repair_count: usize = 0,
     pending_proofs: []?durable.Store.PendingSource,
-    retained: std.ArrayList(Retained),
+    retained: std.array_list.Managed(Retained),
     blocked_cause: ?anyerror = null,
     awaiting_discovery: bool = false,
     retained_index: usize = 0,
@@ -186,7 +186,7 @@ pub const Session = struct {
         const identity = try allocator.alloc(Spec, specs.len);
         defer allocator.free(identity);
         for (identity, specs) |*entry, spec| entry.* = .{ .pattern = spec.pattern, .start = .head };
-        const configuration = try std.json.stringifyAlloc(allocator, .{ .parent = options.processing.parent_generation, .sources = identity, .maximum_sources = options.max_sources }, .{});
+        const configuration = try std.json.Stringify.valueAlloc(allocator, .{ .parent = options.processing.parent_generation, .sources = identity, .maximum_sources = options.max_sources }, .{});
         defer allocator.free(configuration);
         var bound = options.processing;
         std.crypto.hash.sha2.Sha256.hash(configuration, &bound.parent_generation, .{});
@@ -231,7 +231,7 @@ pub const Session = struct {
         self.pending_proofs = try allocator.alloc(?durable.Store.PendingSource, options.max_sources);
         errdefer allocator.free(self.pending_proofs);
         @memset(self.pending_proofs, null);
-        self.retained = std.ArrayList(Retained).init(allocator);
+        self.retained = std.array_list.Managed(Retained).init(allocator);
         self.retained_index = 0;
         self.repair_count = 0;
         self.scheduler_clock = options.monotonic_clock;
@@ -302,7 +302,7 @@ pub const Session = struct {
             .generation = self.processor.generation,
             .jail = try a.dupe(u8, self.pipe.jail),
             .max_sources = self.sources.max_sources,
-            .entries = std.ArrayList(Retained).init(a),
+            .entries = std.array_list.Managed(Retained).init(a),
             .discovery_repair = self.discovery_repair,
             .notices = self.notices,
         };
@@ -366,7 +366,7 @@ pub const Session = struct {
             &snapshot.generation,
         ) or !std.mem.eql(u8, self.pipe.jail, snapshot.jail)) return error.SourceGenerationMismatch;
         if (snapshot.entries.items.len > self.sources.max_sources) return error.SourceLimit;
-        var staged = std.ArrayList(Retained).init(self.allocator);
+        var staged = std.array_list.Managed(Retained).init(self.allocator);
         errdefer {
             for (staged.items) |entry| entry.deinit(self.allocator);
             staged.deinit();
@@ -570,7 +570,7 @@ pub const Session = struct {
     }
     const SizeText = struct {
         size: ?u64,
-        pub fn format(self: SizeText, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+        pub fn format(self: SizeText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             if (self.size) |value| try writer.print("{d}", .{value}) else try writer.writeAll("unknown");
         }
     };
@@ -600,7 +600,7 @@ pub const Session = struct {
                 if (committed != null or !loss.checkpoint_durable) return self.sourceFailure(state, error.ResumeLost);
             }
         }
-        const cursor = if (loss.checkpoint_durable) try std.json.stringifyAlloc(self.allocator, source.committed.?, .{}) else null;
+        const cursor = if (loss.checkpoint_durable) try std.json.Stringify.valueAlloc(self.allocator, source.committed.?, .{}) else null;
         defer if (cursor) |bytes| self.allocator.free(bytes);
         const reset: ?durable.Store.CheckpointReset = if (cursor) |bytes| .{ .jail = self.pipe.jail, .source_id = source.source_id, .cursor_json = bytes, .discard_pending = stored != null } else null;
         var event = loss.event;
@@ -610,13 +610,13 @@ pub const Session = struct {
         if (receipt_in_flight) self.dropPendingState(index);
         const dropped = if (receipt_in_flight) " (the uncommitted record read past that offset was dropped)" else "";
         if (event.reason == .replaced) {
-            std.log.warn("native: jail={} source=file path={} continuity loss recorded: the log was replaced and its previous file (inode={d} committed_offset={d}) is gone; the new file (size={}) is read from offset 0 under on_truncation=restart; records appended after offset {d} in the previous file were never read{s}", .{
-                std.zig.fmtEscapes(self.pipe.jail), std.zig.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, event.committed_offset, dropped,
+            std.log.warn("native: jail={f} source=file path={f} continuity loss recorded: the log was replaced and its previous file (inode={d} committed_offset={d}) is gone; the new file (size={f}) is read from offset 0 under on_truncation=restart; records appended after offset {d} in the previous file were never read{s}", .{
+                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, event.committed_offset, dropped,
             });
             return receipt_in_flight;
         }
-        std.log.warn("native: jail={} source=file path={} continuity loss recorded: truncated in place (inode={d} committed_offset={d} size={}) under on_truncation=restart; reading restarts at offset 0; records appended after offset {d} and removed by the truncation were never read{s}", .{
-            std.zig.fmtEscapes(self.pipe.jail), std.zig.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, event.committed_offset, dropped,
+        std.log.warn("native: jail={f} source=file path={f} continuity loss recorded: truncated in place (inode={d} committed_offset={d} size={f}) under on_truncation=restart; reading restarts at offset 0; records appended after offset {d} and removed by the truncation were never read{s}", .{
+            shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, event.committed_offset, dropped,
         });
         return receipt_in_flight;
     }
@@ -669,16 +669,16 @@ pub const Session = struct {
         if (unread) {
             const current = self.sources.sources.items[successor.?].committed.?;
             try self.rememberLoss(event);
-            std.log.warn("native: jail={} source=file path={} continuity loss recorded: rotated incarnation inode={d} was removed with unread bytes (committed_offset={d} last_size={}) under on_truncation=restart; current inode={d} resumes at offset {d}", .{
-                std.zig.fmtEscapes(self.pipe.jail), std.zig.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, current.inode, current.offset,
+            std.log.warn("native: jail={f} source=file path={f} continuity loss recorded: rotated incarnation inode={d} was removed with unread bytes (committed_offset={d} last_size={f}) under on_truncation=restart; current inode={d} resumes at offset {d}", .{
+                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, current.inode, current.offset,
             });
         } else if (successor) |position| {
             const current = self.sources.sources.items[position].committed.?;
-            std.log.info("native: jail={} source=file path={} retired rotated incarnation inode={d}: read to its end and removed; current inode={d} resumes at offset {d}", .{
-                std.zig.fmtEscapes(self.pipe.jail), std.zig.fmtEscapes(source.path), failure.committed_inode, current.inode, current.offset,
+            std.log.info("native: jail={f} source=file path={f} retired rotated incarnation inode={d}: read to its end and removed; current inode={d} resumes at offset {d}", .{
+                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), failure.committed_inode, current.inode, current.offset,
             });
-        } else std.log.info("native: jail={} source=file path={} released removed file inode={d}: read to its end, so nothing was lost; no file has appeared at the path; reading resumes when the path reappears", .{
-            std.zig.fmtEscapes(self.pipe.jail), std.zig.fmtEscapes(source.path), failure.committed_inode,
+        } else std.log.info("native: jail={f} source=file path={f} released removed file inode={d}: read to its end, so nothing was lost; no file has appeared at the path; reading resumes when the path reappears", .{
+            shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), failure.committed_inode,
         });
         self.dropSource(index);
         if (successor == null) self.awaiting_discovery = self.sources.sources.items.len == 0;
@@ -769,7 +769,7 @@ pub const Session = struct {
         if (token != null) token = try state.begin(self.nowMs(), true);
         if (source.file == null) if (self.retainedSource(source.source_id)) |previous| if (previous.descriptor) |descriptor| {
             source.attachRetained(descriptor) catch |err| return self.sourceFailure(state, err);
-            descriptor.close();
+            descriptor.close(shared.runtime.io());
             previous.descriptor = null;
         };
         const continuous = source.verifyContinuityTurn() catch |err| {
@@ -1022,8 +1022,8 @@ pub const Session = struct {
         if (source.named_path == .absent) {
             source.named_path = .absent_reported;
             std.log.warn(
-                "native: jail={} source=file path={} log path is absent (rotated or removed); reading continues from the held file and resumes when the path reappears",
-                .{ std.zig.fmtEscapes(self.pipe.jail), std.zig.fmtEscapes(source.path) },
+                "native: jail={f} source=file path={f} log path is absent (rotated or removed); reading continues from the held file and resumes when the path reappears",
+                .{ shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path) },
             );
         }
         if (!delivered and source.health == .healthy and state.state.phase == .healthy) {

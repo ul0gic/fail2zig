@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
+const io = std.testing.io;
 
 const shared = @import("shared");
 const sys = shared.sys;
@@ -64,7 +65,7 @@ pub const Harness = struct {
         if (std.mem.eql(u8, options.daemon_path, default_daemon_path)) {
             if (sys.getenv("F2Z_TEST_DAEMON")) |candidate| {
                 if (!std.fs.path.isAbsolute(candidate)) return error.DaemonBinaryMissing;
-                try std.fs.cwd().access(candidate, .{});
+                try std.Io.Dir.cwd().access(io, candidate, .{});
                 options.daemon_path = candidate;
             }
         }
@@ -74,7 +75,7 @@ pub const Harness = struct {
         errdefer tmp.cleanup();
 
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const abs_slice = try tmp.dir.realpath(".", &abs_buf);
+        const abs_slice = abs_buf[0..try tmp.dir.realPath(io, &abs_buf)];
         const tmp_abs = try allocator.dupe(u8, abs_slice);
         errdefer allocator.free(tmp_abs);
 
@@ -90,8 +91,8 @@ pub const Harness = struct {
         errdefer allocator.free(pid_path);
 
         {
-            var f = try std.fs.cwd().createFile(log_path, .{ .truncate = true });
-            f.close();
+            var f = try std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = true });
+            f.close(io);
         }
 
         var port = options.metrics_port;
@@ -120,7 +121,7 @@ pub const Harness = struct {
 
     pub fn deinit(self: *Harness) void {
         if (self.child) |*c| {
-            _ = c.kill() catch {};
+            c.kill(io);
             self.child = null;
         }
 
@@ -135,13 +136,14 @@ pub const Harness = struct {
     }
 
     pub fn writeConfig(self: *Harness) HarnessError!void {
-        var f = std.fs.cwd().createFile(self.config_path, .{ .truncate = true, .mode = 0o640 }) catch {
+        var f = std.Io.Dir.cwd().createFile(io, self.config_path, .{ .truncate = true, .permissions = .fromMode(0o640) }) catch {
             return error.ConfigWriteFailed;
         };
-        defer f.close();
+        defer f.close(io);
         // Why: open(2) applies the umask to the create mode, so chmod sets 0640 exactly.
-        f.chmod(0o640) catch return error.ConfigWriteFailed;
-        const w = f.writer();
+        f.setPermissions(io, .fromMode(0o640)) catch return error.ConfigWriteFailed;
+        var fw = f.writerStreaming(io, &.{});
+        const w = &fw.interface;
 
         w.print(
             \\[global]
@@ -186,7 +188,7 @@ pub const Harness = struct {
     }
 
     pub fn startDaemon(self: *Harness) HarnessError!void {
-        std.fs.cwd().access(self.options.daemon_path, .{}) catch {
+        std.Io.Dir.cwd().access(io, self.options.daemon_path, .{}) catch {
             return error.DaemonBinaryMissing;
         };
 
@@ -197,11 +199,12 @@ pub const Harness = struct {
             self.config_path,
         };
 
-        var child = std.process.Child.init(&argv, self.allocator);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Ignore;
-        child.stderr_behavior = .Inherit;
-        child.spawn() catch {
+        const child = std.process.spawn(io, .{
+            .argv = &argv,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .inherit,
+        }) catch {
             return error.DaemonFailedToStart;
         };
         self.child = child;
@@ -209,7 +212,7 @@ pub const Harness = struct {
         self.waitForSocket(self.options.startup_timeout_ms) catch |err| switch (err) {
             error.SocketNeverAppeared => {
                 if (self.child) |*c| {
-                    _ = c.kill() catch {};
+                    c.kill(io);
                     self.child = null;
                 }
                 return error.DaemonUnavailable;
@@ -219,20 +222,21 @@ pub const Harness = struct {
     }
 
     pub fn stopDaemon(self: *Harness) !std.process.Child.Term {
-        const c = if (self.child) |*cc| cc else return .{ .Exited = 0 };
-        posix.kill(c.id, posix.SIG.TERM) catch {};
-        const term = try c.wait();
+        const c = if (self.child) |*cc| cc else return .{ .exited = 0 };
+        posix.kill(c.id.?, posix.SIG.TERM) catch {};
+        const term = try c.wait(io);
         self.child = null;
         return term;
     }
 
     pub fn writeLine(self: *Harness, line: []const u8) !void {
-        var f = try std.fs.cwd().openFile(self.log_path, .{ .mode = .write_only });
-        defer f.close();
-        try f.seekFromEnd(0);
-        try f.writeAll(line);
+        var f = try std.Io.Dir.cwd().openFile(io, self.log_path, .{ .mode = .write_only });
+        defer f.close(io);
+        var fw = f.writer(io, &.{});
+        try fw.seekTo(try f.length(io));
+        try fw.interface.writeAll(line);
         if (line.len == 0 or line[line.len - 1] != '\n') {
-            try f.writeAll("\n");
+            try fw.interface.writeAll("\n");
         }
     }
 
@@ -260,7 +264,7 @@ pub const Harness = struct {
         var waited: u64 = 0;
         const step_ms: u64 = 10;
         while (waited < timeout_ms) : (waited += step_ms) {
-            if (std.fs.cwd().access(self.socket_path, .{})) |_| {
+            if (std.Io.Dir.cwd().access(io, self.socket_path, .{})) |_| {
                 if (dialOnce(self.socket_path)) |fd| {
                     sys.close(fd);
                     return;
@@ -279,9 +283,9 @@ pub const Harness = struct {
         defer sys.close(sock);
 
         var wire: [4096]u8 = undefined;
-        var ws = std.io.fixedBufferStream(&wire);
-        protocol.serializeCommand(cmd, ws.writer()) catch return error.UnexpectedResponse;
-        const framed = ws.getWritten();
+        var ws = std.Io.Writer.fixed(&wire);
+        protocol.serializeCommand(cmd, &ws) catch return error.UnexpectedResponse;
+        const framed = ws.buffered();
         var written: usize = 0;
         while (written < framed.len) {
             const n = sys.write(sock, framed[written..]) catch return error.UnexpectedResponse;
@@ -309,8 +313,8 @@ pub const Harness = struct {
         }
         if (total < 5) return error.UnexpectedResponse;
 
-        var rs = std.io.fixedBufferStream(rbuf[0..total]);
-        const resp = protocol.deserializeResponse(rs.reader(), self.allocator) catch {
+        var rs = std.Io.Reader.fixed(rbuf[0..total]);
+        const resp = protocol.deserializeResponse(&rs, self.allocator) catch {
             return error.UnexpectedResponse;
         };
         return switch (resp) {
@@ -340,7 +344,7 @@ pub const Harness = struct {
         const payload = try self.queryList();
         defer self.allocator.free(payload);
         var ipbuf: [64]u8 = undefined;
-        const ip_str = std.fmt.bufPrint(&ipbuf, "{}", .{ip}) catch return error.UnexpectedResponse;
+        const ip_str = std.fmt.bufPrint(&ipbuf, "{f}", .{ip}) catch return error.UnexpectedResponse;
         return std.mem.indexOf(u8, payload, ip_str) != null;
     }
 };

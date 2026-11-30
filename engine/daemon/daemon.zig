@@ -268,8 +268,8 @@ pub fn logSandboxHint(err: anyerror, path: []const u8, kind: WritablePath) void 
     if (err != error.ReadOnlyFileSystem and err != error.AccessDenied) return;
     const dir = std.fs.path.dirname(path) orelse "/";
     std.log.err(
-        "native: the service cannot write the {s} directory '{'}'; the shipped systemd unit allows writes only to directories it grants (ProtectSystem=strict); add the unit override from the installation guide, \"Custom state directory under systemd\" (the installer prints it for your configuration)",
-        .{ @tagName(kind), std.zig.fmtEscapes(dir[0..@min(dir.len, 256)]) },
+        "native: the service cannot write the {s} directory '{f}'; the shipped systemd unit allows writes only to directories it grants (ProtectSystem=strict); add the unit override from the installation guide, \"Custom state directory under systemd\" (the installer prints it for your configuration)",
+        .{ @tagName(kind), shared.types.fmtEscapesSingleQuote(dir[0..@min(dir.len, 256)]) },
     );
 }
 pub fn destroyZone(a: std.mem.Allocator, zone: ?*timezone.Zone) void {
@@ -334,8 +334,8 @@ fn logInstallationConflict(cfg: *const config.Config, saved: effect.Installation
     else
         "running DEGRADED as log-only per on_no_backend";
     if (!std.mem.eql(u8, saved.selector(), cfg.global.firewall_namespace)) {
-        const message = "firewall: saved namespace selector '{'}' conflicts with requested selector '{'}' (InstallationMismatch); restore the previous firewall_namespace with the existing state database; {s}";
-        const args = .{ std.zig.fmtEscapes(saved.selector()), std.zig.fmtEscapes(cfg.global.firewall_namespace), disposition };
+        const message = "firewall: saved namespace selector '{f}' conflicts with requested selector '{f}' (InstallationMismatch); restore the previous firewall_namespace with the existing state database; {s}";
+        const args = .{ shared.types.fmtEscapesSingleQuote(saved.selector()), shared.types.fmtEscapesSingleQuote(cfg.global.firewall_namespace), disposition };
         if (fail_closed) std.log.err(message, args) else std.log.warn(message, args);
     } else {
         const message = "firewall: saved backend '{s}' conflicts with requested backend '{s}' (InstallationMismatch); restore firewall = \"{s}\" or \"auto\" with the existing state database; {s}";
@@ -346,24 +346,24 @@ fn logInstallationConflict(cfg: *const config.Config, saved: effect.Installation
 
 pub fn logStateOpenFailure(operation: []const u8, path: []const u8, failure: anyerror, detail: durable.OpenDiagnostic) void {
     const prefix = path[0..@min(path.len, 256)];
-    std.log.warn("native: state {s} failed: {s}; stage={s}; posix_cause={s}; sqlite_code={?d}; path='{'}'{s}", .{
+    std.log.warn("native: state {s} failed: {s}; stage={s}; posix_cause={s}; sqlite_code={?d}; path='{f}'{s}", .{
         operation,                                                @errorName(failure),
         if (detail.stage) |stage| @tagName(stage) else "unknown", if (detail.posix_cause) |cause| @tagName(cause) else "none",
-        detail.sqlite_code,                                       std.zig.fmtEscapes(prefix),
+        detail.sqlite_code,                                       shared.types.fmtEscapesSingleQuote(prefix),
         if (prefix.len != path.len) " [path truncated]" else "",
     });
 }
 
-pub fn lockFirewallNamespace(cfg: *const config.Config) !std.fs.File {
-    const file = try std.fs.openFileAbsolute(cfg.global.firewall_namespace, .{});
-    errdefer file.close();
-    const current = try std.fs.openFileAbsolute("/proc/self/ns/net", .{});
-    defer current.close();
+pub fn lockFirewallNamespace(cfg: *const config.Config) !std.Io.File {
+    const file = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), cfg.global.firewall_namespace, .{});
+    errdefer file.close(shared.runtime.io());
+    const current = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), "/proc/self/ns/net", .{});
+    defer current.close(shared.runtime.io());
     const selected = try sys.fstat(file.handle);
     const active = try sys.fstat(current.handle);
     if (selected.dev != active.dev or selected.ino != active.ino) return error.FirewallNamespaceMismatch;
     // Why: The exclusive lock on the namespace file refuses a second daemon enforcing in the same network namespace.
-    if (!try file.tryLock(.exclusive)) return error.NativeNamespaceAlreadyRunning;
+    if (!try file.tryLock(shared.runtime.io(), .exclusive)) return error.NativeNamespaceAlreadyRunning;
     return file;
 }
 // Holds: Only reads the kernel; a saved installation whose selector or backend differs from the configuration is refused as a mismatch.
@@ -381,7 +381,7 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
     else
         firewall_backend.detect(a, requestedBackend(cfg.global.firewall))) catch |cause| return .{ .unavailable = cause };
     var id: [16]u8 = undefined;
-    std.crypto.random.bytes(&id);
+    shared.runtime.io().random(&id);
     const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected.tag()), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
     var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), .{}) catch |cause| {
         std.log.warn("firewall {s}: admission probe open failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
@@ -446,15 +446,15 @@ pub const Coordinator = struct {
     store_open: bool = false,
     last_open_failure: ?durable.OpenDiagnostic = null,
     last_identity_failure: ?anyerror = null,
-    authority_lock: ?std.fs.File = null,
-    namespace_lock: ?std.fs.File = null,
+    authority_lock: ?std.Io.File = null,
+    namespace_lock: ?std.Io.File = null,
     retirement_effect_reservation: ?resource.Token = null,
     retirement_manager_only: bool = false,
     retirement_namespace_only: bool = false,
     effects: ?*effect_runtime.Manager = null,
     dns: ?*consumer_runtime.DnsRuntime = null,
     dns_generation: [32]u8 = @as([32]u8, @splat(0)),
-    dns_server: ?std.net.Address = null,
+    dns_server: ?std.Io.net.IpAddress = null,
     history_consumer: ?history.Consumer = null,
     history_page: ?history.PageToken = null,
     history_commit_pages: u8 = durable.Store.max_history_commit_pages,
@@ -493,9 +493,9 @@ pub const Coordinator = struct {
     maintenance_validated: bool = false,
     ownership_fenced: bool = false,
     fairness: health.Fairness = .{},
-    mutex: std.Thread.Mutex = .{},
-    stop_mutex: std.Thread.Mutex = .{},
-    wake: std.Thread.Condition = .{},
+    mutex: std.Io.Mutex = .init,
+    stop_mutex: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
     stopping: bool = false,
     effect_backlog: bool = false,
     disable_next_jail: usize = 0,
@@ -548,7 +548,7 @@ pub const Coordinator = struct {
     live_arena: ?*std.heap.ArenaAllocator = null,
     reload_request: ?*ReloadRequest = null,
     admin_request: ?*AdminRequest = null,
-    reload_wake: std.Thread.Condition = .{},
+    reload_wake: std.Io.Condition = .init,
     published_revision: u64 = 0,
     withdrawn_warned_ms: ?u64 = null,
     notifier: ?*const sd_notify.Notifier = null,
@@ -778,8 +778,8 @@ pub const Coordinator = struct {
     }
     pub fn stopRequested(ctx: ?*anyopaque) bool {
         const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-        self.stop_mutex.lock();
-        defer self.stop_mutex.unlock();
+        self.stop_mutex.lockUncancelable(shared.runtime.io());
+        defer self.stop_mutex.unlock(shared.runtime.io());
         return self.stopping;
     }
     pub fn effectSlice(self: *Coordinator, manager: *effect_runtime.Manager) !bool {
@@ -846,15 +846,59 @@ pub const Coordinator = struct {
     }
     fn invalidateEffectPublication(ctx: ?*anyopaque) void {
         const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         // Why: The store calls this before an effect COMMIT; authority is withdrawn and the prior expiry kept until a current publication.
         self.worker_observation.publication(observationMs(), self.observationWall(), null, false);
     }
-    fn resolverGeneration(server: ?std.net.Address) ![32]u8 {
+    fn resolverGeneration(server: ?std.Io.net.IpAddress) ![32]u8 {
         const selected = server orelse return @as([32]u8, @splat(0));
         var bytes: [128]u8 = undefined;
-        const canonical = try std.fmt.bufPrint(&bytes, "{}", .{selected});
+        const canonical = switch (selected) {
+            .ip4 => try std.fmt.bufPrint(&bytes, "{f}", .{selected}),
+            // Why: This text is hashed into the stored resolver generation, so IPv6 keeps the exact rendering earlier releases hashed.
+            .ip6 => |ip6| text: {
+                var w: std.Io.Writer = .fixed(&bytes);
+                const addr = ip6.bytes;
+                if (std.mem.eql(u8, addr[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) {
+                    try w.print("[::ffff:{d}.{d}.{d}.{d}]:{d}", .{ addr[12], addr[13], addr[14], addr[15], ip6.port });
+                    break :text w.buffered();
+                }
+                var parts: [8]u16 = undefined;
+                for (&parts, 0..) |*part, i| part.* = std.mem.readInt(u16, addr[i * 2 ..][0..2], .big);
+                var longest_start: usize = 8;
+                var longest_len: usize = 0;
+                var current_start: usize = 0;
+                var current_len: usize = 0;
+                for (parts, 0..) |part, i| {
+                    if (part == 0) {
+                        if (current_len == 0) current_start = i;
+                        current_len += 1;
+                        if (current_len > longest_len) {
+                            longest_start = current_start;
+                            longest_len = current_len;
+                        }
+                    } else current_len = 0;
+                }
+                if (longest_len < 2) {
+                    longest_start = 8;
+                    longest_len = 0;
+                }
+                try w.writeAll("[");
+                var i: usize = 0;
+                while (i < parts.len) : (i += 1) {
+                    if (i == longest_start) {
+                        try w.writeAll(if (i == 0) "::" else ":");
+                        i += longest_len - 1;
+                        continue;
+                    }
+                    try w.print("{x}", .{parts[i]});
+                    if (i != parts.len - 1) try w.writeAll(":");
+                }
+                try w.print("]:{d}", .{ip6.port});
+                break :text w.buffered();
+            },
+        };
         return effect.hashParts("fail2zig-native-resolver-udp-v1", &.{canonical});
     }
     pub fn internalGeneration(jail: []const u8, policy: retry.Policy, form: retry.HashForm) ![32]u8 {
@@ -893,7 +937,7 @@ pub const Coordinator = struct {
             .bytes = try std.math.mul(usize, effect.max_live_owners, 2 * (@sizeOf(durable.Store.OperatorOwner) + @sizeOf(bool))),
             .allocations = 4,
         });
-        const dns_server = if (cfg.global.dns_server) |server| try std.net.Address.parseIp(server, cfg.global.dns_port) else null;
+        const dns_server = if (cfg.global.dns_server) |server| shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat else null;
         if (custom != 0) try plan.include(try resource.dnsCost(.{
             .generation = try resolverGeneration(dns_server),
             .server = dns_server,
@@ -978,18 +1022,18 @@ pub const Coordinator = struct {
             requested_enforcing = requested_enforcing or jail.effectiveBanaction(cfg.defaults) != .@"log-only";
         };
         if (count == 0 or count > max_jails) return error.NativeJailLimit;
-        var namespace_lock: ?std.fs.File = null;
-        errdefer if (namespace_lock) |file| file.close();
+        var namespace_lock: ?std.Io.File = null;
+        errdefer if (namespace_lock) |file| file.close(shared.runtime.io());
         if (requested_enforcing) namespace_lock = try lockFirewallNamespace(cfg);
         var authority_lock = path_guard.lockStateIfPresent(cfg.global.state_file) catch |err| {
             std.log.err(
-                "native: state authority admission failed: {s}; path='{'}'{s}",
-                .{ @errorName(err), std.zig.fmtEscapes(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
+                "native: state authority admission failed: {s}; path='{f}'{s}",
+                .{ @errorName(err), shared.types.fmtEscapesSingleQuote(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
             );
             logSandboxHint(err, cfg.global.state_file, .state);
             return err;
         };
-        errdefer if (authority_lock) |file| file.close();
+        errdefer if (authority_lock) |file| file.close(shared.runtime.io());
         var open_diag: durable.OpenDiagnostic = .{};
         const snapshot: durable.Store.InstallationSnapshot = if (authority_lock != null)
             durable.Store.installationSnapshotDetailed(a, cfg.global.state_file, &open_diag) catch |err| {
@@ -1025,7 +1069,7 @@ pub const Coordinator = struct {
             },
         };
         if (!runtime_enforcing and namespace_lock != null) {
-            namespace_lock.?.close();
+            namespace_lock.?.close(shared.runtime.io());
             namespace_lock = null;
         }
         var selected_sources: [max_jails]config.LogSource = undefined;
@@ -1055,8 +1099,8 @@ pub const Coordinator = struct {
         self.startup_progress = progress;
         authority_lock = null;
         namespace_lock = null;
-        errdefer if (self.namespace_lock) |file| file.close();
-        errdefer if (self.authority_lock) |file| file.close();
+        errdefer if (self.namespace_lock) |file| file.close(shared.runtime.io());
+        errdefer if (self.authority_lock) |file| file.close(shared.runtime.io());
         self.worker_observation = health.WorkerObservation.init(observationMs(), self.observationWall());
         self.resource_reservation = try self.resources.reserve(.other, requirements.cost);
         errdefer self.releaseResources();
@@ -1076,7 +1120,7 @@ pub const Coordinator = struct {
         errdefer a.free(self.jail_storage);
         self.jails = self.jail_storage[0..count];
         if (cfg.global.dns_server) |server| {
-            self.dns_server = try std.net.Address.parseIp(server, cfg.global.dns_port);
+            self.dns_server = shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat;
             self.dns_generation = try resolverGeneration(self.dns_server);
         }
         self.gate = health.Gate.init(.{ .context = self, .read = monotonic });
@@ -1094,8 +1138,8 @@ pub const Coordinator = struct {
         }
         if (self.authority_lock == null) self.authority_lock = path_guard.lockAbsentState(cfg.global.state_file) catch |err| {
             std.log.err(
-                "native: state authority admission failed: {s}; path='{'}'{s}",
-                .{ @errorName(err), std.zig.fmtEscapes(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
+                "native: state authority admission failed: {s}; path='{f}'{s}",
+                .{ @errorName(err), shared.types.fmtEscapesSingleQuote(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
             );
             logSandboxHint(err, cfg.global.state_file, .state);
             return err;
@@ -1260,7 +1304,7 @@ pub const Coordinator = struct {
                 }
                 const executables = if (discovered) |*value| value.executables() else selected.journal_executables;
                 const matches: []const []const u8 = if (discovered != null and discovered.?.has_auth_helper) auth_ssh_matches else legacy_ssh_matches;
-                const machine = try std.fs.cwd().readFileAlloc(a, "/etc/machine-id", 33);
+                const machine = try std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), "/etc/machine-id", a, .limited(33 + 1));
                 defer a.free(machine);
                 break :blk .{ .journal = try journal_projection.Plan.create(
                     a,
@@ -1333,7 +1377,7 @@ pub const Coordinator = struct {
     }
     pub fn configDigest(self: *Coordinator) ![32]u8 {
         if (self.config_path.len == 0) return error.ConfigPathRequired;
-        const bytes = try std.fs.cwd().readFileAlloc(self.allocator, self.config_path, 16 * 1024 * 1024);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), self.config_path, self.allocator, .limited(16 * 1024 * 1024 + 1));
         defer self.allocator.free(bytes);
         return reload_mod.digestBytes(bytes);
     }
@@ -1368,13 +1412,13 @@ pub const Coordinator = struct {
     }
     pub const OptionalNumber = struct {
         value: ?u64,
-        pub fn format(self: OptionalNumber, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+        pub fn format(self: OptionalNumber, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             if (self.value) |number| try writer.print("{d}", .{number}) else try writer.writeAll("unknown");
         }
     };
     pub const ControlEscaped = struct {
         text: []const u8,
-        pub fn format(self: ControlEscaped, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+        pub fn format(self: ControlEscaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             for (self.text) |byte| {
                 if (byte < 0x20 or byte == 0x7f) try writer.print("\\x{x:0>2}", .{byte}) else try writer.writeByte(byte);
             }
@@ -1447,8 +1491,8 @@ pub const Coordinator = struct {
         if (self.owner_scratch_confirmed.len != 0) self.allocator.free(self.owner_scratch_confirmed);
         if (self.owner_confirmed.len != 0) self.allocator.free(self.owner_confirmed);
         if (self.store_open) self.store.close();
-        if (self.authority_lock) |file| file.close();
-        if (self.namespace_lock) |file| file.close();
+        if (self.authority_lock) |file| file.close(shared.runtime.io());
+        if (self.namespace_lock) |file| file.close(shared.runtime.io());
         self.allocator.free(self.jail_storage);
         self.releaseResources();
         self.allocator.destroy(self);

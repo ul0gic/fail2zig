@@ -12,7 +12,7 @@ const native_time = @import("time.zig");
 pub const Clock = if (build_options.diag) VirtualClock else SystemClock;
 
 pub const SystemClock = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     timer: shared.clock.Timer,
 
     pub fn init() error{TimerUnsupported}!SystemClock {
@@ -26,8 +26,8 @@ pub const SystemClock = struct {
     }
     pub inline fn monotonicNs(self: *SystemClock) u64 {
         // Why: shared.clock.Timer.read writes the timer's previous sample, so concurrent reads would race on it.
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return self.timer.read();
     }
     pub inline fn monotonicMs(self: *SystemClock) u64 {
@@ -39,7 +39,7 @@ pub const SystemClock = struct {
 };
 
 pub const VirtualClock = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     origin_real_ns: u64,
     origin_wall_us: i64,
     rate_value: u32,
@@ -65,32 +65,32 @@ pub const VirtualClock = struct {
     }
 
     pub fn raiseOriginTo(self: *VirtualClock, floor_us: i64) i64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         const current = self.wallLocked(self.sampleLocked());
         if (floor_us <= current) return current;
         self.origin_wall_us +|= floor_us - current;
         return floor_us;
     }
     pub fn wallUs(self: *VirtualClock) i64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return self.wallLocked(self.sampleLocked());
     }
     pub fn wallS(self: *VirtualClock) i64 {
         return @divFloor(self.wallUs(), std.time.us_per_s);
     }
     pub fn monotonicNs(self: *VirtualClock) u64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return self.sampleLocked();
     }
     pub fn monotonicMs(self: *VirtualClock) u64 {
         return self.monotonicNs() / std.time.ns_per_ms;
     }
     pub fn rate(self: *VirtualClock) u32 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return self.rate_value;
     }
     pub fn mode(self: *VirtualClock) Mode {
@@ -104,23 +104,23 @@ pub const VirtualClock = struct {
     // Holds: Virtual time continues from its current value at the new rate; a rate change never moves it.
     pub fn setRate(self: *VirtualClock, next: u32) error{OutOfRange}!void {
         if (next > max_rate) return error.OutOfRange;
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.offset_ns = self.sampleLocked();
         self.origin_real_ns = self.last_real_ns;
         self.rate_value = next;
     }
     pub fn advance(self: *VirtualClock, us: u64) error{ NotStepMode, OutOfRange }!void {
         if (us == 0 or us > max_advance_us) return error.OutOfRange;
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (self.rate_value != 0) return error.NotStepMode;
         self.offset_ns = self.sampleLocked() +| us * std.time.ns_per_us;
         self.origin_real_ns = self.last_real_ns;
     }
     pub fn snapshot(self: *VirtualClock) Snapshot {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         const virtual = self.sampleLocked();
         return .{
             .mode = modeFor(self.rate_value),

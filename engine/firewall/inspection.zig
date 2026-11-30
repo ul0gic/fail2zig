@@ -832,7 +832,7 @@ pub const Inspector = struct {
     }
     pub fn runTool(self: *Inspector, argv: []const []const u8, input: ?[]const u8, timer: *shared.clock.Timer, progress: ?*MutationProgress) Error!command.Result {
         try self.checkTime(timer);
-        std.fs.accessAbsolute(argv[0], .{}) catch return error.ToolUnavailable;
+        std.Io.Dir.accessAbsolute(shared.runtime.io(), argv[0], .{}) catch return error.ToolUnavailable;
         const remaining = try self.remainingMs(timer);
         const reserved = self.retained_bytes + self.live_bytes;
         if (reserved >= self.limits.max_bytes) return error.LimitExceeded;
@@ -853,8 +853,8 @@ pub const Inspector = struct {
         if (result.stdout.len > self.limits.max_bytes - self.retained_bytes) return error.LimitExceeded;
         try self.chargeMessages(mem.count(u8, result.stdout, "\n"));
         if (result.code != 0) {
-            if (std.ascii.indexOfIgnoreCase(result.stderr, "permission denied") != null or
-                std.ascii.indexOfIgnoreCase(result.stderr, "operation not permitted") != null) return error.PermissionDenied;
+            if (std.ascii.findIgnoreCase(result.stderr, "permission denied") != null or
+                std.ascii.findIgnoreCase(result.stderr, "operation not permitted") != null) return error.PermissionDenied;
             return error.UnknownState;
         }
         return result;

@@ -19,23 +19,23 @@ pub const Color = struct {
     pub const yellow = "\x1b[33m";
     pub const cyan = "\x1b[36m";
 
-    pub fn on(self: Color, writer: anytype, code: []const u8) !void {
+    pub fn on(self: Color, writer: *std.Io.Writer, code: []const u8) !void {
         if (self.enabled) try writer.writeAll(code);
     }
 
-    pub fn off(self: Color, writer: anytype) !void {
+    pub fn off(self: Color, writer: *std.Io.Writer) !void {
         if (self.enabled) try writer.writeAll(reset);
     }
 };
 
 pub fn shouldColor(allow_color: bool) bool {
     if (!allow_color) return false;
-    const fd = std.io.getStdOut().handle;
+    const fd = std.Io.File.stdout().handle;
     return sys.isatty(fd);
 }
 
 pub fn terminalColumns() usize {
-    const fd = std.io.getStdOut().handle;
+    const fd = std.Io.File.stdout().handle;
     if (!sys.isatty(fd)) return 80;
     var winsize: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     const result = std.posix.system.ioctl(fd, std.posix.T.IOCGWINSZ, @intFromPtr(&winsize));
@@ -43,7 +43,7 @@ pub fn terminalColumns() usize {
     return winsize.col;
 }
 
-pub fn writeStatusNarrowRow(writer: anytype, label: []const u8, value: []const u8, columns: usize) !void {
+pub fn writeStatusNarrowRow(writer: *std.Io.Writer, label: []const u8, value: []const u8, columns: usize) !void {
     try writer.writeAll(label);
     try writeCell(writer, value, @max(@as(usize, 4), columns -| label.len));
     try writer.writeAll("\n");
@@ -122,7 +122,7 @@ pub fn escapedLen(input: []const u8) usize {
     return total;
 }
 
-pub fn writeEscaped(writer: anytype, input: []const u8) !void {
+pub fn writeEscaped(writer: *std.Io.Writer, input: []const u8) !void {
     var unit_buffer: [16]u8 = undefined;
     var index: usize = 0;
     while (index < input.len) {
@@ -163,11 +163,11 @@ pub fn renderDiagnostic(buffer: []u8, input: []const u8) []const u8 {
     return buffer[0..output_index];
 }
 
-pub fn rowLabel(writer: anytype, label: []const u8, value: []const u8, width: usize) !void {
+pub fn rowLabel(writer: *std.Io.Writer, label: []const u8, value: []const u8, width: usize) !void {
     return rowLabelStyled(writer, .{ .enabled = false }, "", label, value, width, false);
 }
 
-pub fn rowLabelStyled(writer: anytype, color: Color, style: []const u8, label: []const u8, value: []const u8, width: usize, comptime escape: bool) !void {
+pub fn rowLabelStyled(writer: *std.Io.Writer, color: Color, style: []const u8, label: []const u8, value: []const u8, width: usize, comptime escape: bool) !void {
     try writer.writeAll("| ");
     try writer.writeAll(label);
     if (label.len < label_col) {
@@ -184,12 +184,12 @@ pub fn rowLabelStyled(writer: anytype, color: Color, style: []const u8, label: [
     try writer.writeAll("|\n");
 }
 
-pub fn repeatChar(writer: anytype, ch: u8, n: usize) !void {
+pub fn repeatChar(writer: *std.Io.Writer, ch: u8, n: usize) !void {
     var i: usize = 0;
     while (i < n) : (i += 1) try writer.writeByte(ch);
 }
 
-pub fn writeSpaces(writer: anytype, n: usize) !void {
+pub fn writeSpaces(writer: *std.Io.Writer, n: usize) !void {
     try repeatChar(writer, ' ', n);
 }
 
@@ -256,7 +256,7 @@ pub fn matchedText(buffer: []u8, matches: ?[]const []const u8) []const u8 {
     return if (buffer.len != 0) "-" else "";
 }
 
-fn writeMatchedChunk(writer: anytype, chunk: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
+fn writeMatchedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
     if (chunk.len > width - column.*) {
         try writer.writeAll("\n");
         try writer.writeAll(continuation);
@@ -266,9 +266,8 @@ fn writeMatchedChunk(writer: anytype, chunk: []const u8, width: usize, continuat
     column.* += chunk.len;
 }
 
-pub fn writeMatchedLine(writer: anytype, matches: ?[]const []const u8, columns: usize) !void {
-    var buffered = std.io.BufferedWriter(256, @TypeOf(writer)){ .unbuffered_writer = writer };
-    const out = buffered.writer();
+pub fn writeMatchedLine(writer: *std.Io.Writer, matches: ?[]const []const u8, columns: usize) !void {
+    const out = writer;
     const label = "  Matched: ";
     const wide = columns >= label.len + 4;
     const width = @max(columns, 4);
@@ -298,14 +297,12 @@ pub fn writeMatchedLine(writer: anytype, matches: ?[]const []const u8, columns: 
             index += unit.input_len;
         }
         try out.writeAll("\n");
-        try buffered.flush();
         return;
     };
     try out.writeAll("-\n");
-    try buffered.flush();
 }
 
-pub fn padRightPrint(writer: anytype, s: []const u8, width: usize) !void {
+pub fn padRightPrint(writer: *std.Io.Writer, s: []const u8, width: usize) !void {
     try writer.writeAll(s);
     if (s.len < width) try writeSpaces(writer, width - s.len);
 }
@@ -329,7 +326,7 @@ pub const col_max: usize = 48;
 
 pub fn longestLen(comptime T: type, entries: []const T, comptime field: []const u8) usize {
     var widest: usize = 0;
-    for (entries) |e| widest = @max(widest, (@field(e, field) orelse "-").len);
+    for (entries) |e| widest = @max(widest, (@field(e, field) orelse @as([]const u8, "-")).len);
     return widest;
 }
 
@@ -337,7 +334,7 @@ pub fn colWidth(header: []const u8, longest: usize) usize {
     return @max(header.len, @min(longest, col_max)) + 1;
 }
 
-pub fn writeCell(writer: anytype, s: []const u8, width: usize) !void {
+pub fn writeCell(writer: *std.Io.Writer, s: []const u8, width: usize) !void {
     const value_max = width - 1;
     if (s.len <= value_max) return padRightPrint(writer, s, width);
     var cut = value_max - 3;
@@ -348,7 +345,7 @@ pub fn writeCell(writer: anytype, s: []const u8, width: usize) !void {
     try writeSpaces(writer, width - (cut + 3));
 }
 
-pub fn writeClipped(writer: anytype, s: []const u8, width: usize) !void {
+pub fn writeClipped(writer: *std.Io.Writer, s: []const u8, width: usize) !void {
     if (s.len <= width) return writer.writeAll(s);
     if (width <= 3) return writer.writeAll(s[0..width]);
     var cut = width - 3;
@@ -407,7 +404,7 @@ pub fn formatQuery(
     comptime plain: anytype,
     comptime table: anytype,
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload_json: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -428,19 +425,19 @@ pub fn formatQuery(
     }
 }
 
-pub fn plainOpt(writer: anytype, key: []const u8, value: ?[]const u8) !void {
+pub fn plainOpt(writer: *std.Io.Writer, key: []const u8, value: ?[]const u8) !void {
     try writer.print("{s}\t{s}\n", .{ key, value orelse "-" });
 }
 
-pub fn plainBool(writer: anytype, key: []const u8, value: ?bool) !void {
+pub fn plainBool(writer: *std.Io.Writer, key: []const u8, value: ?bool) !void {
     try writer.print("{s}\t{s}\n", .{ key, boolStr(value) });
 }
 
-pub fn plainInt(writer: anytype, key: []const u8, value: anytype) !void {
+pub fn plainInt(writer: *std.Io.Writer, key: []const u8, value: anytype) !void {
     if (value) |v| try writer.print("{s}\t{d}\n", .{ key, v }) else try writer.print("{s}\t-\n", .{key});
 }
 
-pub fn plainList(writer: anytype, key: []const u8, values: ?[]const []const u8) !void {
+pub fn plainList(writer: *std.Io.Writer, key: []const u8, values: ?[]const []const u8) !void {
     try writer.print("{s}\t", .{key});
     if (values) |list| {
         for (list, 0..) |v, i| {
@@ -471,8 +468,8 @@ pub fn scopeMatch(buffer: []u8, scope: ?ScopeView) []const u8 {
     const s = scope orelse return "-";
     if (s.protocols) |protocols| {
         if (protocols.len == 0) return "unknown";
-        var stream = std.io.fixedBufferStream(buffer);
-        const writer = stream.writer();
+        var stream: std.Io.Writer = .fixed(buffer);
+        const writer = &stream;
         const all = protocols.len == 1 and std.mem.eql(u8, protocols[0], "all");
         if (all) {
             writer.writeAll("any") catch return "unknown";
@@ -502,7 +499,7 @@ pub fn scopeMatch(buffer: []u8, scope: ?ScopeView) []const u8 {
                 }
             }
         };
-        return stream.getWritten();
+        return stream.buffered();
     }
     if (s.protocol == null and s.port == null) return "any";
     if (s.port) |port| {

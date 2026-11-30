@@ -146,8 +146,8 @@ pub const Context = struct {
         if (self.source_digest) out[5] |= 1 << 6;
         if (self.occurrence_digest) out[5] |= 1 << 7;
         if (self.enforcement) |subject| {
-            out[6] = @intFromEnum(subject.family);
-            out[7] = @intFromEnum(subject.kind);
+            out[6] = @backingInt(subject.family);
+            out[7] = @backingInt(subject.kind);
             out[8] = subject.prefix;
             @memcpy(out[16..32], &subject.address);
         }
@@ -174,8 +174,8 @@ pub const Context = struct {
             return error.InvalidActionContext;
         const flags = bytes[5];
         const enforcement: ?canonical.Subject = if (flags & (1 << 0) != 0) .{
-            .family = std.meta.intToEnum(canonical.Family, bytes[6]) catch return error.InvalidActionContext,
-            .kind = std.meta.intToEnum(canonical.SubjectKind, bytes[7]) catch return error.InvalidActionContext,
+            .family = std.enums.fromInt(canonical.Family, bytes[6]) orelse return error.InvalidActionContext,
+            .kind = std.enums.fromInt(canonical.SubjectKind, bytes[7]) orelse return error.InvalidActionContext,
             .prefix = bytes[8],
             .address = bytes[16..32].*,
         } else null;
@@ -248,9 +248,9 @@ fn boundedIdentity(value: []const u8, maximum: usize, prefixed: bool, buffer: []
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
     const rendered = if (prefixed)
-        std.fmt.bufPrint(buffer, "sha256:{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch return error.InvalidActionContext
+        std.fmt.bufPrint(buffer, "sha256:{s}", .{&std.fmt.bytesToHex(digest, .lower)}) catch return error.InvalidActionContext
     else
-        std.fmt.bufPrint(buffer, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch return error.InvalidActionContext;
+        std.fmt.bufPrint(buffer, "{s}", .{&std.fmt.bytesToHex(digest, .lower)}) catch return error.InvalidActionContext;
     if (rendered.len > maximum) return error.InvalidActionContext;
     return .{ .value = rendered, .digest = true };
 }

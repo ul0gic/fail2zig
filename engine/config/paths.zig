@@ -4,19 +4,24 @@
 // Holds: The state file is opened NOFOLLOW and must be a regular euid-owned file with no group or other bits, locked before it is read.
 
 const std = @import("std");
-const sys = @import("shared").sys;
+const shared = @import("shared");
+const sys = shared.sys;
 const builtin = @import("builtin");
 const config = @import("config.zig");
 
 fn canonical(a: std.mem.Allocator, path: []const u8) ![]u8 {
-    return std.fs.realpathAlloc(a, path) catch |err| switch (err) {
-        error.FileNotFound => blk: {
-            const parent = try std.fs.realpathAlloc(a, std.fs.path.dirname(path) orelse ".");
-            defer a.free(parent);
-            break :blk try std.fs.path.join(a, &.{ parent, std.fs.path.basename(path) });
+    const io = shared.runtime.io();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = std.Io.Dir.cwd().realPathFile(io, path, &buffer) catch |err| switch (err) {
+        error.FileNotFound => {
+            var parent_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const parent_length = try std.Io.Dir.cwd().realPathFile(io, std.fs.path.dirname(path) orelse ".", &parent_buffer);
+            const parent = parent_buffer[0..parent_length];
+            return try std.fs.path.join(a, &.{ parent, std.fs.path.basename(path) });
         },
         else => return err,
     };
+    return a.dupe(u8, buffer[0..length]);
 }
 fn same(a: std.mem.Allocator, left: []const u8, right: []const u8) !bool {
     const first = try canonical(a, left);
@@ -42,9 +47,9 @@ pub fn validate(a: std.mem.Allocator, cfg: *const config.Config) !void {
         else => return err,
     };
     if (stat) |value| if (!std.posix.S.ISSOCK(value.mode) or value.uid != std.os.linux.geteuid()) return error.UnsafeNativeSocket;
-    var parent = try std.fs.cwd().openDir(std.fs.path.dirname(socket) orelse ".", .{ .no_follow = true });
-    defer parent.close();
-    const parent_stat = try sys.fstat(parent.fd);
+    var parent = try std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(socket) orelse ".", .{ .follow_symlinks = false });
+    defer parent.close(shared.runtime.io());
+    const parent_stat = try sys.fstat(parent.handle);
     if (parent_stat.uid != std.os.linux.geteuid() or parent_stat.mode & 0o022 != 0) return error.UnsafeNativeSocket;
     if (try same(a, socket, cfg.global.state_file)) return error.NativePathAlias;
     // Why: SQLite keeps -wal, -shm and -journal files beside the database, so the socket must not alias any of them either.
@@ -104,44 +109,45 @@ fn openState(path: []const u8, mode: StateOpen) !std.posix.fd_t {
 
 fn validateStateParent(path: []const u8) !void {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidNativePath;
-    var parent = try std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .no_follow = true });
-    defer parent.close();
-    const p = try sys.fstat(parent.fd);
+    var parent = try std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false });
+    defer parent.close(shared.runtime.io());
+    const p = try sys.fstat(parent.handle);
     if (p.uid != std.os.linux.geteuid() or p.mode & 0o022 != 0) return error.UnsafePermissions;
 }
 
-fn validateAndLockState(file: std.fs.File) !std.fs.File {
-    errdefer file.close();
+fn validateAndLockState(file: std.Io.File) !std.Io.File {
+    const io = shared.runtime.io();
+    errdefer file.close(io);
     const stat = try sys.fstat(file.handle);
     if (!std.posix.S.ISREG(stat.mode) or stat.uid != std.os.linux.geteuid() or stat.mode & 0o077 != 0) return error.UnsafePermissions;
-    if (!try file.tryLock(.exclusive)) return error.NativeAuthorityAlreadyRunning;
+    if (!try file.tryLock(io, .exclusive)) return error.NativeAuthorityAlreadyRunning;
     var header: [16]u8 = undefined;
-    const length = try file.preadAll(&header, 0);
+    const length = try file.readPositionalAll(io, &header, 0);
     if (std.mem.startsWith(u8, header[0..length], "F2ZS")) return error.NativeStateMigrationRequired;
     // Why: Every SQLite database file begins with the 16-byte string "SQLite format 3\0" (sqlite.org database file format).
     if (length != 0 and !std.mem.eql(u8, header[0..length], "SQLite format 3\x00")) return error.CorruptDatabase;
     return file;
 }
 
-pub fn stateMatchesAuthority(authority: std.fs.File, path: []const u8) bool {
+pub fn stateMatchesAuthority(authority: std.Io.File, path: []const u8) bool {
     const held = sys.fstat(authority.handle) catch return false;
     const named = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch return false;
     return held.dev == named.dev and held.ino == named.ino;
 }
 
-pub fn lockStateIfPresent(path: []const u8) !?std.fs.File {
+pub fn lockStateIfPresent(path: []const u8) !?std.Io.File {
     try validateStateParent(path);
     const fd = openState(path, .existing) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
-    return try validateAndLockState(.{ .handle = fd });
+    return try validateAndLockState(.{ .handle = fd, .flags = .{ .nonblocking = false } });
 }
 
-pub fn lockAbsentState(path: []const u8) !std.fs.File {
+pub fn lockAbsentState(path: []const u8) !std.Io.File {
     try validateStateParent(path);
     return validateAndLockState(.{ .handle = openState(path, .absent) catch |err| switch (err) {
         error.PathAlreadyExists => return error.NativeStateChanged,
         else => return err,
-    } });
+    }, .flags = .{ .nonblocking = false } });
 }

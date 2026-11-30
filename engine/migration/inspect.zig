@@ -4,6 +4,7 @@
 // Holds: A later operator change never lowers a blocker reason's kind, and every key outside known_keys is reported with its provenance.
 
 const std = @import("std");
+const shared = @import("shared");
 const fail2ban = @import("../config/fail2ban.zig");
 const filter_context = @import("../config/filter_context.zig");
 const registry = @import("../filters/registry.zig");
@@ -204,8 +205,8 @@ pub fn inspect(allocator: std.mem.Allocator, options: Options) Error!Manifest {
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
 
-    var root = std.fs.cwd().openDir(options.source_dir, .{}) catch return error.SourceUnreadable;
-    root.close();
+    var root = std.Io.Dir.cwd().openDir(shared.runtime.io(), options.source_dir, .{}) catch return error.SourceUnreadable;
+    root.close(shared.runtime.io());
 
     const ini = try fail2ban.loadJailConfig(a, options.source_dir);
     if (ini.sources.items.len == 0) return error.NoJailConfiguration;
@@ -228,9 +229,9 @@ pub fn inspect(allocator: std.mem.Allocator, options: Options) Error!Manifest {
         .assets = try builder.assets.toOwnedSlice(a),
         .unknown_values = try builder.unknown.toOwnedSlice(a),
     };
-    var counting = std.io.countingWriter(std.io.null_writer);
-    renderJson(&manifest, counting.writer()) catch return error.OutOfMemory;
-    if (counting.bytes_written > options.limits.max_manifest_bytes) return error.ManifestTooLarge;
+    var counting: std.Io.Writer.Discarding = .init(&.{});
+    renderJson(&manifest, &counting.writer) catch return error.OutOfMemory;
+    if (counting.fullCount() > options.limits.max_manifest_bytes) return error.ManifestTooLarge;
     return manifest;
 }
 
@@ -250,12 +251,12 @@ const Builder = struct {
     ini: *const fail2ban.ParsedIni,
     options: Options,
     graph: ?fail2ban.ParsedIni = null,
-    groups: std.ArrayListUnmanaged(Group) = .{},
-    assets: std.ArrayListUnmanaged(Asset) = .{},
-    unknown: std.ArrayListUnmanaged(UnknownValue) = .{},
+    groups: std.ArrayListUnmanaged(Group) = .empty,
+    assets: std.ArrayListUnmanaged(Asset) = .empty,
+    unknown: std.ArrayListUnmanaged(UnknownValue) = .empty,
 
     fn collectFiles(self: *Builder, ini: *const fail2ban.ParsedIni) Error![]const SourceFile {
-        var list = std.ArrayListUnmanaged(SourceFile){};
+        var list = std.ArrayListUnmanaged(SourceFile).empty;
         for (ini.sources.items) |occ| {
             try list.append(self.a, .{ .path = try self.displayPath(occ.path), .sha256 = occ.sha256, .edge = occ.edge });
         }
@@ -297,7 +298,7 @@ const Builder = struct {
 
     const Effective = struct {
         values: std.StringArrayHashMapUnmanaged([]const u8) = .{},
-        failures: std.ArrayListUnmanaged([]const u8) = .{},
+        failures: std.ArrayListUnmanaged([]const u8) = .empty,
 
         fn get(self: *const Effective, key: []const u8) ?[]const u8 {
             const v = self.values.get(key) orelse return null;
@@ -336,7 +337,7 @@ const Builder = struct {
     fn buildGroup(self: *Builder, sec: *const fail2ban.Section) Error!Group {
         const a = self.a;
         const eff = try self.effectiveView(sec.name);
-        var reasons = std.ArrayListUnmanaged([]const u8){};
+        var reasons = std.ArrayListUnmanaged([]const u8).empty;
         var kind: DispositionKind = .supported;
         const enabled = if (eff.get("enabled")) |v| parseBool(v) else false;
 
@@ -362,7 +363,7 @@ const Builder = struct {
         }
 
         const backend = eff.get("backend") orelse "auto";
-        var logpaths = std.ArrayListUnmanaged([]const u8){};
+        var logpaths = std.ArrayListUnmanaged([]const u8).empty;
         if (eff.get("logpath")) |raw| {
             var lines = std.mem.splitScalar(u8, raw, '\n');
             while (lines.next()) |line| {
@@ -392,7 +393,7 @@ const Builder = struct {
             };
             if (selectors.len == 0) try self.addReason(&reasons, &kind, .blocker, "action-empty");
         }
-        var backend_names = std.ArrayListUnmanaged([]const u8){};
+        var backend_names = std.ArrayListUnmanaged([]const u8).empty;
         for (selectors) |selector| {
             const sel = fail2ban.parseSelector(a, selector) catch {
                 try self.addReason(&reasons, &kind, .blocker, try std.fmt.allocPrint(a, "invalid-action-selector:{s}", .{selector}));
@@ -436,7 +437,7 @@ const Builder = struct {
         }
         if (eff.get("bantime.increment")) |v| if (parseBool(v)) try self.addReason(&reasons, &kind, .operator_change, "bantime-increment");
 
-        var ignoreip = std.ArrayListUnmanaged([]const u8){};
+        var ignoreip = std.ArrayListUnmanaged([]const u8).empty;
         if (eff.get("ignoreip")) |raw| {
             var tokens = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
             while (tokens.next()) |token| {
@@ -551,7 +552,7 @@ const Builder = struct {
         var digest: [32]u8 = undefined;
         hash.final(&digest);
         const label = @tagName(asset_kind);
-        var asset_reasons = std.ArrayListUnmanaged([]const u8){};
+        var asset_reasons = std.ArrayListUnmanaged([]const u8).empty;
         var asset_kind_disposition: DispositionKind = .supported;
         if (!recognized) {
             try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, try std.fmt.allocPrint(self.a, "custom-{s}", .{label}));
@@ -643,7 +644,7 @@ fn groupLessThan(_: void, x: Group, y: Group) bool {
     return std.mem.order(u8, x.name, y.name) == .lt;
 }
 fn assetLessThan(_: void, x: Asset, y: Asset) bool {
-    if (x.kind != y.kind) return @intFromEnum(x.kind) < @intFromEnum(y.kind);
+    if (x.kind != y.kind) return @backingInt(x.kind) < @backingInt(y.kind);
     return std.mem.order(u8, x.name, y.name) == .lt;
 }
 fn unknownLessThan(_: void, x: UnknownValue, y: UnknownValue) bool {
@@ -652,15 +653,15 @@ fn unknownLessThan(_: void, x: UnknownValue, y: UnknownValue) bool {
     return std.mem.order(u8, x.key, y.key) == .lt;
 }
 
-fn jsonString(writer: anytype, s: []const u8) !void {
-    try std.json.stringify(s, .{}, writer);
+fn jsonString(writer: *std.Io.Writer, s: []const u8) !void {
+    try std.json.Stringify.value(s, .{}, writer);
 }
 
-fn jsonOptString(writer: anytype, s: ?[]const u8) !void {
+fn jsonOptString(writer: *std.Io.Writer, s: ?[]const u8) !void {
     if (s) |v| try jsonString(writer, v) else try writer.writeAll("null");
 }
 
-fn jsonStringList(writer: anytype, items: []const []const u8) !void {
+fn jsonStringList(writer: *std.Io.Writer, items: []const []const u8) !void {
     try writer.writeByte('[');
     for (items, 0..) |item, i| {
         if (i > 0) try writer.writeByte(',');
@@ -669,11 +670,11 @@ fn jsonStringList(writer: anytype, items: []const []const u8) !void {
     try writer.writeByte(']');
 }
 
-fn jsonHex(writer: anytype, digest: [32]u8) !void {
-    try writer.print("\"{s}\"", .{std.fmt.fmtSliceHexLower(&digest)});
+fn jsonHex(writer: *std.Io.Writer, digest: [32]u8) !void {
+    try writer.print("\"{x}\"", .{&digest});
 }
 
-fn jsonDisposition(writer: anytype, d: Disposition) !void {
+fn jsonDisposition(writer: *std.Io.Writer, d: Disposition) !void {
     try writer.writeAll("{\"kind\":");
     try jsonString(writer, @tagName(d.kind));
     try writer.writeAll(",\"reasons\":");
@@ -681,7 +682,7 @@ fn jsonDisposition(writer: anytype, d: Disposition) !void {
     try writer.writeByte('}');
 }
 
-pub fn renderJson(manifest: *const Manifest, writer: anytype) !void {
+pub fn renderJson(manifest: *const Manifest, writer: *std.Io.Writer) !void {
     try writer.print("{{\"schema_version\":{d},\"tool_version\":", .{schema_version});
     try jsonString(writer, manifest.tool_version);
     try writer.writeAll(",\"reference_profile\":");
@@ -771,11 +772,14 @@ pub fn renderJson(manifest: *const Manifest, writer: anytype) !void {
     try writer.writeAll("]}\n");
 }
 
-pub fn renderTable(manifest: *const Manifest, writer: anytype) !void {
+pub fn renderTable(manifest: *const Manifest, writer: *std.Io.Writer) !void {
     try writer.print("source: {s} ({d} files, profile {s})\n", .{ manifest.source_dir, manifest.files.len, manifest.reference_profile });
     try writer.writeAll("GROUP                 ENABLED  FILTER                DISPOSITION      REASONS\n");
     for (manifest.groups) |g| {
-        try writer.print("{s:<21} {s:<8} {s:<21} {s:<16} ", .{ g.name, if (g.enabled) "yes" else "no", g.filter, @tagName(g.disposition.kind) });
+        try writeCell(writer, g.name, 21);
+        try writer.print(" {s:<8} ", .{if (g.enabled) "yes" else "no"});
+        try writeCell(writer, g.filter, 21);
+        try writer.print(" {s:<16} ", .{@tagName(g.disposition.kind)});
         try writeReasons(writer, g.disposition.reasons);
     }
     if (manifest.assets.len > 0) {
@@ -786,7 +790,8 @@ pub fn renderTable(manifest: *const Manifest, writer: anytype) !void {
                 .stock => "stock",
                 .unknown => "unknown",
             };
-            try writer.print("{s:<21} {s:<8} {s:<10} {s:<16} ", .{ asset.name, @tagName(asset.kind), stock, @tagName(asset.disposition.kind) });
+            try writeCell(writer, asset.name, 21);
+            try writer.print(" {s:<8} {s:<10} {s:<16} ", .{ @tagName(asset.kind), stock, @tagName(asset.disposition.kind) });
             try writeReasons(writer, asset.disposition.reasons);
         }
     }
@@ -797,7 +802,13 @@ pub fn renderTable(manifest: *const Manifest, writer: anytype) !void {
     try writer.print("exit: {s}\n", .{@tagName(exitClass(manifest))});
 }
 
-fn writeReasons(writer: anytype, reasons: []const []const u8) !void {
+// Why: Table columns are padded by code points, or by bytes when the text is not valid UTF-8, so non-ASCII names keep their alignment.
+fn writeCell(writer: *std.Io.Writer, text: []const u8, width: usize) !void {
+    try writer.writeAll(text);
+    try writer.splatByteAll(' ', width -| (std.unicode.utf8CountCodepoints(text) catch text.len));
+}
+
+fn writeReasons(writer: *std.Io.Writer, reasons: []const []const u8) !void {
     if (reasons.len == 0) {
         try writer.writeAll("-\n");
         return;

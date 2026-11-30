@@ -4,7 +4,7 @@
 
     .fingerprint = 0x49f30c63af277658,
 
-    .minimum_zig_version = "0.14.1",
+    .minimum_zig_version = "0.17.1",
 
     .dependencies = .{},
 

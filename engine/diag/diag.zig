@@ -118,11 +118,11 @@ pub const EventDetail = struct {
     value: ?u64 = null,
 };
 
-const section_count = @typeInfo(Section).@"enum".fields.len;
-const counter_count = @typeInfo(Counter).@"enum".fields.len;
-const gauge_count = @typeInfo(Gauge).@"enum".fields.len;
-const event_count = @typeInfo(Event).@"enum".fields.len;
-const limit_count = @typeInfo(Limit).@"enum".fields.len;
+const section_count = @typeInfo(Section).@"enum".field_names.len;
+const counter_count = @typeInfo(Counter).@"enum".field_names.len;
+const gauge_count = @typeInfo(Gauge).@"enum".field_names.len;
+const event_count = @typeInfo(Event).@"enum".field_names.len;
+const limit_count = @typeInfo(Limit).@"enum".field_names.len;
 const summary_interval_ns = 10 * std.time.ns_per_s;
 const publish_interval_ns = std.time.ns_per_s;
 const headroom_alert_percent = 95;
@@ -186,7 +186,7 @@ const State = struct {
 
 threadlocal var attached: bool = false;
 var state: State = .{};
-var published_mutex: std.Thread.Mutex = .{};
+var published_mutex: std.Io.Mutex = .init;
 var published: ?Snapshot = null;
 
 pub const Span = struct {
@@ -246,7 +246,7 @@ pub fn attach() void {
 fn openJournal() void {
     const dir = sys.getenv("FAIL2ZIG_DIAG_DIR") orelse return;
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&path_buffer, "{s}/" ++ journal_name, .{dir}) catch {
+    const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ journal_name, .{dir}, 0) catch {
         std.log.err("diag: FAIL2ZIG_DIAG_DIR is too long; no event journal", .{});
         return;
     };
@@ -256,17 +256,17 @@ fn openJournal() void {
     };
     std.log.info("diag: event journal {s}", .{path});
     var line: [512]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&line);
-    stream.writer().print("{{\"ts_ms\":{d},\"type\":\"start\",\"version\":\"{s}\",\"pid\":{d}}}\n", .{ shared.clock.milliTimestamp(), build_options.version, std.os.linux.getpid() }) catch return;
-    writeLine(stream.getWritten());
+    var stream: std.Io.Writer = .fixed(&line);
+    stream.print("{{\"ts_ms\":{d},\"type\":\"start\",\"version\":\"{s}\",\"pid\":{d}}}\n", .{ shared.clock.milliTimestamp(), build_options.version, std.os.linux.getpid() }) catch return;
+    writeLine(stream.buffered());
 }
 
 pub fn count(counter: Counter, amount: u64) void {
-    if (attached) state.total.counters[@intFromEnum(counter)] +|= amount;
+    if (attached) state.total.counters[@backingInt(counter)] +|= amount;
 }
 
 pub fn gauge(which: Gauge, value: u64) void {
-    if (attached) state.total.gauges[@intFromEnum(which)] = value;
+    if (attached) state.total.gauges[@backingInt(which)] = value;
 }
 
 pub fn readback(start_ns: ?u64, last_verified_ns: ?u64, verify_interval_ns: u64, wake_interval_ns: u64) void {
@@ -281,7 +281,7 @@ pub fn readback(start_ns: ?u64, last_verified_ns: ?u64, verify_interval_ns: u64,
 
 pub fn limit(which: Limit, used: u64, max: u64) void {
     if (!attached) return;
-    const index = @intFromEnum(which);
+    const index = @backingInt(which);
     state.total.limit_used[index] = used;
     state.total.limit_max[index] = max;
     state.total.limit_peak[index] = @max(state.total.limit_peak[index], used);
@@ -310,7 +310,7 @@ fn processAgeMs() ?u64 {
     var field: usize = 3;
     while (field < 22) : (field += 1) _ = fields.next() orelse return null;
     const start_ticks = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
-    const ticks_per_s: u64 = std.c.getauxval(std.elf.AT_CLKTCK);
+    const ticks_per_s: u64 = std.c.getauxval(std.elf.AT.CLKTCK);
     if (ticks_per_s == 0) return null;
     const boot_ns = clockNs(.BOOTTIME);
     if (boot_ns == 0) return null;
@@ -347,7 +347,7 @@ pub fn enterContinued(section: Section) Span {
 
 fn open(section: Section, counted: bool) Span {
     if (!attached) return .{ .section = section, .active = false };
-    if (counted) state.total.sections[@intFromEnum(section)].entries += 1;
+    if (counted) state.total.sections[@backingInt(section)].entries += 1;
     const span: Span = .{
         .section = section,
         .active = true,
@@ -367,7 +367,7 @@ pub fn leave(span: Span) void {
     if (!span.active) return;
     const wall_ns = state.timer.read() -| span.wall_start_ns;
     const cpu_ns = clockNs(.THREAD_CPUTIME_ID) -| span.cpu_start_ns;
-    const index = @intFromEnum(span.section);
+    const index = @backingInt(span.section);
     const totals = &state.total.sections[index];
     totals.wall_ns += wall_ns -| state.child_wall_ns;
     totals.cpu_ns += cpu_ns -| state.child_cpu_ns;
@@ -388,7 +388,7 @@ fn bucketIndex(ns: u64) usize {
 
 pub fn event(kind: Event, detail: EventDetail) void {
     if (!attached) return;
-    const index = @intFromEnum(kind);
+    const index = @backingInt(kind);
     state.total.events[index] += 1;
     if (state.journal == null) return;
     if (state.window_event_lines[index] >= event_lines_per_window) {
@@ -397,22 +397,22 @@ pub fn event(kind: Event, detail: EventDetail) void {
     }
     state.window_event_lines[index] += 1;
     var line: [1024]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&line);
-    const w = stream.writer();
+    var stream: std.Io.Writer = .fixed(&line);
+    const w = &stream;
     const subject = detail.subject[0..@min(detail.subject.len, max_subject_bytes)];
     w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"event\",\"kind\":\"{s}\",\"subject\":", .{ shared.clock.milliTimestamp(), elapsedS(), @tagName(kind) }) catch return writeFailed();
-    std.json.encodeJsonString(subject, .{}, w) catch return writeFailed();
+    std.json.Stringify.encodeJsonString(subject, .{}, w) catch return writeFailed();
     if (detail.cause.len != 0) {
         w.writeAll(",\"cause\":") catch return writeFailed();
-        std.json.encodeJsonString(detail.cause, .{}, w) catch return writeFailed();
+        std.json.Stringify.encodeJsonString(detail.cause, .{}, w) catch return writeFailed();
     }
     if (detail.detail.len != 0) {
         w.writeAll(",\"detail\":") catch return writeFailed();
-        std.json.encodeJsonString(detail.detail[0..@min(detail.detail.len, max_subject_bytes)], .{}, w) catch return writeFailed();
+        std.json.Stringify.encodeJsonString(detail.detail[0..@min(detail.detail.len, max_subject_bytes)], .{}, w) catch return writeFailed();
     }
     if (detail.value) |value| w.print(",\"value\":{d}", .{value}) catch return writeFailed();
     w.writeAll("}\n") catch return writeFailed();
-    writeLine(stream.getWritten());
+    writeLine(stream.buffered());
 }
 
 fn elapsedS() u64 {
@@ -447,17 +447,21 @@ pub fn emitIfDue() void {
 fn publish() void {
     state.total.process_cpu_ns = clockNs(.PROCESS_CPUTIME_ID);
     state.total.worker_cpu_ns = clockNs(.THREAD_CPUTIME_ID);
-    if (residentBytes()) |bytes| state.total.gauges[@intFromEnum(Gauge.rss_bytes)] = bytes;
+    if (residentBytes()) |bytes| state.total.gauges[@backingInt(Gauge.rss_bytes)] = bytes;
     sampleDescriptors();
-    published_mutex.lock();
-    defer published_mutex.unlock();
+    published_mutex.lockUncancelable(shared.runtime.io());
+    defer published_mutex.unlock(shared.runtime.io());
     published = state.total;
 }
 
 fn readProc(path: [:0]const u8, buffer: []u8) ?[]const u8 {
-    var file = std.fs.openFileAbsoluteZ(path, .{}) catch return null;
-    defer file.close();
-    const len = file.read(buffer) catch return null;
+    const io = shared.runtime.io();
+    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    const len = file.readStreaming(io, &.{buffer}) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => return null,
+    };
     return buffer[0..len];
 }
 
@@ -471,14 +475,15 @@ fn residentBytes() ?u64 {
 
 fn sampleDescriptors() void {
     const soft = (posix.getrlimit(.NOFILE) catch return).cur;
-    var directory = std.fs.openDirAbsoluteZ("/proc/self/fd", .{ .iterate = true }) catch return;
-    defer directory.close();
+    const io = shared.runtime.io();
+    var directory = std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true }) catch return;
+    defer directory.close(io);
     var descriptors: u64 = 0;
     var entries = directory.iterate();
-    while (entries.next() catch return) |entry| {
+    while (entries.next(io) catch return) |entry| {
         const fd = std.fmt.parseInt(posix.fd_t, entry.name, 10) catch continue;
         // Why: The handle opened to list /proc/self/fd appears in its own listing and is not counted.
-        if (fd != directory.fd) descriptors += 1;
+        if (fd != directory.handle) descriptors += 1;
     }
     limit(.fds, descriptors, soft);
 }
@@ -517,13 +522,13 @@ fn summarize(now_ns: u64) void {
     var attributed_ns: u64 = 0;
     for (total.sections, prior.sections) |now, before| attributed_ns += now.cpu_ns -| before.cpu_ns;
     var line: [16 * 1024]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&line);
-    const w = stream.writer();
+    var stream: std.Io.Writer = .fixed(&line);
+    const w = &stream;
     writeSummary(w, now_ns, proc_ns, coord_ns, attributed_ns, (coord_stime_us -| state.last_coord_stime_us) / std.time.us_per_ms) catch return writeFailed();
-    writeLine(stream.getWritten());
+    writeLine(stream.buffered());
 }
 
-fn writeSummary(w: anytype, now_ns: u64, proc_ns: u64, coord_ns: u64, attributed_ns: u64, stime_ms: u64) !void {
+fn writeSummary(w: *std.Io.Writer, now_ns: u64, proc_ns: u64, coord_ns: u64, attributed_ns: u64, stime_ms: u64) !void {
     const total = &state.total;
     const prior = &state.at_summary;
     try w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"summary\",\"window_ms\":{d},\"proc_cpu_ms\":{d},\"coord_cpu_ms\":{d},\"coord_stime_ms\":{d},\"other_thr_cpu_ms\":{d},\"unattributed_coord_cpu_ms\":{d}", .{
@@ -549,7 +554,7 @@ fn writeSummary(w: anytype, now_ns: u64, proc_ns: u64, coord_ns: u64, attributed
         const max_ns = state.window_max_ns[i];
         try w.print("{s}\"{s}\":{{\"n\":{d},\"wall_ms\":{d},\"cpu_ms\":{d},\"p50_us\":{d},\"p95_us\":{d},\"max_us\":{d}}}", .{
             if (first) "" else ",",
-            @tagName(@as(Section, @enumFromInt(i))),
+            @tagName(@as(Section, @fromBackingInt(@intCast(i)))),
             entries,
             ms(wall_ns),
             ms(now.cpu_ns -| before.cpu_ns),
@@ -560,31 +565,31 @@ fn writeSummary(w: anytype, now_ns: u64, proc_ns: u64, coord_ns: u64, attributed
         first = false;
     }
     try w.writeAll("},\"counters\":{");
-    for (total.counters, prior.counters, 0..) |now, before, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(Counter, @enumFromInt(i))), now -| before });
+    for (total.counters, prior.counters, 0..) |now, before, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(Counter, @fromBackingInt(@intCast(i)))), now -| before });
     try w.writeAll("},\"gauges\":{");
-    for (total.gauges, 0..) |value, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(Gauge, @enumFromInt(i))), value });
+    for (total.gauges, 0..) |value, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(Gauge, @fromBackingInt(@intCast(i)))), value });
     try w.writeAll("},\"limits\":{");
     var first_limit = true;
     for (total.limit_used, total.limit_max, 0..) |used, max, i| {
         if (max == 0) continue;
-        try w.print("{s}\"{s}\":[{d},{d}]", .{ if (first_limit) "" else ",", @tagName(@as(Limit, @enumFromInt(i))), used, max });
+        try w.print("{s}\"{s}\":[{d},{d}]", .{ if (first_limit) "" else ",", @tagName(@as(Limit, @fromBackingInt(@intCast(i)))), used, max });
         first_limit = false;
     }
     try w.writeAll("},\"events\":{");
-    for (total.events, prior.events, 0..) |now, before, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(Event, @enumFromInt(i))), now -| before });
+    for (total.events, prior.events, 0..) |now, before, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(@as(Event, @fromBackingInt(@intCast(i)))), now -| before });
     try w.print("}},\"events_suppressed\":{d},\"clock_failures\":{d},\"write_failures\":{d}}}\n", .{ total.events_suppressed -| prior.events_suppressed, total.clock_failures, total.write_failures });
 }
 
-pub fn writeMetrics(w: anytype) !void {
+pub fn writeMetrics(w: *std.Io.Writer) !void {
     const snapshot = snap: {
-        published_mutex.lock();
-        defer published_mutex.unlock();
+        published_mutex.lockUncancelable(shared.runtime.io());
+        defer published_mutex.unlock(shared.runtime.io());
         break :snap published orelse return;
     };
     try w.print("f2z_diag_build_info{{version=\"{s}\"}} 1\n", .{build_options.version});
     try w.writeAll("# TYPE f2z_diag_section_seconds histogram\n");
     for (snapshot.sections, 0..) |totals, i| {
-        const name = @tagName(@as(Section, @enumFromInt(i)));
+        const name = @tagName(@as(Section, @fromBackingInt(@intCast(i))));
         var cumulative: u64 = 0;
         for (bucket_labels, 0..) |label, b| {
             cumulative += totals.buckets[b];
@@ -597,20 +602,20 @@ pub fn writeMetrics(w: anytype) !void {
         );
     }
     for (snapshot.sections, snapshot.max_ns, 0..) |totals, max_ns, i| {
-        const name = @tagName(@as(Section, @enumFromInt(i)));
+        const name = @tagName(@as(Section, @fromBackingInt(@intCast(i))));
         try w.print(
             "f2z_diag_section_entries_total{{section=\"{s}\"}} {d}\nf2z_diag_section_self_wall_seconds_total{{section=\"{s}\"}} {d}\nf2z_diag_section_self_cpu_seconds_total{{section=\"{s}\"}} {d}\nf2z_diag_section_max_seconds{{section=\"{s}\"}} {d}\n",
             .{ name, totals.entries, name, seconds(totals.wall_ns), name, seconds(totals.cpu_ns), name, seconds(max_ns) },
         );
     }
-    for (snapshot.counters, 0..) |value, i| try w.print("f2z_diag_{s}_total {d}\n", .{ @tagName(@as(Counter, @enumFromInt(i))), value });
-    for (snapshot.gauges, 0..) |value, i| try w.print("f2z_diag_{s} {d}\n", .{ @tagName(@as(Gauge, @enumFromInt(i))), value });
+    for (snapshot.counters, 0..) |value, i| try w.print("f2z_diag_{s}_total {d}\n", .{ @tagName(@as(Counter, @fromBackingInt(@intCast(i)))), value });
+    for (snapshot.gauges, 0..) |value, i| try w.print("f2z_diag_{s} {d}\n", .{ @tagName(@as(Gauge, @fromBackingInt(@intCast(i)))), value });
     for (snapshot.limit_used, snapshot.limit_max, snapshot.limit_peak, 0..) |used, max, peak, i| {
         if (max == 0) continue;
-        const name = @tagName(@as(Limit, @enumFromInt(i)));
+        const name = @tagName(@as(Limit, @fromBackingInt(@intCast(i))));
         try w.print("f2z_diag_limit_used{{limit=\"{s}\"}} {d}\nf2z_diag_limit_max{{limit=\"{s}\"}} {d}\nf2z_diag_limit_peak{{limit=\"{s}\"}} {d}\n", .{ name, used, name, max, name, peak });
     }
-    for (snapshot.events, 0..) |value, i| try w.print("f2z_diag_events_total{{kind=\"{s}\"}} {d}\n", .{ @tagName(@as(Event, @enumFromInt(i))), value });
+    for (snapshot.events, 0..) |value, i| try w.print("f2z_diag_events_total{{kind=\"{s}\"}} {d}\n", .{ @tagName(@as(Event, @fromBackingInt(@intCast(i)))), value });
     try w.print(
         "f2z_diag_events_suppressed_total {d}\nf2z_diag_clock_failures_total {d}\nf2z_diag_journal_write_failures_total {d}\nf2z_diag_process_cpu_seconds_total {d}\nf2z_diag_worker_cpu_seconds_total {d}\n",
         .{ snapshot.events_suppressed, snapshot.clock_failures, snapshot.write_failures, seconds(snapshot.process_cpu_ns), seconds(snapshot.worker_cpu_ns) },

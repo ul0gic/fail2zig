@@ -64,7 +64,7 @@ pub const Detector = struct {
             if (address.len == 0 or address.len > 64) return error.InvalidStaticIgnore;
             cidr.* = Cidr.parse(address) catch return error.InvalidStaticIgnore;
         }
-        const encoded = try std.json.stringifyAlloc(allocator, cidrs, .{});
+        const encoded = try std.json.Stringify.valueAlloc(allocator, cidrs, .{});
         defer allocator.free(encoded);
         var owned_cell: ?**ignore_set.EffectiveIgnore = null;
         if (options.ignores == null) {

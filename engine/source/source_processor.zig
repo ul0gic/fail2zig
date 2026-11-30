@@ -165,7 +165,7 @@ pub const Processor = struct {
             .journal => if (options.encoding != .utf8 or options.bom != .preserve) return error.InvalidJournalCodec,
             .undated => {},
         }
-        const encoded = try std.json.stringifyAlloc(allocator, .{ .component = checkpoint_version, .inference_version = inference.version, .options = options }, .{});
+        const encoded = try std.json.Stringify.valueAlloc(allocator, .{ .component = checkpoint_version, .inference_version = inference.version, .options = options }, .{});
         defer allocator.free(encoded);
         var parent: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(encoded, &parent, .{});

@@ -53,7 +53,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var waiting_sources: u32 = 0;
             for (self.jails) |*jail| waiting_sources += @intFromBool(capacityWaiting(jail));
             self.metrics_state.setCapacity(footprint.capacity_pages, footprint.owed_pages, self.store.intake_closed, waiting_sources);
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             if (sample) |value| self.published_pool.sample = value;
             self.published_pool.pending = sample == null;
             if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, @intFromBool(sample == null));
@@ -61,7 +61,7 @@ pub fn Methods(comptime Coordinator: type) type {
             self.published_footprint = footprint;
             self.published_intake_waiting = self.store.intake_closed;
             self.published_confirmations = confirmations;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
         }
 
         pub fn publishJail(self: *Coordinator, jail: *Jail) !void {
@@ -80,10 +80,10 @@ pub fn Methods(comptime Coordinator: type) type {
             const enforces = self.jailEnforces(jail);
             const healthy = jail.session.?.healthy();
             if (jail.published_once and !expired and jail.retry_revision == summary.revision) {
-                self.mutex.lock();
+                self.mutex.lockUncancelable(shared.runtime.io());
                 jail.revision = revision;
                 jail.healthy = healthy;
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 return;
             }
             var count: usize = 0;
@@ -114,11 +114,11 @@ pub fn Methods(comptime Coordinator: type) type {
                         .v4 => |v| .{ .ipv4 = std.mem.readInt(u32, &v, .big) },
                         .v6 => |v| .{ .ipv6 = std.mem.readInt(u128, &v, .big) },
                     };
-                    std.log.info("would-ban: jail='{s}' ip={}", .{ jail.name, address });
+                    std.log.info("would-ban: jail='{s}' ip={f}", .{ jail.name, address });
                 }
             }
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             self.allocator.free(jail.active);
             jail.active = active;
             jail.summary = .{ .decisions = summary.decisions };
@@ -131,8 +131,8 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn retryPublicationPending(self: *Coordinator, jail: ?*Jail) void {
             self.effect_backlog = true;
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             if (jail) |value| value.retry_revision = null;
             self.published_pool.pending = true;
             if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, 1);
@@ -140,7 +140,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn subjectOrder(a: detection.Subject, b: detection.Subject) std.math.Order {
-            const tag = std.math.order(@intFromEnum(std.meta.activeTag(a)), @intFromEnum(std.meta.activeTag(b)));
+            const tag = std.math.order(@backingInt(std.meta.activeTag(a)), @backingInt(std.meta.activeTag(b)));
             if (tag != .eq) return tag;
             return switch (a) {
                 .v4 => |left| std.mem.order(u8, &left, &b.v4),
@@ -272,8 +272,8 @@ pub fn Methods(comptime Coordinator: type) type {
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             const manager = self.effects orelse return;
             if (manager.withdrawn) {
-                self.mutex.lock();
-                defer self.mutex.unlock();
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
                 self.owner_rebuild = null;
                 self.owner_publication_pending = false;
                 @memset(self.owner_confirmed[0..self.owner_count], false);
@@ -297,9 +297,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     count = try replaceChangedOwners(self, keys[0..changed], now);
                 } else {
                     self.owner_rebuild = .{ .epoch = expected_epoch };
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     self.owner_publication_pending = true;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                 }
             } else if (self.owner_rebuild == null) for (self.owner_active[0..self.owner_count]) |owner| if (owner.lease.live(now)) {
                 self.owner_scratch[count] = owner;
@@ -328,8 +328,8 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             for (self.owner_scratch[0..count], 0..) |owner, i| self.owner_scratch_confirmed[i] = ownerConfirmed(self, owner, now);
             if (expected_epoch != self.store.effect_publication_epoch or manager.cached_epoch == null or manager.cached_epoch.? != expected_epoch) return error.StaleEffect;
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             publishOwnerRanges(self, count);
             @memcpy(self.owner_active[0..count], self.owner_scratch[0..count]);
             @memcpy(self.owner_confirmed[0..count], self.owner_scratch_confirmed[0..count]);
@@ -355,7 +355,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     null,
                 else => null,
             };
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             const previous_cause = jail.source_error;
             const previous_diagnostic = jail.source_diagnostic;
             const changed = jail.healthy != healthy or previous_cause != cause or !std.meta.eql(previous_diagnostic, diagnostic);
@@ -363,13 +363,13 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.source_missing = missing;
             jail.source_error = cause;
             jail.source_diagnostic = diagnostic;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             if (source == .file) for (0..2 * source.file.sources.max_sources) |_| {
                 const report = source.file.nextUnreportedContinuityFailure() orelse break;
                 if (comptime build_options.diag) diag_mod.event(.source_paused, .{ .subject = jail.name, .cause = @tagName(report.failure.kind) });
                 std.log.err(
-                    "file source for jail '{'}' path '{'}' cannot resume its checkpoint: {}; unknown extent of unread data lost; source paused pending repair",
-                    .{ std.zig.fmtEscapes(jail.name), std.zig.fmtEscapes(report.path), report.failure },
+                    "file source for jail '{f}' path '{f}' cannot resume its checkpoint: {f}; unknown extent of unread data lost; source paused pending repair",
+                    .{ shared.types.fmtEscapesSingleQuote(jail.name), shared.types.fmtEscapesSingleQuote(report.path), report.failure },
                 );
             };
             if (source == .journal and changed) {
@@ -377,7 +377,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (!pipeline.Pipeline.commitBlocked(failure)) logJournalFailure(jail, failure, diagnostic);
                 } else if (healthy and jail.last_journal_notice != null) {
                     jail.last_journal_notice = null;
-                    std.log.info("journal source for jail '{'}' recovered", .{std.zig.fmtEscapes(jail.name)});
+                    std.log.info("journal source for jail '{f}' recovered", .{shared.types.fmtEscapesSingleQuote(jail.name)});
                 }
             }
             try self.refreshSourceStatus(jail);
@@ -412,12 +412,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     const detail = switch (facts.cause) {
                         .resume_lost => try std.fmt.bufPrint(
                             &detail_buffer,
-                            " (inode={d} committed_offset={d} size={})",
+                            " (inode={d} committed_offset={d} size={f})",
                             .{ facts.inode, facts.committed_offset, OptionalNumber{ .value = facts.observed_size } },
                         ),
                         .rotated_incarnation_lost => try std.fmt.bufPrint(
                             &detail_buffer,
-                            " (removed inode={d} committed_offset={d} last_size={}; current inode={})",
+                            " (removed inode={d} committed_offset={d} last_size={f}; current inode={f})",
                             .{ facts.inode, facts.committed_offset, OptionalNumber{ .value = facts.observed_size }, OptionalNumber{ .value = facts.current_inode } },
                         ),
                         .other => "",
@@ -426,18 +426,18 @@ pub fn Methods(comptime Coordinator: type) type {
                     defer if (repair_line) |text| self.allocator.free(text);
                     if (repair_line != null and facts.path_absent)
                         std.log.warn(
-                            "native: jail={} source=file path={} paused at startup: {s}{s}; the file is absent; other jails enforce; once a file exists at the path, stop fail2zig and run: {}",
-                            .{ std.zig.fmtEscapes(jail.name), std.zig.fmtEscapes(facts.path), cause, detail, ControlEscaped{ .text = repair_line.? } },
+                            "native: jail={f} source=file path={f} paused at startup: {s}{s}; the file is absent; other jails enforce; once a file exists at the path, stop fail2zig and run: {f}",
+                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail, ControlEscaped{ .text = repair_line.? } },
                         )
                     else if (repair_line) |text|
                         std.log.warn(
-                            "native: jail={} source=file path={} paused at startup: {s}{s}; other jails enforce; to repair, stop fail2zig and run: {}",
-                            .{ std.zig.fmtEscapes(jail.name), std.zig.fmtEscapes(facts.path), cause, detail, ControlEscaped{ .text = text } },
+                            "native: jail={f} source=file path={f} paused at startup: {s}{s}; other jails enforce; to repair, stop fail2zig and run: {f}",
+                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail, ControlEscaped{ .text = text } },
                         )
                     else
                         std.log.warn(
-                            "native: jail={} source=file path={} paused at startup: {s}{s}" ++ tail_unrepairable,
-                            .{ std.zig.fmtEscapes(jail.name), std.zig.fmtEscapes(facts.path), cause, detail },
+                            "native: jail={f} source=file path={f} paused at startup: {s}{s}" ++ tail_unrepairable,
+                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail },
                         );
                 }
             }
@@ -448,8 +448,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .internal => return,
             };
             std.log.warn(
-                "native: jail={} source={s} paused at startup: {s}" ++ tail_unrepairable,
-                .{ std.zig.fmtEscapes(jail.name), @tagName(jail.plan), @errorName(snapshot.last_cause orelse error.SourceInterventionRequired) },
+                "native: jail={f} source={s} paused at startup: {s}" ++ tail_unrepairable,
+                .{ shared.types.fmtEscapes(jail.name), @tagName(jail.plan), @errorName(snapshot.last_cause orelse error.SourceInterventionRequired) },
             );
         }
 
@@ -497,12 +497,12 @@ pub fn Methods(comptime Coordinator: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
             const entries = try buildSourceStatus(self, jail, arena.allocator(), signature.stuck);
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             const previous = jail.source_status_arena;
             jail.source_status = entries;
             jail.source_status_arena = arena;
             jail.source_signature = signature;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             if (previous) |old| {
                 var released = old;
                 released.deinit();
@@ -515,8 +515,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .file => |value| value,
                 else => return,
             };
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             for (jail.source_status) |*entry| {
                 if (entry.state != .reading) continue;
                 const path = entry.path orelse continue;
@@ -532,7 +532,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn buildSourceStatus(self: *Coordinator, jail: *Jail, arena: std.mem.Allocator, stuck: ?anyerror) ![]SourceStatus {
-            var list = std.ArrayListUnmanaged(SourceStatus){};
+            var list = std.ArrayListUnmanaged(SourceStatus).empty;
             switch (jail.session.?) {
                 .file => |session| {
                     var paused_seen = false;
@@ -662,7 +662,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.mem.lessThan(u8, a.path orelse "", b.path orelse "");
         }
 
-        fn writeShellArgument(writer: anytype, argument: []const u8) !void {
+        fn writeShellArgument(writer: *std.Io.Writer, argument: []const u8) !void {
             const bare = argument.len != 0 and for (argument) |byte| {
                 if (std.mem.indexOfScalar(u8, shell_safe, byte) == null) break false;
             } else true;
@@ -675,20 +675,20 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn repairCommand(allocator: std.mem.Allocator, jail: []const u8, path: []const u8, token: []const u8) ![]u8 {
-            var text = std.ArrayList(u8).init(allocator);
+            var text: std.Io.Writer.Allocating = .init(allocator);
             errdefer text.deinit();
-            const writer = text.writer();
-            try writer.writeAll("fail2zig repair-source --jail ");
-            try writeShellArgument(writer, jail);
-            try writer.writeAll(" --source ");
-            try writeShellArgument(writer, path);
-            try writer.writeAll(" --token ");
-            try writeShellArgument(writer, token);
-            try writer.writeAll(" --acknowledge-truncation");
+            const writer = &text.writer;
+            writer.writeAll("fail2zig repair-source --jail ") catch return error.OutOfMemory;
+            writeShellArgument(writer, jail) catch return error.OutOfMemory;
+            writer.writeAll(" --source ") catch return error.OutOfMemory;
+            writeShellArgument(writer, path) catch return error.OutOfMemory;
+            writer.writeAll(" --token ") catch return error.OutOfMemory;
+            writeShellArgument(writer, token) catch return error.OutOfMemory;
+            writer.writeAll(" --acknowledge-truncation") catch return error.OutOfMemory;
             return text.toOwnedSlice();
         }
 
-        fn writePausedStatus(self: *Coordinator, writer: anytype) !bool {
+        fn writePausedStatus(self: *Coordinator, writer: *std.Io.Writer) !bool {
             var paused: usize = 0;
             var first: ?SourceStatus = null;
             for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == .paused) {
@@ -697,8 +697,8 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             const only = first orelse return false;
             if (paused == 1) {
-                try writer.print("Enforcing; 1 source paused: {}", .{std.zig.fmtEscapes(only.jail)});
-                if (only.path) |path| try writer.print(" {}", .{std.zig.fmtEscapes(path)});
+                try writer.print("Enforcing; 1 source paused: {f}", .{shared.types.fmtEscapes(only.jail)});
+                if (only.path) |path| try writer.print(" {f}", .{shared.types.fmtEscapes(path)});
                 try writer.print(" ({s}); see fail2zig status", .{only.cause orelse "SourceInterventionRequired"});
                 return true;
             }
@@ -708,7 +708,7 @@ pub fn Methods(comptime Coordinator: type) type {
             for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == .paused) {
                 if (listed != 0 and std.mem.eql(u8, previous, entry.jail)) continue;
                 if (listed != 0) try writer.writeAll(", ");
-                try writer.print("{}", .{std.zig.fmtEscapes(entry.jail)});
+                try writer.print("{f}", .{shared.types.fmtEscapes(entry.jail)});
                 previous = entry.jail;
                 listed += 1;
             };
@@ -728,8 +728,8 @@ pub fn Methods(comptime Coordinator: type) type {
             const notice = diagnostic orelse journal_sessions.FailureDiagnostic{ .cause = failure, .exit_code = null, .signal = null, .stderr_present = false };
             if (std.meta.eql(jail.last_journal_notice, @as(?journal_sessions.FailureDiagnostic, notice))) return;
             jail.last_journal_notice = notice;
-            std.log.warn("journal source for jail '{'}' is unhealthy: {s}; journalctl exit={?d}, signal={?d}, stderr_present={}; inspect journal access and selection", .{
-                std.zig.fmtEscapes(jail.name),                             @errorName(failure),
+            std.log.warn("journal source for jail '{f}' is unhealthy: {s}; journalctl exit={?d}, signal={?d}, stderr_present={}; inspect journal access and selection", .{
+                shared.types.fmtEscapesSingleQuote(jail.name),             @errorName(failure),
                 if (diagnostic) |detail| detail.exit_code else null,       if (diagnostic) |detail| detail.signal else null,
                 if (diagnostic) |detail| detail.stderr_present else false,
             });
@@ -746,7 +746,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (entry.desired == .finite) next_expiry = if (next_expiry) |prior| @min(prior, entry.desired.finite) else entry.desired.finite;
                 };
             }
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             var wall_floor = snapshot.receipt_clock_floor_us;
             if (self.effects) |manager| wall_floor = if (wall_floor) |floor| @max(floor, manager.last_wall_us) else manager.last_wall_us;
             if (self.store_open) {
@@ -806,7 +806,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.stats_published_ms = observationMs();
                 self.stats_generation = self.published_generation;
             }
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             if (self.effects) |manager| {
                 const detail = manager.status.diagnostic;
                 if (!std.meta.eql(self.last_effect_notice, detail)) {
@@ -836,11 +836,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (self.startup_progress) |progress| progress.finish();
                     if (self.notifier) |notifier| {
                         var text_buffer: [4 * sd_notify.max_status_bytes]u8 = undefined;
-                        var stream = std.io.fixedBufferStream(&text_buffer);
-                        const paused = writePausedStatus(self, stream.writer()) catch |err| switch (err) {
-                            error.NoSpaceLeft => true,
+                        var stream: std.Io.Writer = .fixed(&text_buffer);
+                        const paused = writePausedStatus(self, &stream) catch |err| switch (err) {
+                            error.WriteFailed => true,
                         };
-                        _ = (if (paused) notifier.readyWithStatus(stream.getWritten()) else notifier.ready()) catch |err| std.log.warn("sd_notify READY failed: {s}", .{@errorName(err)});
+                        _ = (if (paused) notifier.readyWithStatus(stream.buffered()) else notifier.ready()) catch |err| std.log.warn("sd_notify READY failed: {s}", .{@errorName(err)});
                     }
                     std.log.info("native: ready; all readiness components verified", .{});
                 } else self.reportReadinessProgress(report);

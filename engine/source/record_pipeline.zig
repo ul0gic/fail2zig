@@ -99,7 +99,7 @@ pub const Pipeline = struct {
             self.failed(cause);
             return cause;
         }
-        std.log.err("native: jail={} record frame rolled back: {s}; recovering as RestoreRequired", .{ std.zig.fmtEscapes(self.jail), @errorName(cause) });
+        std.log.err("native: jail={f} record frame rolled back: {s}; recovering as RestoreRequired", .{ shared.types.fmtEscapes(self.jail), @errorName(cause) });
         self.failed(error.RestoreRequired);
         return error.RestoreRequired;
     }

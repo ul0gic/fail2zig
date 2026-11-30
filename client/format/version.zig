@@ -17,7 +17,7 @@ pub const VersionPayload = struct {
 
 pub fn formatVersion(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     client_version: []const u8,
     payload_json: []const u8,
     fmt: OutputFormat,

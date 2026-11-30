@@ -216,7 +216,7 @@ pub fn Methods(comptime Store: type) type {
             try row.int(1, id);
             try Store.bindSubjectAt(&row, subject, 2);
             try row.int(4, narrow.last_processed_us);
-            try row.int(5, @intFromEnum(narrow.lease));
+            try row.int(5, @backingInt(narrow.lease));
             if (narrow.lease == .finite) try row.int(6, narrow.lease.finite);
             try row.int(7, @intFromBool(narrow.lease.live(at_us)));
             try row.done();

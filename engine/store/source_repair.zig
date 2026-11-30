@@ -4,7 +4,8 @@
 // Holds: A token acts once, and a repair commits only if checkpoint revision, generation, cursor and the held file still match.
 
 const std = @import("std");
-const sys = @import("shared").sys;
+const shared = @import("shared");
+const sys = shared.sys;
 const store_mod = @import("store.zig");
 const files = @import("../source/durable_file_source.zig");
 const continuity = @import("continuity.zig");
@@ -141,8 +142,8 @@ pub fn repair(store: *Store, allocator: std.mem.Allocator, request: Request, now
         diagnostic.shape = .missing;
         return if (try recordedRows(store, request) == 0) error.SourceNotRecorded else error.UnsupportedDiscontinuity;
     };
-    const file = std.fs.File{ .handle = fd };
-    defer file.close();
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(shared.runtime.io());
     const plan = observe(store, allocator, request, file, diagnostic) catch |err| switch (err) {
         error.TokenUnknownStateMismatch, error.UnsupportedDiscontinuity => return alternative(store, allocator, request, key, file, now_us, diagnostic, err),
         else => return err,
@@ -226,7 +227,7 @@ fn recordedRows(store: *Store, request: Request) Error!i64 {
     return count;
 }
 
-fn observe(store: *Store, allocator: std.mem.Allocator, request: Request, file: std.fs.File, diagnostic: *Diagnostic) Error!Plan {
+fn observe(store: *Store, allocator: std.mem.Allocator, request: Request, file: std.Io.File, diagnostic: *Diagnostic) Error!Plan {
     const stat = sys.fstat(file.handle) catch return error.SourceUnreadable;
     if (!std.posix.S.ISREG(stat.mode)) return error.SourceUnreadable;
     const device: u64 = @intCast(stat.dev);
@@ -318,14 +319,14 @@ fn requireNoPendingWork(store: *Store, request: Request, source: []const u8, gen
     if (!std.mem.eql(u8, &try fixed(32, &row, 0), &generation)) return error.StaleGeneration;
 }
 
-fn requireNamedFile(request: Request, file: std.fs.File) Error!sys.Stat {
+fn requireNamedFile(request: Request, file: std.Io.File) Error!sys.Stat {
     const held = sys.fstat(file.handle) catch return error.SourceChanged;
     const named = sys.fstatat(std.posix.AT.FDCWD, request.path, 0) catch return error.SourceChanged;
     if (held.dev != named.dev or held.ino != named.ino) return error.SourceChanged;
     return held;
 }
 
-fn requireUnchangedFile(request: Request, file: std.fs.File, plan: Plan) Error!void {
+fn requireUnchangedFile(request: Request, file: std.Io.File, plan: Plan) Error!void {
     const held = try requireNamedFile(request, file);
     if (@as(u64, @intCast(held.dev)) != plan.next.device or @as(u64, @intCast(held.ino)) != plan.next.inode) return error.SourceChanged;
     if (std.math.cast(u64, held.size) != plan.size) return error.SourceChanged;
@@ -351,14 +352,14 @@ const RemovedPlan = struct {
 };
 
 fn inodePresent(path: []const u8, device: u64, inode: u64) Error!bool {
-    var directory = std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .iterate = true }) catch return error.SourceUnreadable;
-    defer directory.close();
+    var directory = std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(path) orelse ".", .{ .iterate = true }) catch return error.SourceUnreadable;
+    defer directory.close(shared.runtime.io());
     var entries = directory.iterate();
     var visited: usize = 0;
-    while (entries.next() catch return error.SourceUnreadable) |entry| {
+    while (entries.next(shared.runtime.io()) catch return error.SourceUnreadable) |entry| {
         visited += 1;
         if (visited > files.discovery_entries_per_episode) return error.SourceUnreadable;
-        const stat = sys.fstatat(directory.fd, entry.name, 0) catch |failure| {
+        const stat = sys.fstatat(directory.handle, entry.name, 0) catch |failure| {
             if (failure == error.FileNotFound) continue;
             return error.SourceUnreadable;
         };
@@ -372,7 +373,7 @@ fn removedUnread(prior: files.Resume) bool {
     return prior.offset != size;
 }
 
-fn observeRemoved(store: *Store, allocator: std.mem.Allocator, request: Request, file: std.fs.File) Error!?RemovedPlan {
+fn observeRemoved(store: *Store, allocator: std.mem.Allocator, request: Request, file: std.Io.File) Error!?RemovedPlan {
     const stat = sys.fstat(file.handle) catch return error.SourceUnreadable;
     if (!std.posix.S.ISREG(stat.mode)) return error.SourceUnreadable;
     const device: u64 = @intCast(stat.dev);
@@ -433,7 +434,7 @@ fn observeRemoved(store: *Store, allocator: std.mem.Allocator, request: Request,
     return plan;
 }
 
-fn alternative(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8, file: std.fs.File, now_us: i64, diagnostic: *Diagnostic, original: Error) Error!Outcome {
+fn alternative(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8, file: std.Io.File, now_us: i64, diagnostic: *Diagnostic, original: Error) Error!Outcome {
     if (diagnostic.shape == .prefix_changed) return original;
     if (diagnostic.shape == .continuous) {
         const stat = sys.fstat(file.handle) catch return error.SourceUnreadable;
@@ -455,7 +456,7 @@ fn alternative(store: *Store, allocator: std.mem.Allocator, request: Request, ke
     return commit(store, allocator, request, key, file, replaced, now_us);
 }
 
-fn observeReplaced(store: *Store, allocator: std.mem.Allocator, request: Request, file: std.fs.File) Error!?Plan {
+fn observeReplaced(store: *Store, allocator: std.mem.Allocator, request: Request, file: std.Io.File) Error!?Plan {
     const stat = sys.fstat(file.handle) catch return error.SourceUnreadable;
     if (!std.posix.S.ISREG(stat.mode)) return error.SourceUnreadable;
     const size = std.math.cast(u64, stat.size) orelse return error.SourceUnreadable;
@@ -513,7 +514,7 @@ fn insertLossEvent(store: *Store, event: files.LossEvent) Error!void {
         try row.text(2, event.path);
         try row.text(3, event.source_id);
         try row.int(4, event.wall_us);
-        try row.int(5, @intFromEnum(event.reason));
+        try row.int(5, @backingInt(event.reason));
         try row.int(6, std.math.cast(i64, event.inode) orelse return error.StorageLimit);
         try row.int(7, std.math.cast(i64, event.committed_offset) orelse return error.StorageLimit);
         if (event.observed_size) |size| try row.int(8, std.math.cast(i64, size) orelse return error.StorageLimit) else try store.check(store.api.bind_null(row.ptr, 8));
@@ -529,7 +530,7 @@ fn insertLossEvent(store: *Store, event: files.LossEvent) Error!void {
     }
 }
 
-fn commitRemoved(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8, file: std.fs.File, plan: RemovedPlan, now_us: i64) Error!Outcome {
+fn commitRemoved(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8, file: std.Io.File, plan: RemovedPlan, now_us: i64) Error!Outcome {
     var prior_cursor_sha256: [32]u8 = undefined;
     Sha256.hash(plan.prior_cursor, &prior_cursor_sha256, .{});
     const repair_size = plan.prior.observed_size orelse plan.prior.offset;
@@ -670,8 +671,8 @@ fn recordRepair(store: *Store, repair_row: RepairRow, now_us: i64) Error!i64 {
     return committed_us;
 }
 
-fn commit(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8, file: std.fs.File, plan: Plan, now_us: i64) Error!Outcome {
-    const next_cursor = std.json.stringifyAlloc(allocator, plan.next, .{}) catch return error.OutOfMemory;
+fn commit(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8, file: std.Io.File, plan: Plan, now_us: i64) Error!Outcome {
+    const next_cursor = std.json.Stringify.valueAlloc(allocator, plan.next, .{}) catch return error.OutOfMemory;
     defer allocator.free(next_cursor);
     if (next_cursor.len > store_mod.Limits.cursor_bytes) return error.StorageLimit;
     var prior_cursor_sha256: [32]u8 = undefined;

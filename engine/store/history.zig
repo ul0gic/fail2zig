@@ -88,7 +88,7 @@ pub fn Methods(comptime Store: type) type {
                     .decision_id = try Store.effectBlob(&row, 5, 32),
                     .confirmed_us = try row.signed(6),
                     .native_retry = native_retry,
-                    .origin = std.meta.intToEnum(effects.Origin, try row.signed(7)) catch return error.InvalidHistoryEvent,
+                    .origin = std.enums.fromInt(effects.Origin, try row.signed(7)) orelse return error.InvalidHistoryEvent,
                 };
                 try event.validate();
                 output[count] = event;

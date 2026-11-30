@@ -330,9 +330,9 @@ pub const Source = struct {
         part(hash, self.update.old_manifest.source);
         part(hash, &try self.update.old_manifest.digest());
         part(hash, &try self.update.new_manifest.digest());
-        number(hash, @intFromEnum(self.update.status));
+        number(hash, @backingInt(self.update.status));
         for (self.update.old_manifest.required, self.saved.?.states[0..self.saved.?.count]) |requirement, value| {
-            number(hash, @intFromEnum(requirement.key.kind));
+            number(hash, @backingInt(requirement.key.kind));
             part(hash, requirement.key.jail);
             part(hash, requirement.key.source);
             part(hash, requirement.key.rule);

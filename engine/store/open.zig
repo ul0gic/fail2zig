@@ -4,7 +4,8 @@
 // Holds: A refused open fills the OpenDiagnostic with its stage and error, and a successful open leaves the diagnostic cleared.
 
 const std = @import("std");
-const sys = @import("shared").sys;
+const shared = @import("shared");
+const sys = shared.sys;
 const effects = @import("../effect/effect.zig");
 const Error = @import("store.zig").Error;
 const OpenStage = @import("store.zig").OpenStage;
@@ -104,10 +105,10 @@ pub fn Methods(comptime Store: type) type {
             const runtime = open_mode == .runtime;
             if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
                 return openFailure(diagnostic, .path_validation, error.OpenFailed, null, null);
-            var parent = std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .no_follow = true }) catch |failure|
+            var parent = std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false }) catch |failure|
                 return openFailure(diagnostic, .parent_open, error.OpenFailed, openPosixCause(failure), null);
-            defer parent.close();
-            const parent_stat = sys.fstat(parent.fd) catch |failure|
+            defer parent.close(shared.runtime.io());
+            const parent_stat = sys.fstat(parent.handle) catch |failure|
                 return openFailure(diagnostic, .parent_stat, error.OpenFailed, openPosixCause(failure), null);
             const reader_uid = std.os.linux.geteuid();
             const root_reader = open_mode == .readonly and reader_uid == 0;
@@ -127,7 +128,7 @@ pub fn Methods(comptime Store: type) type {
             if (stat.mode & 0o077 != 0 or (stat.uid != reader_uid and !root_reader))
                 return openFailure(diagnostic, .file_permissions, error.UnsafePermissions, null, null);
             const api = embedded_api;
-            const filename = allocator.dupeZ(u8, path) catch
+            const filename = allocator.dupeSentinel(u8, path, 0) catch
                 return openFailure(diagnostic, .path_copy, error.OutOfMemory, null, null);
             defer allocator.free(filename);
             var db: ?*Db = null;

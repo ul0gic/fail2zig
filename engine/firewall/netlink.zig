@@ -47,7 +47,7 @@ pub const StrictMessages = struct {
         if (self.offset == self.bytes.len) return null;
         const tail = self.bytes[self.offset..];
         if (tail.len < NLMSG_HDRLEN) return error.TruncatedMessage;
-        const hdr: linux.nlmsghdr = @bitCast(tail[0..@sizeOf(linux.nlmsghdr)].*);
+        const hdr = mem.bytesToValue(linux.nlmsghdr, tail[0..@sizeOf(linux.nlmsghdr)]);
         const len: usize = hdr.len;
         if (len < NLMSG_HDRLEN or len > tail.len) return error.TruncatedMessage;
         const padded = std.math.add(usize, len, 3) catch return error.TruncatedMessage;
@@ -91,7 +91,7 @@ pub fn recvKernel(sock: *NetlinkSocket, scratch: []u8) Error![]const u8 {
         .flags = 0,
     };
     const rc = linux.recvmsg(sock.fd, &msg, 0);
-    switch (linux.E.init(rc)) {
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => {},
         .AGAIN => return error.Timeout,
         else => return error.RecvFailed,
@@ -113,7 +113,7 @@ pub fn recvEvents(sock: *NetlinkSocket, scratch: []u8) Error!?[]const u8 {
         .flags = 0,
     };
     const rc = linux.recvmsg(sock.fd, &msg, linux.MSG.DONTWAIT);
-    switch (linux.E.init(rc)) {
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => {},
         .AGAIN => return null,
         .NOBUFS => return error.EventsOverflowed,
@@ -138,7 +138,7 @@ pub fn sendKernel(sock: *NetlinkSocket, bytes: []const u8, timeout_ms: u64) Erro
     if (sent != bytes.len) return error.SendFailed;
 }
 
-fn validateKernelEnvelope(sender: linux.sockaddr.nl, name_len: usize, flags: i32, received: usize, capacity: usize) Error!void {
+fn validateKernelEnvelope(sender: linux.sockaddr.nl, name_len: usize, flags: u32, received: usize, capacity: usize) Error!void {
     if (name_len != @sizeOf(linux.sockaddr.nl) or sender.family != posix.AF.NETLINK or
         sender.pid != 0 or sender.groups != 0) return error.RecvFailed;
     if ((flags & (linux.MSG.TRUNC | linux.MSG.CTRUNC)) != 0 or received == 0 or received > capacity)
@@ -162,10 +162,10 @@ pub const Dump = struct {
         // Why: 0x10 is NLM_F_DUMP_INTR: the ruleset changed during the dump, so the reply is not one consistent picture.
         if ((item.hdr.flags & 0x10) != 0) return error.DumpInterrupted;
         // Why: Types 2 and 3 are NLMSG_ERROR and NLMSG_DONE, and flag 2 below is NLM_F_MULTI.
-        const kind = @intFromEnum(item.hdr.type);
+        const kind = @backingInt(item.hdr.type);
         if (kind == 2) {
             if (item.payload.len < 4 + NLMSG_HDRLEN) return error.TruncatedMessage;
-            const request: linux.nlmsghdr = @bitCast(item.payload[4..][0..@sizeOf(linux.nlmsghdr)].*);
+            const request = mem.bytesToValue(linux.nlmsghdr, item.payload[4..][0..@sizeOf(linux.nlmsghdr)]);
             if (request.seq != self.sequence) return error.NetlinkError;
             const code = try parseNlmsgerr(item.payload);
             if (code != 0) return safeErrno(code);
@@ -221,9 +221,9 @@ pub const Acknowledgments = struct {
         if (self.count >= 65_536) return error.BufferTooSmall;
         self.count += 1;
         if (mem.indexOfScalar(u32, self.related, item.hdr.seq) == null) return;
-        if ((item.hdr.pid != 0 and item.hdr.pid != self.port_id) or @intFromEnum(item.hdr.type) != 2) return error.NetlinkError;
+        if ((item.hdr.pid != 0 and item.hdr.pid != self.port_id) or @backingInt(item.hdr.type) != 2) return error.NetlinkError;
         if (item.payload.len < 4 + NLMSG_HDRLEN) return error.TruncatedMessage;
-        const request: linux.nlmsghdr = @bitCast(item.payload[4..][0..@sizeOf(linux.nlmsghdr)].*);
+        const request = mem.bytesToValue(linux.nlmsghdr, item.payload[4..][0..@sizeOf(linux.nlmsghdr)]);
         if (request.seq != item.hdr.seq) return error.NetlinkError;
         const code = try parseNlmsgerr(item.payload);
         if (code != 0) return safeErrno(code);
@@ -396,7 +396,7 @@ pub const NetlinkSocket = struct {
             const data = try self.recv(scratch);
             var it = MessageIterator.init(data);
             while (it.next()) |msg| {
-                if (@intFromEnum(msg.hdr.type) != @as(u16, 2)) continue;
+                if (@backingInt(msg.hdr.type) != @as(u16, 2)) continue;
                 const errno = try parseNlmsgerr(msg.payload);
 
                 if (errno != 0) return errnoToError(errno);
@@ -440,10 +440,10 @@ pub const MessageBuilder = struct {
         const aligned = nlmsgAlign(total);
         if (self.offset + aligned > self.buf.len) return error.BufferTooSmall;
 
-        const hdr_ptr: *linux.nlmsghdr = @alignCast(@ptrCast(&self.buf[self.offset]));
+        const hdr_ptr: *linux.nlmsghdr = @ptrCast(@alignCast(&self.buf[self.offset]));
         hdr_ptr.* = .{
             .len = @intCast(total),
-            .type = @enumFromInt(msg_type),
+            .type = @fromBackingInt(@intCast(msg_type)),
             .flags = flags,
             .seq = seq,
             .pid = pid,
@@ -483,7 +483,7 @@ pub const MessageIterator = struct {
 
     pub fn next(self: *MessageIterator) ?View {
         if (self.offset + NLMSG_HDRLEN > self.buf.len) return null;
-        const hdr: *const linux.nlmsghdr = @alignCast(@ptrCast(&self.buf[self.offset]));
+        const hdr: *const linux.nlmsghdr = @ptrCast(@alignCast(&self.buf[self.offset]));
         const len: usize = @intCast(hdr.len);
         if (len < NLMSG_HDRLEN) return null;
         if (self.offset + len > self.buf.len) return null;

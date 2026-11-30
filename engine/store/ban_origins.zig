@@ -135,7 +135,7 @@ pub fn Methods(comptime Store: type) type {
                 change.added += 1;
                 if (desired == .finite) earliest_deadline = @min(earliest_deadline orelse desired.finite, desired.finite);
             }
-            var stale = std.ArrayListUnmanaged(StaleOwner){};
+            var stale = std.ArrayListUnmanaged(StaleOwner).empty;
             defer stale.deinit(self.allocator);
             {
                 var row = try self.statement("SELECT n.canonical_scope,o.decision_id,o.revision,o.generation FROM effect_owners o JOIN native_effects n USING(scope_key) WHERE o.jail=?1 AND o.origin=3 AND o.lease_kind<>0 ORDER BY o.scope_key;");

@@ -100,7 +100,7 @@ pub const Scope = struct {
             return error.EffectScopeNotRealized;
         var bytes = @as([encoded_bytes]u8, @splat(0));
         bytes[0] = 1;
-        bytes[1] = @intFromEnum(self.canonical.subject.family);
+        bytes[1] = @backingInt(self.canonical.subject.family);
         bytes[2] = self.canonical.subject.prefix;
         bytes[4] = 1;
         bytes[5] = 1;
@@ -113,7 +113,7 @@ pub const Scope = struct {
     }
     pub fn decode(bytes: []const u8) Error!Scope {
         if (bytes.len != encoded_bytes) return error.InvalidEffect;
-        const family = std.meta.intToEnum(canonical_scope.Family, bytes[1]) catch return error.InvalidEffect;
+        const family = std.enums.fromInt(canonical_scope.Family, bytes[1]) orelse return error.InvalidEffect;
         const address: @import("shared").IpAddress = switch (family) {
             .v4 => .{ .ipv4 = std.mem.readInt(u32, bytes[8..12], .big) },
             .v6 => .{ .ipv6 = std.mem.readInt(u128, bytes[8..24], .big) },
@@ -131,10 +131,10 @@ pub const Scope = struct {
         try installation.validate();
         if (self.canonical.subject.kind == .host and self.canonical.protocols.isAll() and self.canonical.ports.isAll()) {
             const wire = try self.encode();
-            return hashParts("fail2zig-native-physical-effect-v1", &.{ &installation.id, &.{@intFromEnum(installation.backend)}, &wire });
+            return hashParts("fail2zig-native-physical-effect-v1", &.{ &installation.id, &.{@backingInt(installation.backend)}, &wire });
         }
         const wire = try self.encodeCanonical();
-        return hashParts("fail2zig-native-physical-effect-v2", &.{ &installation.id, &.{@intFromEnum(installation.backend)}, &wire });
+        return hashParts("fail2zig-native-physical-effect-v2", &.{ &installation.id, &.{@backingInt(installation.backend)}, &wire });
     }
 };
 pub const Lease = native_lease.Lease;
@@ -262,5 +262,5 @@ pub fn intentId(installation: [16]u8, scope_key: Hash, decision_id: Hash, revisi
     std.mem.writeInt(u64, &number, revision, .little);
     var deadline: [8]u8 = @as([8]u8, @splat(0));
     if (lease == .finite) std.mem.writeInt(i64, &deadline, lease.finite, .little);
-    return hashParts("fail2zig-native-effect-intent-v1", &.{ &installation, &scope_key, &decision_id, &number, &.{@intFromEnum(lease)}, &deadline });
+    return hashParts("fail2zig-native-effect-intent-v1", &.{ &installation, &scope_key, &decision_id, &number, &.{@backingInt(lease)}, &deadline });
 }

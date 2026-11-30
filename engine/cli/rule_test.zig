@@ -95,7 +95,7 @@ pub const Report = struct {
     rule_kind: []const u8,
     rule_name: []const u8,
     counts: Counts = .{},
-    samples: std.ArrayListUnmanaged(Sample) = .{},
+    samples: std.ArrayListUnmanaged(Sample) = .empty,
     samples_omitted: u64 = 0,
 
     pub fn deinit(self: *Report) void {
@@ -131,7 +131,7 @@ pub const Error = error{
 
 pub const max_ignore_flags: usize = 64;
 
-pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) ExitClass {
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
         stdout.writeAll(cli.args.help_rule_test) catch return .rejected;
         return .success;
@@ -150,7 +150,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
     return .success;
 }
 
-fn usage(stderr: anytype) ExitClass {
+fn usage(stderr: *std.Io.Writer) ExitClass {
     stderr.writeAll(cli.args.help_rule_test) catch {};
     return .usage;
 }
@@ -183,7 +183,7 @@ fn describe(err: anyerror) []const u8 {
     };
 }
 
-pub fn parseArgs(args: []const []const u8, ignore_buf: *[max_ignore_flags][]const u8, stderr: anytype) ?Options {
+pub fn parseArgs(args: []const []const u8, ignore_buf: *[max_ignore_flags][]const u8, stderr: *std.Io.Writer) ?Options {
     var input: ?Input = null;
     var rule: ?Rule = null;
     var out: Options = .{ .input = undefined, .rule = undefined };
@@ -305,17 +305,17 @@ pub fn parseArgs(args: []const []const u8, ignore_buf: *[max_ignore_flags][]cons
     return out;
 }
 
-fn dup(stderr: anytype, what: []const u8) ?Options {
+fn dup(stderr: *std.Io.Writer, what: []const u8) ?Options {
     stderr.print("error: exactly one {s} is allowed\n", .{what}) catch {};
     return null;
 }
 
-fn missing(stderr: anytype, flag: []const u8) ?Options {
+fn missing(stderr: *std.Io.Writer, flag: []const u8) ?Options {
     stderr.print("error: {s} requires a value\n", .{flag}) catch {};
     return null;
 }
 
-fn bad(stderr: anytype, flag: []const u8, value: []const u8) ?Options {
+fn bad(stderr: *std.Io.Writer, flag: []const u8, value: []const u8) ?Options {
     stderr.print("error: invalid value for {s}: '{s}'\n", .{ flag, value }) catch {};
     return null;
 }
@@ -432,9 +432,9 @@ fn openSession(allocator: std.mem.Allocator, options: Options, report: *Report) 
             break :blk .{ .service = undefined };
         },
         .rule_file => |path| blk: {
-            const bytes = std.fs.cwd().readFileAlloc(allocator, path, 4096) catch |err| return switch (err) {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, allocator, .limited(4096 + 1)) catch |err| return switch (err) {
                 error.FileNotFound => error.RuleFileNotFound,
-                error.FileTooBig => error.RuleFileTooLarge,
+                error.StreamTooLong => error.RuleFileTooLarge,
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.RuleFileInvalid,
             };
@@ -569,12 +569,13 @@ fn resolveFromConfig(arena: std.mem.Allocator, path: []const u8, options: Option
 const read_chunk: usize = 256 * 1024;
 
 fn processFileImpl(self: *Session, path: []const u8) Error!void {
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| return switch (err) {
+    const io = shared.runtime.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return switch (err) {
         error.FileNotFound => error.InputNotFound,
         error.IsDir => error.InputNotRegular,
         else => error.InputUnreadable,
     };
-    defer file.close();
+    defer file.close(io);
     const st = sys.fstat(file.handle) catch return error.InputUnreadable;
     if (!posix.S.ISREG(st.mode)) return error.InputNotRegular;
     if (st.size < 0 or @as(u64, @intCast(st.size)) > max_file_bytes) return error.InputTooLarge;
@@ -589,7 +590,10 @@ fn processFileImpl(self: *Session, path: []const u8) Error!void {
     var skipping = false;
     while (true) {
         if (!eof and len < buf.len) {
-            const n = file.read(buf[len..]) catch return error.InputUnreadable;
+            const n = file.readStreaming(io, &.{buf[len..]}) catch |err| switch (err) {
+                error.EndOfStream => 0,
+                else => return error.InputUnreadable,
+            };
             if (n == 0) eof = true else len += n;
         }
         if (len == 0) break;
@@ -637,7 +641,7 @@ fn processFileImpl(self: *Session, path: []const u8) Error!void {
 }
 
 fn processJournalImpl(self: *Session, matches: []const []const u8) Error!void {
-    std.fs.cwd().access(self.options.journal_executable, .{}) catch return error.JournalUnavailable;
+    std.Io.Dir.cwd().access(shared.runtime.io(), self.options.journal_executable, .{}) catch return error.JournalUnavailable;
     const options = journal.Options{ .executable = self.options.journal_executable, .matches = matches, .batch_records = journal_batch };
     journal.validate(options) catch return error.JournalFailed;
     const output = try self.allocator.alloc(u8, journal.parse_bytes);
@@ -754,7 +758,7 @@ fn processDecodedImpl(self: *Session, line_no: u64, decoded: []const u8, input: 
                 else => null,
             };
             var identity_buf: [64]u8 = undefined;
-            const identity: ?[]const u8 = if (matched) |m| std.fmt.bufPrint(&identity_buf, "{}", .{m.subject}) catch null else null;
+            const identity: ?[]const u8 = if (matched) |m| std.fmt.bufPrint(&identity_buf, "{f}", .{m.subject}) catch null else null;
             const pattern: ?[]const u8 = if (matched) |m| m.pattern else null;
             switch (result) {
                 .candidate => try self.record(line_no, .match, "matched", identity, evidence.timestamp.us, disposition, pattern, null, decoded),
@@ -783,7 +787,7 @@ fn processDecodedImpl(self: *Session, line_no: u64, decoded: []const u8, input: 
             var identity_buf: [320]u8 = undefined;
             var identity: ?[]const u8 = null;
             if (outcome.subject) |subject| identity = switch (subject) {
-                .address => |ip| std.fmt.bufPrint(&identity_buf, "{}", .{ip}) catch null,
+                .address => |ip| std.fmt.bufPrint(&identity_buf, "{f}", .{ip}) catch null,
                 .hostname => |name| try self.identityForHostname(&identity_buf, name),
             };
             var correlation: ?Sample.Correlation = null;
@@ -797,7 +801,7 @@ fn identityForHostnameImpl(self: *Session, buf: []u8, name: rules.Hostname) Erro
     const resolver = if (self.resolver) |*r| r else return std.fmt.bufPrint(buf, "{s}", .{name.slice()}) catch null;
     const resolved = resolver.resolve(name);
     return switch (resolved) {
-        .address => |ip| std.fmt.bufPrint(buf, "{s}={}", .{ name.slice(), ip }) catch null,
+        .address => |ip| std.fmt.bufPrint(buf, "{s}={f}", .{ name.slice(), ip }) catch null,
         .failed => |reason| std.fmt.bufPrint(buf, "{s} (dns:{s})", .{ name.slice(), @tagName(reason) }) catch null,
     };
 }
@@ -850,7 +854,7 @@ const Resolver = struct {
         const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return error.DnsServerInvalid;
         const host = std.mem.trim(u8, spec[0..colon], "[]");
         const port = std.fmt.parseInt(u16, spec[colon + 1 ..], 10) catch return error.DnsServerInvalid;
-        const address = std.net.Address.parseIp(host, port) catch return error.DnsServerInvalid;
+        const address = shared.IpAddress.parseSocketAddress(host, port) orelse return error.DnsServerInvalid;
         var generation: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash("fail2zig-rule-test-dns", &generation, .{});
         return .{ .client = dns.Client.init(address, generation) catch return error.DnsServerInvalid };
@@ -889,8 +893,8 @@ fn monotonicMs() u64 {
 
 pub const schema_version: u32 = 1;
 
-pub fn writeJson(report: *const Report, writer: anytype) !void {
-    var ws = std.json.writeStream(writer, .{});
+pub fn writeJson(report: *const Report, writer: *std.Io.Writer) !void {
+    var ws: std.json.Stringify = .{ .writer = writer };
     try ws.beginObject();
     try ws.objectField("schema_version");
     try ws.write(schema_version);
@@ -962,7 +966,7 @@ pub fn writeJson(report: *const Report, writer: anytype) !void {
     try writer.writeByte('\n');
 }
 
-pub fn writeTable(report: *const Report, writer: anytype) !void {
+pub fn writeTable(report: *const Report, writer: *std.Io.Writer) !void {
     try writer.print("input\t{s}\t{s}\tlines_read={d}\n", .{ report.input_kind, report.input_path orelse "-", report.lines_read });
     try writer.print("rule\t{s}\t{s}\n", .{ report.rule_kind, report.rule_name });
     try writer.print("counts\tmatched={d}\tmissed={d}\tignored={d}\trejected={d}\n", .{ report.counts.matched, report.counts.missed, report.counts.ignored, report.counts.rejected });

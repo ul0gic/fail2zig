@@ -37,10 +37,10 @@ pub const Parser = struct {
 
     global: GlobalConfig,
     defaults: JailDefaults,
-    jails: std.ArrayList(JailConfig),
+    jails: std.array_list.Managed(JailConfig),
     seen_keys: std.StringHashMap(void),
-    jail_source_origin: std.ArrayList(SourceOrigin),
-    jail_truncation_key: std.ArrayList(?TruncationKey),
+    jail_source_origin: std.array_list.Managed(SourceOrigin),
+    jail_truncation_key: std.array_list.Managed(?TruncationKey),
     defaults_source_origin: SourceOrigin = .unset,
     legacy_banaction_used: bool = false,
 
@@ -69,10 +69,10 @@ pub const Parser = struct {
             .col = 1,
             .global = .{},
             .defaults = .{},
-            .jails = std.ArrayList(JailConfig).init(arena),
+            .jails = std.array_list.Managed(JailConfig).init(arena),
             .seen_keys = std.StringHashMap(void).init(arena),
-            .jail_source_origin = std.ArrayList(SourceOrigin).init(arena),
-            .jail_truncation_key = std.ArrayList(?TruncationKey).init(arena),
+            .jail_source_origin = std.array_list.Managed(SourceOrigin).init(arena),
+            .jail_truncation_key = std.array_list.Managed(?TruncationKey).init(arena),
         };
     }
 
@@ -343,7 +343,7 @@ pub const Parser = struct {
 
         if (!has_escape) return self.src[start..end];
 
-        var buf = std.ArrayList(u8).init(self.arena);
+        var buf = std.array_list.Managed(u8).init(self.arena);
         errdefer buf.deinit();
         var i: usize = start;
         while (i < end) : (i += 1) {
@@ -425,7 +425,7 @@ pub const Parser = struct {
         if (self.peek() != '[') return error.UnexpectedToken;
         self.advance();
 
-        var items = std.ArrayList([]const u8).init(self.arena);
+        var items = std.array_list.Managed([]const u8).init(self.arena);
         errdefer items.deinit();
 
         while (true) {

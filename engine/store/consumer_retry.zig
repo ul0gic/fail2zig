@@ -57,7 +57,7 @@ pub const Evictions = struct {
         slot.total +|= 1;
         slot.unreported +|= 1;
         if (slot.warned_us) |last| if (now_us - last < eviction_warn_interval_us) return;
-        std.log.warn("native: jail={} tracking pool full: evicted {d} idle subjects in the last 60 s", .{ std.zig.fmtEscapes(jail), slot.unreported });
+        std.log.warn("native: jail={f} tracking pool full: evicted {d} idle subjects in the last 60 s", .{ @import("shared").types.fmtEscapes(jail), slot.unreported });
         slot.unreported = 0;
         slot.warned_us = now_us;
     }
@@ -237,7 +237,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         fn bindRetryLease(row: *Stmt, index: c_int, lease: retry.Lease) Error!void {
-            try row.int(index, @intFromEnum(lease));
+            try row.int(index, @backingInt(lease));
             if (lease == .finite) try row.int(index + 1, lease.finite) else try row.store.check(row.store.api.bind_null(row.ptr, index + 1));
         }
 
@@ -685,7 +685,7 @@ pub fn Methods(comptime Store: type) type {
                     try bindSubject(&selected, &subject);
                     try selected.text(4, record.source);
                     try selected.text(5, record.occurrence);
-                    try selected.int(6, @intFromEnum(selection.scope));
+                    try selected.int(6, @backingInt(selection.scope));
                     try selected.int(7, std.math.cast(i64, selection.prior_confirmed) orelse return error.InvalidEscalationInput);
                     if (selection.latest_confirmed_us) |latest| try selected.int(8, latest);
                     try selected.int(9, selection.chosen_duration_us);

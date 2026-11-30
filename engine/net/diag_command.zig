@@ -40,10 +40,7 @@ pub fn handle(clock: *clock_mod.VirtualClock, effects_live: bool, installed_live
             };
         },
     }
-    var out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer out.deinit(a);
-    try std.json.stringify(clock.snapshot(), .{}, out.writer(a));
-    return .{ .ok = .{ .payload = try out.toOwnedSlice(a) } };
+    return .{ .ok = .{ .payload = try std.json.Stringify.valueAlloc(a, clock.snapshot(), .{}) } };
 }
 
 fn refuse(a: std.mem.Allocator, code: u16, comptime fmt: []const u8, args: anytype) !shared.Response {

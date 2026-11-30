@@ -674,7 +674,7 @@ pub fn Methods(comptime Store: type) type {
                     try deleteRetainedDetailTx(self, detail, policy);
                     return null;
                 }
-                recovered_family = @intFromEnum(host.canonical.subject.family);
+                recovered_family = @backingInt(host.canonical.subject.family);
                 recovered_len = if (recovered_family == 4) 4 else 16;
                 recovered_subject = host.canonical.subject.address;
                 decided = try row.signed(7);

@@ -53,13 +53,13 @@ const Api = struct {
 };
 pub const embedded_api: Api = blk: {
     var api: Api = undefined;
-    for (std.meta.fields(Api)) |field| {
-        const symbol = if (std.mem.eql(u8, field.name, "open")) "sqlite3_open_v2" else if (std.mem.eql(u8, field.name, "close")) "sqlite3_close_v2" else if (std.mem.eql(
+    for (@typeInfo(Api).@"struct".field_names, @typeInfo(Api).@"struct".field_types) |name, field_type| {
+        const symbol = if (std.mem.eql(u8, name, "open")) "sqlite3_open_v2" else if (std.mem.eql(u8, name, "close")) "sqlite3_close_v2" else if (std.mem.eql(
             u8,
-            field.name,
+            name,
             "prepare",
-        )) "sqlite3_prepare_v2" else "sqlite3_" ++ field.name;
-        @field(api, field.name) = @extern(field.type, .{ .name = symbol });
+        )) "sqlite3_prepare_v2" else "sqlite3_" ++ name;
+        @field(api, name) = @extern(field_type, .{ .name = symbol });
     }
     break :blk api;
 };
@@ -430,7 +430,8 @@ pub const Store = struct {
     statement_cache: ?*[statement_cache_slots]CachedStatement = null,
 
     fn systemEscalationJitter(_: ?*anyopaque, maximum_seconds: u64) u64 {
-        return std.crypto.random.uintAtMost(u64, maximum_seconds);
+        const source: std.Random.IoSource = .{ .io = @import("shared").runtime.io() };
+        return source.interface().uintAtMost(u64, maximum_seconds);
     }
 
     pub fn configureHeapLimit() void {
@@ -441,7 +442,7 @@ pub const Store = struct {
     pub fn configurePageLimit(self: *Store) Error!void {
         if (try self.integer("PRAGMA page_count;") > budget.limit_pages) return error.StorageLimit;
         var sql: [80]u8 = undefined;
-        const maximum = std.fmt.bufPrintZ(&sql, "PRAGMA max_page_count={d};", .{budget.limit_pages}) catch return error.StorageLimit;
+        const maximum = std.fmt.bufPrintSentinel(&sql, "PRAGMA max_page_count={d};", .{budget.limit_pages}, 0) catch return error.StorageLimit;
         if (try self.integer(maximum) != budget.limit_pages) return error.StorageLimit;
     }
     pub fn configureRuntimeLimits(self: *Store) Error!void {
@@ -472,7 +473,7 @@ pub const Store = struct {
         if (database_path.len == 0 or std.mem.indexOfScalar(u8, database_path, 0) != null) return error.OpenFailed;
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buffer, "{s}-wal", .{database_path}) catch return error.StorageLimit;
-        const stat = std.fs.cwd().statFile(path) catch |err| switch (err) {
+        const stat = std.Io.Dir.cwd().statFile(@import("shared").runtime.io(), path, .{}) catch |err| switch (err) {
             error.FileNotFound => return,
             error.AccessDenied => return error.AccessDenied,
             error.NameTooLong => return error.StorageLimit,

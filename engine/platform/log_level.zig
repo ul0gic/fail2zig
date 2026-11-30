@@ -5,16 +5,16 @@
 
 const std = @import("std");
 
-var runtime_level = std.atomic.Value(u8).init(@intFromEnum(std.log.Level.info));
+var runtime_level = std.atomic.Value(u8).init(@backingInt(std.log.Level.info));
 
 pub fn set(level: std.log.Level) void {
-    runtime_level.store(@intFromEnum(level), .monotonic);
+    runtime_level.store(@backingInt(level), .monotonic);
 }
 
 pub fn enabled(level: std.log.Level) bool {
-    return @intFromEnum(level) <= runtime_level.load(.monotonic);
+    return @backingInt(level) <= runtime_level.load(.monotonic);
 }
 
 pub fn current() std.log.Level {
-    return @enumFromInt(runtime_level.load(.monotonic));
+    return @fromBackingInt(@intCast(runtime_level.load(.monotonic)));
 }

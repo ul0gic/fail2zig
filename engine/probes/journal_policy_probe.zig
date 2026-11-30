@@ -4,6 +4,7 @@
 // Holds: File readability comes from each request's unreadable list, never from access(2) on the host running the probe.
 
 const std = @import("std");
+const shared = @import("shared");
 const policy = @import("engine_probe").core.journal_policy;
 const Request = struct {
     options: policy.Options = .{},
@@ -30,15 +31,16 @@ fn readable(path: []const u8, context: ?*anyopaque) !bool {
     for (request.unreadable) |denied| if (std.mem.eql(u8, denied, path)) return false;
     return true;
 }
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    shared.runtime.set(init.io);
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const args = try std.process.argsAlloc(allocator);
+    const args = try init.minimal.args.toSlice(allocator);
     if (args.len != 2) return error.InvalidArguments;
-    const input = try std.fs.cwd().readFileAlloc(allocator, args[1], 8 * 1024 * 1024);
+    const input = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], allocator, .limited(8 * 1024 * 1024 + 1));
     const requests = try std.json.parseFromSliceLeaky([]Request, allocator, input, .{});
-    var responses = std.ArrayList(Response).init(allocator);
+    var responses = std.array_list.Managed(Response).init(allocator);
     for (requests) |*request| {
         var options = request.options;
         if (request.files_words) |words| options.files = try policy.splitFiles(allocator, words);
@@ -54,5 +56,6 @@ pub fn main() !void {
         }
         try responses.append(response);
     }
-    try std.json.stringify(responses.items, .{}, std.io.getStdOut().writer());
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try std.json.Stringify.value(responses.items, .{}, &stdout_writer.interface);
 }

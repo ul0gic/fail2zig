@@ -69,7 +69,7 @@ pub fn parseListOutput(
     allocator: std.mem.Allocator,
     stdout: []const u8,
 ) std.mem.Allocator.Error![]shared.IpAddress {
-    var list = std.ArrayList(shared.IpAddress).init(allocator);
+    var list = std.array_list.Managed(shared.IpAddress).init(allocator);
     errdefer list.deinit();
 
     var line_it = mem.splitScalar(u8, stdout, '\n');
@@ -187,7 +187,7 @@ fn banImpl(
     const builder: CommandBuilder = .{ .set_name = set };
 
     var ip_buf: [48]u8 = undefined;
-    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch {
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch {
         return error.SystemError;
     };
     var argv_storage: [7][]const u8 = undefined;
@@ -219,7 +219,7 @@ fn unbanImpl(
     const builder: CommandBuilder = .{ .set_name = set };
 
     var ip_buf: [48]u8 = undefined;
-    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch {
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch {
         return error.SystemError;
     };
     var argv_storage: [5][]const u8 = undefined;
@@ -237,7 +237,7 @@ fn listBansImpl(ctx: *anyopaque, _: shared.JailId, allocator: std.mem.Allocator)
     const self = castSelf(ctx);
     if (!self.initialized) return error.NotAvailable;
     const cfg = self.config orelse return error.NotAvailable;
-    var list = std.ArrayList(shared.IpAddress).init(allocator);
+    var list = std.array_list.Managed(shared.IpAddress).init(allocator);
     errdefer list.deinit();
     for ([_][]const u8{ "ipv4", "ipv6" }) |suffix| {
         var buf: [128]u8 = undefined;

@@ -11,10 +11,10 @@ const effects = engine.core.native_effect;
 const Store = engine.core.record_store.Store;
 const inspection = engine.firewall.inspection;
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    shared.runtime.set(init.io);
     const allocator = std.heap.page_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.InvalidArguments;
     const legacy = std.mem.eql(u8, args[1], "legacy");
     const drift = std.mem.eql(u8, args[1], "drift");
@@ -22,7 +22,7 @@ pub fn main() !void {
     if (!legacy and !drift and !rollback and !std.mem.eql(u8, args[1], "reject")) return error.InvalidArguments;
     var ns: [std.fs.max_path_bytes]u8 = undefined;
     const parent_ns = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.NamespaceRequired;
-    if (std.mem.eql(u8, try std.fs.readLinkAbsolute("/proc/self/ns/net", &ns), parent_ns)) return error.NamespaceRequired;
+    if (std.mem.eql(u8, ns[0..try std.Io.Dir.readLinkAbsolute(init.io, "/proc/self/ns/net", &ns)], parent_ns)) return error.NamespaceRequired;
     var store = try Store.openExisting(allocator, args[2]);
     defer store.close();
     if (drift) return verifyDrift(&store);
@@ -87,8 +87,9 @@ pub fn main() !void {
         try row.blob(1, &entry.intent_id);
         if (!try row.row() or try row.optionalSigned(0) != null or try row.optionalSigned(1) != null or store.api.column_type(row.ptr, 2) != 5 or try row.signed(3) != 0) return error.RollbackLeftEvidence;
     }
-    try std.json.stringify(.{ .mode = args[1], .released_owners = released, .scope_key = std.fmt.fmtSliceHexLower(&entry.scope_key), .intent_id = std.fmt.fmtSliceHexLower(&entry.intent_id), .observation_us = observed, .created_us = entry.intent_us, .result = if (legacy) "invalid evidence committed by legacy writer" else "writer rejected stale evidence transactionally" }, .{}, std.io.getStdOut().writer());
-    try std.io.getStdOut().writer().writeByte('\n');
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try std.json.Stringify.value(.{ .mode = args[1], .released_owners = released, .scope_key = .{ .data = @as([]const u8, &entry.scope_key) }, .intent_id = .{ .data = @as([]const u8, &entry.intent_id) }, .observation_us = observed, .created_us = entry.intent_us, .result = if (legacy) "invalid evidence committed by legacy writer" else "writer rejected stale evidence transactionally" }, .{}, &stdout.interface);
+    try stdout.interface.writeByte('\n');
 }
 
 const HeldClock = struct {
@@ -133,7 +134,8 @@ fn verifyDrift(store: *Store) !void {
         try row.blob(1, &entry.intent_id);
         if (!try row.row()) return error.MissingEffect;
         const observed = try row.signed(0);
-        try std.io.getStdOut().writer().print("cached_end_us={d} accepted_us={d} acknowledged_batches={d}\n", .{ held.end_us, observed, manager.counters.acknowledged_batches });
+        var stdout = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
+        try stdout.interface.print("cached_end_us={d} accepted_us={d} acknowledged_batches={d}\n", .{ held.end_us, observed, manager.counters.acknowledged_batches });
         if (held.end_us >= observed) return error.CachedEvidenceBranchNotReached;
         var inspector = try inspection.Inspector.open(std.heap.page_allocator, manager.inspector.installation, .{});
         defer inspector.close();
@@ -146,13 +148,13 @@ fn verifyDrift(store: *Store) !void {
         var restored = try inspector.inspect();
         defer restored.deinit();
         if (try restored.find(entry.scope.canonical) == null) return error.KernelBanNotRestored;
-        try std.io.getStdOut().writer().print("restored=true full_readbacks={d} events_applied={d}\n", .{ manager.counters.full_readbacks, manager.counters.events_applied });
+        try stdout.interface.print("restored=true full_readbacks={d} events_applied={d}\n", .{ manager.counters.full_readbacks, manager.counters.events_applied });
         var clock = HeldClock{ .now = manager.last_wall_us - 1 };
         manager.wall = HeldClock.read;
         manager.wall_context = &clock;
         const slice = manager.runSlice(bindings[0..count], .{ .max_steps = 32 }, null);
         if (slice.outcome != .fatal or slice.outcome.fatal != error.EffectClockReversed) return error.ExpectedClockRegressionRefusal;
-        try std.io.getStdOut().writer().writeAll("clock_regression_refused=true\n");
+        try stdout.interface.writeAll("clock_regression_refused=true\n");
     } else return error.RuntimeApiUnavailable;
 }
 
@@ -181,7 +183,8 @@ fn verifyOwnerRefusals(store: *Store, entry: effects.Entry) !void {
     const after_count = try store.effectOwners(entry.scope_key, entry.revision, &after_owners);
     if (after_count != count) return error.RefusalChangedOwner;
     for (owners[0..count], after_owners[0..after_count]) |before, after_owner| if (!std.meta.eql(before, after_owner)) return error.RefusalChangedOwner;
-    try std.io.getStdOut().writer().writeAll("live_generation_refused=true stale_revision_refused=true\n");
+    var stdout = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
+    try stdout.interface.writeAll("live_generation_refused=true stale_revision_refused=true\n");
 }
 
 fn verifyRepairRollback(store: *Store) !void {
@@ -198,7 +201,8 @@ fn verifyRepairRollback(store: *Store) !void {
         }
         const after = try store.effectEvidencePage(null, false, .{ .prepared_us = shared.clock.microTimestamp() });
         if (!std.meta.eql(before, after) or observations != try store.integer("SELECT count(*) FROM effect_observations;") or revision != try store.integer("SELECT revision FROM effect_clock;")) return error.RollbackChangedEvidence;
-        try std.io.getStdOut().writer().writeAll("repair_precommit_rollback=true\n");
+        var stdout = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
+        try stdout.interface.writeAll("repair_precommit_rollback=true\n");
     } else return error.RepairApiUnavailable;
 }
 

@@ -71,11 +71,11 @@ fn isolatedTransport() !inspection.Transport {
     const selected = sys.getenv("F2Z_NATIVE_FIREWALL_TRANSPORT") orelse return error.SkipZigTest;
     var current_buf: [std.fs.max_path_bytes]u8 = undefined;
     var init_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &current_buf);
-    const initial = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse try std.fs.readLinkAbsolute("/proc/1/ns/net", &init_buf);
+    const current = current_buf[0..try std.Io.Dir.readLinkAbsolute(std.testing.io, "/proc/self/ns/net", &current_buf)];
+    const initial = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse init_buf[0..try std.Io.Dir.readLinkAbsolute(std.testing.io, "/proc/1/ns/net", &init_buf)];
     try std.testing.expect(!std.mem.eql(u8, current, initial));
     // Why: Each case enters its own fresh network namespace, so fixture rules never accumulate in the one the runner started in.
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
     return std.meta.stringToEnum(inspection.Transport, selected) orelse error.InvalidFixture;
 }
 
@@ -177,7 +177,7 @@ fn fixtureMembers(reader: *inspection.Inspector, finite: bool) !void {
     }
 }
 fn captureScaffold(reader: *inspection.Inspector) ![]u8 {
-    var text = std.ArrayList(u8).init(std.testing.allocator);
+    var text = std.array_list.Managed(u8).init(std.testing.allocator);
     errdefer text.deinit();
     if (reader.installation.transport == .nftables) {
         const result = try command.run(std.testing.allocator, &.{ "/usr/sbin/nft", "-nn", "list", "ruleset" }, 2000);
@@ -354,13 +354,13 @@ test "kernel: native firewall: isolated denied admission leaves kernel unchanged
         var header = std.mem.zeroes(linux.cap_user_header_t);
         header.version = 0x20080522;
         var data: [2]linux.cap_user_data_t = undefined;
-        if (linux.E.init(linux.capget(&header, &data[0])) != .SUCCESS) std.process.exit(10);
-        if (linux.E.init(linux.prctl(24, linux.CAP.NET_ADMIN, 0, 0, 0)) != .SUCCESS) std.process.exit(11);
+        if (linux.errno(linux.capget(&header, &data[0])) != .SUCCESS) std.process.exit(10);
+        if (linux.errno(linux.prctl(24, linux.CAP.NET_ADMIN, 0, 0, 0)) != .SUCCESS) std.process.exit(11);
         const mask = ~(@as(u32, 1) << linux.CAP.NET_ADMIN);
         data[0].effective &= mask;
         data[0].permitted &= mask;
         data[0].inheritable &= mask;
-        if (linux.E.init(linux.capset(&header, &data[0])) != .SUCCESS) std.process.exit(12);
+        if (linux.errno(linux.capset(&header, &data[0])) != .SUCCESS) std.process.exit(12);
         if (reader.admitInstallation(intentFor(&reader))) |value| {
             var result = value;
             result.deinit();
@@ -738,8 +738,9 @@ const PacketPeer = struct {
     fn exchangeIcmpV6(self: *PacketPeer, sequence: u8, delivered: bool) !void {
         const receiver = try sys.socket(std.posix.AF.INET6, std.posix.SOCK.RAW | std.posix.SOCK.CLOEXEC, 58);
         defer sys.close(receiver);
-        const address = try std.net.Address.parseIp("2001:db8::1", 0);
-        try sys.bind(receiver, &address.any, address.getOsSockLen());
+        var address: std.Io.Threaded.PosixAddress = undefined;
+        const address_len = std.Io.Threaded.addressToPosix(&try std.Io.net.IpAddress.parse("2001:db8::1", 0), &address);
+        try sys.bind(receiver, &address.any, address_len);
         try self.send(.icmp_v6, true, 0, sequence);
         try expectPipeByte(self.ready, sequence);
         var fds = [_]std.posix.pollfd{.{ .fd = receiver, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -749,7 +750,7 @@ const PacketPeer = struct {
     }
     const Kind = enum(u8) { udp = 1, tcp = 2, icmp_v6 = 3 };
     fn send(self: *PacketPeer, kind: Kind, v6: bool, port: u16, sequence: u8) !void {
-        try std.testing.expectEqual(@as(usize, 5), try sys.write(self.control, &.{ @intFromEnum(kind), @intFromBool(v6), sequence, @intCast(port >> 8), @truncate(port) }));
+        try std.testing.expectEqual(@as(usize, 5), try sys.write(self.control, &.{ @backingInt(kind), @intFromBool(v6), sequence, @intCast(port >> 8), @truncate(port) }));
     }
 };
 fn expectPipeByte(fd: std.posix.fd_t, expected: u8) !void {
@@ -767,20 +768,22 @@ fn configurePeerInterface(name: []const u8, v4: []const u8, v6: []const u8) !voi
 fn packetSocket(v6: bool, host: []const u8, port: u16) !std.posix.fd_t {
     const fd = try sys.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC, 0);
     errdefer sys.close(fd);
-    const address = try std.net.Address.parseIp(host, port);
-    try sys.bind(fd, &address.any, address.getOsSockLen());
+    var address: std.Io.Threaded.PosixAddress = undefined;
+    const address_len = std.Io.Threaded.addressToPosix(&try std.Io.net.IpAddress.parse(host, port), &address);
+    try sys.bind(fd, &address.any, address_len);
     return fd;
 }
 fn tcpListener(v6: bool, host: []const u8, port: u16) !std.posix.fd_t {
     const fd = try sys.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
     errdefer sys.close(fd);
-    const address = try std.net.Address.parseIp(host, port);
-    try sys.bind(fd, &address.any, address.getOsSockLen());
+    var address: std.Io.Threaded.PosixAddress = undefined;
+    const address_len = std.Io.Threaded.addressToPosix(&try std.Io.net.IpAddress.parse(host, port), &address);
+    try sys.bind(fd, &address.any, address_len);
     try sys.listen(fd, 1);
     return fd;
 }
 fn packetPeerChild(control: std.posix.fd_t, ready: std.posix.fd_t) !void {
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
     _ = try sys.write(ready, &.{1});
     try expectPipeByte(control, 1);
     try configurePeerInterface("peer0", "192.0.2.7/24", "2001:db8::7/64");
@@ -792,19 +795,21 @@ fn packetPeerChild(control: std.posix.fd_t, ready: std.posix.fd_t) !void {
         const count = try std.posix.read(control, &bytes);
         if (count == 0) return;
         if (count != bytes.len) return error.PeerProtocol;
-        const kind = std.meta.intToEnum(PacketPeer.Kind, bytes[0]) catch return error.PeerProtocol;
+        const kind = std.enums.fromInt(PacketPeer.Kind, bytes[0]) orelse return error.PeerProtocol;
         const v6 = bytes[1] == 1;
         if (!v6 and bytes[1] != 0) return error.PeerProtocol;
         const port = (@as(u16, bytes[3]) << 8) | bytes[4];
-        const target = try std.net.Address.parseIp(if (v6) "2001:db8::1" else "192.0.2.1", port);
+        var target: std.Io.Threaded.PosixAddress = undefined;
+        const target_len = std.Io.Threaded.addressToPosix(&try std.Io.net.IpAddress.parse(if (v6) "2001:db8::1" else "192.0.2.1", port), &target);
         switch (kind) {
-            .udp => _ = try sys.sendto(senders[@intFromBool(v6)], bytes[2..3], 0, &target.any, target.getOsSockLen()),
+            .udp => _ = try sys.sendto(senders[@intFromBool(v6)], bytes[2..3], 0, &target.any, target_len),
             .tcp => {
                 const fd = try sys.socket(if (v6) std.posix.AF.INET6 else std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | std.posix.SOCK.NONBLOCK, 0);
                 defer sys.close(fd);
-                const source = try std.net.Address.parseIp(if (v6) "2001:db8::7" else "192.0.2.7", 0);
-                try sys.bind(fd, &source.any, source.getOsSockLen());
-                sys.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
+                var source: std.Io.Threaded.PosixAddress = undefined;
+                const source_len = std.Io.Threaded.addressToPosix(&try std.Io.net.IpAddress.parse(if (v6) "2001:db8::7" else "192.0.2.7", 0), &source);
+                try sys.bind(fd, &source.any, source_len);
+                sys.connect(fd, &target.any, target_len) catch |err| switch (err) {
                     error.WouldBlock => {},
                     else => return err,
                 };
@@ -813,10 +818,11 @@ fn packetPeerChild(control: std.posix.fd_t, ready: std.posix.fd_t) !void {
                 if (!v6 or port != 0) return error.PeerProtocol;
                 const fd = try sys.socket(std.posix.AF.INET6, std.posix.SOCK.RAW | std.posix.SOCK.CLOEXEC, 58);
                 defer sys.close(fd);
-                const source = try std.net.Address.parseIp("2001:db8::7", 0);
-                try sys.bind(fd, &source.any, source.getOsSockLen());
+                var source: std.Io.Threaded.PosixAddress = undefined;
+                const source_len = std.Io.Threaded.addressToPosix(&try std.Io.net.IpAddress.parse("2001:db8::7", 0), &source);
+                try sys.bind(fd, &source.any, source_len);
                 const request = [_]u8{ 128, 0, 0, 0, 0, bytes[2], 0, bytes[2] };
-                _ = try sys.sendto(fd, &request, 0, &target.any, target.getOsSockLen());
+                _ = try sys.sendto(fd, &request, 0, &target.any, target_len);
             },
         }
         _ = try sys.write(ready, bytes[2..3]);

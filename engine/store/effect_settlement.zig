@@ -45,11 +45,11 @@ pub fn Methods(comptime Store: type) type {
             std.mem.writeInt(i64, stamps[0..8], dispatch_us, .little);
             std.mem.writeInt(i64, stamps[8..16], observed_us, .little);
             var observed_state: [10]u8 = @as([10]u8, @splat(0));
-            observed_state[0] = if (state) |lease| @intFromEnum(lease) else 3;
+            observed_state[0] = if (state) |lease| @backingInt(lease) else 3;
             if (state) |lease| if (lease == .finite) {
                 std.mem.writeInt(i64, observed_state[1..9], lease.finite, .little);
             };
-            observed_state[9] = @intFromEnum(status);
+            observed_state[9] = @backingInt(status);
             return effects.hashParts("fail2zig-native-effect-observation-v1", &.{ &intent_id, &stamps, &fingerprint, &observed_state });
         }
         fn settleTx(self: *Store, token: effects.Token, dispatch_us: i64, observation: effects.Observation, clock: effects.Clock) Error!SettledIntent {
@@ -95,11 +95,11 @@ pub fn Methods(comptime Store: type) type {
                     try receipt.int(3, dispatch_time);
                     try receipt.int(4, observation.observed_us);
                     try receipt.blob(5, &observation.fingerprint);
-                    try receipt.int(6, if (observation.state) |state| @intFromEnum(state) else 3);
+                    try receipt.int(6, if (observation.state) |state| @backingInt(state) else 3);
                     if (observation.state) |state| if (state == .finite) {
                         try receipt.int(7, state.finite);
                     };
-                    try receipt.int(8, @intFromEnum(status));
+                    try receipt.int(8, @backingInt(status));
                     try receipt.done();
                     self.insertedRows(.effect_observations, 1);
                 }
@@ -115,7 +115,7 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("UPDATE effect_intents SET status=?2,observed_us=?3,fingerprint=?4 WHERE intent_id=?1;");
             defer row.deinit();
             try row.blob(1, &token.intent_id);
-            try row.int(2, @intFromEnum(status));
+            try row.int(2, @backingInt(status));
             try row.int(3, observation.observed_us);
             try row.blob(4, &observation.fingerprint);
             try row.done();
@@ -342,7 +342,7 @@ pub fn Methods(comptime Store: type) type {
                     try event.text(3, jail);
                     try event.blob(4, &owner.decision_id);
                     try event.int(5, observed_us);
-                    if (self.schema_version >= origin_schema) try event.int(6, @intFromEnum(owner.origin));
+                    if (self.schema_version >= origin_schema) try event.int(6, @backingInt(owner.origin));
                     try event.done();
                     if (self.api.changes(self.db) != 1) return error.InvalidEffect;
                     self.insertedRows(.confirmed_effect_events, 1);

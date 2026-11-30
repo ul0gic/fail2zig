@@ -353,7 +353,7 @@ pub const Manager = struct {
         self.dropInventory();
         const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
         if (!std.meta.eql(saved, self.installation)) return error.InstallationMismatch;
-        const id = effect.hashParts("fail2zig-native-installation-intent-v1", &.{ &saved.id, &.{@intFromEnum(saved.backend)}, saved.selector() });
+        const id = effect.hashParts("fail2zig-native-installation-intent-v1", &.{ &saved.id, &.{@backingInt(saved.backend)}, saved.selector() });
         var result = self.inspector.admitInstallation(.{ .installation = self.inspector.installation, .intent_id = id, .revision = 1 }) catch |failure| {
             self.recordFirewallDirect(.admission_probe, failure);
             return propagateFirewall(void, failure);

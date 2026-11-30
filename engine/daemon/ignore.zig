@@ -127,11 +127,11 @@ pub fn Methods(comptime Coordinator: type) type {
             const cell = ignoreCell(jail) orelse return next.deinit(self.allocator);
             var runtime_only: u16 = 0;
             for (next.entries) |item| runtime_only += @intFromBool(item.source == .runtime);
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             const previous = cell.*;
             cell.* = next;
             jail.ignore_runtime_only = runtime_only;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             previous.deinit(self.allocator);
         }
 
@@ -155,8 +155,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
                 const next = try self.effectiveIgnore(self.live_cfg, jail.name, self.selfAddressList(), .apply, now);
                 if (next.over_bound) std.log.warn(
-                    "native: jail={} has {d} ignore entries ({d} configured, {d} runtime-only), above the {d}-entry limit; all apply; fail2zig ignore add is refused until the count is {d} or less",
-                    .{ std.zig.fmtEscapes(jail.name), next.entries.len, next.configured_count, next.entries.len - next.configured_count, ignore_set.distinct_bound, ignore_set.distinct_bound },
+                    "native: jail={f} has {d} ignore entries ({d} configured, {d} runtime-only), above the {d}-entry limit; all apply; fail2zig ignore add is refused until the count is {d} or less",
+                    .{ shared.types.fmtEscapes(jail.name), next.entries.len, next.configured_count, next.entries.len - next.configured_count, ignore_set.distinct_bound, ignore_set.distinct_bound },
                 );
                 self.replaceIgnoreList(jail, next);
             }
@@ -165,7 +165,7 @@ pub fn Methods(comptime Coordinator: type) type {
             for (stored[0..stored_count]) |item| {
                 const name = item.jail[0..item.jail_len];
                 if (findConfigJail(self.live_cfg, name) != null) continue;
-                std.log.warn("native: {d} runtime ignore entries are stored for jail {}, which is not configured; they are not effective", .{ item.count, std.zig.fmtEscapes(name) });
+                std.log.warn("native: {d} runtime ignore entries are stored for jail {f}, which is not configured; they are not effective", .{ item.count, shared.types.fmtEscapes(name) });
             }
         }
 
@@ -184,7 +184,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const now = self.clock.wallUs();
             var changed: [256]durable.Store.IgnoreJailCount = undefined;
             const count = try self.store.expireIgnoreEntries(now, &changed);
-            for (changed[0..count]) |item| std.log.info("native: jail={} {d} runtime ignore entries expired", .{ std.zig.fmtEscapes(item.jail[0..item.jail_len]), item.count });
+            for (changed[0..count]) |item| std.log.info("native: jail={f} {d} runtime ignore entries expired", .{ shared.types.fmtEscapes(item.jail[0..item.jail_len]), item.count });
             for (self.jails) |*jail| {
                 const cell = ignoreCell(jail) orelse continue;
                 var due = if (cell.*.next_deadline_us) |deadline| deadline <= now else false;

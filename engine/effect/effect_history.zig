@@ -83,7 +83,7 @@ pub const Page = struct {
 pub fn generation(installation: effects.Installation, policy_generation: [32]u8) Error![32]u8 {
     installation.validate() catch return error.HistoryGenerationMismatch;
     if (std.mem.allEqual(u8, &policy_generation, 0)) return error.HistoryGenerationMismatch;
-    return effects.hashParts("fail2zig-native-confirmed-history-v1", &.{ &installation.id, &.{@intFromEnum(installation.backend)}, installation.selector(), &policy_generation });
+    return effects.hashParts("fail2zig-native-confirmed-history-v1", &.{ &installation.id, &.{@backingInt(installation.backend)}, installation.selector(), &policy_generation });
 }
 pub fn key(binding: [32]u8) state.Key {
     return .{ .kind = .history, .jail = "@history", .source = "confirmed-effects", .rule = "checkpoint", .generation = binding };

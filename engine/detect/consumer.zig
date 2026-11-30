@@ -67,7 +67,7 @@ pub const Manifest = struct {
             var format: [2]u8 = undefined;
             std.mem.writeInt(u16, &format, requirement.format_version, .little);
             item.update(&format);
-            item.update(&.{@intFromEnum(requirement.key.kind)});
+            item.update(&.{@backingInt(requirement.key.kind)});
             item.update(&requirement.key.generation);
             for ([_][]const u8{ requirement.key.jail, requirement.key.source, requirement.key.rule }) |value| {
                 var length: [8]u8 = undefined;

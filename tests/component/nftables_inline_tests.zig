@@ -605,7 +605,7 @@ test "nftables: probe with CAP_NET_ADMIN never reports permission_denied" {
 fn testHasCapNetAdmin() bool {
     if (linux.geteuid() == 0) return true;
     var buf: [4096]u8 = undefined;
-    const status = std.fs.cwd().readFile("/proc/self/status", &buf) catch return false;
+    const status = std.Io.Dir.cwd().readFile(std.testing.io, "/proc/self/status", &buf) catch return false;
     var lines = std.mem.splitScalar(u8, status, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "CapEff:")) continue;

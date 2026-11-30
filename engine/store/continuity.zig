@@ -40,7 +40,7 @@ fn readEvent(row: *Stmt, jail: []const u8, path: []const u8, source_id: []const 
         .path = path,
         .source_id = source_id,
         .wall_us = try row.signed(1),
-        .reason = std.meta.intToEnum(files.LossReason, try row.signed(2)) catch return error.DatabaseFailure,
+        .reason = std.enums.fromInt(files.LossReason, try row.signed(2)) orelse return error.DatabaseFailure,
         .inode = try unsigned(try row.signed(3)),
         .committed_offset = try unsigned(try row.signed(4)),
         .observed_size = if (try row.optionalSigned(5)) |size| try unsigned(size) else null,
@@ -70,7 +70,7 @@ pub fn Methods(comptime Store: type) type {
                 try insert.text(2, event.path);
                 try insert.text(3, event.source_id);
                 try insert.int(4, event.wall_us);
-                try insert.int(5, @intFromEnum(event.reason));
+                try insert.int(5, @backingInt(event.reason));
                 try insert.int(6, inode);
                 try insert.int(7, committed_offset);
                 if (observed_size) |size| try insert.int(8, size) else try self.check(self.api.bind_null(insert.ptr, 8));
@@ -199,7 +199,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.text(1, jail);
                 try row.text(2, source_id);
                 try row.int(3, wanted);
-                try row.int(4, @intFromEnum(files.LossReason.truncated));
+                try row.int(4, @backingInt(files.LossReason.truncated));
                 if (try row.row()) {
                     out.* = try readEvent(&row, jail, "", source_id);
                     found = true;

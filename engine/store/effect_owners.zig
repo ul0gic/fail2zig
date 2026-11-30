@@ -164,7 +164,7 @@ pub fn Methods(comptime Store: type) type {
                 try bindEffectLease(&owner, 6, change.lease);
                 try owner.int(8, change.decided_us);
                 if (self.schema_version >= origin_schema) {
-                    try owner.int(9, @intFromEnum(change.origin));
+                    try owner.int(9, @backingInt(change.origin));
                 } else if (change.origin != .detection) return error.EffectStorageRequired;
                 try owner.done();
                 if (replaced == null) self.insertedRows(.effect_owners, 1);

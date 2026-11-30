@@ -171,9 +171,9 @@ pub const Program = struct {
         errdefer self.parsed.deinit();
         try self.validate();
         var canonical: [8192]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&canonical);
-        try std.json.stringify(.{ .version = version, .spec = self.parsed.value, .limits = limits }, .{}, stream.writer());
-        std.crypto.hash.sha2.Sha256.hash(stream.getWritten(), &self.generation, .{});
+        var stream: std.Io.Writer = .fixed(&canonical);
+        std.json.Stringify.value(.{ .version = version, .spec = self.parsed.value, .limits = limits }, .{}, &stream) catch |err| return if (err == error.WriteFailed) error.NoSpaceLeft else err;
+        std.crypto.hash.sha2.Sha256.hash(stream.buffered(), &self.generation, .{});
         return self;
     }
 

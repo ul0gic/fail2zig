@@ -71,7 +71,7 @@ fn policyGeneration(settings: Settings, programs: []const *const rules.Program, 
         hash.update(&.{@intFromBool(initial.options.self_required)});
     }
     hash.update(&initial.options.resolver_generation);
-    hash.update(&.{ @intFromEnum(settings.family), @intFromBool(settings.journal) });
+    hash.update(&.{ @backingInt(settings.family), @intFromBool(settings.journal) });
     if (settings.journal_origin) |profile| hash.update(&profile.generation);
     if (resolver_generation) |resolver| {
         if (settings.authority_revision != 1) return error.DnsAuthorityRequired;

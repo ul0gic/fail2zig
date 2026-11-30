@@ -341,7 +341,7 @@ pub const HttpServer = struct {
     }
 
     fn respondMetrics(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .{};
+        var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
         self.metrics_source.write(self.metrics_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
@@ -359,7 +359,7 @@ pub const HttpServer = struct {
     }
 
     fn respondStatus(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .{};
+        var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
         self.status_source.write(self.status_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
@@ -376,7 +376,7 @@ pub const HttpServer = struct {
     }
 
     fn respondHealth(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .{};
+        var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
         self.health_source.write(self.health_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {

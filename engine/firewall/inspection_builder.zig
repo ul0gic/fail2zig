@@ -19,12 +19,12 @@ pub const Builder = struct {
     allocator: mem.Allocator,
     installation: Installation,
     limits: Limits,
-    entries: std.ArrayList(Entry),
+    entries: std.array_list.Managed(Entry),
     present: bool = false,
     transient_bytes: usize = 0,
     topology: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
     pub fn init(a: mem.Allocator, i: Installation, limits: Limits) Builder {
-        return .{ .allocator = a, .installation = i, .limits = limits, .entries = std.ArrayList(Entry).init(a) };
+        return .{ .allocator = a, .installation = i, .limits = limits, .entries = std.array_list.Managed(Entry).init(a) };
     }
     pub fn deinit(self: *Builder) void {
         self.entries.deinit();
@@ -80,7 +80,7 @@ pub const Builder = struct {
 
 pub const ScopedGroup = struct { metadata: ScopedRuleMetadata, parts: u32 = 0, partial: bool = false };
 
-pub fn collectScopedGroup(groups: *std.ArrayList(ScopedGroup), metadata: ScopedRuleMetadata, limits: Limits) Error!void {
+pub fn collectScopedGroup(groups: *std.array_list.Managed(ScopedGroup), metadata: ScopedRuleMetadata, limits: Limits) Error!void {
     var group_index: ?usize = null;
     for (groups.items, 0..) |group, index| if (mem.eql(u8, &group.metadata.effect_id, &metadata.effect_id)) {
         group_index = index;

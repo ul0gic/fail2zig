@@ -10,7 +10,7 @@ const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
 const renderDiagnostic = @import("shared.zig").renderDiagnostic;
 
 pub fn formatError(
-    writer: anytype,
+    writer: *std.Io.Writer,
     code: u16,
     message: []const u8,
     fmt: OutputFormat,
@@ -29,7 +29,7 @@ pub fn formatError(
 }
 
 pub fn formatUnknownJail(
-    writer: anytype,
+    writer: *std.Io.Writer,
     jail: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -39,6 +39,6 @@ pub fn formatUnknownJail(
     const message = try std.fmt.bufPrint(&message_buffer, "jail '{s}' is not configured", .{renderDiagnostic(&name_buffer, jail)});
     if (fmt != .json) return formatError(writer, 404, message, fmt, color);
     try writer.writeAll("{\"error\":{\"code\":404,\"message\":");
-    try std.json.encodeJsonString(message, .{}, writer);
+    try std.json.Stringify.encodeJsonString(message, .{}, writer);
     try writer.writeAll("}}\n");
 }

@@ -36,16 +36,16 @@ pub fn Methods(comptime Inspector: type) type {
             const name = self.installation.name(&name_buf);
             const input = self.allocator.alloc(u8, tokens.len * restore_line_bytes) catch return error.OutOfMemory;
             defer self.allocator.free(input);
-            var stream = std.io.fixedBufferStream(input);
+            var stream = std.Io.Writer.fixed(input);
             const now = try self.clockAt(clock, elapsed);
             for (tokens) |token| {
                 const address = try legacyAddress(token.scope);
                 var set_buf: [31]u8 = undefined;
                 const set = try setName(name, address == .ipv6, &set_buf);
                 const units = try self.kernelUnits(token.operation, timingTransport(.ipset, token.scope), now);
-                stream.writer().print("add {s} {} timeout {d} -exist\n", .{ set, address, units }) catch return error.LimitExceeded;
+                stream.print("add {s} {f} timeout {d} -exist\n", .{ set, address, units }) catch return error.LimitExceeded;
             }
-            try self.restore(&.{ self.ipset_path, "restore" }, stream.getWritten(), timer, progress);
+            try self.restore(&.{ self.ipset_path, "restore" }, stream.buffered(), timer, progress);
             return tokens.len;
         }
         pub fn installIptables(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
@@ -54,21 +54,21 @@ pub fn Methods(comptime Inspector: type) type {
             const input = self.allocator.alloc(u8, tokens.len * restore_line_bytes + restore_line_bytes) catch return error.OutOfMemory;
             defer self.allocator.free(input);
             for ([_]bool{ false, true }) |v6| {
-                var stream = std.io.fixedBufferStream(input);
-                const writer = stream.writer();
+                var stream = std.Io.Writer.fixed(input);
+                const writer = &stream;
                 var rules: usize = 0;
                 for (tokens) |token| {
                     const address = try legacyAddress(token.scope);
                     if ((address == .ipv6) != v6) continue;
                     if (try findEntry(baseline.entries, token.scope, token.effect_id) != null) continue;
                     if (rules % iptables_rules_per_commit == 0) writer.writeAll(if (rules == 0) "*filter\n" else "COMMIT\n*filter\n") catch return error.LimitExceeded;
-                    writer.print("-I {s} 1 -s {} -j DROP\n", .{ name, address }) catch return error.LimitExceeded;
+                    writer.print("-I {s} 1 -s {f} -j DROP\n", .{ name, address }) catch return error.LimitExceeded;
                     rules += 1;
                 }
                 if (rules == 0) continue;
                 writer.writeAll("COMMIT\n") catch return error.LimitExceeded;
                 // Why: Without --noflush, iptables-restore deletes every existing rule in the filter table first (iptables-restore(8)).
-                try self.restore(&.{ if (v6) self.ip6tables_restore_path else self.iptables_restore_path, "--wait=1", "--noflush" }, stream.getWritten(), timer, progress);
+                try self.restore(&.{ if (v6) self.ip6tables_restore_path else self.iptables_restore_path, "--wait=1", "--noflush" }, stream.buffered(), timer, progress);
             }
             return tokens.len;
         }
@@ -88,7 +88,7 @@ pub fn Methods(comptime Inspector: type) type {
             }
             const scoped_address = legacyAddress(token.scope) catch return self.mutateFixedScoped(token, name, timer, progress);
             var address_buf: [64]u8 = undefined;
-            const address = std.fmt.bufPrint(&address_buf, "{}", .{scoped_address}) catch return error.UnsupportedScope;
+            const address = std.fmt.bufPrint(&address_buf, "{f}", .{scoped_address}) catch return error.UnsupportedScope;
             var count: usize = 0;
             if (self.installation.transport == .ipset) {
                 var set_buf: [31]u8 = undefined;

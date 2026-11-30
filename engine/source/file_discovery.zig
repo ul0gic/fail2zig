@@ -4,6 +4,7 @@
 // Holds: Discovery visits at most 256 entries per turn and 65,536 per episode, and fails past 16 path components or its path limit.
 
 const std = @import("std");
+const shared = @import("shared");
 const durable = @import("durable_file_source.zig");
 const Allocator = std.mem.Allocator;
 const DiscoveryStatus = durable.DiscoveryStatus;
@@ -103,8 +104,8 @@ pub fn expandGlob(allocator: Allocator, pattern: []const u8, limit: usize) ![][]
 
 pub const Discovery = struct {
     const Frame = struct {
-        directory: std.fs.Dir,
-        iterator: std.fs.Dir.Iterator,
+        directory: std.Io.Dir,
+        iterator: std.Io.Dir.Iterator,
         base: []u8,
         component: usize,
         direct_done: bool = false,
@@ -115,7 +116,7 @@ pub const Discovery = struct {
     component_count: usize = 0,
     frames: [discovery_max_depth]Frame = undefined,
     depth: usize = 0,
-    paths: std.ArrayList([]u8),
+    paths: std.array_list.Managed([]u8),
     max_paths: usize,
     visited: usize = 0,
     max_entries: usize = discovery_entries_per_episode,
@@ -126,7 +127,7 @@ pub const Discovery = struct {
         if (pattern.len == 0 or pattern.len > 16 * 1024 or std.mem.indexOfScalar(u8, pattern, 0) != null) return error.InvalidSource;
         if (max_paths == 0 or max_paths > 4096) return error.SourceLimit;
         const owned = try allocator.dupe(u8, pattern);
-        var self = Discovery{ .allocator = allocator, .pattern = owned, .paths = std.ArrayList([]u8).init(allocator), .max_paths = max_paths };
+        var self = Discovery{ .allocator = allocator, .pattern = owned, .paths = std.array_list.Managed([]u8).init(allocator), .max_paths = max_paths };
         errdefer self.deinit();
         var parts = std.mem.tokenizeScalar(u8, owned, '/');
         while (parts.next()) |part| {
@@ -144,7 +145,7 @@ pub const Discovery = struct {
         if (self.depth == discovery_max_depth) return error.DiscoveryDepthLimit;
         const owned = try self.allocator.dupe(u8, base);
         errdefer self.allocator.free(owned);
-        var directory = std.fs.cwd().openDir(base, .{ .iterate = true }) catch |err| {
+        var directory = std.Io.Dir.cwd().openDir(shared.runtime.io(), base, .{ .iterate = true }) catch |err| {
             if (err == error.FileNotFound or err == error.NotDir) {
                 self.allocator.free(owned);
                 return false;
@@ -159,7 +160,7 @@ pub const Discovery = struct {
     fn pop(self: *Discovery) void {
         self.depth -= 1;
         const frame = &self.frames[self.depth];
-        frame.directory.close();
+        frame.directory.close(shared.runtime.io());
         self.allocator.free(frame.base);
     }
 
@@ -196,7 +197,7 @@ pub const Discovery = struct {
                 frame.direct_done = true;
                 break :blk component;
             } else blk: {
-                const entry = (try frame.iterator.next()) orelse {
+                const entry = (try frame.iterator.next(shared.runtime.io())) orelse {
                     self.pop();
                     continue;
                 };
@@ -210,7 +211,7 @@ pub const Discovery = struct {
             if (frame.component + 1 < self.component_count) {
                 _ = try self.push(path, frame.component + 1);
             } else {
-                const stat = frame.directory.statFile(name) catch |err| {
+                const stat = frame.directory.statFile(shared.runtime.io(), name, .{}) catch |err| {
                     if (err == error.FileNotFound or err == error.NotDir) continue;
                     return err;
                 };

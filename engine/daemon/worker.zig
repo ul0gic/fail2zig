@@ -41,31 +41,31 @@ pub fn Methods(comptime Coordinator: type) type {
             if (comptime build_options.diag) diag_mod.limit(.memory_plan, self.resources.limit_bytes, @as(u64, self.cfg.global.native_memory_ceiling_mb) * resource.mib);
             while (true) {
                 if (comptime build_options.diag) diag_mod.count(.wakes, 1);
-                self.stop_mutex.lock();
+                self.stop_mutex.lockUncancelable(shared.runtime.io());
                 if (self.stopping) {
-                    self.stop_mutex.unlock();
+                    self.stop_mutex.unlock(shared.runtime.io());
                     self.leaveRealizedEffects();
                     return;
                 }
-                self.stop_mutex.unlock();
-                self.mutex.lock();
+                self.stop_mutex.unlock(shared.runtime.io());
+                self.mutex.lockUncancelable(shared.runtime.io());
                 self.worker_observation.begin(observationMs(), self.observationWall());
                 if (self.reload_request) |request| {
                     self.reload_request = null;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                     self.applyReload(request);
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                 }
                 if (self.adminWorkLocked()) |work_item| {
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                     switch (work_item.phase) {
                         .executing => self.executeAdmin(work_item.request),
                         .awaiting => self.settleAdmin(work_item.request),
                         .staged, .done => {},
                     }
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                 }
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 self.effect_backlog = false;
                 tick(self) catch |failure| pending: {
                     if (failure == error.NativeStartupStopped and stopRequested(self)) break :pending;
@@ -95,13 +95,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 self.publishHealth();
                 if (comptime build_options.diag) diag_mod.emitIfDue();
-                self.mutex.lock();
+                self.mutex.lockUncancelable(shared.runtime.io());
                 self.worker_observation.complete(observationMs(), self.observationWall());
-                self.mutex.unlock();
-                self.stop_mutex.lock();
-                if (!self.stopping and !self.effect_backlog) self.wake.timedWait(&self.stop_mutex, if (comptime build_options.diag) self.clock.loopWaitNs(tick_wait_ns) else tick_wait_ns) catch {};
+                self.mutex.unlock(shared.runtime.io());
+                self.stop_mutex.lockUncancelable(shared.runtime.io());
+                if (!self.stopping and !self.effect_backlog) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(if (comptime build_options.diag) self.clock.loopWaitNs(tick_wait_ns) else tick_wait_ns) } }) catch {};
                 const stopped = self.stopping;
-                self.stop_mutex.unlock();
+                self.stop_mutex.unlock(shared.runtime.io());
                 if (stopped) {
                     drainHistoryForStop(self);
                     self.leaveRealizedEffects();
@@ -224,12 +224,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (failure == error.EffectExpired or failure == error.ConsumerExpired or failure == error.ConsumerPending) continue;
                     if (self.gate.snapshot().phase != .healthy) return failure;
                     const diagnostic = journalFailureDetail(jail, failure);
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     const changed = jail.source_error == null or jail.source_error.? != failure or !std.meta.eql(jail.source_diagnostic, diagnostic);
                     jail.source_error = failure;
                     jail.source_diagnostic = diagnostic;
                     jail.healthy = false;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                     if (changed) {
                         if (comptime build_options.diag) diag_mod.event(.source_paused, .{ .subject = jail.name, .cause = @errorName(failure) });
                         if (jail.session.? == .journal) logJournalFailure(jail, failure, diagnostic) else std.log.err(
@@ -259,9 +259,9 @@ pub fn Methods(comptime Coordinator: type) type {
             if (slow_due) reportMaintenanceGates(self, now_ms);
             if (slow_due) {
                 if (try self.store.admissionClock()) |floor| {
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     self.worker_observation.wall_floor_us = if (self.worker_observation.wall_floor_us) |prior| @max(prior, floor.us) else floor.us;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                 }
             }
             if (comptime build_options.diag) diag_mod.ingestBacklog(self.jails);
@@ -279,7 +279,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 var entries: [native_banip.max_banip_entries]ban_origin.BanListEntry = undefined;
                 const count = try native_banip.effectiveBanList(self.live_cfg, jail_cfg, &entries);
                 if (self.effects == null or !self.jailEnforces(jail)) {
-                    if (count != 0) std.log.warn("native: jail={} is log-only; its {d} banip entries are not enforced", .{ std.zig.fmtEscapes(jail.name), count });
+                    if (count != 0) std.log.warn("native: jail={f} is log-only; its {d} banip entries are not enforced", .{ shared.types.fmtEscapes(jail.name), count });
                     jail.banlist_pending = false;
                     continue;
                 }
@@ -293,8 +293,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 jail.config_bans +|= change.added;
                 if (change.added != 0 or change.lifted != 0 or change.expired != 0 or change.pending != jail.banlist_waiting)
                     std.log.info(
-                        "native: jail={} banip applied: {d} added, {d} lifted, {d} unchanged, {d} expired, {d} waiting for state-file capacity",
-                        .{ std.zig.fmtEscapes(jail.name), change.added, change.lifted, change.unchanged, change.expired, change.pending },
+                        "native: jail={f} banip applied: {d} added, {d} lifted, {d} unchanged, {d} expired, {d} waiting for state-file capacity",
+                        .{ shared.types.fmtEscapes(jail.name), change.added, change.lifted, change.unchanged, change.expired, change.pending },
                     );
                 jail.banlist_waiting = change.pending;
             }
@@ -478,10 +478,10 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn stop(self: *Coordinator) void {
-            self.stop_mutex.lock();
+            self.stop_mutex.lockUncancelable(shared.runtime.io());
             self.stopping = true;
-            self.wake.signal();
-            self.stop_mutex.unlock();
+            self.wake.signal(shared.runtime.io());
+            self.stop_mutex.unlock(shared.runtime.io());
             if (self.thread) |thread| {
                 thread.join();
                 self.thread = null;

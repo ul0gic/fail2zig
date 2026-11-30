@@ -92,7 +92,7 @@ const ClientReg = struct {
     }
 };
 
-extern "c" fn umask(mask: u32) callconv(.C) u32;
+extern "c" fn umask(mask: u32) callconv(.c) u32;
 
 pub const ClockFn = *const fn () u64;
 
@@ -158,7 +158,7 @@ pub const IpcServer = struct {
         const bind_result = sys.bind(fd, @ptrCast(&addr), addr_len);
         _ = umask(prev_umask);
         bind_result catch return error.BindFailed;
-        errdefer std.fs.cwd().deleteFile(socket_path) catch {};
+        errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), socket_path) catch {};
 
         sys.fchmodat(std.posix.AT.FDCWD, socket_path, 0o660, 0) catch |err| {
             std.log.warn("ipc: chmod '{s}' failed: {s}", .{ socket_path, @errorName(err) });
@@ -199,7 +199,7 @@ pub const IpcServer = struct {
                 std.log.warn("ipc: '{s}' is served by another process", .{socket_path});
                 return error.SocketPathInUse;
             },
-            .stale_socket => std.fs.cwd().deleteFile(socket_path) catch |err| switch (err) {
+            .stale_socket => std.Io.Dir.cwd().deleteFile(shared.runtime.io(), socket_path) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => {
                     std.log.warn("ipc: unlink stale '{s}' failed: {s}", .{ socket_path, @errorName(err) });
@@ -230,7 +230,7 @@ pub const IpcServer = struct {
             sys.close(self.listen_fd);
             self.listen_fd = -1;
         }
-        if (self.socket_path.len != 0) std.fs.cwd().deleteFile(self.socket_path) catch {};
+        if (self.socket_path.len != 0) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), self.socket_path) catch {};
         self.allocator.free(self.pool);
         self.* = undefined;
     }
@@ -508,8 +508,8 @@ pub const IpcServer = struct {
             return self.queueErr(cli, 400, "mutation frame requires request_id");
         };
 
-        var stream = std.io.fixedBufferStream(cli.buf[0..cli.need]);
-        const cmd = protocol.deserializeCommand(stream.reader()) catch |err| {
+        var reader = std.Io.Reader.fixed(cli.buf[0..cli.need]);
+        const cmd = protocol.deserializeCommand(&reader) catch |err| {
             std.log.warn("ipc: bad command from fd={d}: {s}", .{ cli.fd, @errorName(err) });
             return self.queueErr(cli, 400, "bad command");
         };
@@ -564,9 +564,9 @@ pub const IpcServer = struct {
         const buf = serialized: {
             const bytes = try self.allocator.alloc(u8, size);
             errdefer self.allocator.free(bytes);
-            var stream = std.io.fixedBufferStream(bytes);
-            try protocol.serializeResponse(resp, stream.writer());
-            std.debug.assert(stream.getWritten().len == size);
+            var writer = std.Io.Writer.fixed(bytes);
+            protocol.serializeResponse(resp, &writer) catch return error.NoSpaceLeft;
+            std.debug.assert(writer.buffered().len == size);
             break :serialized bytes;
         };
 
@@ -636,10 +636,10 @@ fn readPeerCred(fd: posix.fd_t) !auth.PeerCred {
         @ptrCast(&cred),
         &len,
     );
-    switch (linux.E.init(rc)) {
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => return cred,
         else => |e| {
-            std.log.warn("ipc: SO_PEERCRED failed: errno={d}", .{@intFromEnum(e)});
+            std.log.warn("ipc: SO_PEERCRED failed: errno={d}", .{@backingInt(e)});
             return error.PeerCredFailed;
         },
     }

@@ -185,8 +185,7 @@ pub fn extractIpv6(text: []const u8) ?Ipv6Match {
         if (last_valid_groups != 8) return null;
     }
 
-    const addr = std.net.Ip6Address.parse(text[0..last_valid_end], 0) catch return null;
-    const ip = std.mem.readInt(u128, &addr.sa.addr, .big);
+    const ip = shared.IpAddress.parseIpv6(text[0..last_valid_end]) orelse return null;
     return .{ .ip = ip, .len = @intCast(last_valid_end) };
 }
 

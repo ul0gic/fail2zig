@@ -59,7 +59,7 @@ pub fn Methods(comptime Store: type) type {
                     try row.text(2, source);
                     while (try row.row()) {
                         if (count == requirements.len) return error.ConsumerCapacity;
-                        const kind = std.meta.intToEnum(consumers.Kind, try row.signed(0)) catch return error.InvalidConsumer;
+                        const kind = std.enums.fromInt(consumers.Kind, try row.signed(0)) orelse return error.InvalidConsumer;
                         const format = std.math.cast(u16, try row.signed(5)) orelse return error.InvalidConsumer;
                         inline for (.{ 1, 2, 3 }) |column| if (self.api.column_type(row.ptr, column) != 3) return error.InvalidConsumer;
                         requirements[count] = .{ .key = .{
@@ -85,7 +85,7 @@ pub fn Methods(comptime Store: type) type {
                 try update.blob(4, &new_digest);
                 try update.blob(5, &old);
                 try update.blob(6, &old_digest);
-                try update.int(7, @intFromEnum(status));
+                try update.int(7, @backingInt(status));
                 try update.done();
                 if (self.api.changes(self.db) != 1) return error.StaleConsumerCheckpoint;
                 changed += 1;
@@ -346,7 +346,7 @@ pub fn Methods(comptime Store: type) type {
                 }) |sql| {
                     var row = try self.statement(sql);
                     defer row.deinit();
-                    try row.int(1, @intFromEnum(kind));
+                    try row.int(1, @backingInt(kind));
                     try row.text(2, target.jail.slice());
                     if (try row.row()) return error.ConsumerManifestMismatch;
                 }
@@ -676,7 +676,7 @@ pub fn Methods(comptime Store: type) type {
                 @memcpy(source_buffer[0..source.len], source);
                 @memcpy(rule_buffer[0..rule.len], rule);
                 key = .{
-                    .kind = std.meta.intToEnum(consumers.Kind, try row.signed(0)) catch return error.InvalidConsumer,
+                    .kind = std.enums.fromInt(consumers.Kind, try row.signed(0)) orelse return error.InvalidConsumer,
                     .jail = target.jail.slice(),
                     .source = source_buffer[0..source.len],
                     .rule = rule_buffer[0..rule.len],

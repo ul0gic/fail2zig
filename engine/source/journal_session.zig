@@ -156,7 +156,7 @@ pub const Session = struct {
     pub fn prepareProcessor(a: std.mem.Allocator, options: Options, scratch: []u8, now: time.Timestamp) !native.Processor {
         try validateOptions(options);
         if (now.us < 0) return error.InvalidJournalStart;
-        const specification = try std.json.stringifyAlloc(a, .{ .version = 1, .parent = options.processing.parent_generation, .source = options.source_id, .journal = options.journal }, .{});
+        const specification = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .parent = options.processing.parent_generation, .source = options.source_id, .journal = options.journal }, .{});
         defer a.free(specification);
         var bound = options.processing;
         std.crypto.hash.sha2.Sha256.hash(specification, &bound.parent_generation, .{});

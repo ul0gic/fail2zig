@@ -182,7 +182,7 @@ pub fn Methods(comptime Store: type) type {
                     if (count == required.len) return error.ConsumerCapacity;
                     inline for (.{ 0, 5 }) |column| if (self.api.column_type(rows.ptr, column) != 1) return error.InvalidConsumer;
                     inline for (.{ 1, 2, 3 }) |column| if (self.api.column_type(rows.ptr, column) != 3) return error.InvalidConsumer;
-                    const kind = std.meta.intToEnum(consumers.Kind, try rows.signed(0)) catch return error.InvalidConsumer;
+                    const kind = std.enums.fromInt(consumers.Kind, try rows.signed(0)) orelse return error.InvalidConsumer;
                     const format = try rows.signed(5);
                     if (format <= 0 or format > std.math.maxInt(u16)) return error.InvalidConsumer;
                     required[count] = .{ .key = .{
@@ -398,7 +398,7 @@ pub fn Methods(comptime Store: type) type {
         };
         pub fn bindConsumerKey(row: *Stmt, key: *const consumers.Key) Error!void {
             try key.validate();
-            try row.int(1, @intFromEnum(key.kind));
+            try row.int(1, @backingInt(key.kind));
             try row.text(2, key.jail);
             try row.text(3, key.source);
             try row.text(4, key.rule);
@@ -484,15 +484,15 @@ pub fn Methods(comptime Store: type) type {
         pub const OwnerHeld = struct { key: [32]u8, revision: u64, scope: [canonical_scope.encoded_bytes]u8, absent: bool };
 
         fn cursorBindingFragment(buffer: []u8, binding: [32]u8) Error![]const u8 {
-            var stream = std.io.fixedBufferStream(buffer);
-            const w = stream.writer();
+            var stream: std.Io.Writer = .fixed(buffer);
+            const w = &stream;
             w.writeAll("\"codec_configuration_hash\":[") catch return error.InvalidRecord;
             for (binding, 0..) |byte, i| {
                 if (i != 0) w.writeByte(',') catch return error.InvalidRecord;
                 w.print("{d}", .{byte}) catch return error.InvalidRecord;
             }
             w.writeByte(']') catch return error.InvalidRecord;
-            return stream.getWritten();
+            return stream.buffered();
         }
 
         pub fn rekeySavedGenerations(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, cursors: CursorRekey) Error!RekeyReport {
@@ -656,7 +656,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Moves the jail's owners to the planned generation; with now_us null it commits the effect clock only if one moved.
         pub fn rekeyOwnersTx(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, now_us: ?i64, stale_failure: error{ StaleEffect, StalePolicyTransition }) Error!bool {
-            var held = std.ArrayListUnmanaged(OwnerHeld){};
+            var held = std.ArrayListUnmanaged(OwnerHeld).empty;
             defer held.deinit(self.allocator);
             {
                 var owners = try self.statement("SELECT o.scope_key,o.revision,n.canonical_scope,o.lease_kind,o.deadline_us,EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.generation=o.generation AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind AND h.deadline_us IS o.deadline_us AND h.decided_us=o.decided_us) FROM effect_owners o JOIN native_effects n USING(scope_key) WHERE o.jail=?1 AND o.generation=?2 ORDER BY o.scope_key;");

@@ -4,7 +4,8 @@
 // Holds: Each page commits its work with a compare-and-set of the recorded phase and cursor, so a resumed run never repeats or skips one.
 
 const std = @import("std");
-const sys = @import("shared").sys;
+const shared = @import("shared");
+const sys = shared.sys;
 const store_mod = @import("store.zig");
 const Error = store_mod.Error;
 const latest_schema = store_mod.latest_schema;
@@ -368,7 +369,7 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("SELECT phase,cursor,completed_us IS NOT NULL FROM load_repair_migration WHERE id=1;");
             defer row.deinit();
             if (!try row.row()) return error.LoadRepairInvalidState;
-            const phase = std.meta.intToEnum(Phase, try row.signed(0)) catch return error.LoadRepairInvalidState;
+            const phase = std.enums.fromInt(Phase, try row.signed(0)) orelse return error.LoadRepairInvalidState;
             const cursor = try row.signed(1);
             if (cursor < 0 or (try row.signed(2) == 1) != (phase == .complete)) return error.LoadRepairInvalidState;
             return .{ .phase = phase, .cursor = cursor };
@@ -391,7 +392,7 @@ pub fn Methods(comptime Store: type) type {
                 .detail_sequence_index, .detail_age_index, .detail_subject_index, .detail_evidence_index => loadRepairPage(
                     self,
                     progress,
-                    detail_index_ddl[@intFromEnum(progress.phase) - @intFromEnum(Phase.detail_sequence_index)],
+                    detail_index_ddl[@backingInt(progress.phase) - @backingInt(Phase.detail_sequence_index)],
                 ),
                 .targets_swap => loadRepairPage(self, progress, "DROP TABLE action_targets; ALTER TABLE action_targets_v24 RENAME TO action_targets;"),
                 .observations_swap => loadRepairPage(self, progress, "DROP TABLE effect_observations; ALTER TABLE effect_observations_v24 RENAME TO effect_observations;"),
@@ -408,7 +409,7 @@ pub fn Methods(comptime Store: type) type {
             var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const backup = try self.takeSchemaBackup(options, .pre24, &path_buffer);
             // Why: The backup is deleted only when the fence certainly did not commit; an unknown commit outcome sets reopen_required.
-            errdefer if (!self.reopen_required) std.fs.cwd().deleteFileZ(backup.path) catch {};
+            errdefer if (!self.reopen_required) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), backup.path) catch {};
 
             try self.beginWrite();
             errdefer self.rollback();
@@ -418,7 +419,7 @@ pub fn Methods(comptime Store: type) type {
             {
                 var row = try self.statement("INSERT INTO load_repair_migration VALUES(1,?1,0,?2,NULL,?3,?4,?5,23,'ok',0);");
                 defer row.deinit();
-                try row.int(1, @intFromEnum(Phase.live_counter));
+                try row.int(1, @backingInt(Phase.live_counter));
                 try row.int(2, options.now_us);
                 try row.text(3, backup.path);
                 try row.blob(4, &backup.sha256);
@@ -438,16 +439,16 @@ pub fn Methods(comptime Store: type) type {
         pub fn takeSchemaBackup(self: *Store, options: Options, kind: BackupKind, path_buffer: []u8) Error!SchemaBackup {
             var partial_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const prepared = try self.prepareSchemaBackup(options, kind, path_buffer, &partial_buffer);
-            errdefer std.fs.cwd().deleteFileZ(prepared.partial_path) catch {};
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), prepared.partial_path) catch {};
             try publishSchemaBackup(prepared);
             return .{ .path = prepared.path, .sha256 = prepared.sha256, .pages = prepared.pages };
         }
 
         pub fn prepareSchemaBackup(self: *Store, options: Options, kind: BackupKind, path_buffer: []u8, partial_buffer: []u8) Error!PreparedBackup {
-            const final_path = std.fmt.bufPrintZ(path_buffer, "{s}{s}", .{ options.state_path, kind.suffix() }) catch return error.StorageLimit;
-            const partial_path = std.fmt.bufPrintZ(partial_buffer, "{s}{s}.partial", .{ options.state_path, kind.suffix() }) catch return error.StorageLimit;
+            const final_path = std.fmt.bufPrintSentinel(path_buffer, "{s}{s}", .{ options.state_path, kind.suffix() }, 0) catch return error.StorageLimit;
+            const partial_path = std.fmt.bufPrintSentinel(partial_buffer, "{s}{s}.partial", .{ options.state_path, kind.suffix() }, 0) catch return error.StorageLimit;
             // Why: A backup file this run did not record may predate later writes, so its presence refuses the migration.
-            if (std.fs.cwd().access(final_path, .{})) |_| {
+            if (std.Io.Dir.cwd().access(shared.runtime.io(), final_path, .{})) |_| {
                 std.log.warn(
                     "native storage: schema {d} migration refused: backup {s} already exists; keep it if it is the only copy of earlier state, otherwise move it aside and restart",
                     .{ kind.target(), final_path },
@@ -463,24 +464,24 @@ pub fn Methods(comptime Store: type) type {
             const database_bytes = std.math.mul(u64, @intCast(page_size), @intCast(pages)) catch return error.StorageLimit;
             try requireFreeSpace(options.state_path, database_bytes *| 2 +| disk_reserve_bytes);
             try copyBackup(self, partial_path, pages, kind.target() - 1);
-            errdefer std.fs.cwd().deleteFileZ(partial_path) catch {};
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial_path) catch {};
             return .{ .path = final_path, .partial_path = partial_path, .sha256 = try fileSha256(partial_path), .pages = pages };
         }
 
         pub fn takeEffectEvidenceBackup(self: *Store, state_path: []const u8, path_buffer: []u8, partial_buffer: []u8) Error!SchemaBackup {
             if (self.schema_version != latest_schema or self.api.get_autocommit(self.db) == 0) return error.UnsupportedSchema;
             var nonce: [16]u8 = undefined;
-            std.crypto.random.bytes(&nonce);
-            const path = std.fmt.bufPrintZ(path_buffer, "{s}.effect-evidence-{s}.backup", .{ state_path, std.fmt.fmtSliceHexLower(&nonce) }) catch return error.StorageLimit;
-            const partial = std.fmt.bufPrintZ(partial_buffer, "{s}.effect-evidence-backup.partial", .{state_path}) catch return error.StorageLimit;
+            shared.runtime.io().random(&nonce);
+            const path = std.fmt.bufPrintSentinel(path_buffer, "{s}.effect-evidence-{x}.backup", .{ state_path, &nonce }, 0) catch return error.StorageLimit;
+            const partial = std.fmt.bufPrintSentinel(partial_buffer, "{s}.effect-evidence-backup.partial", .{state_path}, 0) catch return error.StorageLimit;
             const pages = try self.integer("PRAGMA page_count;");
             const page_size = try self.integer("PRAGMA page_size;");
             if (pages <= 0 or page_size <= 0) return error.DatabaseFailure;
             const bytes = std.math.mul(u64, @intCast(pages), @intCast(page_size)) catch return error.StorageLimit;
-            std.fs.cwd().deleteFileZ(partial) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
+            std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
             try requireFreeSpace(state_path, bytes *| 2 +| disk_reserve_bytes);
             try copyBackup(self, partial, pages, self.schema_version);
-            errdefer std.fs.cwd().deleteFileZ(partial) catch {};
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial) catch {};
             const hash = try fileSha256(partial);
             sys.linkZ(partial, path) catch return error.StorageIo;
             try syncPath(std.fs.path.dirname(path) orelse ".", true);
@@ -490,10 +491,10 @@ pub fn Methods(comptime Store: type) type {
         }
 
         fn copyBackup(self: *Store, partial_path: [:0]const u8, pages: i64, schema: i64) Error!void {
-            std.fs.cwd().deleteFileZ(partial_path) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
+            std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial_path) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
             const created = sys.openZ(partial_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch return error.StorageIo;
             sys.close(created);
-            errdefer std.fs.cwd().deleteFileZ(partial_path) catch {};
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial_path) catch {};
             {
                 var handle: ?*anyopaque = null;
                 // Why: SQLITE_OPEN_READWRITE, FULLMUTEX and NOFOLLOW (sqlite3.h); the empty file already exists, so CREATE is left out.
@@ -541,7 +542,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const budget = self.work_remaining;
             try self.exec(sql);
-            const next: Phase = @enumFromInt(@intFromEnum(progress.phase) + 1);
+            const next: Phase = @fromBackingInt(@intCast(@backingInt(progress.phase) + 1));
             try advanceLoadRepair(self, progress, next, 0);
             return commitLoadRepair(self, progress.phase, next, budget);
         }
@@ -606,7 +607,7 @@ pub fn Methods(comptime Store: type) type {
                 else => return error.LoadRepairInvalidState,
             };
             const done = high >= maximum;
-            const next: Phase = if (done) @enumFromInt(@intFromEnum(progress.phase) + 1) else progress.phase;
+            const next: Phase = if (done) @fromBackingInt(@intCast(@backingInt(progress.phase) + 1)) else progress.phase;
             try advanceLoadRepair(self, progress, next, if (done) 0 else high);
             return commitLoadRepair(self, progress.phase, next, budget);
         }
@@ -714,7 +715,7 @@ pub fn Methods(comptime Store: type) type {
                 var row = try self.statement("UPDATE load_repair_migration SET phase=99,cursor=0,completed_us=?1 WHERE id=1 AND phase=?2 AND completed_us IS NULL;");
                 defer row.deinit();
                 try row.int(1, options.now_us);
-                try row.int(2, @intFromEnum(progress.phase));
+                try row.int(2, @backingInt(progress.phase));
                 try row.done();
                 if (self.api.changes(self.db) != 1) return error.LoadRepairInvalidState;
             }
@@ -749,9 +750,9 @@ pub fn Methods(comptime Store: type) type {
         fn advanceLoadRepair(self: *Store, progress: Progress, next: Phase, cursor: i64) Error!void {
             var row = try self.statement("UPDATE load_repair_migration SET phase=?1,cursor=?2 WHERE id=1 AND phase=?3 AND cursor=?4 AND completed_us IS NULL;");
             defer row.deinit();
-            try row.int(1, @intFromEnum(next));
+            try row.int(1, @backingInt(next));
             try row.int(2, cursor);
-            try row.int(3, @intFromEnum(progress.phase));
+            try row.int(3, @backingInt(progress.phase));
             try row.int(4, progress.cursor);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.LoadRepairInvalidState;
@@ -770,10 +771,10 @@ pub fn publishSchemaBackup(prepared: PreparedBackup) Error!void {
 }
 
 fn requireFreeSpace(state_path: []const u8, required: u64) Error!void {
-    var directory = std.fs.cwd().openDir(std.fs.path.dirname(state_path) orelse ".", .{}) catch return error.StorageIo;
-    defer directory.close();
+    var directory = std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(state_path) orelse ".", .{}) catch return error.StorageIo;
+    defer directory.close(shared.runtime.io());
     var info: Statvfs = undefined;
-    if (fstatvfs(directory.fd, &info) != 0) return error.StorageIo;
+    if (fstatvfs(directory.handle, &info) != 0) return error.StorageIo;
     const available = std.math.mul(u64, info.bavail, @as(u64, info.frsize)) catch std.math.maxInt(u64);
     if (available < required) return error.LoadRepairDiskSpace;
 }
@@ -785,12 +786,15 @@ fn syncPath(path: []const u8, directory: bool) Error!void {
 }
 
 fn fileSha256(path: []const u8) Error![32]u8 {
-    var file = std.fs.cwd().openFile(path, .{}) catch return error.StorageIo;
-    defer file.close();
+    var file = std.Io.Dir.cwd().openFile(shared.runtime.io(), path, .{}) catch return error.StorageIo;
+    defer file.close(shared.runtime.io());
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     while (true) {
-        const count = file.read(&buffer) catch return error.StorageIo;
+        const count = file.readStreaming(shared.runtime.io(), &.{&buffer}) catch |failure| switch (failure) {
+            error.EndOfStream => break,
+            else => return error.StorageIo,
+        };
         if (count == 0) break;
         hash.update(buffer[0..count]);
     }

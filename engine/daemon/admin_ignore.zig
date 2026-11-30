@@ -344,11 +344,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 const lifting = if (request.unban) ignore_state.inside_total else 0;
                 if (lifting != 0)
                     std.log.info(
-                        "native: jail={} ignore entry added: {} (runtime); unban requested for {d} {s}",
-                        .{ std.zig.fmtEscapes(name), std.zig.fmtEscapes(canonical), lifting, if (lifting == 1) "ban" else "bans" },
+                        "native: jail={f} ignore entry added: {f} (runtime); unban requested for {d} {s}",
+                        .{ shared.types.fmtEscapes(name), shared.types.fmtEscapes(canonical), lifting, if (lifting == 1) "ban" else "bans" },
                     )
                 else
-                    std.log.info("native: jail={} ignore entry added: {} (runtime); existing bans unchanged", .{ std.zig.fmtEscapes(name), std.zig.fmtEscapes(canonical) });
+                    std.log.info("native: jail={f} ignore entry added: {f} (runtime); existing bans unchanged", .{ shared.types.fmtEscapes(name), shared.types.fmtEscapes(canonical) });
             }
             if (request.unban) self.liftIgnoredBans(request, jail);
             if (ignore_state.lifting) {
@@ -441,8 +441,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 installed = true;
             };
             std.log.info(
-                "native: jail={} ignore entry removed: {} (runtime); configuration still covers it: {s}",
-                .{ std.zig.fmtEscapes(name), std.zig.fmtEscapes(canonical), if (ignore_state.configured_count != 0) "yes" else "no" },
+                "native: jail={f} ignore entry removed: {f} (runtime); configuration still covers it: {s}",
+                .{ shared.types.fmtEscapes(name), shared.types.fmtEscapes(canonical), if (ignore_state.configured_count != 0) "yes" else "no" },
             );
             return self.adminDetail(request, .{ .outcome = .applied, .kind = request.kind, .enforced = true }, null);
         }

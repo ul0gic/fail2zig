@@ -197,8 +197,8 @@ pub fn Methods(comptime Coordinator: type) type {
             if (!head.published or !std.mem.eql(u8, &head.generation, &generation)) return error.InvalidatedCursor;
         }
         pub fn unchanged(self: *Coordinator, generation: [32]u8) bool {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             return std.mem.eql(u8, &generation, &self.published_generation);
         }
         pub fn expiredKey(index: usize) query_v1.ItemKey {
@@ -231,8 +231,8 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         pub fn firewallOrigin(ctx: ?*anyopaque, scope: inspection.CanonicalScope) ?shared.types.Origin {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             const installation = self.startup_installation orelse return null;
             const exact = effect.Scope.exact(scope) catch return null;
             const key = exact.key(installation) catch return null;
@@ -327,14 +327,14 @@ pub fn Methods(comptime Coordinator: type) type {
             var filled: usize = 0;
             var now: i64 = undefined;
             var known: bool = undefined;
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             if (!fenceMatches(self, fence)) {
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 return error.InvalidatedCursor;
             }
             now = self.observationWall() orelse self.start_us;
             known = self.confirmationKnown(monotonic(self));
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             const reader = if (self.history_reader) |*value| value else return error.HistoryUnavailable;
             try beginConfigRead(reader, fence.generation);
             errdefer reader.rollback();
@@ -351,8 +351,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 var start: usize = 0;
                 var ban: BanCapture = undefined;
                 {
-                    self.mutex.lock();
-                    defer self.mutex.unlock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
+                    defer self.mutex.unlock(shared.runtime.io());
                     if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
                     const jail = &self.jails[i];
                     if (self.jailEnforces(jail) and fence.pending) return error.HistoryUnavailable;
@@ -375,8 +375,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 var enforcing: bool = undefined;
                 const live_take = @min(take, live -| start);
                 {
-                    self.mutex.lock();
-                    defer self.mutex.unlock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
+                    defer self.mutex.unlock(shared.runtime.io());
                     if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
                     const jail = &self.jails[i];
                     enforcing = self.jailEnforces(jail);
@@ -420,8 +420,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     while (batch < live_take) {
                         const count = @min(owners.len - owner_count, live_take - batch);
                         {
-                            self.mutex.lock();
-                            defer self.mutex.unlock();
+                            self.mutex.lockUncancelable(shared.runtime.io());
+                            defer self.mutex.unlock(shared.runtime.io());
                             if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
                             const range = self.jails[i].owner_range;
                             @memcpy(owners[owner_count..][0..count], self.owner_active[range.start + start + batch ..][0..count]);
@@ -446,8 +446,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 for (owner_items[0..owner_count], lines[0..owner_count]) |item, line| item.match = line;
             }
             try reader.commitTransaction();
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
             return .{ .jails = jails };
         }
@@ -472,7 +472,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
             }
             if (requested_kind == .stats) {
-                self.mutex.lock();
+                self.mutex.lockUncancelable(shared.runtime.io());
                 var snapshot = self.published_stats;
                 const generation = if (snapshot.available) self.stats_generation else self.published_generation;
                 const now_ms = observationMs();
@@ -494,7 +494,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     snapshot.reason = if (self.backend_failure != null or self.suppress_enforcement) "backend_unavailable" else if (self.startup_backend != null) "not_published" else "log_only";
                     snapshot.backend = if (self.startup_backend) |backend| @tagName(backend) else null;
                 }
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 const result = try query_v1.handle(a, body, peer_class, generation, .{ .stats = snapshot });
                 return switch (result) {
                     .payload => |bytes| .{ .ok = .{ .payload = bytes } },
@@ -516,8 +516,8 @@ pub fn Methods(comptime Coordinator: type) type {
             var firewall_source: ?query_v1.FirewallSource = null;
             var fence: ?CaptureFence = null;
             {
-                self.mutex.lock();
-                defer self.mutex.unlock();
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
                 generation = self.published_generation;
                 if (firewall_request or requested_kind == .scopes) fence = try captureFence(self);
                 if (firewall_request) {
@@ -553,9 +553,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 return error.InvalidatedCursor;
             }
             if (firewall_request) {
-                self.mutex.lock();
+                self.mutex.lockUncancelable(shared.runtime.io());
                 const coherent = fenceMatches(self, &fence.?);
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 if (!coherent) {
                     result.deinit(a);
                     return error.InvalidatedCursor;

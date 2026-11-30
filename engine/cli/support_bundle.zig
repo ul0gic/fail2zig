@@ -34,7 +34,7 @@ pub const Options = struct {
     timeout_ms: u64 = 5000,
 };
 
-pub fn run(allocator: std.mem.Allocator, args: []const []const u8, version: []const u8, stdout: anytype, stderr: anytype) ExitClass {
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
         stdout.writeAll(usage_text) catch return .rejected;
         return .success;
@@ -45,7 +45,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, version: []co
     return execute(arena_state.allocator(), options, version, stdout, stderr);
 }
 
-fn parseArgs(args: []const []const u8, stderr: anytype) ?Options {
+fn parseArgs(args: []const []const u8, stderr: *std.Io.Writer) ?Options {
     var options: Options = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -82,7 +82,7 @@ fn parseArgs(args: []const []const u8, stderr: anytype) ?Options {
 
 const usage_text = client.args.help_support_bundle;
 
-fn usage(stderr: anytype) ExitClass {
+fn usage(stderr: *std.Io.Writer) ExitClass {
     stderr.writeAll(usage_text) catch {};
     return .usage;
 }
@@ -98,22 +98,22 @@ const Bundle = struct {
 
     fn failed(self: *Bundle, name: []const u8, message: []const u8) !Value {
         try self.failures.append(self.arena, try std.fmt.allocPrint(self.arena, "{s}: {s}", .{ name, message }));
-        var object = ObjectMap.init(self.arena);
-        try object.put("error", .{ .string = message });
+        var object: ObjectMap = .empty;
+        try object.put(self.arena, "error", .{ .string = message });
         return .{ .object = object };
     }
 };
 
 const Reply = union(enum) { value: Value, failed: []const u8 };
 
-fn execute(arena: std.mem.Allocator, options: Options, version: []const u8, stdout: anytype, stderr: anytype) ExitClass {
+fn execute(arena: std.mem.Allocator, options: Options, version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     return collectAndWrite(arena, options, version, stdout, stderr) catch |err| {
         stderr.print("support-bundle: {s}\n", .{@errorName(err)}) catch {};
         return .rejected;
     };
 }
 
-fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const u8, stdout: anytype, stderr: anytype) !ExitClass {
+fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitClass {
     const loaded: ?config_mod.Config = config_mod.Config.loadFile(arena, options.config) catch |err| blk: {
         stderr.print("support-bundle: config {s}: {s}; continuing with the daemon's view\n", .{ options.config, @errorName(err) }) catch {};
         break :blk null;
@@ -121,52 +121,56 @@ fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const 
     const socket_path = options.socket orelse if (loaded) |cfg| cfg.global.socket_path else client.socket.default_socket_path;
     var bundle = Bundle{ .arena = arena, .socket_path = socket_path, .timeout_ms = options.timeout_ms };
 
-    var root = ObjectMap.init(arena);
-    try root.put("bundle_schema", .{ .integer = bundle_schema });
-    try root.put("created_utc", .{ .string = try utcStamp(arena, shared.clock.timestamp(), .iso) });
-    try root.put("addresses", .{ .string = if (options.include_addresses) "included" else "hashed_per_bundle" });
-    try root.put("client", try clientSection(arena, version));
+    var root: ObjectMap = .empty;
+    try root.put(arena, "bundle_schema", .{ .integer = bundle_schema });
+    try root.put(arena, "created_utc", .{ .string = try utcStamp(arena, shared.clock.timestamp(), .iso) });
+    try root.put(arena, "addresses", .{ .string = if (options.include_addresses) "included" else "hashed_per_bundle" });
+    try root.put(arena, "client", try clientSection(arena, version));
 
-    var daemon = ObjectMap.init(arena);
-    try daemon.put("version", try section(&bundle, "daemon.version", request(&bundle, .{ .version = {} })));
+    var daemon: ObjectMap = .empty;
+    try daemon.put(arena, "version", try section(&bundle, "daemon.version", request(&bundle, .{ .version = {} })));
     const status = request(&bundle, .{ .status = {} });
-    try daemon.put("status", try section(&bundle, "daemon.status", status));
-    try daemon.put("jails", try section(&bundle, "daemon.jails", request(&bundle, .{ .list_jails = {} })));
+    try daemon.put(arena, "status", try section(&bundle, "daemon.status", status));
+    try daemon.put(arena, "jails", try section(&bundle, "daemon.jails", request(&bundle, .{ .list_jails = {} })));
     const stats = request(&bundle, try queryCommand("stats", null));
-    try daemon.put("continuity", try continuitySection(&bundle));
+    try daemon.put(arena, "continuity", try continuitySection(&bundle));
     const effective = request(&bundle, try queryCommand("config", null));
-    try root.put("daemon", .{ .object = daemon });
+    try root.put(arena, "daemon", .{ .object = daemon });
 
-    try root.put("config", try configSection(&bundle, options.config, loaded, effective));
-    try root.put("state", try stateSection(&bundle, loaded));
-    try root.put("kernel_readback", try readbackSection(&bundle, stats));
-    try root.put("memory", try memorySection(&bundle, loaded, status));
-    try root.put("log", try logSection(&bundle, loaded, options.log_lines));
-    try root.put("host", try hostSection(&bundle));
+    try root.put(arena, "config", try configSection(&bundle, options.config, loaded, effective));
+    try root.put(arena, "state", try stateSection(&bundle, loaded));
+    try root.put(arena, "kernel_readback", try readbackSection(&bundle, stats));
+    try root.put(arena, "memory", try memorySection(&bundle, loaded, status));
+    try root.put(arena, "log", try logSection(&bundle, loaded, options.log_lines));
+    try root.put(arena, "host", try hostSection(&bundle));
 
     var redactor = Redactor{ .include_addresses = options.include_addresses, .log_paths = try logPaths(arena, loaded, effective) };
     // Why: A fresh key per bundle keeps an address's label from matching its label in any other bundle.
-    std.crypto.random.bytes(&redactor.key);
+    shared.runtime.io().random(&redactor.key);
     var tree: Value = .{ .object = root };
     try redactor.value(arena, &tree);
 
     const out_path = options.out orelse try std.fmt.allocPrint(arena, "fail2zig-support-{s}.json", .{try utcStamp(arena, shared.clock.timestamp(), .compact)});
     if (std.mem.eql(u8, out_path, "-")) {
-        var buffered = std.io.bufferedWriter(stdout);
-        try std.json.stringify(tree, .{ .whitespace = .indent_2 }, buffered.writer());
-        try buffered.writer().writeByte('\n');
-        try buffered.flush();
+        try stdout.flush();
+        var buffer: [4096]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &buffer);
+        try std.json.Stringify.value(tree, .{ .whitespace = .indent_2 }, &stdout_writer.interface);
+        try stdout_writer.interface.writeByte('\n');
+        try stdout_writer.interface.flush();
     } else {
         // Why: The bundle carries host and daemon detail, so it is created owner-only and never over an existing file.
-        const file = std.fs.cwd().createFile(out_path, .{ .exclusive = true, .mode = 0o600 }) catch |err| {
+        const io = shared.runtime.io();
+        const file = std.Io.Dir.cwd().createFile(io, out_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| {
             stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(err) }) catch {};
             return .rejected;
         };
-        defer file.close();
-        var buffered = std.io.bufferedWriter(file.writer());
-        try std.json.stringify(tree, .{ .whitespace = .indent_2 }, buffered.writer());
-        try buffered.writer().writeByte('\n');
-        try buffered.flush();
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var file_writer = file.writerStreaming(io, &buffer);
+        try std.json.Stringify.value(tree, .{ .whitespace = .indent_2 }, &file_writer.interface);
+        try file_writer.interface.writeByte('\n');
+        try file_writer.interface.flush();
         try stdout.print("{s}\n", .{out_path});
     }
     for (bundle.failures.items) |message| stderr.print("support-bundle: incomplete section {s}\n", .{message}) catch {};
@@ -182,10 +186,10 @@ fn section(bundle: *Bundle, name: []const u8, reply: Reply) !Value {
 
 fn queryCommand(kind: []const u8, cursor: ?[]const u8) !shared.Command {
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
+    var stream: std.Io.Writer = .fixed(&body_bytes);
     const limit: ?u32 = if (std.mem.eql(u8, kind, "continuity") or std.mem.eql(u8, kind, "firewall")) page_limit else null;
-    try std.json.stringify(.{ .schema_version = @as(u32, 1), .kind = kind, .limit = limit, .cursor = cursor }, .{ .emit_null_optional_fields = false }, stream.writer());
-    return .{ .query_v1 = try shared.Command.Body.init(stream.getWritten()) };
+    try std.json.Stringify.value(.{ .schema_version = @as(u32, 1), .kind = kind, .limit = limit, .cursor = cursor }, .{ .emit_null_optional_fields = false }, &stream);
+    return .{ .query_v1 = try shared.Command.Body.init(stream.buffered()) };
 }
 
 fn request(bundle: *Bundle, cmd: shared.Command) Reply {
@@ -236,8 +240,8 @@ fn continuitySection(bundle: *Bundle) !Value {
         try events.appendSlice(items);
         cursor = nextCursor(bundle.arena, page) catch return bundle.failed("daemon.continuity", "malformed continuity cursor");
         if (cursor == null) {
-            var object = ObjectMap.init(bundle.arena);
-            try object.put("events", .{ .array = events });
+            var object: ObjectMap = .empty;
+            try object.put(bundle.arena, "events", .{ .array = events });
             return .{ .object = object };
         }
     }
@@ -250,35 +254,35 @@ fn hexValue(arena: std.mem.Allocator, bytes: [32]u8) !Value {
 
 fn configSection(bundle: *Bundle, path: []const u8, loaded: ?config_mod.Config, effective: Reply) !Value {
     const arena = bundle.arena;
-    var object = ObjectMap.init(arena);
-    try object.put("effective", try section(bundle, "config.effective", effective));
+    var object: ObjectMap = .empty;
+    try object.put(arena, "effective", try section(bundle, "config.effective", effective));
     var file_digest: ?[32]u8 = null;
-    if (std.fs.cwd().readFileAlloc(arena, path, max_config_bytes)) |bytes| {
+    if (std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, arena, .limited(max_config_bytes + 1))) |bytes| {
         file_digest = reload.digestBytes(bytes);
-        try object.put("file_sha256", try hexValue(arena, file_digest.?));
-    } else |err| try object.put("file_sha256", try bundle.failed("config.file_sha256", @errorName(err)));
+        try object.put(arena, "file_sha256", try hexValue(arena, file_digest.?));
+    } else |err| try object.put(arena, "file_sha256", try bundle.failed("config.file_sha256", if (err == error.StreamTooLong) "FileTooBig" else @errorName(err)));
     const cfg = loaded orelse {
-        try object.put("loaded", try bundle.failed("config.loaded", "configuration file could not be loaded"));
+        try object.put(arena, "loaded", try bundle.failed("config.loaded", "configuration file could not be loaded"));
         return .{ .object = object };
     };
     var store = durable.Store.openReadOnly(arena, cfg.global.state_file) catch |err| {
-        try object.put("loaded", try bundle.failed("config.loaded", @errorName(err)));
+        try object.put(arena, "loaded", try bundle.failed("config.loaded", @errorName(err)));
         return .{ .object = object };
     };
     defer store.close();
     const head = store.latestConfigGeneration() catch |err| {
-        try object.put("loaded", try bundle.failed("config.loaded", @errorName(err)));
+        try object.put(arena, "loaded", try bundle.failed("config.loaded", @errorName(err)));
         return .{ .object = object };
     };
     if (head) |generation| {
-        var loaded_object = ObjectMap.init(arena);
-        try loaded_object.put("sha256", try hexValue(arena, generation.config_digest));
-        try loaded_object.put("generation", try hexValue(arena, generation.generation));
-        try loaded_object.put("published", .{ .bool = generation.published });
-        try loaded_object.put("committed_us", .{ .integer = generation.committed_us });
-        if (file_digest) |digest| try loaded_object.put("matches_file", .{ .bool = std.mem.eql(u8, &digest, &generation.config_digest) });
-        try object.put("loaded", .{ .object = loaded_object });
-    } else try object.put("loaded", .null);
+        var loaded_object: ObjectMap = .empty;
+        try loaded_object.put(arena, "sha256", try hexValue(arena, generation.config_digest));
+        try loaded_object.put(arena, "generation", try hexValue(arena, generation.generation));
+        try loaded_object.put(arena, "published", .{ .bool = generation.published });
+        try loaded_object.put(arena, "committed_us", .{ .integer = generation.committed_us });
+        if (file_digest) |digest| try loaded_object.put(arena, "matches_file", .{ .bool = std.mem.eql(u8, &digest, &generation.config_digest) });
+        try object.put(arena, "loaded", .{ .object = loaded_object });
+    } else try object.put(arena, "loaded", .null);
     return .{ .object = object };
 }
 
@@ -297,28 +301,28 @@ fn stateSection(bundle: *Bundle, loaded: ?config_mod.Config) !Value {
     };
     defer store.close();
     const footprint = store.footprint(arena) catch |err| return bundle.failed("state", @errorName(err));
-    var object = ObjectMap.init(arena);
-    try object.put("schema_version", .{ .integer = store.schema_version });
-    try object.put("page_size", try unsignedValue(arena, footprint.page_size));
-    try object.put("page_count", try unsignedValue(arena, footprint.page_count));
-    try object.put("freelist_count", try unsignedValue(arena, footprint.freelist_count));
-    try object.put("file_bytes", try unsignedValue(arena, footprint.page_size * footprint.page_count));
+    var object: ObjectMap = .empty;
+    try object.put(arena, "schema_version", .{ .integer = store.schema_version });
+    try object.put(arena, "page_size", try unsignedValue(arena, footprint.page_size));
+    try object.put(arena, "page_count", try unsignedValue(arena, footprint.page_count));
+    try object.put(arena, "freelist_count", try unsignedValue(arena, footprint.freelist_count));
+    try object.put(arena, "file_bytes", try unsignedValue(arena, footprint.page_size * footprint.page_count));
     var tables = std.json.Array.init(arena);
     for (footprint.tables) |table| {
-        var row = ObjectMap.init(arena);
-        try row.put("name", .{ .string = table.name });
-        try row.put("rows", try unsignedValue(arena, table.rows));
-        try row.put("bytes", try unsignedValue(arena, table.bytes));
+        var row: ObjectMap = .empty;
+        try row.put(arena, "name", .{ .string = table.name });
+        try row.put(arena, "rows", try unsignedValue(arena, table.rows));
+        try row.put(arena, "bytes", try unsignedValue(arena, table.bytes));
         try tables.append(.{ .object = row });
     }
-    try object.put("tables", .{ .array = tables });
+    try object.put(arena, "tables", .{ .array = tables });
     return .{ .object = object };
 }
 
 fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
     const arena = bundle.arena;
-    var object = ObjectMap.init(arena);
-    try object.put("stats", try section(bundle, "kernel_readback.stats", stats));
+    var object: ObjectMap = .empty;
+    try object.put(arena, "stats", try section(bundle, "kernel_readback.stats", stats));
     var v4: u64 = 0;
     var v6: u64 = 0;
     var observation: Value = .null;
@@ -328,12 +332,12 @@ fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
         const page = switch (request(bundle, try queryCommand("firewall", cursor))) {
             .value => |value| value,
             .failed => |message| {
-                try object.put("observation", try bundle.failed("kernel_readback.observation", message));
+                try object.put(arena, "observation", try bundle.failed("kernel_readback.observation", message));
                 return .{ .object = object };
             },
         };
         const items = pageItems(page) catch {
-            try object.put("observation", try bundle.failed("kernel_readback.observation", "malformed firewall page"));
+            try object.put(arena, "observation", try bundle.failed("kernel_readback.observation", "malformed firewall page"));
             return .{ .object = object };
         };
         for (items) |item| switch (familyOf(item)) {
@@ -342,7 +346,7 @@ fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
             .unknown => {},
         };
         cursor = nextCursor(arena, page) catch {
-            try object.put("observation", try bundle.failed("kernel_readback.observation", "malformed firewall cursor"));
+            try object.put(arena, "observation", try bundle.failed("kernel_readback.observation", "malformed firewall cursor"));
             return .{ .object = object };
         };
         if (pages == 0) {
@@ -351,15 +355,15 @@ fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
             _ = observation.object.orderedRemove("next_cursor");
         }
         if (cursor == null) {
-            try object.put("observation", observation);
-            var counts = ObjectMap.init(arena);
-            try counts.put("v4", try unsignedValue(arena, v4));
-            try counts.put("v6", try unsignedValue(arena, v6));
-            try object.put("sampled_elements_by_family", .{ .object = counts });
+            try object.put(arena, "observation", observation);
+            var counts: ObjectMap = .empty;
+            try counts.put(arena, "v4", try unsignedValue(arena, v4));
+            try counts.put(arena, "v6", try unsignedValue(arena, v6));
+            try object.put(arena, "sampled_elements_by_family", .{ .object = counts });
             return .{ .object = object };
         }
     }
-    try object.put("observation", try bundle.failed("kernel_readback.observation", "firewall observation exceeds 512 pages"));
+    try object.put(arena, "observation", try bundle.failed("kernel_readback.observation", "firewall observation exceeds 512 pages"));
     return .{ .object = object };
 }
 
@@ -381,13 +385,13 @@ fn daemonPid(bundle: *Bundle) !i32 {
     var cred: ipc_auth.PeerCred = undefined;
     var len: std.posix.socklen_t = @sizeOf(ipc_auth.PeerCred);
     const rc = std.os.linux.getsockopt(connection.fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.PEERCRED, @ptrCast(&cred), &len);
-    if (std.os.linux.E.init(rc) != .SUCCESS or len != @sizeOf(ipc_auth.PeerCred)) return error.PeerCredentialsUnavailable;
+    if (shared.sys.linuxErrno(rc) != .SUCCESS or len != @sizeOf(ipc_auth.PeerCred)) return error.PeerCredentialsUnavailable;
     if (cred.pid <= 0) return error.PeerOutsidePidNamespace;
     return cred.pid;
 }
 
 fn procFields(arena: std.mem.Allocator, path: []const u8, names: []const []const u8, object: *ObjectMap) !void {
-    const bytes = try std.fs.cwd().readFileAlloc(arena, path, 64 * 1024);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, arena, .limited(64 * 1024 + 1)) catch |err| return if (err == error.StreamTooLong) error.FileTooBig else err;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
@@ -397,30 +401,30 @@ fn procFields(arena: std.mem.Allocator, path: []const u8, names: []const []const
             const number = words.next() orelse return error.MalformedProcFile;
             const amount = std.fmt.parseInt(u64, number, 10) catch return error.MalformedProcFile;
             const field_name = if (words.next()) |unit| if (std.mem.eql(u8, unit, "kB")) try std.fmt.allocPrint(arena, "{s}_kib", .{name}) else return error.MalformedProcFile else name;
-            try object.put(field_name, try unsignedValue(arena, amount));
+            try object.put(arena, field_name, try unsignedValue(arena, amount));
         };
     }
 }
 
 fn memorySection(bundle: *Bundle, loaded: ?config_mod.Config, status: Reply) !Value {
     const arena = bundle.arena;
-    var object = ObjectMap.init(arena);
+    var object: ObjectMap = .empty;
     if (loaded) |cfg| {
-        try object.put("native_memory_ceiling_mb", .{ .integer = cfg.global.native_memory_ceiling_mb });
-        try object.put("native_fd_ceiling", .{ .integer = cfg.global.native_fd_ceiling });
+        try object.put(arena, "native_memory_ceiling_mb", .{ .integer = cfg.global.native_memory_ceiling_mb });
+        try object.put(arena, "native_fd_ceiling", .{ .integer = cfg.global.native_fd_ceiling });
     }
-    if (status == .value and status.value == .object) if (status.value.object.get("memory_admission_bytes")) |planned| try object.put("memory_admission_bytes", planned);
+    if (status == .value and status.value == .object) if (status.value.object.get("memory_admission_bytes")) |planned| try object.put(arena, "memory_admission_bytes", planned);
     const pid = daemonPid(bundle) catch |err| {
-        try object.put("daemon_process", try bundle.failed("memory.daemon_process", @errorName(err)));
+        try object.put(arena, "daemon_process", try bundle.failed("memory.daemon_process", @errorName(err)));
         return .{ .object = object };
     };
-    var process = ObjectMap.init(arena);
+    var process: ObjectMap = .empty;
     const path = try std.fmt.allocPrint(arena, "/proc/{d}/status", .{pid});
     procFields(arena, path, &.{ "VmRSS", "VmHWM", "VmSize", "Threads" }, &process) catch |err| {
-        try object.put("daemon_process", try bundle.failed("memory.daemon_process", @errorName(err)));
+        try object.put(arena, "daemon_process", try bundle.failed("memory.daemon_process", @errorName(err)));
         return .{ .object = object };
     };
-    try object.put("daemon_process", .{ .object = process });
+    try object.put(arena, "daemon_process", .{ .object = process });
     return .{ .object = object };
 }
 
@@ -446,69 +450,90 @@ fn keepLast(arena: std.mem.Allocator, bytes: []const u8, limit: u16, filter: boo
 
 fn logSection(bundle: *Bundle, loaded: ?config_mod.Config, limit: u16) !Value {
     const arena = bundle.arena;
-    var object = ObjectMap.init(arena);
+    var object: ObjectMap = .empty;
     const cfg = loaded orelse return bundle.failed("log", "configuration file could not be loaded");
     if (limit == 0) {
-        try object.put("lines", .{ .array = std.json.Array.init(arena) });
+        try object.put(arena, "lines", .{ .array = std.json.Array.init(arena) });
         return .{ .object = object };
     }
     if (std.mem.eql(u8, cfg.global.log_target, "stderr")) {
-        try object.put("source", .{ .string = "journal" });
+        try object.put(arena, "source", .{ .string = "journal" });
         const lines_arg = try std.fmt.allocPrint(arena, "--lines={d}", .{limit});
-        const result = std.process.Child.run(.{
-            .allocator = arena,
-            .argv = &.{ config_mod.journalctl_path, "--unit=fail2zig.service", "--priority=warning", lines_arg, "--output=short-iso", "--no-pager", "--quiet" },
-            .max_output_bytes = @as(usize, max_log_lines) * max_log_line_bytes * 2,
-        }) catch |err| return bundle.failed("log", @errorName(err));
-        if (result.term != .Exited or result.term.Exited != 0) {
+        const result = runCapped(
+            arena,
+            &.{ config_mod.journalctl_path, "--unit=fail2zig.service", "--priority=warning", lines_arg, "--output=short-iso", "--no-pager", "--quiet" },
+            @as(usize, max_log_lines) * max_log_line_bytes * 2,
+        ) catch |err| return bundle.failed("log", @errorName(err));
+        if (result.term != .exited or result.term.exited != 0) {
             const reason = std.mem.trim(u8, result.stderr, &std.ascii.whitespace);
             const first = reason[0 .. std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len];
             return bundle.failed("log", if (first.len == 0) "journalctl did not exit cleanly" else try std.fmt.allocPrint(arena, "journalctl: {s}", .{first}));
         }
-        try object.put("lines", try keepLast(arena, result.stdout, limit, false, false));
+        try object.put(arena, "lines", try keepLast(arena, result.stdout, limit, false, false));
         return .{ .object = object };
     }
-    try object.put("source", .{ .string = "file" });
-    const file = std.fs.openFileAbsolute(cfg.global.log_target, .{}) catch |err| return bundle.failed("log", @errorName(err));
-    defer file.close();
-    const size = file.getEndPos() catch |err| return bundle.failed("log", @errorName(err));
+    try object.put(arena, "source", .{ .string = "file" });
+    const io = shared.runtime.io();
+    const file = std.Io.Dir.openFileAbsolute(io, cfg.global.log_target, .{}) catch |err| return bundle.failed("log", @errorName(err));
+    defer file.close(io);
+    const size = file.length(io) catch |err| return bundle.failed("log", @errorName(err));
     const start = size -| log_tail_bytes;
-    file.seekTo(start) catch |err| return bundle.failed("log", @errorName(err));
     const buffer = try arena.alloc(u8, @intCast(size - start));
-    const read = file.readAll(buffer) catch |err| return bundle.failed("log", @errorName(err));
+    const read = file.readPositionalAll(io, buffer, start) catch |err| return bundle.failed("log", @errorName(err));
     // Why: A tail read that starts past offset 0 begins mid-line, so its first partial line is dropped.
-    try object.put("lines", try keepLast(arena, buffer[0..read], limit, true, start != 0));
+    try object.put(arena, "lines", try keepLast(arena, buffer[0..read], limit, true, start != 0));
     return .{ .object = object };
 }
 
 fn hostSection(bundle: *Bundle) !Value {
     const arena = bundle.arena;
-    var object = ObjectMap.init(arena);
+    var object: ObjectMap = .empty;
     const uts = std.posix.uname();
-    try object.put("kernel", .{ .string = try arena.dupe(u8, std.mem.sliceTo(&uts.release, 0)) });
-    try object.put("machine", .{ .string = try arena.dupe(u8, std.mem.sliceTo(&uts.machine, 0)) });
+    try object.put(arena, "kernel", .{ .string = try arena.dupe(u8, std.mem.sliceTo(&uts.release, 0)) });
+    try object.put(arena, "machine", .{ .string = try arena.dupe(u8, std.mem.sliceTo(&uts.machine, 0)) });
     if (std.Thread.getCpuCount()) |count| {
-        try object.put("cpus", try unsignedValue(arena, count));
-    } else |err| try object.put("cpus", try bundle.failed("host.cpus", @errorName(err)));
-    var memory = ObjectMap.init(arena);
+        try object.put(arena, "cpus", try unsignedValue(arena, count));
+    } else |err| try object.put(arena, "cpus", try bundle.failed("host.cpus", @errorName(err)));
+    var memory: ObjectMap = .empty;
     if (procFields(arena, "/proc/meminfo", &.{ "MemTotal", "MemAvailable" }, &memory)) {
-        try object.put("memory", .{ .object = memory });
-    } else |err| try object.put("memory", try bundle.failed("host.memory", @errorName(err)));
-    const nft = std.process.Child.run(.{ .allocator = arena, .argv = &.{ "nft", "--version" }, .max_output_bytes = 4096 }) catch |err| {
-        try object.put("nft", try bundle.failed("host.nft", @errorName(err)));
+        try object.put(arena, "memory", .{ .object = memory });
+    } else |err| try object.put(arena, "memory", try bundle.failed("host.memory", @errorName(err)));
+    const nft = runCapped(arena, &.{ "nft", "--version" }, 4096) catch |err| {
+        try object.put(arena, "nft", try bundle.failed("host.nft", @errorName(err)));
         return .{ .object = object };
     };
-    if (nft.term != .Exited or nft.term.Exited != 0) {
-        try object.put("nft", try bundle.failed("host.nft", "nft --version did not exit cleanly"));
-    } else try object.put("nft", .{ .string = std.mem.trim(u8, nft.stdout, " \t\r\n") });
+    if (nft.term != .exited or nft.term.exited != 0) {
+        try object.put(arena, "nft", try bundle.failed("host.nft", "nft --version did not exit cleanly"));
+    } else try object.put(arena, "nft", .{ .string = std.mem.trim(u8, nft.stdout, " \t\r\n") });
     return .{ .object = object };
 }
 
+// Does:  Runs argv with stdout and stderr captured, each capped at limit bytes, and names the stream that overflowed in its error.
+fn runCapped(arena: std.mem.Allocator, argv: []const []const u8, limit: usize) !std.process.RunResult {
+    const io = shared.runtime.io();
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    defer child.kill(io);
+    var streams: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var output: std.Io.File.MultiReader = undefined;
+    output.init(arena, io, streams.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer output.deinit();
+    while (output.fill(64, .none)) |_| {
+        if (output.reader(0).buffered().len > limit) return error.StdoutStreamTooLong;
+        if (output.reader(1).buffered().len > limit) return error.StderrStreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try output.checkAnyError();
+    const term = try child.wait(io);
+    return .{ .term = term, .stdout = try output.toOwnedSlice(0), .stderr = try output.toOwnedSlice(1) };
+}
+
 fn clientSection(arena: std.mem.Allocator, version: []const u8) !Value {
-    var object = ObjectMap.init(arena);
-    try object.put("version", .{ .string = version });
-    try object.put("target", .{ .string = try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.abi) }) });
-    try object.put("optimize", .{ .string = @tagName(builtin.mode) });
+    var object: ObjectMap = .empty;
+    try object.put(arena, "version", .{ .string = version });
+    try object.put(arena, "target", .{ .string = try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ @tagName(builtin.cpu.arch), @tagName(builtin.os.tag), @tagName(builtin.abi) }) });
+    try object.put(arena, "optimize", .{ .string = @tagName(builtin.mode) });
     return .{ .object = object };
 }
 
@@ -588,7 +613,7 @@ const Redactor = struct {
             return "<path>";
         }
         if (self.include_addresses) return null;
-        const end = if (shared.IpAddress.parse(word)) |_| word.len else |_| addressEnd(std.mem.trimRight(u8, word, ".,:")) orelse return null;
+        const end = if (shared.IpAddress.parse(word)) |_| word.len else |_| addressEnd(std.mem.trimEnd(u8, word, ".,:")) orelse return null;
         const ip = shared.IpAddress.parse(word[0..end]) catch return null;
         if (ip.isUnenforceable()) return null;
         var label_buffer: [16]u8 = undefined;

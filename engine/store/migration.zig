@@ -48,7 +48,7 @@ pub fn Methods(comptime Store: type) type {
             try insert.blob(5, &run.plan_fp);
             try insert.text(6, run.recovery_point);
             try insert.blob(7, &run.generation);
-            try insert.int(8, @intFromEnum(run.state));
+            try insert.int(8, @backingInt(run.state));
             try insert.int(9, run.created_us);
             try insert.int(10, run.updated_us);
             try insert.done();
@@ -68,7 +68,7 @@ pub fn Methods(comptime Store: type) type {
             }
             const recovery = try allocator.dupe(u8, try row.boundedBytes(4, 4096));
             errdefer allocator.free(recovery);
-            const state = std.meta.intToEnum(MigrationState, try row.signed(6)) catch return error.InvalidMigrationRow;
+            const state = std.enums.fromInt(MigrationState, try row.signed(6)) orelse return error.InvalidMigrationRow;
             const run = MigrationRun{
                 .run_id = run_id,
                 .host_id = try effectBlob(&row, 0, 32),
@@ -111,7 +111,7 @@ pub fn Methods(comptime Store: type) type {
                 defer insert.deinit();
                 try insert.blob(1, &run_id);
                 try insert.int(2, @intCast(seq));
-                try insert.int(3, @intFromEnum(step));
+                try insert.int(3, @backingInt(step));
                 try insert.blob(4, intent);
                 try insert.int(5, now_us);
                 try insert.done();
@@ -131,7 +131,7 @@ pub fn Methods(comptime Store: type) type {
             defer update.deinit();
             try update.blob(1, &run_id);
             try update.int(2, @intCast(seq));
-            try update.int(3, @intFromEnum(outcome));
+            try update.int(3, @backingInt(outcome));
             try update.blob(4, detail);
             try update.int(5, now_us);
             try update.done();
@@ -145,7 +145,7 @@ pub fn Methods(comptime Store: type) type {
             var update = try self.statement(if (state != null) "UPDATE migration_runs SET state=?2,updated_us=max(updated_us,?3) WHERE run_id=?1;" else "UPDATE migration_runs SET updated_us=max(updated_us,?3) WHERE run_id=?1;");
             defer update.deinit();
             try update.blob(1, &run_id);
-            if (state) |value| try update.int(2, @intFromEnum(value));
+            if (state) |value| try update.int(2, @backingInt(value));
             try update.int(3, now_us);
             try update.done();
             if (self.api.changes(self.db) != 1) return error.MigrationRunMissing;
@@ -163,8 +163,8 @@ pub fn Methods(comptime Store: type) type {
             while (try row.row()) {
                 output[count] = .{
                     .seq = std.math.cast(u64, try row.signed(0)) orelse return error.InvalidMigrationRow,
-                    .step = std.meta.intToEnum(MigrationStep, try row.signed(1)) catch return error.InvalidMigrationRow,
-                    .outcome = std.meta.intToEnum(MigrationOutcome, try row.signed(2)) catch return error.InvalidMigrationRow,
+                    .step = std.enums.fromInt(MigrationStep, try row.signed(1)) orelse return error.InvalidMigrationRow,
+                    .outcome = std.enums.fromInt(MigrationOutcome, try row.signed(2)) orelse return error.InvalidMigrationRow,
                     .started_us = try row.signed(3),
                     .finished_us = try row.optionalSigned(4),
                 };
@@ -252,18 +252,18 @@ pub fn Methods(comptime Store: type) type {
                 try state.blob(1, &run_id);
                 if (!try state.row()) return error.MigrationRunMissing;
                 const current = try state.signed(0);
-                if (current != @intFromEnum(MigrationState.staged) and current != @intFromEnum(MigrationState.activating)) return error.InvalidMigrationState;
+                if (current != @backingInt(MigrationState.staged) and current != @backingInt(MigrationState.activating)) return error.InvalidMigrationState;
             }
             {
                 var mark = try self.statement("UPDATE migration_runs SET state=?2,updated_us=max(updated_us,?3) WHERE run_id=?1;");
                 defer mark.deinit();
                 try mark.blob(1, &run_id);
-                try mark.int(2, @intFromEnum(MigrationState.activating));
+                try mark.int(2, @backingInt(MigrationState.activating));
                 try mark.int(3, @max(0, now));
                 try mark.done();
             }
             const Staged = struct { seq: u64, jail: [64]u8, jail_len: u8, scope: [canonical_scope_bytes]u8, lease_kind: u8, deadline_us: ?i64, decided_us: i64 };
-            var held = std.ArrayListUnmanaged(Staged){};
+            var held = std.ArrayListUnmanaged(Staged).empty;
             defer held.deinit(self.allocator);
             {
                 var rows = try self.statement("SELECT seq,jail,scope,lease_kind,deadline_us,source_event_us FROM migration_staged_owners WHERE run_id=?1 ORDER BY seq;");
@@ -547,12 +547,12 @@ pub fn Methods(comptime Store: type) type {
                 defer insert.deinit();
                 try insert.blob(1, &run_id);
                 try insert.int(2, seq);
-                try insert.int(3, @intFromEnum(delta.kind));
+                try insert.int(3, @backingInt(delta.kind));
                 try insert.blob(4, &delta.scope);
                 try insert.text(5, delta.jailName());
                 try insert.int(6, delta.lease_kind);
                 if (delta.lease_kind == 1) try insert.int(7, delta.deadline_us orelse return error.InvalidMigrationRow) else try self.check(self.api.bind_null(insert.ptr, 7));
-                try insert.int(8, @intFromEnum(delta.carry_back));
+                try insert.int(8, @backingInt(delta.carry_back));
                 try insert.int(9, @intFromBool(applied));
                 try insert.int(10, @max(0, now_us));
                 try insert.done();
@@ -567,7 +567,7 @@ pub fn Methods(comptime Store: type) type {
             var staged = try self.statement("SELECT seq,jail,scope FROM migration_staged_owners WHERE run_id=?1 ORDER BY seq;");
             defer staged.deinit();
             try staged.blob(1, &run_id);
-            var pending = std.ArrayListUnmanaged(struct { seq: u64, jail: [64]u8, jail_len: u8, scope: [canonical_scope_bytes]u8 }){};
+            var pending = std.ArrayListUnmanaged(struct { seq: u64, jail: [64]u8, jail_len: u8, scope: [canonical_scope_bytes]u8 }).empty;
             defer pending.deinit(self.allocator);
             while (try staged.row()) {
                 if (pending.items.len == effects.max_effects) return error.EffectCapacity;
@@ -645,7 +645,7 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             try row.blob(1, &run_id);
             if (!try row.row()) return null;
-            const step = std.meta.intToEnum(MigrationStep, try row.signed(1)) catch return error.InvalidMigrationRow;
+            const step = std.enums.fromInt(MigrationStep, try row.signed(1)) orelse return error.InvalidMigrationRow;
             return .{ .seq = std.math.cast(u64, try row.signed(0)) orelse return error.InvalidMigrationRow, .step = step };
         }
         pub fn migrationStagedKeys(self: *Store, run_id: [32]u8, output: [][32]u8) Error!usize {
@@ -679,8 +679,8 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("SELECT 1 FROM migration_steps WHERE run_id=?1 AND step=?2 AND outcome=?3;");
             defer row.deinit();
             try row.blob(1, &run_id);
-            try row.int(2, @intFromEnum(step));
-            try row.int(3, @intFromEnum(MigrationOutcome.success));
+            try row.int(2, @backingInt(step));
+            try row.int(3, @backingInt(MigrationOutcome.success));
             return try row.row();
         }
 

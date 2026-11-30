@@ -9,26 +9,10 @@ const fail2zig_version = "0.4.11";
 
 fn releaseSignal(b: *std.Build, strip: bool) ?[]const u8 {
     if (strip) return "-Dstrip=true";
-    if (b.graph.env_map.get("RELEASE_TAG") != null) return "RELEASE_TAG is set";
-    if (b.graph.env_map.get("GITHUB_REF_TYPE")) |ref_type| if (std.mem.eql(u8, ref_type, "tag")) return "GITHUB_REF_TYPE=tag";
+    if (b.graph.environ_map.get("RELEASE_TAG") != null) return "RELEASE_TAG is set";
+    if (b.graph.environ_map.get("GITHUB_REF_TYPE")) |ref_type| if (std.mem.eql(u8, ref_type, "tag")) return "GITHUB_REF_TYPE=tag";
     return null;
 }
-
-const NoDiagCheck = struct {
-    const markers = [_][]const u8{ "DIAGNOSTIC BUILD", "f2z_diag_", fail2zig_version ++ "+diag" };
-
-    step: std.Build.Step,
-    binary: []const u8,
-
-    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
-        _ = options;
-        const self: *NoDiagCheck = @fieldParentPtr("step", step);
-        const b = step.owner;
-        const path = if (std.fs.path.isAbsolute(self.binary)) self.binary else b.pathFromRoot(self.binary);
-        const bytes = std.fs.cwd().readFileAlloc(b.allocator, path, 1 << 30) catch |err| return step.fail("cannot read {s}: {s}", .{ path, @errorName(err) });
-        for (markers) |marker| if (std.mem.indexOf(u8, bytes, marker) != null) return step.fail("{s} is a diagnostic build: contains '{s}'", .{ path, marker });
-    }
-};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -41,7 +25,8 @@ pub fn build(b: *std.Build) void {
         std.process.exit(1);
     };
 
-    const sqlite = b.addStaticLibrary(.{
+    const sqlite = b.addLibrary(.{
+        .linkage = .static,
         .name = "sqlite3",
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
@@ -111,16 +96,21 @@ pub fn build(b: *std.Build) void {
     const install_release_lifecycle = b.addInstallArtifact(release_lifecycle_exe, .{});
     b.step("test-release-lifecycle", "Build the test-only privileged release lifecycle helper").dependOn(&install_release_lifecycle.step);
 
-    const no_diag = b.allocator.create(NoDiagCheck) catch @panic("OOM");
-    no_diag.* = .{
-        .step = std.Build.Step.init(.{ .id = .custom, .name = "check-no-diag", .owner = b, .makeFn = NoDiagCheck.make }),
-        .binary = b.option([]const u8, "check-binary", "Executable for check-no-diag (default: the installed fail2zig)") orelse b.getInstallPath(.bin, "fail2zig"),
-    };
+    const no_diag_exe = b.addExecutable(.{
+        .name = "f2z-check-no-diag",
+        .root_module = b.createModule(.{ .root_source_file = b.path("scripts/check_no_diag.zig"), .target = b.graph.host, .optimize = .Debug }),
+    });
+    const no_diag = b.addRunArtifact(no_diag_exe);
+    no_diag.setCwd(b.path("."));
+    if (b.option([]const u8, "check-binary", "Executable for check-no-diag (default: the fail2zig this configuration builds)")) |binary| {
+        no_diag.addArg(binary);
+    } else no_diag.addArtifactArg(engine_exe);
+    no_diag.addArgs(&.{ "DIAGNOSTIC BUILD", "f2z_diag_", fail2zig_version ++ "+diag" });
     b.step("check-no-diag", "Fail if an executable carries diagnostic build markers").dependOn(&no_diag.step);
 
     const run_engine = b.addRunArtifact(engine_exe);
     run_engine.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_engine.addArgs(args);
+    run_engine.addPassthruArgs();
     b.step("run", "Run the fail2zig daemon").dependOn(&run_engine.step);
 
     const test_step = b.step("test", "Run the small delivered-daemon smoke check (alias of test-smoke)");
@@ -155,7 +145,7 @@ pub fn build(b: *std.Build) void {
         const executable = b.addExecutable(.{ .name = b.fmt("f2z-{s}-probe", .{probe.name}), .root_module = module });
         b.step(b.fmt("build-probe-{s}", .{probe.name}), "Build a manual diagnostic probe").dependOn(&executable.step);
         const run = b.addRunArtifact(executable);
-        if (b.args) |args| run.addArgs(args);
+        run.addPassthruArgs();
         b.step(b.fmt("probe-{s}", .{probe.name}), "Run a manual diagnostic probe").dependOn(&run.step);
     }
     const unreferenced = b.addExecutable(.{
@@ -165,7 +155,7 @@ pub fn build(b: *std.Build) void {
     const run_unreferenced = b.addRunArtifact(unreferenced);
     run_unreferenced.setCwd(b.path("."));
     run_unreferenced.addArgs(&.{ "build.zig", "engine", "client", "shared", "tests" });
-    if (b.args) |args| run_unreferenced.addArgs(args);
+    run_unreferenced.addPassthruArgs();
     b.step("unreferenced", "List files nothing imports and declarations nothing refers to").dependOn(&run_unreferenced.step);
 
     const load_fixture_mod = b.createModule(.{

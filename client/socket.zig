@@ -51,18 +51,19 @@ pub const SocketClient = struct {
 
     pub fn sendCommand(self: *SocketClient, cmd: shared.Command) ClientError!shared.Response {
         var tx_buf: [4096]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&tx_buf);
-        shared.serializeCommand(cmd, stream.writer()) catch {
+        var stream: std.Io.Writer = .fixed(&tx_buf);
+        shared.serializeCommand(cmd, &stream) catch {
             self.setErr("failed to serialize command (buffer too small?)", .{});
             return error.ProtocolError;
         };
-        const written = stream.getWritten();
+        const written = stream.buffered();
 
         writeAll(self.fd, written) catch |e| return self.mapSendErr(e);
 
-        const sock_reader = std.io.Reader(posix.socket_t, SocketReadError, socketRead){ .context = self.fd };
-        var buffered = std.io.bufferedReader(sock_reader);
-        const resp = shared.deserializeResponse(buffered.reader(), self.allocator) catch |e| {
+        var rx_buf: [4096]u8 = undefined;
+        var sock_reader: SocketReader = .{ .fd = self.fd, .interface = .{ .vtable = &.{ .stream = SocketReader.stream }, .buffer = &rx_buf, .seek = 0, .end = 0 } };
+        const resp = shared.deserializeResponse(&sock_reader.interface, self.allocator) catch |e| {
+            if (e == error.ReadFailed and sock_reader.err != null and sock_reader.err.? == error.WouldBlock) return self.mapDeserializeErr(error.WouldBlock);
             return self.mapDeserializeErr(e);
         };
         return resp;
@@ -229,6 +230,24 @@ const SocketReadError = error{
     SystemResources,
     Unexpected,
     AccessDenied,
+};
+
+const SocketReader = struct {
+    fd: posix.socket_t,
+    err: ?SocketReadError = null,
+    interface: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *SocketReader = @alignCast(@fieldParentPtr("interface", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        const n = socketRead(self.fd, dest) catch |e| {
+            self.err = e;
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+        w.advance(n);
+        return n;
+    }
 };
 
 fn socketRead(fd: posix.socket_t, buf: []u8) SocketReadError!usize {

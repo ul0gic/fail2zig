@@ -94,7 +94,7 @@ fn hostAddress(text: []const u8, v6: bool) Error!shared.IpAddress {
 }
 
 fn scopedSubjectText(scope: CanonicalScope, buf: *[64]u8) Error![]const u8 {
-    return std.fmt.bufPrint(buf, "{}/{}", .{ subjectAddress(scope.subject), scope.subject.prefix }) catch error.LimitExceeded;
+    return std.fmt.bufPrint(buf, "{f}/{}", .{ subjectAddress(scope.subject), scope.subject.prefix }) catch error.LimitExceeded;
 }
 
 fn scopedPortText(port: canonical_scope.PortRange, buf: *[16]u8) Error![]const u8 {
@@ -222,7 +222,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool) Error!bool
     var policy_seen = [_]bool{ false, false, false };
     var lookup = false;
     var input_rules: usize = 0;
-    var scoped = std.ArrayList(ScopedGroup).init(builder.allocator);
+    var scoped = std.array_list.Managed(ScopedGroup).init(builder.allocator);
     defer scoped.deinit();
     var lines = mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {

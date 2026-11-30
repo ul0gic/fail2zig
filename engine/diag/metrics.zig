@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const shared = @import("shared");
 
 const AtomicCounter = struct {
     value: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -27,7 +28,7 @@ const AtomicCounter = struct {
 };
 
 const MutexCounter = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     value: u64 = 0,
 
     fn init(v: u64) MutexCounter {
@@ -35,20 +36,20 @@ const MutexCounter = struct {
     }
 
     fn inc(self: *MutexCounter) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.value += 1;
     }
 
     fn load(self: *MutexCounter) u64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return self.value;
     }
 
     fn store(self: *MutexCounter, v: u64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.value = v;
     }
 };
@@ -270,17 +271,17 @@ pub const Metrics = struct {
 
 const Kind = enum { gauge, counter };
 
-fn family(writer: anytype, name: []const u8, kind: Kind, help: []const u8) !void {
+fn family(writer: *std.Io.Writer, name: []const u8, kind: Kind, help: []const u8) !void {
     try writer.print("# HELP {s} {s}\n# TYPE {s} {s}\n", .{ name, help, name, @tagName(kind) });
 }
 
-fn sample(writer: anytype, name: []const u8, kind: Kind, help: []const u8, value: u64) !void {
+fn sample(writer: *std.Io.Writer, name: []const u8, kind: Kind, help: []const u8, value: u64) !void {
     try family(writer, name, kind, help);
     try writer.print("{s} {d}\n", .{ name, value });
 }
 
 // Why: The text format requires \, " and line feed escaped in label values (prometheus.io/docs/instrumenting/exposition_formats).
-fn writeLabelValue(writer: anytype, value: []const u8) !void {
+fn writeLabelValue(writer: *std.Io.Writer, value: []const u8) !void {
     for (value) |c| switch (c) {
         '\\' => try writer.writeAll("\\\\"),
         '"' => try writer.writeAll("\\\""),
@@ -305,7 +306,7 @@ const jail_series = [_]JailSeries{
     .{ .name = "fail2zig_jail_pool_evictions_total", .kind = .counter, .help = "Idle subjects evicted from the shared pool", .field = .pool_evictions },
 };
 
-pub fn renderPrometheus(snapshot: *const Snapshot, writer: anytype) !void {
+pub fn renderPrometheus(snapshot: *const Snapshot, writer: *std.Io.Writer) !void {
     const n = snapshot.native;
     try sample(writer, "fail2zig_up", .gauge, "1 when the daemon is running", 1);
     try sample(writer, "fail2zig_native_storage_healthy", .gauge, "1 when storage is healthy", @intFromBool(n.storage_healthy));

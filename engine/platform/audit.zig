@@ -13,9 +13,7 @@ pub const AuditEvent = struct {
     peer_uid: u32,
     outcome: []const u8,
 
-    pub fn format(self: AuditEvent, comptime fmt: []const u8, options: std.fmt.FormatOptions, writer: anytype) !void {
-        _ = fmt;
-        _ = options;
+    pub fn format(self: AuditEvent, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("audit: command=");
         try writeValue(writer, self.command);
         try writer.writeAll(" target=");
@@ -38,7 +36,7 @@ pub const AuditEvent = struct {
 };
 
 pub fn write(event: AuditEvent) void {
-    std.log.scoped(.audit).info("{}", .{event});
+    std.log.scoped(.audit).info("{f}", .{event});
 }
 
 fn needsQuote(value: []const u8) bool {
@@ -49,7 +47,7 @@ fn needsQuote(value: []const u8) bool {
     return false;
 }
 
-fn writeValue(writer: anytype, value: []const u8) !void {
+fn writeValue(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     if (!needsQuote(value)) return writer.writeAll(value);
     try writer.writeByte('"');
     for (value) |c| switch (c) {

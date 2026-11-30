@@ -4,6 +4,7 @@
 // Holds: A cursor is honoured only for the same process nonce, capture sequence and limit within 60 s of issue; a new capture voids it.
 
 const std = @import("std");
+const shared = @import("shared");
 const sys = @import("shared").sys;
 const inspection = @import("../firewall/inspection.zig");
 
@@ -56,7 +57,7 @@ pub const Metadata = struct {
 };
 
 pub const Cache = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     metadata: Metadata,
     entries: [max_entries]inspection.Entry = undefined,
 
@@ -69,8 +70,8 @@ pub const Cache = struct {
     }
 
     pub fn capture(self: *Cache, snapshot: *const inspection.Snapshot, stamp: Stamp) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
 
         if (!std.mem.eql(u8, &snapshot.installation.id, &self.metadata.installation_id) or
             snapshot.installation.transport != self.metadata.backend)
@@ -115,8 +116,8 @@ pub const Cache = struct {
     }
 
     pub fn fail(self: *Cache, attempt: AttemptFailure) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.recordFailureLocked(attempt);
     }
 
@@ -131,8 +132,8 @@ pub const Cache = struct {
         if (request.limit == 0 or request.limit > max_limit) return error.BadCursor;
         const decoded: ?Cursor = if (request.cursor) |cursor| try decodeCursor(cursor) else null;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
 
         var offset: usize = 0;
         var issued_ms: ?u64 = null;

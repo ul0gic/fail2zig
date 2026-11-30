@@ -53,11 +53,11 @@ pub const ConfigPayload = struct {
     global: ?ConfigGlobal = null,
 };
 
-pub fn formatConfig(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatConfig(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     return formatQuery(ConfigPayload, "config", writeConfigPlain, writeConfigTable, allocator, writer, payload_json, fmt, color);
 }
 
-fn writeConfigPlain(writer: anytype, c: ConfigPayload) !void {
+fn writeConfigPlain(writer: *std.Io.Writer, c: ConfigPayload) !void {
     try plainOpt(writer, "generation", c.generation);
     try plainBool(writer, "redacted", c.redacted);
     if (c.global) |g| {
@@ -91,7 +91,7 @@ fn jailKey(buffer: *[96]u8, name: []const u8, field_name: []const u8) ![]const u
     return std.fmt.bufPrint(buffer, "jail.{s}.{s}", .{ name, field_name }) catch error.NameTooLong;
 }
 
-fn writeConfigTable(writer: anytype, c: ConfigPayload, color: Color) !void {
+fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !void {
     try color.on(writer, Color.bold);
     try writer.writeAll("GLOBAL");
     try color.off(writer);

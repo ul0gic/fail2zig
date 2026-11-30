@@ -105,7 +105,7 @@ pub const GenerationEvent = struct { id: u32, pid: u32 };
 pub const Event = union(enum) { elements: ElementEvent, generation: GenerationEvent, other: u16 };
 
 pub fn decodeEvent(item: netlink.MessageIterator.View) netlink.Error!Event {
-    const kind = @intFromEnum(item.hdr.type);
+    const kind = @backingInt(item.hdr.type);
     if (kind >> 8 != netlink.NFNL.SUBSYS_NFTABLES) return .{ .other = kind };
     if (item.payload.len < @sizeOf(netlink.nfgenmsg)) return error.TruncatedMessage;
     const message: u16 = kind & 0xff;

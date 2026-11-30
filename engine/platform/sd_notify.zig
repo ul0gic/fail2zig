@@ -4,6 +4,7 @@
 // Holds: No message exceeds 512 bytes and no STATUS value carries a newline, so caller text cannot add another assignment.
 
 const std = @import("std");
+const shared = @import("shared");
 const sys = @import("shared").sys;
 const posix = std.posix;
 const linux = std.os.linux;
@@ -97,7 +98,7 @@ pub const Notifier = struct {
         if (self.fd == -1) return .disabled;
         if (message.len > max_message_bytes) return error.MessageTooLong;
         const rc = linux.sendto(self.fd, message.ptr, message.len, linux.MSG.NOSIGNAL, @ptrCast(&self.addr), self.addr_len);
-        switch (linux.E.init(rc)) {
+        switch (sys.linuxErrno(rc)) {
             .SUCCESS => {
                 if (rc != message.len) return error.SendFailed;
                 return .sent;
@@ -119,7 +120,7 @@ pub const Progress = struct {
     timing: ProgressTiming = .{},
     clock_context: ?*anyopaque = null,
     clock: *const fn (?*anyopaque) ?u64 = monotonicClock,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     phase: ?Phase = null,
     high_water: u64 = 0,
     last_sent_usec: ?u64 = null,
@@ -132,12 +133,12 @@ pub const Progress = struct {
 
     // Holds: Startup is extended only after progress advances, and never past extension_usec from the moment that advance was seen.
     pub fn report(self: *Progress, phase: Phase, label: []const u8, done: u64, total: u64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (self.finished or self.notifier == null) return;
         const now = self.clock(self.clock_context) orelse return;
         const advanced = if (self.phase) |current|
-            @intFromEnum(phase) > @intFromEnum(current) or (phase == current and done > self.high_water)
+            @backingInt(phase) > @backingInt(current) or (phase == current and done > self.high_water)
         else
             true;
         if (advanced) {
@@ -159,8 +160,8 @@ pub const Progress = struct {
     }
 
     pub fn finish(self: *Progress) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.finished = true;
     }
 
@@ -179,7 +180,7 @@ pub const Progress = struct {
             std.fmt.bufPrint(&self.status_buf, "{s} {d}", .{ safe, done })
         else
             std.fmt.bufPrint(&self.status_buf, "{s} {d}/{d}", .{ safe, done, total });
-        self.status_len = (text catch self.status_buf[0..0]).len;
+        self.status_len = if (text) |written| written.len else |_| 0;
     }
 
     fn send(self: *Progress, extension_usec: u64) void {

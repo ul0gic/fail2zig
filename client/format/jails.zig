@@ -41,7 +41,7 @@ pub const JailEntry = struct {
 
 pub fn formatJails(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload_json: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -49,15 +49,15 @@ pub fn formatJails(
     try formatJailsWithDetails(allocator, writer, payload_json, fmt, color, false);
 }
 
-pub fn formatJailsDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatJailsDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     try formatJailsWithDetails(allocator, writer, payload_json, fmt, color, true);
 }
 
-fn formatJailsWithDetails(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
+fn formatJailsWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
     try formatJailsForWidthDetailed(allocator, writer, payload_json, fmt, color, terminalColumns(), details);
 }
 
-fn formatJailsForWidthDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
+fn formatJailsForWidthDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
     switch (fmt) {
         .json => {
             try writer.writeAll(payload_json);
@@ -86,7 +86,7 @@ fn formatJailsForWidthDetailed(allocator: std.mem.Allocator, writer: anytype, pa
     }
 }
 
-fn writeJailsPlain(writer: anytype, jails: []const JailEntry) !void {
+fn writeJailsPlain(writer: *std.Io.Writer, jails: []const JailEntry) !void {
     for (jails) |j| {
         var name_buffer: [diagnostic_max_bytes]u8 = undefined;
         var action_buffer: [diagnostic_max_bytes]u8 = undefined;
@@ -112,7 +112,7 @@ fn sourceHealthStr(opt: ?bool) []const u8 {
     return if (h) "healthy" else "unhealthy";
 }
 
-fn writeJailsTable(writer: anytype, jails: []const JailEntry, color: Color, columns: usize, details: bool) !void {
+fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Color, columns: usize, details: bool) !void {
     if (jails.len == 0) {
         try writer.writeAll("No jails configured.\n");
         return;
@@ -182,7 +182,7 @@ fn writeJailsTable(writer: anytype, jails: []const JailEntry, color: Color, colu
     try writer.print("Total: {d} jails\n", .{jails.len});
 }
 
-fn writeJailsSummary(writer: anytype, jails: []const JailEntry, color: Color, columns: usize) !void {
+fn writeJailsSummary(writer: *std.Io.Writer, jails: []const JailEntry, color: Color, columns: usize) !void {
     const name_col = colWidth("JAIL", longestJailNameLen(jails));
     const state_col = colWidth("STATE", 8);
     const source_col = colWidth("SOURCE", longestJailText(jails, "log_source"));
@@ -233,7 +233,7 @@ fn longestJailHealth(jails: []const JailEntry) usize {
     return widest;
 }
 
-fn writeJailsStacked(writer: anytype, jails: []const JailEntry, color: Color, columns: usize, details: bool) !void {
+fn writeJailsStacked(writer: *std.Io.Writer, jails: []const JailEntry, color: Color, columns: usize, details: bool) !void {
     const value_width = @max(@as(usize, 4), columns -| "HEALTH: ".len);
     for (jails, 0..) |j, index| {
         var name_buffer: [diagnostic_max_bytes]u8 = undefined;
@@ -318,22 +318,22 @@ fn formatJailHealth(buffer: []u8, jail: JailEntry) []const u8 {
         if (std.mem.eql(u8, value, "none")) "unknown" else renderDiagnostic(&cause_buffer, value)
     else
         "unknown";
-    var stream = std.io.fixedBufferStream(buffer[0..@min(buffer.len, diagnostic_max_bytes)]);
-    const writer = stream.writer();
+    var stream: std.Io.Writer = .fixed(buffer[0..@min(buffer.len, diagnostic_max_bytes)]);
+    const writer = &stream;
     if (jail.source_paused == true) {
         writer.print("paused ({s})", .{cause}) catch return "paused (unknown)";
-        return stream.getWritten();
+        return stream.buffered();
     }
     if (std.mem.eql(u8, cause, "RetryCapacity") or std.mem.eql(u8, cause, "ReserveBackpressure") or std.mem.eql(u8, cause, "RetryEligibilityPending") or std.mem.eql(u8, cause, "StorageCapacity")) {
         writer.print("waiting ({s})", .{cause}) catch return "waiting (unknown)";
-        return stream.getWritten();
+        return stream.buffered();
     }
     writer.print("broken ({s}", .{cause}) catch return "broken (unknown)";
     if (jail.source_exit_code) |code| writer.print("; exit={d}", .{code}) catch return "broken (unknown)";
     if (jail.source_signal) |signal| writer.print("; signal={d}", .{signal}) catch return "broken (unknown)";
     if (jail.source_stderr_present == true) writer.writeAll("; stderr") catch return "broken (unknown)";
     writer.writeByte(')') catch return "broken (unknown)";
-    return stream.getWritten();
+    return stream.buffered();
 }
 
 fn longestJailNameLen(jails: []const JailEntry) usize {

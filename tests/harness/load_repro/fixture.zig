@@ -98,7 +98,7 @@ const Profile = struct {
         entry.value_ptr.fullscan += @intCast(@max(0, sqlite3_stmt_status(statement, sqlite_stmtstatus_fullscan_step, 1)));
         return 0;
     }
-    fn printRow(writer: anytype, sql: []const u8, stat: Stat, total: u64) !void {
+    fn printRow(writer: *std.Io.Writer, sql: []const u8, stat: Stat, total: u64) !void {
         const share = @as(f64, @floatFromInt(stat.ns)) * 100 / @as(f64, @floatFromInt(@max(total, 1)));
         try writer.print("{d:6.1}% {d:8.1} ms {d:8} calls {d:12} steps {d:10} steps/call {d:9} fullscan  {s}\n", .{ share, @as(f64, @floatFromInt(stat.ns)) / 1e6, stat.calls, stat.steps, stat.steps / @max(stat.calls, 1), stat.fullscan, sql[0..@min(sql.len, 160)] });
     }
@@ -110,10 +110,10 @@ const Profile = struct {
         for (table) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
         return true;
     }
-    fn report(writer: anytype, bans: u64) !void {
+    fn report(writer: *std.Io.Writer, bans: u64) !void {
         const m = &(map orelse return);
         const Row = struct { sql: []const u8, stat: Stat };
-        var rows = std.ArrayList(Row).init(allocator);
+        var rows = std.array_list.Managed(Row).init(allocator);
         defer rows.deinit();
         var it = m.iterator();
         var steps_total: u64 = 0;
@@ -158,7 +158,7 @@ const SqliteApi = struct {
         api.exec = timedExec;
     }
     fn Arg(comptime field: []const u8, comptime index: usize) type {
-        return @typeInfo(@typeInfo(@FieldType(Api, field)).pointer.child).@"fn".params[index].type.?;
+        return @typeInfo(@typeInfo(@FieldType(Api, field)).pointer.child).@"fn".param_types[index].?;
     }
     fn note(stat: *Stat, started: u64) void {
         stat.calls += 1;
@@ -293,7 +293,7 @@ const AttachReport = struct {
     timings: Timings = .{},
     base_live_native_effects: i64 = 0,
     base_live_effect_owners: i64 = 0,
-    chunks: std.ArrayListUnmanaged(Chunk) = .{},
+    chunks: std.ArrayListUnmanaged(Chunk) = .empty,
 };
 const Lease = struct { key: effects.Hash, deadline: i64 };
 const Refusal = struct { cycle: u64, operation: []const u8, error_name: []const u8 };
@@ -322,9 +322,9 @@ const Gen = struct {
     installation: effects.Installation,
     clock: Clock = .{},
     consumer: history.Consumer,
-    jails: std.ArrayList(Jail),
-    leases: std.ArrayList(Lease),
-    phases: std.ArrayList(Phase),
+    jails: std.array_list.Managed(Jail),
+    leases: std.array_list.Managed(Lease),
+    phases: std.array_list.Managed(Phase),
     records: u64 = 0,
     cycle: u64 = 0,
     store_failure: ?StoreFailure = null,
@@ -337,22 +337,22 @@ const Gen = struct {
     fn create(allocator: std.mem.Allocator, dir: []const u8, name: []const u8, options: Options, maintenance: bool) !*Gen {
         const path = try std.fmt.allocPrint(allocator, "{s}/{s}.sqlite", .{ dir, name });
         errdefer allocator.free(path);
-        if (std.fs.cwd().access(path, .{})) |_| return error.FixtureOutputExists else |failure| if (failure != error.FileNotFound) return failure;
+        if (std.Io.Dir.cwd().access(shared.runtime.io(), path, .{})) |_| return error.FixtureOutputExists else |failure| if (failure != error.FileNotFound) return failure;
         var seed_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &seed_bytes, options.seed, .little);
         const id_hash = effects.hashParts("fail2zig-load-fixture-installation-v1", &.{&seed_bytes});
         const installation = try effects.Installation.init(id_hash[0..16].*, .nftables, "load-fixture");
         const self = try allocator.create(Gen);
-        self.* = .{ .allocator = allocator, .path = path, .options = options, .installation = installation, .consumer = try history.Consumer.init(installation, historyPolicyGeneration()), .jails = std.ArrayList(Jail).init(allocator), .leases = std.ArrayList(Lease).init(allocator), .phases = std.ArrayList(Phase).init(allocator), .maintenance = maintenance };
+        self.* = .{ .allocator = allocator, .path = path, .options = options, .installation = installation, .consumer = try history.Consumer.init(installation, historyPolicyGeneration()), .jails = std.array_list.Managed(Jail).init(allocator), .leases = std.array_list.Managed(Lease).init(allocator), .phases = std.array_list.Managed(Phase).init(allocator), .maintenance = maintenance };
         return self;
     }
     fn attach(allocator: std.mem.Allocator, dir: []const u8, options: Options) !*Gen {
         const path = try std.fmt.allocPrint(allocator, "{s}/fail2zig.sqlite", .{dir});
         errdefer allocator.free(path);
-        try std.fs.cwd().access(path, .{});
+        try std.Io.Dir.cwd().access(shared.runtime.io(), path, .{});
         const placeholder = try effects.Installation.init(@as([16]u8, @splat(1)), .nftables, "attach");
         const self = try allocator.create(Gen);
-        self.* = .{ .allocator = allocator, .path = path, .options = options, .installation = placeholder, .consumer = try history.Consumer.init(placeholder, historyPolicyGeneration()), .jails = std.ArrayList(Jail).init(allocator), .leases = std.ArrayList(Lease).init(allocator), .phases = std.ArrayList(Phase).init(allocator), .maintenance = options.normalize };
+        self.* = .{ .allocator = allocator, .path = path, .options = options, .installation = placeholder, .consumer = try history.Consumer.init(placeholder, historyPolicyGeneration()), .jails = std.array_list.Managed(Jail).init(allocator), .leases = std.array_list.Managed(Lease).init(allocator), .phases = std.array_list.Managed(Phase).init(allocator), .maintenance = options.normalize };
         return self;
     }
     fn destroy(self: *Gen) void {
@@ -395,7 +395,7 @@ const Gen = struct {
         if (self.options.sync == .off) try self.stored("Store.exec", self.store.exec("PRAGMA synchronous=OFF;"));
         if (self.options.cache_kib != 0) {
             var pragma_buffer: [64]u8 = undefined;
-            const pragma = try std.fmt.bufPrintZ(&pragma_buffer, "PRAGMA cache_size=-{d};", .{self.options.cache_kib});
+            const pragma = try std.mem.printSentinel(&pragma_buffer, "PRAGMA cache_size=-{d};", .{self.options.cache_kib}, 0);
             try self.stored("Store.exec", self.store.exec(pragma));
         }
         try self.stored("Store.prepareCurrentSchema", self.store.prepareCurrentSchema(.{
@@ -793,7 +793,7 @@ const Gen = struct {
         var item = Phase{ .label = label, .cycle = self.cycle, .clock_us = self.clock.now, .counts = undefined, .retained_from = 0, .head = 0 };
         for (key_tables, 0..) |table, i| {
             var buffer: [96]u8 = undefined;
-            item.counts[i] = try self.store.integer(try std.fmt.bufPrintZ(&buffer, "SELECT count(*) AS n FROM {s};", .{table}));
+            item.counts[i] = try self.store.integer(try std.mem.printSentinel(&buffer, "SELECT count(*) AS n FROM {s};", .{table}, 0));
         }
         item.retained_from = try self.store.integer("SELECT retained_from FROM confirmed_history_stream WHERE id=1;");
         item.head = try self.store.integer("SELECT head FROM confirmed_history_stream WHERE id=1;");
@@ -804,13 +804,13 @@ const Gen = struct {
         self.closeStore();
         var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const wal = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{self.path});
-        if (std.fs.cwd().statFile(wal)) |stat| {
+        if (std.Io.Dir.cwd().statFile(shared.runtime.io(), wal, .{})) |stat| {
             if (stat.size != 0) return error.FixtureWalRemains;
         } else |failure| if (failure != error.FileNotFound) return failure;
         const target = try std.fmt.allocPrint(self.allocator, "{s}/{s}.sqlite", .{ dir, name });
         errdefer self.allocator.free(target);
-        if (std.fs.cwd().access(target, .{})) |_| return error.FixtureOutputExists else |failure| if (failure != error.FileNotFound) return failure;
-        try std.fs.cwd().copyFile(self.path, std.fs.cwd(), target, .{});
+        if (std.Io.Dir.cwd().access(shared.runtime.io(), target, .{})) |_| return error.FixtureOutputExists else |failure| if (failure != error.FileNotFound) return failure;
+        try std.Io.Dir.cwd().copyFile(self.path, std.Io.Dir.cwd(), target, shared.runtime.io(), .{});
         try self.openStore();
         return target;
     }
@@ -933,7 +933,7 @@ fn runReuse(gen: *Gen) !void {
 
 const OracleCase = struct {
     name: []const u8,
-    build: *const fn (*Gen, []const u8, *std.ArrayList(Snapshot)) anyerror!void,
+    build: *const fn (*Gen, []const u8, *std.array_list.Managed(Snapshot)) anyerror!void,
 };
 const Snapshot = struct { label: []const u8, path: []u8 };
 
@@ -946,7 +946,7 @@ fn step(gen: *Gen, jail: usize, subject: detection.Subject, evidence: usize) !vo
     gen.cycle += 1;
     try gen.ban(jail, subject, evidence);
 }
-fn buildCompeting(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
+fn buildCompeting(gen: *Gen, _: []const u8, _: *std.array_list.Managed(Snapshot)) !void {
     const jail = try gen.addJail("oracle", gen.finite());
     try step(gen, jail, host(192, 0, 2, 1), 16);
     try step(gen, jail, host(192, 0, 2, 2), 16);
@@ -958,7 +958,7 @@ fn buildCompeting(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
     }
     try gen.consume(null);
 }
-fn buildLag(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
+fn buildLag(gen: *Gen, _: []const u8, _: *std.array_list.Managed(Snapshot)) !void {
     const jail = try gen.addJail("oracle", gen.finite());
     for (0..100) |i| try step(gen, jail, host(198, 51, 100, @intCast(i + 1)), 16);
     try gen.consume(100);
@@ -966,7 +966,7 @@ fn buildLag(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
     try rest(gen);
     try step(gen, jail, host(192, 0, 2, 101), 16);
 }
-fn buildRebuild(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
+fn buildRebuild(gen: *Gen, _: []const u8, _: *std.array_list.Managed(Snapshot)) !void {
     const jail = try gen.addJail("oracle", gen.finite());
     try step(gen, jail, host(192, 0, 2, 11), 16);
     try step(gen, jail, host(192, 0, 2, 10), 16);
@@ -975,7 +975,7 @@ fn buildRebuild(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
     try step(gen, jail, host(192, 0, 2, 10), 16);
     try gen.consume(null);
 }
-fn buildEvidence(gen: *Gen, dir: []const u8, snapshots: *std.ArrayList(Snapshot)) !void {
+fn buildEvidence(gen: *Gen, dir: []const u8, snapshots: *std.array_list.Managed(Snapshot)) !void {
     const jail = try gen.addJail("oracle", gen.finite());
     const subject = host(192, 0, 2, 60);
     try step(gen, jail, subject, 0);
@@ -989,7 +989,7 @@ fn buildEvidence(gen: *Gen, dir: []const u8, snapshots: *std.ArrayList(Snapshot)
     try step(gen, jail, subject, 1);
     try gen.consume(null);
 }
-fn buildAdvancing(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
+fn buildAdvancing(gen: *Gen, _: []const u8, _: *std.array_list.Managed(Snapshot)) !void {
     const jail = try gen.addJail("oracle", gen.finite());
     for (1..5) |i| try step(gen, jail, host(192, 0, 2, @intCast(20 + i)), 16);
     gen.clock.advanceMs(100_000);
@@ -999,7 +999,7 @@ fn buildAdvancing(gen: *Gen, _: []const u8, _: *std.ArrayList(Snapshot)) !void {
     }
     try gen.consume(null);
 }
-fn buildLiveInsert(gen: *Gen, dir: []const u8, snapshots: *std.ArrayList(Snapshot)) !void {
+fn buildLiveInsert(gen: *Gen, dir: []const u8, snapshots: *std.array_list.Managed(Snapshot)) !void {
     const jail = try gen.addJail("oracle", gen.finite());
     const p = host(192, 0, 2, 70);
     const q = host(192, 0, 2, 71);
@@ -1023,22 +1023,22 @@ const oracle_cases = [_]OracleCase{
 };
 
 const Inspection = struct {
-    fn tables(store: *durable.Store, allocator: std.mem.Allocator) !std.ArrayList([]u8) {
-        var names = std.ArrayList([]u8).init(allocator);
+    fn tables(store: *durable.Store, allocator: std.mem.Allocator) !std.array_list.Managed([]u8) {
+        var names = std.array_list.Managed([]u8).init(allocator);
         errdefer freeNames(&names, allocator);
         var rows = try store.statement("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;");
         defer rows.deinit();
         while (try rows.row()) try names.append(try allocator.dupe(u8, try rows.boundedBytes(0, 256)));
         return names;
     }
-    fn freeNames(names: *std.ArrayList([]u8), allocator: std.mem.Allocator) void {
+    fn freeNames(names: *std.array_list.Managed([]u8), allocator: std.mem.Allocator) void {
         for (names.items) |name| allocator.free(name);
         names.deinit();
     }
     fn count(store: *durable.Store, table: []const u8) !i64 {
         var buffer: [320]u8 = undefined;
         for (table) |c| if (c == '"') return error.FixtureUnexpectedTable;
-        return store.integer(try std.fmt.bufPrintZ(&buffer, "SELECT count(*) FROM \"{s}\";", .{table}));
+        return store.integer(try std.mem.printSentinel(&buffer, "SELECT count(*) FROM \"{s}\";", .{table}, 0));
     }
 };
 
@@ -1060,7 +1060,7 @@ fn writeQuery(ws: anytype, store: *durable.Store, field: []const u8, sql: [:0]co
 fn writeHex(ws: anytype, bytes: []const u8) !void {
     var buffer: [128]u8 = undefined;
     if (bytes.len > 64) return error.FixtureUnexpectedValue;
-    try ws.write(try std.fmt.bufPrint(&buffer, "{}", .{std.fmt.fmtSliceHexLower(bytes)}));
+    try ws.write(try std.fmt.bufPrint(&buffer, "{x}", .{bytes}));
 }
 
 fn writeState(ws: anytype, gen: *Gen, label: []const u8, path: []const u8) !void {
@@ -1244,18 +1244,21 @@ fn writeGen(ws: anytype, gen: *Gen) !void {
 }
 
 fn fileSha256(path: []const u8, out: *[64]u8) !void {
-    var file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
+    var file = try std.Io.Dir.cwd().openFile(shared.runtime.io(), path, .{});
+    defer file.close(shared.runtime.io());
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     while (true) {
-        const read = try file.read(&buffer);
+        const read = file.readStreaming(shared.runtime.io(), &.{&buffer}) catch |failure| switch (failure) {
+            error.EndOfStream => break,
+            else => return failure,
+        };
         if (read == 0) break;
         hash.update(buffer[0..read]);
     }
     var digest: [32]u8 = undefined;
     hash.final(&digest);
-    _ = try std.fmt.bufPrint(out, "{}", .{std.fmt.fmtSliceHexLower(&digest)});
+    _ = try std.fmt.bufPrint(out, "{x}", .{&digest});
 }
 
 const Outcome = struct { harness_failure: ?[]const u8 = null };
@@ -1276,7 +1279,18 @@ fn runCase(gen: *Gen, body: anytype, args: anytype) !Outcome {
 
 const Publication = struct {
     claimed: bool,
-    failures: std.BoundedArray([]const u8, 16) = .{},
+    failures: struct {
+        buffer: [16][]const u8 = undefined,
+        len: usize = 0,
+        fn append(self: *@This(), name: []const u8) error{Overflow}!void {
+            if (self.len == self.buffer.len) return error.Overflow;
+            self.buffer[self.len] = name;
+            self.len += 1;
+        }
+        fn constSlice(self: *const @This()) []const []const u8 {
+            return self.buffer[0..self.len];
+        }
+    } = .{},
     fn ok(self: *const Publication) bool {
         return self.claimed and self.failures.len == 0;
     }
@@ -1380,7 +1394,7 @@ fn writeAddress(ws: anytype, index: u64) !void {
 
 // Holds: Pool and history runs only record observations; their complete event states acceptance_claimed = false.
 const PoolLog = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     timer: shared.clock.Timer,
     overall_peak: i64 = 0,
     const memoryUsed = @extern(*const fn () callconv(.c) i64, .{ .name = "sqlite3_memory_used" });
@@ -1389,9 +1403,10 @@ const PoolLog = struct {
     const columnCount = @extern(*const fn (?*anyopaque) callconv(.c) c_int, .{ .name = "sqlite3_column_count" });
 
     fn emit(self: *PoolLog, value: anytype) !void {
-        try std.json.stringify(value, .{}, self.file.writer());
-        try self.file.writeAll("\n");
-        try self.file.sync();
+        var writer = self.file.writerStreaming(shared.runtime.io(), &.{});
+        try std.json.Stringify.value(value, .{}, &writer.interface);
+        try self.file.writeStreamingAll(shared.runtime.io(), "\n");
+        try self.file.sync(shared.runtime.io());
     }
     fn memory(self: *PoolLog, gen: ?*Gen, label: []const u8) !void {
         const peak = memoryHighwater(1);
@@ -1565,19 +1580,19 @@ fn poolViewHash(store: *durable.Store) ![64]u8 {
     }
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
-fn poolProbeHeader(writer: anytype, value: anytype) !void {
+fn poolProbeHeader(writer: *std.Io.Writer, value: anytype) !void {
     var buffer: [2048]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&buffer);
-    try std.json.stringify(value, .{}, stream.writer());
-    const bytes = stream.getWritten();
+    var stream = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(value, .{}, &stream);
+    const bytes = stream.buffered();
     try writer.writeAll(bytes[0 .. bytes.len - 1]);
 }
 // Why: Columns keep SELECT * order and the SQLite type tags that poolHashRow hashes.
-fn poolTypedRow(writer: anytype, row: *durable.Stmt) !void {
+fn poolTypedRow(writer: *std.Io.Writer, row: *durable.Stmt) !void {
     if (!try row.row()) return writer.writeAll("null");
     try poolTypedColumns(writer, row);
 }
-fn poolTypedColumns(writer: anytype, row: *durable.Stmt) !void {
+fn poolTypedColumns(writer: *std.Io.Writer, row: *durable.Stmt) !void {
     try writer.writeByte('[');
     const columns: usize = @intCast(PoolLog.columnCount(@ptrCast(row.ptr)));
     for (0..columns) |i| {
@@ -1586,9 +1601,9 @@ fn poolTypedColumns(writer: anytype, row: *durable.Stmt) !void {
         const kind = row.store.api.column_type(row.ptr, column);
         try writer.print("[{d},", .{kind});
         switch (kind) {
-            1 => try std.json.stringify(try row.signed(column), .{}, writer),
-            3 => try std.json.stringify(try row.bytes(column), .{}, writer),
-            4 => try writer.print("\"{}\"", .{std.fmt.fmtSliceHexLower(try row.bytes(column))}),
+            1 => try std.json.Stringify.value(try row.signed(column), .{}, writer),
+            3 => try std.json.Stringify.value(try row.bytes(column), .{}, writer),
+            4 => try writer.print("\"{x}\"", .{try row.bytes(column)}),
             5 => try writer.writeAll("null"),
             else => return error.FixtureUnexpectedValue,
         }
@@ -1596,7 +1611,7 @@ fn poolTypedColumns(writer: anytype, row: *durable.Stmt) !void {
     }
     try writer.writeByte(']');
 }
-fn poolTypedRows(writer: anytype, row: *durable.Stmt) !void {
+fn poolTypedRows(writer: *std.Io.Writer, row: *durable.Stmt) !void {
     try writer.writeByte('[');
     var separator = false;
     while (try row.row()) {
@@ -1614,9 +1629,10 @@ fn poolProbe(log: *PoolLog, gen: *Gen, label: []const u8, input: *const PoolInpu
         .v6 => |*value| value[0..],
     };
     var encoded: [32]u8 = undefined;
-    const subject = try std.fmt.bufPrint(&encoded, "{}", .{std.fmt.fmtSliceHexLower(bytes)});
-    var buffered = std.io.bufferedWriter(log.file.writer());
-    const writer = buffered.writer();
+    const subject = try std.fmt.bufPrint(&encoded, "{x}", .{bytes});
+    var buffered_storage: [4096]u8 = undefined;
+    var buffered = log.file.writerStreaming(shared.runtime.io(), &buffered_storage);
+    const writer = &buffered.interface;
     if (include_subject) {
         try poolProbeHeader(writer, .{ .event = "probe", .label = label, .jail = jail, .family = family, .subject_hex = subject });
         inline for (.{
@@ -1666,7 +1682,7 @@ fn poolProbe(log: *PoolLog, gen: *Gen, label: []const u8, input: *const PoolInpu
     }
     try writer.writeAll("}\n");
     try buffered.flush();
-    try log.file.sync();
+    try log.file.sync(shared.runtime.io());
 }
 fn poolOwnerProbe(log: *PoolLog, gen: *Gen, label: []const u8, subject: detection.Subject) !void {
     const jail = gen.jails.items[0].name;
@@ -1686,7 +1702,7 @@ fn poolOwnerProbe(log: *PoolLog, gen: *Gen, label: []const u8, subject: detectio
         .v6 => |*value| value[0..],
     };
     var encoded: [32]u8 = undefined;
-    const text = try std.fmt.bufPrint(&encoded, "{}", .{std.fmt.fmtSliceHexLower(bytes)});
+    const text = try std.fmt.bufPrint(&encoded, "{x}", .{bytes});
     try log.emit(.{ .event = "owner_probe", .label = label, .jail = jail, .family = if (subject == .v4) @as(u8, 4) else 6, .subject_hex = text, .desired = if (entry) |value| @as(?[]const u8, @tagName(value.desired)) else null, .status = if (entry) |value| @as(?[]const u8, @tagName(value.status)) else null, .owner_lease = lease, .owner_revision = revision });
 }
 fn poolProbes(log: *PoolLog, gen: *Gen, label: []const u8) !void {
@@ -1781,8 +1797,9 @@ fn poolFacts(log: *PoolLog, gen: *Gen, label: []const u8, full: bool) !void {
             const summary = try gen.store.retryJailSummary(jail.name);
             try log.emit(.{ .event = "summary", .label = label, .jail = jail.name, .main_u128 = sum, .provider_u64 = summary.decisions, .revision = summary.revision });
         } else {
-            var buffered = std.io.bufferedWriter(log.file.writer());
-            const writer = buffered.writer();
+            var buffered_storage: [4096]u8 = undefined;
+            var buffered = log.file.writerStreaming(shared.runtime.io(), &buffered_storage);
+            const writer = &buffered.interface;
             try poolProbeHeader(writer, .{ .event = "summary_staged", .label = label, .jail = jail.name, .main_u128 = sum });
             try writer.writeAll(",\"projected\":");
             var row = try gen.store.statement("SELECT * FROM temp.retry_publication_jails WHERE jail=?1;");
@@ -1791,7 +1808,7 @@ fn poolFacts(log: *PoolLog, gen: *Gen, label: []const u8, full: bool) !void {
             try poolTypedRow(writer, &row);
             try writer.writeAll("}\n");
             try buffered.flush();
-            try log.file.sync();
+            try log.file.sync(shared.runtime.io());
         }
     }
     try poolProbes(log, gen, label);
@@ -1816,7 +1833,7 @@ fn poolVictims(log: *PoolLog, gen: *Gen, label: []const u8) !void {
             },
         };
         var encoded: [32]u8 = undefined;
-        const subject = try std.fmt.bufPrint(&encoded, "{}", .{std.fmt.fmtSliceHexLower(bytes[0..length])});
+        const subject = try std.fmt.bufPrint(&encoded, "{x}", .{bytes[0..length]});
         try log.emit(.{ .event = "victim", .label = label, .index = i, .jail = victim.jail.slice(), .last_processed_us = victim.last_processed_us, .family = if (victim.subject == .v4) @as(u8, 4) else 6, .subject_hex = subject });
     }
     gen.store.rollback();
@@ -1826,7 +1843,7 @@ fn poolVictims(log: *PoolLog, gen: *Gen, label: []const u8) !void {
     var i: usize = 0;
     while (try rows.row()) : (i += 1) {
         var encoded: [32]u8 = undefined;
-        const text = try std.fmt.bufPrint(&encoded, "{}", .{std.fmt.fmtSliceHexLower(try rows.bytes(2))});
+        const text = try std.fmt.bufPrint(&encoded, "{x}", .{try rows.bytes(2)});
         try log.emit(.{ .event = "main_victim", .label = label, .index = i, .jail = try rows.bytes(0), .family = try rows.signed(1), .subject_hex = text, .last_processed_us = try rows.signed(3) });
     }
 }
@@ -2018,9 +2035,10 @@ fn poolStageKeyProbe(log: *PoolLog, gen: *Gen, label: []const u8, input: *const 
         .v6 => |*value| value[0..],
     };
     var encoded: [32]u8 = undefined;
-    const subject = try std.fmt.bufPrint(&encoded, "{}", .{std.fmt.fmtSliceHexLower(bytes)});
-    var buffered = std.io.bufferedWriter(log.file.writer());
-    const writer = buffered.writer();
+    const subject = try std.fmt.bufPrint(&encoded, "{x}", .{bytes});
+    var buffered_storage: [4096]u8 = undefined;
+    var buffered = log.file.writerStreaming(shared.runtime.io(), &buffered_storage);
+    const writer = &buffered.interface;
     try poolProbeHeader(writer, .{ .event = "probe", .label = label, .jail = jail, .family = family, .subject_hex = subject });
     inline for (.{
         .{ "working", "SELECT * FROM retry_states WHERE jail=?1 AND family=?2 AND subject=?3;", 3 },
@@ -2040,11 +2058,12 @@ fn poolStageKeyProbe(log: *PoolLog, gen: *Gen, label: []const u8, input: *const 
     }
     try writer.writeAll("}\n");
     try buffered.flush();
-    try log.file.sync();
+    try log.file.sync(shared.runtime.io());
 }
 fn poolStageProjection(log: *PoolLog, gen: *Gen, label: []const u8) !void {
-    var buffered = std.io.bufferedWriter(log.file.writer());
-    const writer = buffered.writer();
+    var buffered_storage: [4096]u8 = undefined;
+    var buffered = log.file.writerStreaming(shared.runtime.io(), &buffered_storage);
+    const writer = &buffered.interface;
     try poolProbeHeader(writer, .{ .event = "stage_projection", .label = label });
     try writer.writeAll(",\"meta\":");
     {
@@ -2060,7 +2079,7 @@ fn poolStageProjection(log: *PoolLog, gen: *Gen, label: []const u8) !void {
     }
     try writer.writeAll("}\n");
     try buffered.flush();
-    try log.file.sync();
+    try log.file.sync(shared.runtime.io());
 }
 const PoolStage = enum { frame64, failed_record };
 fn poolStageFacts(log: *PoolLog, gen: *Gen, stage: PoolStage) !void {
@@ -2169,14 +2188,14 @@ fn runPoolContract(allocator: std.mem.Allocator, dir: []const u8, options: []con
     const resource = options.len == 1 and std.mem.eql(u8, options[0], "resource=1");
     if (options.len != 0 and !resource) return error.InvalidOption;
     _ = std.c.umask(0o077);
-    try std.fs.cwd().makePath(dir);
+    try std.Io.Dir.cwd().createDirPath(shared.runtime.io(), dir);
     try sys.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
     const path = try std.fmt.allocPrint(allocator, "{s}/pool-contract.jsonl", .{dir});
     defer allocator.free(path);
-    const file = try std.fs.cwd().createFile(path, .{ .exclusive = true, .mode = 0o600 });
-    defer file.close();
+    const file = try std.Io.Dir.cwd().createFile(shared.runtime.io(), path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(shared.runtime.io());
     var log = PoolLog{ .file = file, .timer = try shared.clock.Timer.start() };
-    const exe = try std.fs.selfExePathAlloc(allocator);
+    const exe = try std.process.executablePathAlloc(shared.runtime.io(), allocator);
     defer allocator.free(exe);
     var exe_hash: [64]u8 = undefined;
     try fileSha256(exe, &exe_hash);
@@ -2389,10 +2408,10 @@ fn runHistoryAttach(allocator: std.mem.Allocator, dir: []const u8, arguments: []
     _ = std.c.umask(0o077);
     const path = try std.fmt.allocPrint(allocator, "{s}/history-attach.jsonl", .{dir});
     defer allocator.free(path);
-    const file = try std.fs.cwd().createFile(path, .{ .exclusive = true, .mode = 0o600 });
-    defer file.close();
+    const file = try std.Io.Dir.cwd().createFile(shared.runtime.io(), path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(shared.runtime.io());
     var log = PoolLog{ .file = file, .timer = try shared.clock.Timer.start() };
-    const exe = try std.fs.selfExePathAlloc(allocator);
+    const exe = try std.process.executablePathAlloc(shared.runtime.io(), allocator);
     defer allocator.free(exe);
     var binary: [64]u8 = undefined;
     try fileSha256(exe, &binary);
@@ -2423,13 +2442,14 @@ fn runHistoryAttach(allocator: std.mem.Allocator, dir: []const u8, arguments: []
     return 0;
 }
 
-pub fn main() !u8 {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !u8 {
+    shared.runtime.set(init.io);
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
-    const argv = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, argv);
-    const stderr = std.io.getStdErr().writer();
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &.{});
+    const stderr = &stderr_writer.interface;
     if (argv.len < 3) {
         try stderr.writeAll(usage);
         return 2;
@@ -2458,24 +2478,24 @@ pub fn main() !u8 {
     _ = std.c.umask(0o077);
     const dir = argv[2];
     if (shape != .attach) {
-        try std.fs.cwd().makePath(dir);
+        try std.Io.Dir.cwd().createDirPath(shared.runtime.io(), dir);
         try sys.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
     }
     const manifest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, if (shape == .attach) "fixture-attach.json" else "manifest.json" });
     defer allocator.free(manifest_path);
-    if (std.fs.cwd().access(manifest_path, .{})) |_| {
+    if (std.Io.Dir.cwd().access(init.io, manifest_path, .{})) |_| {
         try stderr.print("refusing to overwrite {s}\n", .{manifest_path});
         return 2;
     } else |failure| if (failure != error.FileNotFound) return failure;
 
-    const exe = try std.fs.selfExePathAlloc(allocator);
+    const exe = try std.process.executablePathAlloc(shared.runtime.io(), allocator);
     defer allocator.free(exe);
     var exe_hash: [64]u8 = undefined;
     try fileSha256(exe, &exe_hash);
 
-    var output = std.ArrayList(u8).init(allocator);
+    var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    var ws = std.json.writeStream(output.writer(), .{ .whitespace = .indent_2 });
+    var ws: std.json.Stringify = .{ .writer = &output.writer, .options = .{ .whitespace = .indent_2 } };
     try ws.beginObject();
     try ws.objectField("shape");
     try ws.write(@tagName(shape));
@@ -2512,13 +2532,13 @@ pub fn main() !u8 {
             // Why: Maintenance is off, so no retention step has run in the oracle states this case writes.
             const gen = try Gen.create(allocator, dir, case.name, options, false);
             defer gen.destroy();
-            var snapshots = std.ArrayList(Snapshot).init(allocator);
+            var snapshots = std.array_list.Managed(Snapshot).init(allocator);
             defer {
                 for (snapshots.items) |item| allocator.free(item.path);
                 snapshots.deinit();
             }
             const outcome = try runCase(gen, struct {
-                fn body(g: *Gen, d: []const u8, s: *std.ArrayList(Snapshot), c: OracleCase) !void {
+                fn body(g: *Gen, d: []const u8, s: *std.array_list.Managed(Snapshot), c: OracleCase) !void {
                     try g.setup();
                     try c.build(g, d, s);
                 }
@@ -2576,8 +2596,8 @@ pub fn main() !u8 {
     try ws.objectField("runtime_ms");
     try ws.write(timer.read() / std.time.ns_per_ms);
     try ws.endObject();
-    try output.append('\n');
-    try std.fs.cwd().writeFile(.{ .sub_path = manifest_path, .data = output.items, .flags = .{ .mode = 0o600, .exclusive = true } });
+    try output.writer.writeByte('\n');
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = manifest_path, .data = output.written(), .flags = .{ .permissions = .fromMode(0o600), .exclusive = true } });
     if (options.profile) try Profile.report(stderr, options.count);
     if (failed) {
         try stderr.writeAll("fixture failure; see manifest harness_failure, first_refusal and attach.publication\n");

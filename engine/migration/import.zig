@@ -88,7 +88,7 @@ pub fn ownerRows(allocator: std.mem.Allocator, staging: *const Staging) error{Ou
     for (staging.owners, 0..) |owner, i| rows[i] = .{
         .jail = owner.jail,
         .scope = owner.encoded,
-        .lease_kind = @intFromEnum(owner.lease_kind),
+        .lease_kind = @backingInt(owner.lease_kind),
         .deadline_us = owner.deadline_us,
         .source_event_us = owner.source_event_us,
         .source_row = owner.source_row,
@@ -101,7 +101,7 @@ pub fn historyRows(allocator: std.mem.Allocator, staging: *const Staging) error{
     for (staging.history, 0..) |event, i| rows[i] = .{
         .jail = event.jail,
         .scope = event.encoded,
-        .event_kind = @intFromEnum(event.event_kind),
+        .event_kind = @backingInt(event.event_kind),
         .event_us = event.event_us,
         .bancount = event.bancount,
         .source_row = event.source_row,
@@ -131,12 +131,12 @@ const Converter = struct {
     a: std.mem.Allocator,
     options: Options,
     groups: []const Group,
-    owners: std.ArrayListUnmanaged(StagedOwner) = .{},
+    owners: std.ArrayListUnmanaged(StagedOwner) = .empty,
     index: std.HashMapUnmanaged(OwnerKey, usize, OwnerKey.Context, std.hash_map.default_max_load_percentage) = .{},
-    history: std.ArrayListUnmanaged(StagedHistory) = .{},
-    skipped: std.ArrayListUnmanaged(Skipped) = .{},
-    blockers: std.ArrayListUnmanaged(plan.Blocker) = .{},
-    assumptions: std.ArrayListUnmanaged([]const u8) = .{},
+    history: std.ArrayListUnmanaged(StagedHistory) = .empty,
+    skipped: std.ArrayListUnmanaged(Skipped) = .empty,
+    blockers: std.ArrayListUnmanaged(plan.Blocker) = .empty,
+    assumptions: std.ArrayListUnmanaged([]const u8) = .empty,
     report: Report = .{},
 
     fn group(self: *Converter, name: []const u8) ?*const Group {
@@ -373,7 +373,7 @@ fn readGroups(a: std.mem.Allocator, document: *const plan.Document) Error![]cons
     if (document.manifest != .object) return error.PlanInvalid;
     const groups_value = document.manifest.object.get("groups") orelse return error.PlanInvalid;
     if (groups_value != .array) return error.PlanInvalid;
-    var out = std.ArrayListUnmanaged(Group){};
+    var out = std.ArrayListUnmanaged(Group).empty;
     for (groups_value.array.items) |item| {
         if (item != .object) return error.PlanInvalid;
         const object = item.object;

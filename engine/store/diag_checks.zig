@@ -20,7 +20,7 @@ const kernel_deadline_slack_us = std.time.us_per_s;
 const recent_records = 4096;
 
 const Check = enum { kernel_live, live_owner_counter, retired_totals, retired_overlap, receipt_floor, source_sequence_head };
-const check_count = @typeInfo(Check).@"enum".fields.len;
+const check_count = @typeInfo(Check).@"enum".field_names.len;
 
 const TableLimit = struct { which: diag_mod.Limit, sql: [:0]const u8, cap: u64 };
 const table_limits = [_]TableLimit{
@@ -68,7 +68,7 @@ fn due(last: *?shared.clock.Instant, interval_ns: u64) bool {
 }
 
 fn report(check: Check, difference: ?i64, detail: []const u8) void {
-    const index = @intFromEnum(check);
+    const index = @backingInt(check);
     const value = difference orelse {
         reported[index] = null;
         return;

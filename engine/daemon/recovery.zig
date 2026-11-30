@@ -117,10 +117,10 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn verifyNamespace(self: *Coordinator) !void {
-            const selected = try std.fs.openFileAbsolute(self.cfg.global.firewall_namespace, .{});
-            defer selected.close();
-            const current = try std.fs.openFileAbsolute("/proc/self/ns/net", .{});
-            defer current.close();
+            const selected = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), self.cfg.global.firewall_namespace, .{});
+            defer selected.close(shared.runtime.io());
+            const current = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), "/proc/self/ns/net", .{});
+            defer current.close(shared.runtime.io());
             const a = try sys.fstat(selected.handle);
             const b = try sys.fstat(current.handle);
             if (a.dev != b.dev or a.ino != b.ino) return error.FirewallNamespaceMismatch;
@@ -195,7 +195,7 @@ pub fn Methods(comptime Coordinator: type) type {
             self.retirement_effect_reservation = null;
             self.retirement_manager_only = false;
             if (self.retirement_namespace_only) {
-                if (self.namespace_lock) |file| file.close();
+                if (self.namespace_lock) |file| file.close(shared.runtime.io());
                 self.namespace_lock = null;
                 self.retirement_namespace_only = false;
             }
@@ -487,8 +487,8 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn clearRetryPublication(self: *Coordinator) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             self.published_pool = .{};
             self.owner_publication_pending = true;
             self.published_owners_mark = null;
@@ -619,12 +619,12 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn recoverOwnership(ctx: ?*anyopaque) !void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             self.owner_read_epoch = null;
             self.owner_publication_pending = true;
             self.owner_rebuild = null;
             for (self.jails) |*jail| jail.retry_revision = null;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             for (self.jails) |*jail| {
                 try self.publishJail(jail);
             }
@@ -652,9 +652,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (jail.session.? == .journal) {
                         try self.publishSource(jail);
                     } else {
-                        self.mutex.lock();
+                        self.mutex.lockUncancelable(shared.runtime.io());
                         jail.source_error = null;
-                        self.mutex.unlock();
+                        self.mutex.unlock(shared.runtime.io());
                     }
                     self.verify_jail += 1;
                 },

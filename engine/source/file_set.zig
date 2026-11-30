@@ -4,6 +4,7 @@
 // Holds: A discovered path whose source id, pending path, or device and inode at that same path is already held is not admitted again.
 
 const std = @import("std");
+const shared = @import("shared");
 const sys = @import("shared").sys;
 const records = @import("source_record.zig");
 const config = @import("../config/config.zig");
@@ -28,8 +29,8 @@ pub const FileSet = struct {
     const Spec = struct { pattern: []u8, start: Start, presence: Presence = .unknown, discovered: bool = false };
     allocator: Allocator,
     jail: []u8,
-    specs: std.ArrayList(Spec),
-    sources: std.ArrayList(FileSource),
+    specs: std.array_list.Managed(Spec),
+    sources: std.array_list.Managed(FileSource),
     max_sources: usize = 4096,
     framing: Framing = .bytes,
     policy: config.TruncationPolicy = .refuse,
@@ -47,7 +48,7 @@ pub const FileSet = struct {
     presence_revision: u64 = 0,
 
     pub fn init(allocator: Allocator, jail: []const u8) !FileSet {
-        return .{ .allocator = allocator, .jail = try allocator.dupe(u8, jail), .specs = std.ArrayList(Spec).init(allocator), .sources = std.ArrayList(FileSource).init(allocator) };
+        return .{ .allocator = allocator, .jail = try allocator.dupe(u8, jail), .specs = std.array_list.Managed(Spec).init(allocator), .sources = std.array_list.Managed(FileSource).init(allocator) };
     }
     pub fn deinit(self: *FileSet) void {
         self.cancelDiscovery();
@@ -175,13 +176,13 @@ pub const FileSet = struct {
     }
 
     fn admitDiscovered(self: *FileSet, path: []const u8, start: Start) !bool {
-        const f = openRegularAt(std.fs.cwd(), path) catch |err| {
+        const f = openRegularAt(std.Io.Dir.cwd(), path) catch |err| {
             if (err == error.FileNotFound or err == error.NotDir) return false;
             self.health = if (err == error.AccessDenied) .permission_denied else .read_failed;
             return err;
         };
         var owns_descriptor = true;
-        defer if (owns_descriptor) f.close();
+        defer if (owns_descriptor) f.close(shared.runtime.io());
         const stat = try sys.fstat(f.handle);
         const id = try std.fmt.allocPrint(self.allocator, "{s}:{s}:{d}:{d}", .{ self.jail, path, stat.dev, stat.ino });
         defer self.allocator.free(id);
@@ -197,7 +198,7 @@ pub const FileSet = struct {
                         found = true;
                         break;
                     }
-                    const current = sys.fstatat(std.fs.cwd().fd, source.path, 0) catch |err| {
+                    const current = sys.fstatat(std.Io.Dir.cwd().handle, source.path, 0) catch |err| {
                         if (err == error.FileNotFound or err == error.NotDir) {
                             found = true;
                             break;

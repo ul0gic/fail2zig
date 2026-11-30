@@ -118,7 +118,7 @@ pub const Plan = struct {
         const Factory = struct {
             fn observed(backend_id: policy.Backend, context: ?*anyopaque) !void {
                 const state: *const [3]Availability = @ptrCast(@alignCast(context.?));
-                switch (state[@intFromEnum(backend_id)]) {
+                switch (state[@backingInt(backend_id)]) {
                     .available => {},
                     .dependency_unavailable => return error.DependencyUnavailable,
                     .initialization_failed => return error.InitializationFailed,
@@ -132,7 +132,7 @@ pub const Plan = struct {
 };
 
 fn parameters(allocator: Allocator, map: *const std.StringArrayHashMapUnmanaged([]const u8)) ![]const Parameter {
-    var result = std.ArrayList(Parameter).init(allocator);
+    var result = std.array_list.Managed(Parameter).init(allocator);
     var entries = map.iterator();
     while (entries.next()) |entry| try result.append(.{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
     return result.toOwnedSlice();
@@ -209,7 +209,7 @@ pub fn prepare(allocator: Allocator, source_ini: *const config.ParsedIni, jail_n
         .allowipv6 = ipv6,
         .diagnostics = &.{},
     };
-    var ignore_diagnostics = std.ArrayList([]const u8).init(allocator);
+    var ignore_diagnostics = std.array_list.Managed([]const u8).init(allocator);
     inline for (.{ "ignoreip", "ignoreself", "usedns", "ignorecache", "ignorecommand" }) |field| {
         if (@field(ignore, field).error_name) |name| try ignore_diagnostics.append(name);
     }
@@ -235,7 +235,7 @@ pub fn prepare(allocator: Allocator, source_ini: *const config.ParsedIni, jail_n
         .processing = undefined,
         .diagnostics = &.{},
     };
-    var diagnostics = std.ArrayList([]const u8).init(allocator);
+    var diagnostics = std.array_list.Managed([]const u8).init(allocator);
     if (filter_defaults.error_name) |name| try diagnostics.append(name);
     inline for (.{ "backend", "logpath", "journalmatch", "skip_if_nologs", "systemd_if_nologs", "logencoding", "logtimezone", "datepattern", "maxlines" }) |field| {
         if (@field(result, field).error_name) |name| try diagnostics.append(name);
@@ -251,7 +251,7 @@ pub fn prepare(allocator: Allocator, source_ini: *const config.ParsedIni, jail_n
             result.backend_parameters = try parameters(allocator, &selected.parameters);
         } else try diagnostics.append("InvalidBackendSelector");
     }
-    var paths = std.ArrayList(Path).init(allocator);
+    var paths = std.array_list.Managed(Path).init(allocator);
     if (string(logpath)) |raw| {
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |line| {
@@ -263,9 +263,9 @@ pub fn prepare(allocator: Allocator, source_ini: *const config.ParsedIni, jail_n
             try paths.append(.{ .raw = line, .pattern = pattern, .start_spelling = spelling, .explicit_start = split != null, .start = start });
         }
     }
-    var processing_diagnostics = std.ArrayList([]const u8).init(allocator);
+    var processing_diagnostics = std.array_list.Managed([]const u8).init(allocator);
     if (filter_defaults.error_name) |name| try processing_diagnostics.append(name);
-    var patterns = std.ArrayList([]const u8).init(allocator);
+    var patterns = std.array_list.Managed([]const u8).init(allocator);
     if (string(result.datepattern)) |raw| {
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |line| {
