@@ -178,7 +178,7 @@ pub const IgnoreEntry = struct {
             std.fmt.parseInt(u8, text[index + 1 ..], 10) catch return error.InvalidPrefix
         else
             null;
-        var address = [_]u8{0} ** 16;
+        var address: [16]u8 = @splat(0);
         switch (ip) {
             .ipv4 => |bits| {
                 const prefix = requested orelse 32;
@@ -264,7 +264,7 @@ pub const TimedEntry = struct {
 };
 
 pub const JailId = struct {
-    bytes: [max_len]u8 = [_]u8{0} ** max_len,
+    bytes: [max_len]u8 = @splat(0),
     len: u8 = 0,
 
     pub const max_len: usize = 64;
