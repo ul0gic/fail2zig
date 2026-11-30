@@ -6,7 +6,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const posix = std.posix;
-const tracy = @import("tracy.zig");
 
 pub const banner = "DIAGNOSTIC BUILD — not for production";
 
@@ -196,17 +195,7 @@ pub const Span = struct {
     cpu_start_ns: u64 = 0,
     outer_child_wall_ns: u64 = 0,
     outer_child_cpu_ns: u64 = 0,
-    tracy_zone: tracy.Zone = .{},
 };
-
-const tracy_locations = tracyLocations();
-
-fn tracyLocations() [section_count]tracy.SourceLocation {
-    const src = @src();
-    var locations: [section_count]tracy.SourceLocation = undefined;
-    for (&locations, @typeInfo(Section).@"enum".fields) |*location, field| location.* = .{ .name = field.name, .function = src.fn_name, .file = src.file, .line = src.line };
-    return locations;
-}
 
 comptime {
     if (build_options.diag) @export(&timedFsync, .{ .name = "f2z_diag_fsync" });
@@ -240,7 +229,6 @@ pub fn attach() void {
         std.log.err("diag: timer unavailable: {s}", .{@errorName(err)});
         return;
     };
-    if (comptime build_options.tracy) tracy.startup();
     attached = true;
     state.started_wall_ns = state.timer.read();
     state.last_summary_ns = state.started_wall_ns;
@@ -362,7 +350,6 @@ fn open(section: Section, counted: bool) Span {
         .section = section,
         .active = true,
         .counted = counted,
-        .tracy_zone = if (comptime build_options.tracy) tracy.zoneBegin(&tracy_locations[@intFromEnum(section)]) else .{},
         .wall_start_ns = state.timer.read(),
         .cpu_start_ns = clockNs(.THREAD_CPUTIME_ID),
         .outer_child_wall_ns = state.child_wall_ns,
@@ -390,7 +377,6 @@ pub fn leave(span: Span) void {
     }
     state.child_wall_ns = span.outer_child_wall_ns + wall_ns;
     state.child_cpu_ns = span.outer_child_cpu_ns + cpu_ns;
-    if (comptime build_options.tracy) tracy.zoneEnd(span.tracy_zone);
 }
 
 fn bucketIndex(ns: u64) usize {
@@ -402,7 +388,6 @@ pub fn event(kind: Event, detail: EventDetail) void {
     if (!attached) return;
     const index = @intFromEnum(kind);
     state.total.events[index] += 1;
-    @import("diag_events.zig").report(@tagName(kind), detail.subject, detail.cause, detail.detail, detail.value);
     if (state.journal == null) return;
     if (state.window_event_lines[index] >= event_lines_per_window) {
         state.total.events_suppressed += 1;
@@ -448,7 +433,6 @@ fn writeLine(bytes: []const u8) void {
 
 pub fn emitIfDue() void {
     if (!attached) return;
-    if (comptime build_options.tracy) tracy.frameMark();
     const now_ns = state.timer.read();
     if (now_ns -| state.last_publish_ns >= publish_interval_ns) {
         state.last_publish_ns = now_ns;

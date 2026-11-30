@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Builds the fail2zig executable with SQLite compiled in, and defines the test, probe, fixture and diagnostic-marker check steps.
-// Holds: -Ddiag=true is refused when -Dstrip, RELEASE_TAG or a tag ref marks a release build, and -Dtracy is refused without -Ddiag.
+// Holds: -Ddiag=true is refused when -Dstrip, RELEASE_TAG or a tag ref marks a release build.
 
 const std = @import("std");
 
@@ -40,11 +40,6 @@ pub fn build(b: *std.Build) void {
         std.debug.print("error: -Ddiag=true is refused for a release build ({s})\n", .{signal});
         std.process.exit(1);
     };
-    const tracy = b.option(bool, "tracy", "Profile the diagnostic build with the Tracy client; requires -Ddiag=true") orelse false;
-    if (tracy and !diag) {
-        std.debug.print("error: -Dtracy=true requires -Ddiag=true\n", .{});
-        std.process.exit(1);
-    }
 
     const sqlite = b.addStaticLibrary(.{
         .name = "sqlite3",
@@ -62,7 +57,6 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", if (diag) fail2zig_version ++ "+diag" else fail2zig_version);
     build_options.addOption(bool, "diag", diag);
-    build_options.addOption(bool, "tracy", tracy);
 
     const shared_mod = b.addModule("shared", .{
         .root_source_file = b.path("shared/root.zig"),
@@ -90,19 +84,6 @@ pub fn build(b: *std.Build) void {
     engine_mod.addImport("build_options", build_options_mod);
     engine_mod.addImport("cli", client_mod);
     engine_mod.linkLibrary(sqlite);
-    if (tracy) if (b.lazyDependency("tracy", .{})) |tracy_dep| {
-        const tracy_client = b.addStaticLibrary(.{
-            .name = "tracy",
-            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true }),
-        });
-        tracy_client.root_module.addCSourceFile(.{
-            .file = tracy_dep.path("public/TracyClient.cpp"),
-            // Why: Zig's C UBSan trap (ud1) fires in Tracy's queue dequeue switch and freezes the daemon.
-            .flags = &.{ "-fno-sanitize=undefined", "-DTRACY_ENABLE", "-DTRACY_TIMER_FALLBACK", "-DTRACY_NO_BROADCAST", "-DTRACY_ONLY_LOCALHOST", "-DTRACY_DELAYED_INIT", "-DTRACY_MANUAL_LIFETIME" },
-        });
-        engine_mod.link_libcpp = true;
-        engine_mod.linkLibrary(tracy_client);
-    };
 
     const engine_exe = b.addExecutable(.{
         .name = "fail2zig",

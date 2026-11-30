@@ -27,10 +27,9 @@ Evidence goes to `.project/diag-runs/<UTC time>-[rig-]<scenario>-<check>[-label]
 1. Refuses if another `diag-run` on this host holds `.zig-cache/diag-run-target.lock`, or the running target holds `/run/f2z-diag-run.lock`.
 2. `pve.py rollback <scenario>`, then `start` if the snapshot is disk-only; waits for SSH (key and option rule from `tech-stack.md`), restarts `systemd-timesyncd` and refuses to go on unless the target clock is within 1 s of the dev host (a memory snapshot resumes up to an hour behind). Both offsets go in `summary.md`.
 3. Takes the target lock, stages the binary and this folder under `/var/tmp/f2z-diag/<run>/`, and runs `lib/target.sh prepare`.
-4. For a `+diag` binary sets `FAIL2ZIG_DIAG_DIR` and `FAIL2ZIG_DIAG_DSN` (from `GLITCHTIP_DSN` in `.devops/.env`, sent over SSH stdin and stored in a root-only environment file). In candidate mode the namespace has only loopback, so the DSN points at `127.0.0.1:18000`, bridged to GlitchTip through a Unix socket.
+4. For a `+diag` binary sets `FAIL2ZIG_DIAG_DIR`, where the build writes its JSON-lines event journal.
 5. Runs the check for the window, then collects `status.json`, `jails.json`, the diag JSONL, the unit's journal as `daemon.log`, `support-bundle.json` (a binary without the command records the failure in `support-bundle.err`) and `unit-status.txt`.
-6. Saves Grafana's "f2z-target overview" for the window plus a minute each side: `grafana/overview.png` when the image renderer is installed, otherwise every panel's query result as JSON (the renderer is not installed today).
-7. Always, even after a failure or Ctrl-C: `pve.py rollback baseline`, `start`, the same clock step, and confirms `fail2zig` is active before writing `summary.md`.
+6. Always, even after a failure or Ctrl-C: `pve.py rollback baseline`, `start`, the same clock step, and confirms `fail2zig` is active before writing `summary.md`.
 
 A target run takes the window plus 3 to 7 minutes: two rollbacks, and the candidate's start (0.4.7 needed 229 s to install 2,040 bans into the empty `f2z-diag` namespace on `v047-idle-2k-ram`). Nobody else uses the target meanwhile (`tech-stack.md`).
 

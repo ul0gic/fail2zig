@@ -62,9 +62,8 @@ those two can mutate protection.
 The daemon and its tools start no other programs. Every external program is run
 with a fixed argument array, never through a shell. `support-bundle` additionally
 runs `journalctl` and `nft --version` to describe the host; a missing `nft` is
-recorded in the bundle and affects nothing else. The build has one optional
-dependency, the Tracy profiler, linked only in a diagnostic build and never in a
-release.
+recorded in the bundle and affects nothing else. The build has no
+external dependencies.
 
 ## Platform qualification
 

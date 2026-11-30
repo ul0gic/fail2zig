@@ -12,7 +12,7 @@ const cli = @import("cli");
 
 const log_level = @import("platform/log_level.zig");
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = configuredLog };
-pub const panic = if (build_options.diag) std.debug.FullPanic(@import("diag/diag_events.zig").panic) else std.debug.FullPanic(std.debug.defaultPanic);
+pub const panic = std.debug.FullPanic(std.debug.defaultPanic);
 
 fn configuredLog(comptime level: std.log.Level, comptime scope: @Type(.enum_literal), comptime format: []const u8, args: anytype) void {
     if (!log_level.enabled(level)) return;

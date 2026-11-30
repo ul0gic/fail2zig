@@ -7,7 +7,6 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
-ENV_FILE="$ROOT/.devops/.env"
 PVE="$ROOT/.devops/proxmox/pve.py"
 TARGET=ul0gic@172.16.150.253
 SSH_OPTS=(-i "$HOME/.ssh/id_ed25519_p33ker" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -o BatchMode=yes -o ConnectTimeout=10)
@@ -62,13 +61,7 @@ exec > >(tee -a "$RUN/diag-run.log") 2>&1
 say() { echo "diag-run: $*"; }
 say "run $RUN_ID: $VERSION (diag $DIAG), sha256 $SHA, check $CHECK for $MINUTES min"
 
-DSN=""
-if [ "$DIAG" = yes ]; then
-  DSN=$(sed -n 's/^GLITCHTIP_DSN=//p' "$ENV_FILE")
-  [ -n "$DSN" ] || say "no GLITCHTIP_DSN in .devops/.env; anomalies stay local"
-fi
-
-WINDOW_START=""; WINDOW_END=""; PREP="not reached"; FINAL="not reached"; GRAFANA="not applicable"; CLOCK=""
+WINDOW_START=""; WINDOW_END=""; PREP="not reached"; FINAL="not reached"; CLOCK=""
 
 summary() {
   local result where
@@ -90,7 +83,6 @@ summary() {
     echo "| Preparation | $PREP |"
     echo "| Target clock offset | ${CLOCK:-not measured} |"
     echo "| Afterwards | $FINAL |"
-    echo "| Grafana | $GRAFANA |"
     echo
     echo "Files: $(cd "$RUN" && find . -type f ! -name summary.md | sed 's|^\./||' | sort | tr '\n' ' ')"
   } > "$RUN/summary.md"
@@ -102,17 +94,11 @@ if [ "$RIG" = 1 ]; then
   WORK="$ROOT/.zig-cache/diag-rig/$RUN_ID"
   SOCKDIR="${XDG_RUNTIME_DIR:-/tmp}/f2zd/$(printf %s "$RUN" | sha256sum | cut -c1-10)"
   rm -rf "$SOCKDIR"; mkdir -p "$WORK" "$SOCKDIR"; chmod 700 "$WORK" "$SOCKDIR"
-  BRIDGE=""
-  if [ -n "$DSN" ]; then
-    socat "UNIX-LISTEN:$SOCKDIR/dsn.sock,fork,mode=600" "TCP:$(echo "$DSN" | sed -E 's#^https?://[^@/]+@([^/]+)/.*#\1#')" &
-    BRIDGE=$!
-  fi
   PREP="rig work $WORK, socket dir $SOCKDIR, scenario $SCENARIO"
   WINDOW_START=$(date +%s%3N)
-  F2Z_DSN="$DSN" unshare --user --map-root-user --net bash "$HERE/lib/rig-session.sh" \
+  unshare --user --map-root-user --net bash "$HERE/lib/rig-session.sh" \
     "$BINARY" "$WORK" "$SOCKDIR" "$SCENARIO" "$CHECK" "$SECS" "$NLMON" "$RUN"
   WINDOW_END=$(date +%s%3N)
-  [ -n "$BRIDGE" ] && kill "$BRIDGE" 2>/dev/null
   rm -rf "$SOCKDIR"
   FINAL="rig namespace gone with its processes; state kept in $WORK"
   summary
@@ -183,7 +169,7 @@ sync_clock "$SCENARIO" || exit 4
 STAGE=/var/tmp/f2z-diag/$RUN_ID
 tar -C "$HERE" -c lib checks gen kernel | remote "sudo -n install -d -m 0700 $STAGE && sudo -n tar -m -C $STAGE -x"
 remote "sudo -n tee $STAGE/fail2zig >/dev/null && sudo -n chmod 0755 $STAGE/fail2zig" < "$BINARY" || exit 4
-PREP=$(printf '%s\n' "$DSN" | remote "sudo -n bash $STAGE/lib/target.sh prepare $MODE $STAGE $SCENARIO $SECS $NLMON 2>&1" | tee "$RUN/prepare.log" | grep -E 'ready after|restart took' | tr '\n' ' ')
+PREP=$(remote "sudo -n bash $STAGE/lib/target.sh prepare $MODE $STAGE $SCENARIO $SECS $NLMON 2>&1" < /dev/null | tee "$RUN/prepare.log" | grep -E 'ready after|restart took' | tr '\n' ' ')
 if ! grep -q 'ready after' "$RUN/prepare.log"; then
   PREP="failed: $(tail -n 5 "$RUN/prepare.log" | tr '\n' ' ')"
   exit 4
@@ -195,4 +181,3 @@ WINDOW_END=$(date +%s%3N)
 remote "sudo -n bash $STAGE/lib/target.sh collect $STAGE" >> "$RUN/prepare.log" 2>&1
 remote "sudo -n tar -C $STAGE -c out check" | tar -C "$RUN" -x
 mv "$RUN"/out/* "$RUN"/ && rmdir "$RUN/out"
-GRAFANA=$("$HERE/lib/grafana-save.py" "$ENV_FILE" $((WINDOW_START - 60000)) $((WINDOW_END + 60000)) "$RUN/grafana" 2>&1 | tail -n1)

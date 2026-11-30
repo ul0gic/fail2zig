@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
 # Does:  Starts the daemon under a generated config in the rig namespace, runs one check against it and collects status evidence.
-# Holds: The diagnostic DSN is unset in this shell before the check runs, so the check and its children never inherit it.
+# Holds: The daemon and the check run inside the caller's network namespace, where only loopback exists.
 
 set -u
 umask 077
@@ -47,17 +47,7 @@ maxretry = 1
 EOF
 ip link set lo up
 diag=0; "$BIN" --version | grep -q '+diag' && diag=1
-FWD=""
-if [ "$diag" = 1 ]; then
-  export FAIL2ZIG_DIAG_DIR="$WORK/diag"
-  if [ -n "${F2Z_DSN:-}" ]; then
-    # Why: Only loopback exists here, so the DSN host becomes 127.0.0.1:18000, a forwarder to the Unix socket bridged outside the namespace.
-    socat TCP-LISTEN:18000,bind=127.0.0.1,reuseaddr,fork "UNIX-CONNECT:$SOCKDIR/dsn.sock" &
-    FWD=$!
-    export FAIL2ZIG_DIAG_DSN; FAIL2ZIG_DIAG_DSN=$(echo "$F2Z_DSN" | sed -E 's#^(https?://[^@/]+@)[^/]+#\1127.0.0.1:18000#')
-  fi
-fi
-unset F2Z_DSN
+if [ "$diag" = 1 ]; then export FAIL2ZIG_DIAG_DIR="$WORK/diag"; fi
 STARTED_AT=$EPOCHREALTIME
 "$BIN" --config "$WORK/config.toml" > "$WORK/daemon.stdout" 2>&1 &
 DPID=$!
@@ -67,7 +57,6 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 READY_AT=$EPOCHREALTIME
-unset FAIL2ZIG_DIAG_DSN
 if ! kill -0 "$DPID" 2>/dev/null; then
   echo "fail: daemon exited during startup: $(tail -n 3 "$WORK/daemon.stdout" | tr '\n' ' ')" | tee "$RUN/check/result.txt"
   cp "$WORK/daemon.log" "$WORK/daemon.stdout" "$RUN/" 2>/dev/null
@@ -88,7 +77,6 @@ T0=$EPOCHREALTIME
 kill -TERM "$DPID" 2>/dev/null
 for _ in $(seq 1 300); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
 echo "rig: daemon stopped after $(awk -v a="$T0" -v b="$EPOCHREALTIME" 'BEGIN{printf "%.2f", b-a}') s"
-[ -n "$FWD" ] && kill "$FWD" 2>/dev/null
 cp "$WORK/daemon.log" "$RUN/daemon.log"
 [ -f "$WORK/diag/fail2zig-diag.jsonl" ] && cp "$WORK/diag/fail2zig-diag.jsonl" "$RUN/"
 exit 0

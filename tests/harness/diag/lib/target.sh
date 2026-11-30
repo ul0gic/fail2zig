@@ -13,7 +13,6 @@ ETC=/etc/f2z-diag
 FWD=/run/f2z-diag-fwd
 METRICS_ADDR=172.16.150.253
 METRICS_PORT=9108
-DSN_PORT=18000
 INSTALLED_CONFIG=/etc/fail2zig/config.toml
 
 log() { echo "target: $*"; }
@@ -39,25 +38,16 @@ wait_ready() {
   return 1
 }
 
-dsn_env() {
-  local dsn=$1 dir=$2 netns=$3
+diag_env() {
+  local dir=$1
   install -d -m 0755 "$ETC"
   install -d -o fail2zig -g fail2zig -m 0700 "$dir"
-  { echo "FAIL2ZIG_DIAG_DIR=$dir"; [ -n "$dsn" ] && echo "FAIL2ZIG_DIAG_DSN=$dsn"; } > "$ETC/diag.env"
+  echo "FAIL2ZIG_DIAG_DIR=$dir" > "$ETC/diag.env"
   chmod 0600 "$ETC/diag.env"
-  [ -n "$dsn" ] || return 0
-  if [ "$netns" = 1 ]; then
-    # Why: The candidate namespace has only loopback, so the DSN host becomes 127.0.0.1:18000, bridged by a Unix socket to the upstream.
-    local upstream; upstream=$(echo "$dsn" | sed -E 's#^https?://[^@/]+@([^/]+)/.*#\1#')
-    install -d -m 0700 "$FWD"
-    forward f2z-diag-dsn-host socat "UNIX-LISTEN:$FWD/dsn.sock,fork,mode=600" "TCP:$upstream"
-    forward f2z-diag-dsn-ns ip netns exec "$NS" socat "TCP-LISTEN:$DSN_PORT,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$FWD/dsn.sock"
-    sed -i -E "s#^(FAIL2ZIG_DIAG_DSN=https?://[^@/]+@)[^/]+#\1127.0.0.1:$DSN_PORT#" "$ETC/diag.env"
-  fi
 }
 
 prepare_candidate() {
-  local stage=$1 dsn=$2 diag=$3
+  local stage=$1 diag=$2
   install -d -m 0755 "$LIBEXEC" "$ETC"
   install -o root -g root -m 0755 "$stage/fail2zig" "$LIBEXEC/fail2zig"
   ip netns add "$NS"
@@ -85,7 +75,7 @@ prepare_candidate() {
          -e "s#^\[Service\]#[Service]\nNetworkNamespacePath=/run/netns/$NS\nEnvironmentFile=-$ETC/diag.env#" \
          -e '/^\[Install\]/,$d' \
          "$(systemctl show -P FragmentPath fail2zig)" > /run/systemd/system/f2z-diag.service
-  if [ "$diag" = 1 ]; then dsn_env "$dsn" /var/lib/f2z-diag/diag 1; fi
+  if [ "$diag" = 1 ]; then diag_env /var/lib/f2z-diag/diag; fi
   systemctl daemon-reload
   start_unit start f2z-diag
   install -d -m 0700 "$FWD"
@@ -96,14 +86,14 @@ prepare_candidate() {
 }
 
 prepare_upgrade() {
-  local stage=$1 dsn=$2 diag=$3
+  local stage=$1 diag=$2
   cp -p /usr/local/bin/fail2zig /usr/local/bin/fail2zig.diag-run-prev
   install -o root -g root -m 0755 "$stage/fail2zig" /usr/local/bin/fail2zig
   local dropin=/run/systemd/system/fail2zig.service.d/diag-run.conf
   install -d /run/systemd/system/fail2zig.service.d
   printf '[Service]\n' > "$dropin"
   if [ "$diag" = 1 ]; then
-    dsn_env "$dsn" /var/lib/fail2zig/diag 0
+    diag_env /var/lib/fail2zig/diag
     printf 'EnvironmentFile=-%s/diag.env\n' "$ETC" >> "$dropin"
   fi
   local mbind mport
@@ -135,10 +125,9 @@ case "$1" in
     ;;
   prepare)
     MODE=$2; STAGE=$3; SCENARIO=$4; SECS=$5; NLMON=$6
-    IFS= read -r DSN || true
     diag=0; "$STAGE/fail2zig" --version | grep -q '+diag' && diag=1
     install -d -m 0700 "$STAGE/out" "$STAGE/check"
-    "prepare_$MODE" "$STAGE" "$DSN" "$diag"
+    "prepare_$MODE" "$STAGE" "$diag"
     wait_ready "$BIN" "$SOCK" || { log "daemon not ready within 1200 s"; systemctl status "$UNIT" --no-pager | tail -n 20; exit 4; }
     READY_AT=$EPOCHREALTIME
     log "$UNIT ready after $(awk -v a="$STARTED_AT" -v b="$READY_AT" 'BEGIN{printf "%.1f", b-a}') s, diag=$diag"
