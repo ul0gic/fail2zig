@@ -581,23 +581,30 @@ fn processFileImpl(self: *Session, path: []const u8) Error!void {
     if (st.size < 0 or @as(u64, @intCast(st.size)) > max_file_bytes) return error.InputTooLarge;
 
     const width = self.options.encoding.width();
+    const window_bytes = max_line_bytes + width;
     const buf = try self.allocator.alloc(u8, read_chunk + max_line_bytes + 4);
     defer self.allocator.free(buf);
+    var start: usize = 0;
     var len: usize = 0;
     var offset: u64 = 0;
     var line_no: u64 = 0;
     var eof = false;
     var skipping = false;
     while (true) {
-        if (!eof and len < buf.len) {
+        // Why: Consuming by index and compacting only when less than one window is left keeps the bytes copied linear in the file size.
+        if (!eof and len - start < window_bytes) {
+            @memmove(buf[0 .. len - start], buf[start..len]);
+            len -= start;
+            start = 0;
             const n = file.readStreaming(io, &.{buf[len..]}) catch |err| switch (err) {
                 error.EndOfStream => 0,
                 else => return error.InputUnreadable,
             };
             if (n == 0) eof = true else len += n;
         }
-        if (len == 0) break;
-        const window = buf[0..@min(len, max_line_bytes + width)];
+        const avail = buf[start..len];
+        if (avail.len == 0) break;
+        const window = avail[0..@min(avail.len, window_bytes)];
         const framed = text.frame(self.options.encoding, window, offset) catch null;
         if (framed) |f| {
             if (skipping) {
@@ -608,34 +615,32 @@ fn processFileImpl(self: *Session, path: []const u8) Error!void {
                 try self.processBytes(line_no, f.payload, offset);
             }
             offset += f.consumed;
-            std.mem.copyForwards(u8, buf[0 .. len - f.consumed], buf[f.consumed..len]);
-            len -= f.consumed;
+            start += f.consumed;
             continue;
         }
-        if (eof and len <= max_line_bytes) {
+        if (eof and avail.len <= max_line_bytes) {
             if (!skipping and line_no < self.options.max_lines) {
                 line_no += 1;
-                const tail = buf[0 .. len - (len % width)];
+                const tail = avail[0 .. avail.len - (avail.len % width)];
                 try self.processBytes(line_no, tail, offset);
             }
             break;
         }
-        if (len < buf.len and !eof) continue;
+        if (!eof and avail.len < window_bytes) continue;
         if (!skipping) {
             if (line_no == self.options.max_lines) break;
             line_no += 1;
             try self.record(line_no, .reject, "line_too_long", null, null, null, null, null, null);
             skipping = true;
         }
-        var drop = len - (len % width);
-        if (text.frame(self.options.encoding, buf[0..drop], offset) catch null) |f| {
+        var drop = avail.len - (avail.len % width);
+        if (text.frame(self.options.encoding, avail[0..drop], offset) catch null) |f| {
             drop = f.consumed;
             skipping = false;
         }
         offset += drop;
-        std.mem.copyForwards(u8, buf[0 .. len - drop], buf[drop..len]);
-        len -= drop;
-        if (eof and len == 0) break;
+        start += drop;
+        if (eof and start == len) break;
     }
     self.report.lines_read = line_no;
 }
