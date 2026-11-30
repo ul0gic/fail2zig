@@ -1,3 +1,84 @@
+# fail2zig v0.4.12
+
+Version 0.4.12 is a toolchain release. fail2zig is built with Zig 0.17.1 and
+released for x86_64 and aarch64 only. The installer can upgrade an existing
+installation again, and `rule-test` and ban tables are faster on large inputs. The
+state format is unchanged from 0.4.10. How bans are detected and enforced is
+unchanged.
+
+## Changes
+
+- Build with Zig 0.17.1. Building from source needs Zig 0.17.1 instead of 0.14.1.
+  Commands, configuration and the state format are unchanged.
+- Release x86_64 and aarch64 only. A release has 10 assets. ARM hard float and
+  both MIPS targets are no longer built; on those hosts the installer stops before
+  changing anything, and they stay on 0.4.11.
+- Fix the installer's upgrade path. From v0.4.9 to v0.4.11, the download path
+  refused every host that already had a configuration, with `configuration does not
+  validate with this release`, because it ran the downloaded executable before
+  making it executable. It now makes it executable first, and when a configuration
+  is invalid it shows the validator's own message.
+- Speed up `rule-test` on large files. Testing a rule against a 400,000-line sshd
+  log takes 1.7 s instead of about 9 s on the development host. The result is the
+  same.
+- Write `list` and `history` tables in blocks instead of one write per cell and
+  padding space. On the lab host, `list` of 5,001 bans into a terminal takes 0.28 s
+  instead of 0.65 to 0.94 s, and `list --details` makes 124 writes instead of
+  155,458. The output is byte for byte the same.
+- Stop re-reading a jail's configured `banip` entries and their deadlines on a
+  `list` page made up only of live bans.
+- Print support-bundle numbers without an exponent: a value the previous build
+  wrote as `1e0` is now `1`.
+
+## Upgrade and compatibility
+
+A v0.4.10 or v0.4.11 state is at schema 29 and is opened as it is: no upgrade step,
+no backup, no extra time at the first start. Older states take the same steps as
+before, described in the [upgrade guide](docs/guides/upgrading.md). v0.4.7 remains
+the minimum supported upgrade source.
+
+Use the current installer. The `install.sh` shipped with v0.4.9, v0.4.10 and
+v0.4.11 refuses to upgrade a host that has a configuration; fetch the installer
+from `main` as the [installation guide](docs/operations/installation.md) shows, or
+use this release's `install.sh`.
+
+Returning to v0.4.11 or v0.4.10 needs no backup, because all three releases use
+schema 29: reinstall the older executable and start it. Hosts on ARM hard float or
+MIPS stay on 0.4.11.
+
+## Known limitations
+
+- The limitations listed for v0.4.11 still apply.
+
+## Verification scope
+
+After the toolchain change, the local checks passed: compile checks of the normal
+and diagnostic builds, the assembled suite (86 passed, 9 kernel-gated skips), the
+firewall parser suites (44 passed, 17 skips), the 129 release checks, and a command
+smoke of both release targets, aarch64 under QEMU. These ran before the fixes to
+`rule-test`, the table output, `list` paging and the installer.
+
+On the Debian 13 lab host, with a build of this code that differs from the release
+only in its version string:
+
+- An installed service with sixteen jails and 5,001 bans, upgraded from the same
+  source built with Zig 0.14.1, started in 18.6 seconds with every ban in the
+  kernel, applied and lifted a manual ban, answered `history --details` with the
+  matched line, stopped in 0.3 seconds and restarted in 17.6 seconds with all bans
+  still in the kernel.
+- The release lifecycle passed on nftables, ipset and iptables: a detected ban
+  blocked TCP and its expiry restored it, and on nftables also manual ban and
+  unban, overlapping ownership across a restart, an IPv6 ban and a daemon with
+  metrics disabled.
+- A 288 MiB state written by a 0.4.8 development build, holding 65,536 bans that
+  had all expired, was upgraded at start. The daemon was ready after 419 seconds
+  with every expired ban settled, stopped in 0.9 seconds and restarted in 13.2
+  seconds. Memory with 65,536 live bans was not measured.
+
+Not yet run: the upgrade from the published v0.4.11 with the 0.4.12 executable,
+the assembled suites on the final tree, the hosted CI on this tree, and a host
+reboot.
+
 # fail2zig v0.4.11
 
 Version 0.4.11 is a fix release. `history` works again after retention has

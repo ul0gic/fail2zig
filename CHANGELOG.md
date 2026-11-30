@@ -13,6 +13,50 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.4.12 — unreleased
+
+**Built with Zig 0.17.1 for x86_64 and aarch64, and an installer that upgrades again**
+
+A toolchain release. fail2zig is now built with Zig 0.17.1 and released for x86_64
+and aarch64 only. The installer can upgrade an existing installation again, and
+`rule-test` and ban tables are faster on large inputs. The state format is
+unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
+
+### Removed {fix}
+
+- `release` **ARM hard float and MIPS are no longer released.** A release ships
+  `x86_64-linux-musl` and `aarch64-linux-musl` and has 10 assets. On any other
+  architecture the installer stops before changing anything. Hosts on
+  `arm-linux-musleabihf`, `mips-linux-musleabi` or `mipsel-linux-musleabi` stay on
+  0.4.11.
+
+### Changed {feat}
+
+- `build` **Built with Zig 0.17.1.** Building from source needs Zig 0.17.1 instead
+  of 0.14.1. Commands, configuration and the state format are unchanged.
+
+### Fixed {fix}
+
+- `install` **The installer upgrades an existing installation again.** From v0.4.9
+  to v0.4.11, the installer's download path refused every host that already had a
+  configuration, with `configuration does not validate with this release`, even
+  when the configuration was valid: it ran the downloaded executable before making
+  it executable. It now runs the check, and when a configuration is invalid it
+  shows the validator's own message.
+
+### Performance {perf}
+
+- `rule-test` **Large files are much faster.** Testing a rule against a
+  400,000-line sshd log takes 1.7 s instead of about 9 s with the same source built
+  by the previous toolchain, on the development host. The result is the same.
+- `list` **Ban tables are written in blocks.** `list` and `history` tables went out
+  one cell and one padding space at a time. On the lab host, `list` of 5,001 bans
+  into a terminal takes 0.28 s instead of 0.65 to 0.94 s, and `list --details`
+  makes 124 writes instead of 155,458. The output is unchanged.
+- `list` **Less repeated work for large jails.** A `list` page made up only of live
+  bans no longer re-reads the jail's configured `banip` entries and their stored
+  deadlines, work the daemon used to repeat on every page.
+
 ## 0.4.11 — 2026-11-17
 
 **`history` keeps working after retention, and the documentation an operator needs**

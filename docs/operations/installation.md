@@ -49,11 +49,11 @@ requires `journalctl`; iptables and ipset backends require their host tools.
 
 If the installer is unsuitable, download only the needed executable and support
 files from the same release, then verify each against `SHA256SUMS` before use. For
-v0.4.11 on x86_64:
+v0.4.12 on x86_64:
 
 ```bash
 set -euo pipefail
-VERSION=v0.4.11
+VERSION=v0.4.12
 ARCH=x86_64-linux-musl
 BASE="https://github.com/ul0gic/fail2zig/releases/download/${VERSION}"
 for file in \
