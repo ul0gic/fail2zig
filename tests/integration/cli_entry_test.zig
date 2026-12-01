@@ -744,8 +744,22 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
     defer a.free(health_after);
     try testing.expect(std.mem.indexOf(u8, health_after, "\"ready\":true") != null);
 
+    // Why: The daemon writes its file log on a 250 ms drain timer, so it can report ready before the first line reaches the file.
+    var logged = false;
+    var log_wait = try shared_module.clock.Timer.start();
+    while (log_wait.read() < 5 * std.time.ns_per_s) {
+        const first = std.Io.Dir.cwd().statFile(io, log_file, .{}) catch {
+            shared_module.clock.sleep(50 * std.time.ns_per_ms);
+            continue;
+        };
+        if (first.size > 0) {
+            logged = true;
+            break;
+        }
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
+    }
+    try testing.expect(logged);
     var stat = try std.Io.Dir.cwd().statFile(io, log_file, .{});
-    try testing.expect(stat.size > 0);
     const rotated = try std.fmt.allocPrint(a, "{s}.1", .{log_file});
     defer a.free(rotated);
     try std.Io.Dir.cwd().rename(log_file, std.Io.Dir.cwd(), rotated, io);
