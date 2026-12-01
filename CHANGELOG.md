@@ -15,9 +15,11 @@ Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 
 ## 0.4.12 — unreleased
 
-**Built with Zig 0.17.1 for x86_64 and aarch64, and an installer that upgrades again**
+**A start-up fix for thousands of bans; built with Zig 0.17.1 for x86_64 and aarch64**
 
-A toolchain release. fail2zig is now built with Zig 0.17.1 and released for x86_64
+A fix and toolchain release. A daemon that had to put thousands of bans back into
+the kernel at start could refuse to start in 0.4.11; it now starts, and it starts
+and restarts faster. fail2zig is now built with Zig 0.17.1 and released for x86_64
 and aarch64 only. The installer can upgrade an existing installation again, and
 `rule-test` and ban tables are faster on large inputs. The state format is
 unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
@@ -37,6 +39,14 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
 
 ### Fixed {fix}
 
+- `startup` **The daemon starts when it must restore thousands of bans.** At start
+  the daemon recorded the kernel's acknowledgement of each group of up to 1,024
+  restored bans in one storage transaction. With thousands of bans that
+  transaction could exceed its work limit: the daemon stopped with `startup
+  recovery failed: Interrupted; refusing to start`, and systemd restarted it in a
+  loop. Acknowledgements are now recorded in groups of at most 64. On the lab
+  host, a 5,001-ban state on which 0.4.11 failed 34 of 34 attempts starts in 23
+  seconds.
 - `install` **The installer upgrades an existing installation again.** From v0.4.9
   to v0.4.11, the installer's download path refused every host that already had a
   configuration, with `configuration does not validate with this release`, even
@@ -46,6 +56,10 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
 
 ### Performance {perf}
 
+- `startup` **Faster start and restart with many bans.** Start-up no longer pauses
+  between its checks of each log source, and repeats less work while it restores
+  bans. On the lab host, restarting with 5,001 bans takes 3.3 seconds instead of
+  18.7 seconds with 0.4.11.
 - `rule-test` **Large files are much faster.** Testing a rule against a
   400,000-line sshd log takes 1.7 s instead of about 9 s with the same source built
   by the previous toolchain, on the development host. The result is the same.

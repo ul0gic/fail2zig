@@ -90,6 +90,7 @@ file**. Deleting it discards every ban, every read position and the history.
 | `the service cannot write the state directory '...'` | The systemd unit does not grant write access to a custom directory. | Add the override from [custom state directory under systemd](../operations/installation.md#custom-state-directory-under-systemd). |
 | `InvalidRetryPolicy` | A stored policy record is malformed. | Do not edit the state. Collect a support bundle and report it. |
 | `RestoreRequired` | A record commit was rolled back and the pipeline could not resume. | Restart once. If it repeats, collect a support bundle and report it. |
+| `Interrupted` | A storage step at start exceeded its work limit. v0.4.11 did this when it put thousands of bans back into the kernel. | On v0.4.11, install 0.4.12 or later and start the service; it resumes from the same state. On a later release, restart once; if it repeats, collect a support bundle and report it. |
 
 A `state_file` on tmpfs or under `/run` logs
 `state will not survive restart; use /var/lib/fail2zig` as a warning. The daemon
