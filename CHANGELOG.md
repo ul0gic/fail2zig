@@ -13,7 +13,7 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
-## 0.4.12 — unreleased
+## 0.4.12 — 2026-12-01
 
 **A start-up fix for thousands of bans; built with Zig 0.17.1 for x86_64 and aarch64**
 
