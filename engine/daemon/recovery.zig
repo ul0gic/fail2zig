@@ -106,7 +106,11 @@ pub fn Methods(comptime Coordinator: type) type {
                         if (failure == error.SourceRepairPending) return false;
                         return failure;
                     };
-                    return self.validation_phase == .done;
+                    if (self.validation_phase != .done) {
+                        // Why: A successful partial turn advanced validation, so the next worker turn resumes it without the idle wait.
+                        self.effect_backlog = true;
+                        return false;
+                    }
                 },
             }
             return true;
