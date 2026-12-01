@@ -125,6 +125,7 @@ pub const Manager = struct {
     staged_count: usize = 0,
     staged_revision: ?u64 = null,
     staged_epoch: u64 = 0,
+    staged_data_version: i64 = 0,
     cached_epoch: ?u64 = null,
     view_authority: ViewAuthority = .none,
     staged_authority: ViewAuthority = .none,

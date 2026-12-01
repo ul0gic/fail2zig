@@ -389,6 +389,10 @@ pub fn Methods(comptime Store: type) type {
             return try decodeEffectWithOwners(self, &row, installation, owners);
         }
         pub fn effectPage(self: *Store, after: ?effects.Hash, expected_revision: ?u64, output: []effects.Entry) Error!effects.Page {
+            return self.effectPageWithOwners(after, expected_revision, output, {});
+        }
+        // Holds: The visitor sees the validated owners only while their effect's page transaction is open.
+        pub fn effectPageWithOwners(self: *Store, after: ?effects.Hash, expected_revision: ?u64, output: []effects.Entry, visitor: anytype) Error!effects.Page {
             if (output.len == 0 or output.len > effects.max_page) return error.EffectCapacity;
             try self.beginRead();
             errdefer self.rollback();
@@ -417,7 +421,10 @@ pub fn Methods(comptime Store: type) type {
                     more = true;
                     break;
                 }
-                output[count] = try self.decodeEffect(&row, installation);
+                var owners: [effects.max_page]effects.Owner = undefined;
+                const found = try decodeEffectWithOwners(self, &row, installation, &owners);
+                output[count] = found.entry;
+                if (comptime @TypeOf(visitor) != void) visitor.visit(count, found.owners);
                 count += 1;
             }
             try self.commitTransaction();

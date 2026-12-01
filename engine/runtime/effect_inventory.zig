@@ -59,38 +59,40 @@ pub fn Methods(comptime Manager: type) type {
             return held.start_us > sent_wall;
         }
         pub fn refreshMatch(self: *Manager, index: usize) !void {
+            _ = try refreshMatchAndCheckPresence(self, index);
+        }
+        fn refreshMatchAndCheckPresence(self: *Manager, index: usize) !bool {
             const held = &(self.inventory orelse {
                 self.matched[index] = false;
-                return;
+                return false;
             });
             const entry = self.live[index];
-            const matched = self.inspector.matchesSnapshot(&held.snapshot, self.token(entry, entry.desired), held.start_us, held.end_us) catch |failure| {
+            const result = self.inspector.compareSnapshot(&held.snapshot, self.token(entry, entry.desired), held.start_us, held.end_us) catch |failure| {
                 if (transientReadback(failure)) {
                     self.recordFirewallDirect(.readback, failure);
                     self.dropInventory();
                     self.matched[index] = false;
-                    return;
+                    return false;
                 }
                 self.recordObservationFailure(.readback, failure);
-                return propagateFirewall(void, failure);
+                return propagateFirewall(bool, failure);
             };
             // Why: An absence that stops matching voids a retirement walk in progress, which restarts when inventory_discontinuity moves.
-            if (entry.desired == .absent and self.matched[index] and !matched) self.inventory_discontinuity +|= 1;
-            self.matched[index] = matched;
-            if (self.confirmed[index] != matched) self.view_revision +%= 1;
-            self.confirmed[index] = matched;
+            if (entry.desired == .absent and self.matched[index] and !result.matches_desired) self.inventory_discontinuity +|= 1;
+            self.matched[index] = result.matches_desired;
+            if (self.confirmed[index] != result.matches_desired) self.view_revision +%= 1;
+            self.confirmed[index] = result.matches_desired;
+            return result.present;
         }
         pub fn recount(self: *Manager) !bool {
             var confirmed_count: usize = 0;
             var installed: u32 = 0;
             for (self.live[0..self.count], 0..) |entry, index| {
-                try self.refreshMatch(index);
+                const present = try refreshMatchAndCheckPresence(self, index);
                 const held = &(self.inventory orelse return false);
-                if (entry.status == .applied and entry.desired.live(held.end_us) and self.confirmed[index]) confirmed_count += 1;
-                if (entry.desired.live(held.end_us)) if (try held.snapshot.find(entry.scope.canonical)) |found| {
-                    const installed_entry = held.snapshot.entries[found];
-                    if (installed_entry.scope == null or (installed_entry.effect_id != null and std.mem.eql(u8, &installed_entry.effect_id.?, &entry.scope_key))) installed += 1;
-                };
+                if (!entry.desired.live(held.end_us)) continue;
+                if (entry.status == .applied and self.confirmed[index]) confirmed_count += 1;
+                if (present) installed += 1;
             }
             if (self.inventory == null) return false;
             self.installed_live = installed;

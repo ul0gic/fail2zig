@@ -17,20 +17,21 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.InvalidArguments;
     const legacy = std.mem.eql(u8, args[1], "legacy");
-    const drift = std.mem.eql(u8, args[1], "drift");
-    const batch = std.mem.eql(u8, args[1], "batch");
+    const runtime_mode = std.meta.stringToEnum(RuntimeMode, args[1]);
     const rollback = std.mem.eql(u8, args[1], "rollback");
-    if (!legacy and !drift and !batch and !rollback and !std.mem.eql(u8, args[1], "reject")) return error.InvalidArguments;
+    if (!legacy and runtime_mode == null and !rollback and !std.mem.eql(u8, args[1], "reject")) return error.InvalidArguments;
     var ns: [std.fs.max_path_bytes]u8 = undefined;
     const parent_ns = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.NamespaceRequired;
     if (std.mem.eql(u8, ns[0..try std.Io.Dir.readLinkAbsolute(init.io, "/proc/self/ns/net", &ns)], parent_ns)) return error.NamespaceRequired;
     var store = try Store.openExisting(allocator, args[2]);
     defer store.close();
-    if (batch) {
-        store.runtime_path = args[2];
-        try store.configureRuntimeLimits();
+    if (runtime_mode) |mode| {
+        if (mode != .drift) {
+            store.runtime_path = args[2];
+            try store.configureRuntimeLimits();
+        }
+        return verifyRuntime(&store, mode);
     }
-    if (drift or batch) return verifyRuntime(&store, batch);
     if (rollback) return verifyRepairRollback(&store);
     const installation = try store.readInstallation() orelse return error.MissingInstallation;
     var entries: [effects.max_page]effects.Entry = undefined;
@@ -105,7 +106,9 @@ const HeldClock = struct {
     }
 };
 
-fn verifyRuntime(store: *Store, batch: bool) !void {
+const RuntimeMode = enum { drift, batch, expiry };
+
+fn verifyRuntime(store: *Store, mode: RuntimeMode) !void {
     if (comptime @hasDecl(engine, "native_effect_runtime")) {
         const runtime = engine.native_effect_runtime;
         const Name = engine.core.native_detection_record.Name;
@@ -128,7 +131,11 @@ fn verifyRuntime(store: *Store, batch: bool) !void {
         try manager.inspector.subscribe();
         manager.events_subscribed = manager.inspector.subscribed();
         manager.verify_interval_ns = 60 * std.time.ns_per_s;
-        if (batch) return verifyBatch(store, manager, bindings[0..count]);
+        switch (mode) {
+            .batch => return verifyBatch(store, manager, bindings[0..count]),
+            .expiry => return verifyExpiry(store, manager, bindings[0..count]),
+            .drift => {},
+        }
         try advance(manager, bindings[0..count], 10);
         if (!manager.events_subscribed or !manager.events_healthy) return error.EventSubscriptionRequired;
         const held = manager.inventory orelse return error.MissingInventory;
@@ -216,6 +223,87 @@ fn verifyBatch(store: *Store, manager: anytype, bindings: anytype) !void {
     if (!try receipts.row() or try receipts.signed(0) != expected - 1) return error.MissingRecoveryReceipt;
     var stdout = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
     try stdout.interface.print("ready=true kernel_entries={d} fresh_receipts={d} effect_revisions={d} acknowledged_batches={d}\n", .{ expected, expected - 1, revisions, manager.counters.acknowledged_batches });
+}
+
+const ExpiryClock = struct {
+    start_us: i64,
+    elapsed: shared.clock.Timer,
+
+    fn read(context: ?*anyopaque) i64 {
+        const self: *ExpiryClock = @ptrCast(@alignCast(context.?));
+        return self.start_us +| @as(i64, @intCast(self.elapsed.read() / std.time.ns_per_us));
+    }
+};
+
+fn verifyExpiry(store: *Store, manager: anytype, bindings: anytype) !void {
+    const expected = try store.integer("SELECT count(*) FROM native_effects WHERE lease_kind<>0;");
+    if (expected < 2 * Store.max_expiry_batch or expected > effects.max_effects) return error.ExpectedPreviouslyConfirmedBatch;
+    const keys = try store.allocator.alloc(effects.Hash, @intCast(expected));
+    defer store.allocator.free(keys);
+    var last_deadline = shared.clock.microTimestamp();
+    {
+        var rows = try store.statement(
+            "SELECT e.scope_key,e.canonical_scope,e.deadline_us FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id " ++
+                "WHERE e.lease_kind=1 AND i.status=3 AND EXISTS (SELECT 1 FROM confirmation_markers m JOIN effect_owners o USING(scope_key,jail,decision_id) " ++
+                "WHERE m.scope_key=e.scope_key AND o.lease_kind<>0);",
+        );
+        defer rows.deinit();
+        for (keys) |*key| {
+            if (!try rows.row()) return error.ExpectedPreviouslyConfirmedBatch;
+            _ = try inspection.legacyAddress((try store.decodeStoredScope(&rows, 1)).canonical);
+            key.* = try Store.effectBlob(&rows, 0, 32);
+            last_deadline = @max(last_deadline, try rows.signed(2));
+        }
+        if (try rows.row()) return error.ExpectedPreviouslyConfirmedBatch;
+    }
+    var clock = ExpiryClock{ .start_us = try std.math.add(i64, last_deadline, 1), .elapsed = try shared.clock.Timer.start() };
+    manager.wall = ExpiryClock.read;
+    manager.wall_context = &clock;
+    try manager.admit();
+    var empty = try manager.inspector.inspect();
+    defer empty.deinit();
+    if (empty.state != .owned or empty.entries.len != 0) return error.ExpectedEmptyOwnedFirewall;
+    var full_batches: usize = 0;
+    while (!manager.status.ready) {
+        if (clock.elapsed.read() >= 180 * std.time.ns_per_s) return error.ReadinessTimeout;
+        if (!manager.events_subscribed) return error.EventSubscriptionRequired;
+        const epoch = store.effect_publication_epoch;
+        const prepared = manager.counters.expiry_batches;
+        const step = manager.runSlice(bindings, .{ .max_steps = 1 }, null);
+        switch (step.outcome) {
+            .fatal => |failure| return failure,
+            .stop => return error.UnexpectedStop,
+            .wait => shared.clock.sleep(100 * std.time.ns_per_ms),
+            .idle, .progress => {},
+        }
+        // Why: A full commit outside expiry preparation settles absent hosts while this empty kernel has no installs to perform.
+        if (store.effect_publication_epoch == epoch + 1 and manager.counters.expiry_batches == prepared) {
+            const change = store.attributedChange(store.effect_publication_epoch) orelse continue;
+            if (change.count == Store.max_expiry_batch) {
+                if (!manager.events_healthy or manager.counters.install_batches != 0) return error.UnexpectedExpiryPath;
+                full_batches += 1;
+            }
+        }
+    }
+    if (full_batches < 2 or manager.counters.expiries_prepared != keys.len or !manager.events_healthy) return error.ExpectedSubscribedExpiryBatches;
+    var kernel = try manager.inspector.inspect();
+    defer kernel.deinit();
+    if (kernel.state != .owned or kernel.entries.len != 0) return error.ExpectedEmptyOwnedFirewall;
+    for (keys) |key| {
+        var receipt = try store.statement(
+            "SELECT 1 FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id JOIN effect_observations o ON o.intent_id=i.intent_id " ++
+                "WHERE e.scope_key=?1 AND e.lease_kind=0 AND e.deadline_us IS NULL AND i.status=4 AND i.lease_kind=0 AND i.deadline_us IS NULL " ++
+                "AND i.created_us>=?2 AND i.dispatch_us>=i.created_us AND i.observed_us>=i.dispatch_us AND o.dispatch_us=i.dispatch_us " ++
+                "AND o.observed_us=i.observed_us AND o.fingerprint=i.fingerprint AND i.fingerprint=?3 AND o.outcome=i.status AND o.state_kind=0 AND o.deadline_us IS NULL;",
+        );
+        defer receipt.deinit();
+        try receipt.blob(1, &key);
+        try receipt.int(2, clock.start_us);
+        try receipt.blob(3, &kernel.fingerprint);
+        if (!try receipt.row()) return error.MissingRecoveryReceipt;
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
+    try stdout.interface.print("ready=true subscribed=true kernel_entries=0 fresh_absence_receipts={d} full_expiry_settlements={d} batch_limit={d}\n", .{ keys.len, full_batches, Store.max_expiry_batch });
 }
 
 fn verifyOwnerRefusals(store: *Store, entry: effects.Entry) !void {

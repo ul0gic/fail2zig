@@ -13,31 +13,57 @@ const Marker = @import("effect_runtime.zig").Marker;
 
 pub fn Methods(comptime Manager: type) type {
     return struct {
+        const PageOwners = struct {
+            const BindingError = error{ UnconfiguredStateOwner, EffectGenerationMismatch, EffectReconciliationRequired };
+            manager: *Manager,
+            bindings: []const Binding,
+            authority: ViewAuthority,
+            deadlines: [effect.max_page]?i64 = undefined,
+            failure: ?BindingError = null,
+
+            pub fn visit(self: *@This(), index: usize, owners: []const effect.Owner) void {
+                if (self.failure != null) return;
+                const deadline: BindingError!?i64 = switch (self.authority) {
+                    .runtime => self.manager.ownerDeadline(self.bindings, owners),
+                    .retirement_observation => @as(?i64, null),
+                    .none => error.EffectReconciliationRequired,
+                };
+                self.deadlines[index] = deadline catch |failure| {
+                    self.failure = failure;
+                    return;
+                };
+            }
+        };
+        fn restartView(self: *Manager) bool {
+            self.staged_revision = null;
+            self.staged_count = 0;
+            self.counters.rebuild_restarts += 1;
+            return false;
+        }
         pub fn refreshTurn(self: *Manager, bindings: []const Binding, authority: ViewAuthority) !bool {
             if (self.staged_revision == null) {
                 self.staged_authority = authority;
                 self.staged_count = 0;
                 self.staged_epoch = self.store.effect_publication_epoch;
+                self.staged_data_version = try self.store.dataVersion();
             }
-            if (self.staged_authority != authority or self.staged_epoch != self.store.effect_publication_epoch) {
-                self.staged_revision = null;
-                self.counters.rebuild_restarts += 1;
-                return false;
-            }
+            if (self.staged_authority != authority or self.staged_epoch != self.store.effect_publication_epoch) return restartView(self);
             var rows: [effect.max_page]effect.Entry = undefined;
+            var owners = PageOwners{ .manager = self, .bindings = bindings, .authority = authority };
             const after = if (self.staged_count == 0) null else self.staged[self.staged_count - 1].scope_key;
-            const page = try self.store.effectPage(after, self.staged_revision, &rows);
+            const page = self.store.effectPageWithOwners(after, self.staged_revision, &rows, &owners) catch |failure| {
+                if (failure == error.StaleEffect and try self.store.dataVersion() != self.staged_data_version) return restartView(self);
+                return failure;
+            };
             if (page.count > self.staged.len - self.staged_count) return error.EffectCapacity;
-            for (rows[0..page.count], 0..) |entry, offset| self.staged_owner_deadline_us[self.staged_count + offset] = try self.validateViewOwners(bindings, entry, authority);
+            if (owners.failure) |failure| return failure;
+            @memcpy(self.staged_owner_deadline_us[self.staged_count..][0..page.count], owners.deadlines[0..page.count]);
             @memcpy(self.staged[self.staged_count..][0..page.count], rows[0..page.count]);
             self.staged_count += page.count;
             self.staged_revision = page.revision;
             if (page.more) return false;
-            if (self.staged_epoch != self.store.effect_publication_epoch) {
-                self.staged_revision = null;
-                self.counters.rebuild_restarts += 1;
-                return false;
-            }
+            // Why: The publication epoch covers this Store's commits and data_version covers other SQLite connections.
+            if (self.staged_epoch != self.store.effect_publication_epoch or try self.store.dataVersion() != self.staged_data_version) return restartView(self);
             self.counters.rebuilds_completed += 1;
             const keep_inventory = self.view_authority == authority and self.inventoryFreshForRetirement();
             for (self.staged[0..self.staged_count], 0..) |entry, index| {

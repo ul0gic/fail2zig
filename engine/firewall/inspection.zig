@@ -547,6 +547,10 @@ pub const Inspector = struct {
     }
 
     pub fn matchesSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!bool {
+        return (try self.compareSnapshot(snapshot, token, wall_start_us, wall_end_us)).matches_desired;
+    }
+
+    pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!struct { present: bool, matches_desired: bool } {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         try validateRealizedScope(self.installation.transport, token.scope);
         if (!mem.eql(
@@ -560,7 +564,8 @@ pub const Inspector = struct {
             snapshot.observed_end_ns > self.limits.timeout_ms * std.time.ns_per_ms) return error.Incomplete;
         if (wall_duration < (snapshot.observed_end_ns - snapshot.observed_start_ns) / std.time.ns_per_us) return error.Incomplete;
         if (snapshot.entries.len > self.limits.max_entries or snapshot.entries.len > self.limits.max_bytes / @sizeOf(Entry)) return error.LimitExceeded;
-        return self.kernelMatches(token.operation, try findEntry(snapshot.entries, token.scope, token.effect_id), wall_start_us, wall_end_us);
+        const entry = try findEntry(snapshot.entries, token.scope, token.effect_id);
+        return .{ .present = entry != null, .matches_desired = self.kernelMatches(token.operation, entry, wall_start_us, wall_end_us) };
     }
 
     pub fn applyExact(self: *Inspector, token: DispatchToken, clock: ClockSample) Error!EffectResult {

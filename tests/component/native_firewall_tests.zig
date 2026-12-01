@@ -69,6 +69,7 @@ test "kernel: native firewall: isolated kernel complete empty and owned dual-fam
 
 fn isolatedTransport() !inspection.Transport {
     const selected = sys.getenv("F2Z_NATIVE_FIREWALL_TRANSPORT") orelse return error.SkipZigTest;
+    shared.runtime.set(std.testing.io);
     var current_buf: [std.fs.max_path_bytes]u8 = undefined;
     var init_buf: [std.fs.max_path_bytes]u8 = undefined;
     const current = current_buf[0..try std.Io.Dir.readLinkAbsolute(std.testing.io, "/proc/self/ns/net", &current_buf)];

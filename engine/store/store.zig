@@ -975,6 +975,7 @@ pub const Store = struct {
     pub const EffectWithOwners = EffectsMethods.EffectWithOwners;
     pub const readEffectWithOwners = EffectsMethods.readEffectWithOwners;
     pub const effectPage = EffectsMethods.effectPage;
+    pub const effectPageWithOwners = EffectsMethods.effectPageWithOwners;
     pub const readOwners = EffectsMethods.readOwners;
     pub const effectOwners = EffectsMethods.effectOwners;
     pub const OperatorOwner = EffectsMethods.OperatorOwner;
@@ -1287,6 +1288,9 @@ pub const Store = struct {
         const sql_of = @extern(*const fn (*Statement) callconv(.c) ?[*:0]const u8, .{ .name = "sqlite3_sql" });
         const text = sql_of(prepared) orelse return false;
         return std.mem.eql(u8, std.mem.span(text), sql);
+    }
+    pub fn dataVersion(self: *Store) Error!i64 {
+        return self.integer("PRAGMA data_version;");
     }
     pub fn integer(self: *Store, sql: [:0]const u8) Error!i64 {
         var stmt = try self.statement(sql);

@@ -78,36 +78,81 @@ pub const Builder = struct {
     }
 };
 
-pub const ScopedGroup = struct { metadata: ScopedRuleMetadata, parts: u32 = 0, partial: bool = false };
+pub const ScopedGroup = struct {
+    effect_id: [32]u8,
+    scope: @import("inspection.zig").CanonicalScope,
+    deadline_us: ?i64,
+    count: u8,
+    parts: u32,
+    partial: bool,
+    bucket_head: u32,
+    next: u32,
+};
+
+fn groupBucket(hash: u64, capacity: usize) usize {
+    return @intCast(hash % capacity);
+}
+
+// Holds: Every allocated slot carries a bucket head; links name one-based group indices, with zero marking the end.
+fn rebuildGroupIndex(groups: *std.array_list.Managed(ScopedGroup)) void {
+    const slots = groups.allocatedSlice();
+    for (slots) |*slot| slot.bucket_head = 0;
+    for (groups.items, 0..) |*group, index| {
+        const bucket = groupBucket(std.hash.Wyhash.hash(0, &group.effect_id), slots.len);
+        group.next = slots[bucket].bucket_head;
+        slots[bucket].bucket_head = @intCast(index + 1);
+    }
+}
 
 pub fn collectScopedGroup(groups: *std.array_list.Managed(ScopedGroup), metadata: ScopedRuleMetadata, limits: Limits) Error!void {
-    var group_index: ?usize = null;
-    for (groups.items, 0..) |group, index| if (mem.eql(u8, &group.metadata.effect_id, &metadata.effect_id)) {
-        group_index = index;
-        break;
-    };
-    if (group_index == null) {
-        if (groups.items.len >= limits.max_entries or groups.items.len >= limits.max_bytes / @sizeOf(ScopedGroup)) return error.LimitExceeded;
-        try groups.append(.{ .metadata = metadata });
-        group_index = groups.items.len - 1;
-    }
-    const group = &groups.items[group_index.?];
-    if (!std.meta.eql(group.metadata.scope, metadata.scope) or group.metadata.count != metadata.count or metadata.part >= 32)
-        return error.ForeignState;
-    if (group.metadata.deadline_us != metadata.deadline_us) group.partial = true;
+    if (metadata.part >= 32) return error.ForeignState;
     const bit = @as(u32, 1) << @intCast(metadata.part);
-    if (group.parts & bit != 0) group.partial = true;
-    group.parts |= bit;
+    const hash = std.hash.Wyhash.hash(0, &metadata.effect_id);
+    if (groups.items.len != 0) {
+        var link = groups.allocatedSlice()[groupBucket(hash, groups.capacity)].bucket_head;
+        while (link != 0) {
+            const group = &groups.items[link - 1];
+            if (mem.eql(u8, &group.effect_id, &metadata.effect_id)) {
+                if (!std.meta.eql(group.scope, metadata.scope) or group.count != metadata.count) return error.ForeignState;
+                if (group.deadline_us != metadata.deadline_us or group.parts & bit != 0) group.partial = true;
+                group.parts |= bit;
+                return;
+            }
+            link = group.next;
+        }
+    }
+
+    const limit = @min(limits.max_entries, limits.max_bytes / @sizeOf(ScopedGroup));
+    const index = groups.items.len;
+    if (index >= limit) return error.LimitExceeded;
+    if (index == groups.capacity or index == 0) {
+        const capacity = std.ArrayList(ScopedGroup).growCapacity(index + 1);
+        try groups.ensureTotalCapacityPrecise(@min(limit, capacity));
+        rebuildGroupIndex(groups);
+    }
+    const slots = groups.allocatedSlice();
+    const head = &slots[groupBucket(hash, slots.len)].bucket_head;
+    groups.appendAssumeCapacity(.{
+        .effect_id = metadata.effect_id,
+        .scope = metadata.scope,
+        .deadline_us = metadata.deadline_us,
+        .count = metadata.count,
+        .parts = bit,
+        .partial = false,
+        .bucket_head = slots[index].bucket_head,
+        .next = head.*,
+    });
+    head.* = @intCast(index + 1);
 }
 
 pub fn finishScopedGroups(builder: *Builder, groups: []const ScopedGroup) Error!void {
     for (groups) |group| {
-        const wanted = (@as(u32, 1) << @intCast(group.metadata.count)) - 1;
+        const wanted = (@as(u32, 1) << @intCast(group.count)) - 1;
         try builder.add(.{
-            .address = subjectAddress(group.metadata.scope.subject),
-            .scope = group.metadata.scope,
-            .deadline_us = group.metadata.deadline_us,
-            .effect_id = group.metadata.effect_id,
+            .address = subjectAddress(group.scope.subject),
+            .scope = group.scope,
+            .deadline_us = group.deadline_us,
+            .effect_id = group.effect_id,
             .partial = group.partial or group.parts != wanted,
         });
     }

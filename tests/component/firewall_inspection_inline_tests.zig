@@ -104,6 +104,61 @@ const policies = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n";
 const test_chain = "-N " ++ test_name ++ "\n-A INPUT -m comment --comment \"" ++ test_marker ++ "\" -j " ++ test_name ++ "\n";
 const test_end = "-A " ++ test_name ++ " -m comment --comment \"" ++ test_marker ++ "\" -j RETURN\n";
 
+fn appendScopedPart(output: *std.array_list.Managed(u8), rule: ScopedRuleMetadata) !void {
+    const comment = try rule.encodeComment();
+    try output.print("-A {s} -s {f}/32 -p udp -m udp --dport {d} -m comment --comment \"{s}\" -j DROP\n", .{
+        test_name, source.subjectAddress(rule.scope.subject), rule.scope.ports.ranges[rule.part].first, &comment,
+    });
+}
+
+test "native firewall: interleaved scoped rule parts stay with their original effects" {
+    var output = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer output.deinit();
+    try output.appendSlice(policies ++ test_chain);
+    var rules: [47]ScopedRuleMetadata = undefined;
+    for (&rules, 0..) |*rule, i| {
+        var id: [32]u8 = @splat(0x41);
+        id[31] = @intCast(rules.len - i);
+        rule.* = .{
+            .effect_id = id,
+            .part = 1,
+            .count = 2,
+            .deadline_us = 9_000_000 + @as(i64, @intCast(i)),
+            .scope = .{
+                .subject = canonical_scope.Subject.host(.{ .ipv4 = 0xc0000201 + @as(u32, @intCast(i)) }),
+                .protocols = try canonical_scope.Protocols.one(.udp),
+                .ports = try canonical_scope.Ports.list(&.{ canonical_scope.PortRange.one(53), canonical_scope.PortRange.one(443) }),
+            },
+        };
+        try appendScopedPart(&output, rule.*);
+    }
+    const missing = 35;
+    const duplicate = 41;
+    const changed_deadline = 45;
+    for (rules, 0..) |original, i| {
+        if (i == missing) continue;
+        var rule = original;
+        rule.part = 0;
+        if (i == changed_deadline) rule.deadline_us = 1;
+        try appendScopedPart(&output, rule);
+        if (i == duplicate) try appendScopedPart(&output, rule);
+    }
+    try output.appendSlice(test_end);
+    var builder = access.builderInit(std.testing.allocator, test_id, .{});
+    defer access.builderDeinit(&builder);
+    builder.present = try parseIptables(&builder, output.items, false);
+    try std.testing.expect(builder.present);
+    var snapshot = try access.builderFinish(&builder, 0, 1);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(rules.len, snapshot.entries.len);
+    for (rules, 0..) |original, i| {
+        const entry = snapshot.entries[try snapshot.find(original.scope) orelse return error.MissingScope];
+        try std.testing.expectEqualDeep(original.effect_id, entry.effect_id.?);
+        try std.testing.expectEqual(original.deadline_us, entry.deadline_us);
+        try std.testing.expectEqual(i == missing or i == duplicate or i == changed_deadline, entry.partial);
+    }
+}
+
 test "native firewall: complete iptables read distinguishes owned empty and absent" {
     var b = access.builderInit(std.testing.allocator, test_id, .{});
     defer access.builderDeinit(&b);

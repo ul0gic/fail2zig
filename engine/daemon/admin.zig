@@ -644,10 +644,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     view.outcome = .applied;
                     settled = true;
                 } else {
-                    var found: ?effect.Entry = null;
-                    for (manager.live[0..manager.count]) |entry| if (std.mem.eql(u8, &entry.scope_key, &request.scope_key)) {
-                        found = entry;
-                    };
+                    const found = if (manager.findLive(request.scope_key)) |index| &manager.live[index] else null;
                     const now = self.clock.wallUs();
                     if (request.expect_absent) {
                         const owner = self.store.currentOwner(request.scope_key, request.jailName()) catch |failure| {
