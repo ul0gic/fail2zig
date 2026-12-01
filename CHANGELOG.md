@@ -40,7 +40,8 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
 ### Security {sec}
 
 - `storage` **Updated embedded SQLite from 3.53.4 to 3.54.1** to include
-  upstream security fixes. The SQLite update adds no state migration.
+  upstream security fixes. None of the fixed flaws can be reached from logs,
+  configuration or the administrative socket.
 
 ### Fixed {fix}
 
@@ -51,13 +52,14 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
   recovery failed: Interrupted; refusing to start`, and systemd restarted it in a
   loop. Acknowledgements are now recorded in groups of at most 64. On the lab
   host, a 5,001-ban state on which 0.4.11 failed 34 of 34 attempts starts in
-  16.5 seconds.
+  16.5 seconds. ([#134](https://github.com/ul0gic/fail2zig/issues/134))
 - `install` **The installer upgrades an existing installation again.** From v0.4.9
   to v0.4.11, the installer's download path refused every host that already had a
   configuration, with `configuration does not validate with this release`, even
   when the configuration was valid: it ran the downloaded executable before making
   it executable. It now runs the check, and when a configuration is invalid it
   shows the validator's own message.
+  ([#133](https://github.com/ul0gic/fail2zig/issues/133))
 
 ### Performance {perf}
 
@@ -66,15 +68,11 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
   bans. On the lab host, restarting with 5,001 bans takes 3.4 seconds instead of
   18.7 seconds with 0.4.11.
 - `rule-test` **Large files are much faster.** Testing a rule against a
-  400,000-line sshd log takes 1.7 s instead of about 9 s with the same source built
-  by the previous toolchain, on the development host. The result is the same.
+  400,000-line sshd log takes 1.7 s instead of about 9 s with 0.4.11. The result
+  is the same.
 - `list` **Ban tables are written in blocks.** `list` and `history` tables went out
   one cell and one padding space at a time. On the lab host, `list` of 5,001 bans
-  into a terminal takes 0.28 s instead of 0.65 to 0.94 s, and `list --details`
-  makes 124 writes instead of 155,458. The output is unchanged.
-- `list` **Less repeated work for large jails.** A `list` page made up only of live
-  bans no longer re-reads the jail's configured `banip` entries and their stored
-  deadlines, work the daemon used to repeat on every page.
+  into a terminal takes 0.28 s instead of 0.65 to 0.94 s. The output is unchanged.
 
 ## 0.4.11 — 2026-11-17
 

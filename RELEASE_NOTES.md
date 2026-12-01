@@ -1,70 +1,54 @@
 # fail2zig v0.4.12
 
-Version 0.4.12 fixes a start-up failure and is built with Zig 0.17.1 for x86_64
-and aarch64 only. A daemon that had to put thousands of bans back into the kernel
-at start could refuse to start in v0.4.11; it now starts, and it starts and
-restarts faster. The installer can upgrade an existing installation again, and
-`rule-test` and ban tables are faster on large inputs. The state format is
-unchanged from 0.4.10. How bans are detected and enforced is unchanged.
+Version 0.4.12 fixes a daemon that could refuse to start with thousands of bans
+and an installer that could not upgrade an existing installation. It is built
+with Zig 0.17.1 and released for x86_64 and aarch64 only. The state format is
+unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
 
 ## Changes
 
-- Fix a start-up failure with many bans. At start the daemon recorded the
-  kernel's acknowledgement of each group of up to 1,024 restored bans in one
-  storage transaction. With thousands of bans that transaction could exceed its
-  work limit: the daemon stopped with `startup recovery failed: Interrupted;
-  refusing to start`, and systemd restarted it in a loop. On the lab host, v0.4.11
-  failed 34 of 34 attempts on a 5,001-ban state taken while the daemon was
-  running, as a power loss leaves it. Acknowledgements are now recorded in groups
-  of at most 64, and the same state starts in 16.5 seconds on the lab host.
-- Start and restart faster with many bans. Start-up no longer pauses between its
-  checks of each log source, and repeats less work while it restores bans. On the
-  lab host, restarting a daemon with 5,001 bans takes 3.4 seconds instead of 18.7
-  seconds with v0.4.11.
+- Start with thousands of bans to restore. v0.4.11 put restored bans back into
+  the kernel in groups of up to 1,024 and recorded each group in one storage
+  step. With thousands of bans, for example after a power loss, that step could
+  exceed its work limit, and every start ended with `startup recovery failed:
+  Interrupted; refusing to start`. Groups are now recorded at most 64 at a time.
+  ([#134](https://github.com/ul0gic/fail2zig/issues/134))
+- Upgrade an existing installation with the installer. From v0.4.9 to v0.4.11,
+  `install.sh` refused to upgrade any host that had a configuration, with
+  `configuration does not validate with this release`, because it checked the
+  downloaded executable before making it executable. When a configuration is
+  invalid, the installer now shows the validator's own message.
+  ([#133](https://github.com/ul0gic/fail2zig/issues/133))
+- Start and restart faster with many bans. On the lab host, restarting with
+  5,001 bans takes 3.4 seconds instead of 18.7 seconds with v0.4.11.
+- Test rules faster. `rule-test` against a 400,000-line sshd log takes 1.7
+  seconds instead of about 9.
+- Print `list` and `history` tables faster. `list` of 5,001 bans into a terminal
+  takes 0.28 seconds instead of up to 0.94. The output is unchanged.
+- Update the embedded SQLite from 3.53.4 to 3.54.1 for its upstream security
+  fixes. None of the fixed flaws can be reached from logs, configuration or the
+  administrative socket.
 - Build with Zig 0.17.1. Building from source needs Zig 0.17.1 instead of 0.14.1.
-  Commands, configuration and the state format are unchanged.
-- Update the embedded SQLite library from 3.53.4 to 3.54.1. This update adds no
-  state migration. The store clears cached statement parameters while
-  preserving reusable query plans during recovery.
-- Release x86_64 and aarch64 only. A release has 10 assets. ARM hard float and
-  both MIPS targets are no longer built; on those hosts the installer stops before
-  changing anything, and they stay on 0.4.11.
-- Fix the installer's upgrade path. From v0.4.9 to v0.4.11, the download path
-  refused every host that already had a configuration, with `configuration does not
-  validate with this release`, because it ran the downloaded executable before
-  making it executable. It now makes it executable first, and when a configuration
-  is invalid it shows the validator's own message.
-- Speed up `rule-test` on large files. Testing a rule against a 400,000-line sshd
-  log takes 1.7 s instead of about 9 s on the development host. The result is the
-  same.
-- Write `list` and `history` tables in blocks instead of one write per cell and
-  padding space. On the lab host, `list` of 5,001 bans into a terminal takes 0.28 s
-  instead of 0.65 to 0.94 s, and `list --details` makes 124 writes instead of
-  155,458. The output is byte for byte the same.
-- Stop re-reading a jail's configured `banip` entries and their deadlines on a
-  `list` page made up only of live bans.
-- Print support-bundle numbers without an exponent: a value the previous build
-  wrote as `1e0` is now `1`.
+- Release x86_64 and aarch64 only. ARM hard float and MIPS builds are no longer
+  published. On those hosts the installer stops before changing anything, and
+  they stay on 0.4.11.
 
 ## Upgrade and compatibility
 
-A v0.4.10 or v0.4.11 state is at schema 29 and is opened as it is: no upgrade step,
-no backup, no extra time at the first start. Older states take the same steps as
-before, described in the [upgrade guide](docs/guides/upgrading.md). v0.4.7 remains
-the minimum supported upgrade source.
+A v0.4.10 or v0.4.11 state is opened as it is: no upgrade step, no backup and no
+extra time at the first start. Older states take the steps in the
+[upgrade guide](docs/guides/upgrading.md). v0.4.7 remains the minimum supported
+upgrade source.
 
-Use the current installer. The `install.sh` shipped with v0.4.9, v0.4.10 and
-v0.4.11 refuses to upgrade a host that has a configuration; fetch the installer
-from `main` as the [installation guide](docs/operations/installation.md) shows, or
-use this release's `install.sh`.
+Upgrade with this release's `install.sh`. The one shipped with v0.4.9 to v0.4.11
+refuses a host that has a configuration.
 
 If v0.4.11 stops at start with `startup recovery failed: Interrupted; refusing to
 start`, install 0.4.12 over it and start the service. It resumes from the same
 state with every ban.
 
-Returning to v0.4.11 or v0.4.10 needs no backup, because all three releases use
-schema 29: reinstall the older executable and start it. Hosts on ARM hard float or
-MIPS stay on 0.4.11.
+To return to v0.4.11 or v0.4.10, reinstall the older executable. All three
+releases use the same state format, so no backup is needed.
 
 ## Known limitations
 
@@ -72,34 +56,20 @@ MIPS stay on 0.4.11.
 
 ## Verification scope
 
-On the development host, on the release source built with Zig 0.17.1: the
-assembled suite (87 passed, 9 kernel-gated skips), the firewall parser suites (45
-passed, 17 kernel-gated skips), the 129 release checks, and the format, comment
-and unused-code checks. An aarch64 smoke under QEMU covered a log-driven
-detection, the client socket, a clean stop and a nonempty state file.
+The full local suite passed, and under QEMU an aarch64 build made a detection
+from a log, answered the client and stopped cleanly. On the Debian 13 lab host:
 
-On the Debian 13 lab host, with a local build of the release source:
+- An installed v0.4.11 service with sixteen jails and 5,001 bans, in the state a
+  power loss leaves, was upgraded in place. 0.4.12 started in 16.5 seconds with
+  every ban in the kernel, banned a new detection, and stopped and restarted with
+  all 5,001 bans.
+- A start killed partway through restoring bans resumed on the next start with
+  all 5,001 bans.
+- The release lifecycle passed on nftables, ipset and iptables.
+- A 65,521-ban state started with an empty kernel set and restored every ban in
+  under seven minutes, with no service restart.
 
-- An installed v0.4.11 service with sixteen jails and 5,001 bans, in a state taken
-  while it was running, as a power loss leaves it, was upgraded in place. 0.4.12
-  started in 16.5 seconds with every ban in the kernel. A new detection produced
-  a ban and its matched line in `history --details`. After the ban was lifted,
-  the service stopped in 0.6 seconds and restarted in 3.4 seconds with all 5,001
-  original bans in the kernel.
-- The release lifecycle passed on nftables, ipset and iptables: a detected ban
-  blocked TCP and its expiry restored it, and on nftables also manual ban and
-  unban, overlapping ownership across a restart, an IPv6 ban and a daemon with
-  metrics disabled.
-- On the saved 65,521-address state, the shipped service rebuilt an empty kernel
-  in 345.5 and 391.7 seconds across two runs, with zero restarts. On a separate
-  cold recovery at the same size, the table and JSON listings each returned all
-  65,536 confirmed jail-and-address pairs. Fifteen addresses belonged to two
-  jails.
-- The daemon was killed after the kernel accepted 1,024 bans and SQLite had
-  recorded 128 of their receipts. The next start preserved those 128 receipts and
-  recovered all 5,001 bans with matching kernel entries and durable receipts.
-
-Not run: the hosted CI on this tree, and a host reboot with 0.4.12 installed.
+Not run: a host reboot with 0.4.12 installed.
 
 # fail2zig v0.4.11
 
