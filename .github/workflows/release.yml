@@ -121,6 +121,7 @@ jobs:
           TESTED_SHA256: ${{ needs.qualify.outputs.binary_sha256 }}
         run: |
           "$F2Z_ZIG" build -Dtarget="$TARGET" -Dcpu="$CPU" -Doptimize=ReleaseSafe -Dstrip=true -j2
+          "$F2Z_ZIG" build check-no-diag -Dcheck-binary=zig-out/bin/fail2zig
           test "$(find zig-out/bin -maxdepth 1 -type f | wc -l)" = 1
           if [ "$TARGET" = x86_64-linux-musl ]; then
             printf '%s  zig-out/bin/fail2zig\n' "$TESTED_SHA256" | sha256sum --check --strict
