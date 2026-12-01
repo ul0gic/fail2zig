@@ -37,6 +37,11 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
 - `build` **Built with Zig 0.17.1.** Building from source needs Zig 0.17.1 instead
   of 0.14.1. Commands, configuration and the state format are unchanged.
 
+### Security {sec}
+
+- `storage` **Updated embedded SQLite from 3.53.4 to 3.54.1** to include
+  upstream security fixes. The SQLite update adds no state migration.
+
 ### Fixed {fix}
 
 - `startup` **The daemon starts when it must restore thousands of bans.** At start
@@ -45,8 +50,8 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
   transaction could exceed its work limit: the daemon stopped with `startup
   recovery failed: Interrupted; refusing to start`, and systemd restarted it in a
   loop. Acknowledgements are now recorded in groups of at most 64. On the lab
-  host, a 5,001-ban state on which 0.4.11 failed 34 of 34 attempts starts in 23
-  seconds.
+  host, a 5,001-ban state on which 0.4.11 failed 34 of 34 attempts starts in
+  16.5 seconds.
 - `install` **The installer upgrades an existing installation again.** From v0.4.9
   to v0.4.11, the installer's download path refused every host that already had a
   configuration, with `configuration does not validate with this release`, even
@@ -58,7 +63,7 @@ unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
 
 - `startup` **Faster start and restart with many bans.** Start-up no longer pauses
   between its checks of each log source, and repeats less work while it restores
-  bans. On the lab host, restarting with 5,001 bans takes 3.3 seconds instead of
+  bans. On the lab host, restarting with 5,001 bans takes 3.4 seconds instead of
   18.7 seconds with 0.4.11.
 - `rule-test` **Large files are much faster.** Testing a rule against a
   400,000-line sshd log takes 1.7 s instead of about 9 s with the same source built

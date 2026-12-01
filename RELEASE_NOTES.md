@@ -16,13 +16,16 @@ unchanged from 0.4.10. How bans are detected and enforced is unchanged.
   refusing to start`, and systemd restarted it in a loop. On the lab host, v0.4.11
   failed 34 of 34 attempts on a 5,001-ban state taken while the daemon was
   running, as a power loss leaves it. Acknowledgements are now recorded in groups
-  of at most 64, and the same state starts in 23 seconds.
+  of at most 64, and the same state starts in 16.5 seconds on the lab host.
 - Start and restart faster with many bans. Start-up no longer pauses between its
   checks of each log source, and repeats less work while it restores bans. On the
-  lab host, restarting a daemon with 5,001 bans takes 3.3 seconds instead of 18.7
+  lab host, restarting a daemon with 5,001 bans takes 3.4 seconds instead of 18.7
   seconds with v0.4.11.
 - Build with Zig 0.17.1. Building from source needs Zig 0.17.1 instead of 0.14.1.
   Commands, configuration and the state format are unchanged.
+- Update the embedded SQLite library from 3.53.4 to 3.54.1. This update adds no
+  state migration. The store clears cached statement parameters while
+  preserving reusable query plans during recovery.
 - Release x86_64 and aarch64 only. A release has 10 assets. ARM hard float and
   both MIPS targets are no longer built; on those hosts the installer stops before
   changing anything, and they stay on 0.4.11.
@@ -72,27 +75,29 @@ MIPS stay on 0.4.11.
 On the development host, on the release source built with Zig 0.17.1: the
 assembled suite (87 passed, 9 kernel-gated skips), the firewall parser suites (45
 passed, 17 kernel-gated skips), the 129 release checks, and the format, comment
-and unused-code checks. Earlier in the port, a command smoke ran on both release
-targets, aarch64 under QEMU.
+and unused-code checks. An aarch64 smoke under QEMU covered a log-driven
+detection, the client socket, a clean stop and a nonempty state file.
 
 On the Debian 13 lab host, with a local build of the release source:
 
 - An installed v0.4.11 service with sixteen jails and 5,001 bans, in a state taken
   while it was running, as a power loss leaves it, was upgraded in place. 0.4.12
-  started in 23.0 seconds with every ban in the kernel, applied and lifted a manual
-  ban, answered `history --details` with the matched line, stopped in 0.5 seconds
-  and restarted in 3.3 seconds with all 5,001 bans still in the kernel.
+  started in 16.5 seconds with every ban in the kernel. A new detection produced
+  a ban and its matched line in `history --details`. After the ban was lifted,
+  the service stopped in 0.6 seconds and restarted in 3.4 seconds with all 5,001
+  original bans in the kernel.
 - The release lifecycle passed on nftables, ipset and iptables: a detected ban
   blocked TCP and its expiry restored it, and on nftables also manual ban and
   unban, overlapping ownership across a restart, an IPv6 ban and a daemon with
   metrics disabled.
-- A v0.4.11 state holding 65,521 bans, as many as its tracking pool allows,
-  started under the shipped unit with no restarts and was ready after 269 seconds
-  with every ban in the kernel. Bans went into the kernel in groups during that
-  time. `list` of all bans took 2.8 seconds.
-- On an earlier build of this release, a start stopped after the kernel had
-  accepted 1,024 bans and 128 of them were recorded resumed on the next start and
-  became healthy with all 5,001 bans.
+- On the saved 65,521-address state, the shipped service rebuilt an empty kernel
+  in 345.5 and 391.7 seconds across two runs, with zero restarts. On a separate
+  cold recovery at the same size, the table and JSON listings each returned all
+  65,536 confirmed jail-and-address pairs. Fifteen addresses belonged to two
+  jails.
+- The daemon was killed after the kernel accepted 1,024 bans and SQLite had
+  recorded 128 of their receipts. The next start preserved those 128 receipts and
+  recovered all 5,001 bans with matching kernel entries and durable receipts.
 
 Not run: the hosted CI on this tree, and a host reboot with 0.4.12 installed.
 
