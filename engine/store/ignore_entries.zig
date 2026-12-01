@@ -40,7 +40,7 @@ fn canonicalNetwork(entry: types.IgnoreEntry) bool {
 
 fn bindEntry(row: *Stmt, jail: []const u8, entry: *const types.IgnoreEntry) Error!void {
     try row.text(1, jail);
-    try row.int(2, @intFromEnum(entry.family));
+    try row.int(2, @backingInt(entry.family));
     try row.blob(3, &entry.address);
     try row.int(4, entry.prefix);
 }
@@ -138,7 +138,7 @@ pub fn Methods(comptime Store: type) type {
                 try rows.text(1, jail);
                 while (try rows.row()) {
                     if (count == out.len) return error.StorageLimit;
-                    const family = std.meta.intToEnum(@FieldType(types.IgnoreEntry, "family"), try rows.signed(0)) catch return error.DatabaseFailure;
+                    const family = std.enums.fromInt(@FieldType(types.IgnoreEntry, "family"), try rows.signed(0)) orelse return error.DatabaseFailure;
                     const address = try rows.boundedBytes(1, address_bytes);
                     const prefix = std.math.cast(u8, try rows.signed(2)) orelse return error.DatabaseFailure;
                     if (address.len != address_bytes) return error.DatabaseFailure;
@@ -165,7 +165,7 @@ pub fn Methods(comptime Store: type) type {
                     const jail = try rows.boundedBytes(0, max_jail_bytes);
                     if (jail.len == 0) return error.DatabaseFailure;
                     var item = IgnoreJailCount{
-                        .jail = [_]u8{0} ** max_jail_bytes,
+                        .jail = @as([max_jail_bytes]u8, @splat(0)),
                         .jail_len = @intCast(jail.len),
                         .count = std.math.cast(u16, try rows.signed(1)) orelse return error.DatabaseFailure,
                     };
@@ -204,7 +204,7 @@ pub fn Methods(comptime Store: type) type {
                     const jail = try rows.boundedBytes(0, max_jail_bytes);
                     if (jail.len == 0) return error.DatabaseFailure;
                     var item = IgnoreJailCount{
-                        .jail = [_]u8{0} ** max_jail_bytes,
+                        .jail = @as([max_jail_bytes]u8, @splat(0)),
                         .jail_len = @intCast(jail.len),
                         .count = std.math.cast(u16, try rows.signed(1)) orelse return error.DatabaseFailure,
                     };

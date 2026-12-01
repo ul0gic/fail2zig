@@ -4,6 +4,8 @@
 // Holds: A refused open fills the OpenDiagnostic with its stage and error, and a successful open leaves the diagnostic cleared.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = shared.sys;
 const effects = @import("../effect/effect.zig");
 const Error = @import("store.zig").Error;
 const OpenStage = @import("store.zig").OpenStage;
@@ -103,22 +105,22 @@ pub fn Methods(comptime Store: type) type {
             const runtime = open_mode == .runtime;
             if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
                 return openFailure(diagnostic, .path_validation, error.OpenFailed, null, null);
-            var parent = std.fs.cwd().openDir(std.fs.path.dirname(path) orelse ".", .{ .no_follow = true }) catch |failure|
+            var parent = std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false }) catch |failure|
                 return openFailure(diagnostic, .parent_open, error.OpenFailed, openPosixCause(failure), null);
-            defer parent.close();
-            const parent_stat = std.posix.fstat(parent.fd) catch |failure|
+            defer parent.close(shared.runtime.io());
+            const parent_stat = sys.fstat(parent.handle) catch |failure|
                 return openFailure(diagnostic, .parent_stat, error.OpenFailed, openPosixCause(failure), null);
             const reader_uid = std.os.linux.geteuid();
             const root_reader = open_mode == .readonly and reader_uid == 0;
             if ((parent_stat.uid != reader_uid and !root_reader) or parent_stat.mode & 0o022 != 0)
                 return openFailure(diagnostic, .parent_permissions, error.UnsafePermissions, null, null);
-            const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |failure| blk: {
+            const stat = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |failure| blk: {
                 if (failure != error.FileNotFound or open_mode == .readonly or open_mode == .preflight or open_mode == .existing)
                     return openFailure(diagnostic, .file_stat, error.OpenFailed, openPosixCause(failure), null);
-                const created = std.posix.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch |create_failure|
+                const created = sys.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch |create_failure|
                     return openFailure(diagnostic, .file_create, error.OpenFailed, openPosixCause(create_failure), null);
-                defer std.posix.close(created);
-                break :blk std.posix.fstat(created) catch |stat_failure|
+                defer sys.close(created);
+                break :blk sys.fstat(created) catch |stat_failure|
                     return openFailure(diagnostic, .created_file_stat, error.OpenFailed, openPosixCause(stat_failure), null);
             };
             if (!std.posix.S.ISREG(stat.mode))
@@ -126,7 +128,7 @@ pub fn Methods(comptime Store: type) type {
             if (stat.mode & 0o077 != 0 or (stat.uid != reader_uid and !root_reader))
                 return openFailure(diagnostic, .file_permissions, error.UnsafePermissions, null, null);
             const api = embedded_api;
-            const filename = allocator.dupeZ(u8, path) catch
+            const filename = allocator.dupeSentinel(u8, path, 0) catch
                 return openFailure(diagnostic, .path_copy, error.OutOfMemory, null, null);
             defer allocator.free(filename);
             var db: ?*Db = null;
@@ -154,7 +156,7 @@ pub fn Methods(comptime Store: type) type {
             // Why: 1006 is SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE (sqlite3.h); closing a refused handle never checkpoints into the file.
             self.check(db_config(self.db, 1006, @as(c_int, 1), @as(?*c_int, null))) catch |failure|
                 return openFailure(diagnostic, .connection_setup, failure, null, self.last_error_code);
-            const selected = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |failure|
+            const selected = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |failure|
                 return openFailure(diagnostic, .file_identity_recheck, error.OpenFailed, openPosixCause(failure), null);
             // Why: The path is stat'd again after sqlite3_open_v2, so a file swapped in after the checks above is refused.
             if (selected.dev != stat.dev or selected.ino != stat.ino or selected.uid != stat.uid or selected.mode != stat.mode)

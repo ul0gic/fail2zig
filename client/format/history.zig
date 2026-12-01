@@ -46,11 +46,11 @@ pub const HistoryPayload = struct {
     next_cursor: ?[]const u8 = null,
 };
 
-pub fn formatHistory(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatHistory(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     return formatQuery(HistoryPayload, "history", writeHistoryPlain, writeHistoryTable, allocator, writer, payload_json, fmt, color);
 }
 
-pub fn formatHistoryDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatHistoryDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     return formatQuery(HistoryPayload, "history", writeHistoryPlainDetailed, writeHistoryTableDetailed, allocator, writer, payload_json, fmt, color);
 }
 
@@ -59,20 +59,20 @@ fn shortHex(opt: ?[]const u8) []const u8 {
     return hex[0..@min(hex.len, 12)];
 }
 
-fn writePageFooter(writer: anytype, generation: ?[]const u8, next_cursor: ?[]const u8) !void {
+fn writePageFooter(writer: *std.Io.Writer, generation: ?[]const u8, next_cursor: ?[]const u8) !void {
     try writer.print("generation: {s}\n", .{generation orelse "-"});
     if (next_cursor) |cursor| try writer.print("more available: rerun with --cursor {s}\n", .{cursor});
 }
 
-fn writeHistoryPlain(writer: anytype, p: HistoryPayload) !void {
+fn writeHistoryPlain(writer: *std.Io.Writer, p: HistoryPayload) !void {
     return writeHistoryPlainWithDetails(writer, p, false);
 }
 
-fn writeHistoryPlainDetailed(writer: anytype, p: HistoryPayload) !void {
+fn writeHistoryPlainDetailed(writer: *std.Io.Writer, p: HistoryPayload) !void {
     return writeHistoryPlainWithDetails(writer, p, true);
 }
 
-fn writeHistoryPlainWithDetails(writer: anytype, p: HistoryPayload, details: bool) !void {
+fn writeHistoryPlainWithDetails(writer: *std.Io.Writer, p: HistoryPayload, details: bool) !void {
     try plainOpt(writer, "generation", p.generation);
     for (p.items orelse &.{}, 0..) |it, i| {
         var key: [64]u8 = undefined;
@@ -93,15 +93,15 @@ fn writeHistoryPlainWithDetails(writer: anytype, p: HistoryPayload, details: boo
     try plainOpt(writer, "next_cursor", p.next_cursor);
 }
 
-fn writeHistoryTable(writer: anytype, p: HistoryPayload, color: Color) !void {
+fn writeHistoryTable(writer: *std.Io.Writer, p: HistoryPayload, color: Color) !void {
     return writeHistoryTableWithDetails(writer, p, color, false);
 }
 
-fn writeHistoryTableDetailed(writer: anytype, p: HistoryPayload, color: Color) !void {
+fn writeHistoryTableDetailed(writer: *std.Io.Writer, p: HistoryPayload, color: Color) !void {
     return writeHistoryTableWithDetails(writer, p, color, true);
 }
 
-fn writeHistoryTableWithDetails(writer: anytype, p: HistoryPayload, color: Color, details: bool) !void {
+fn writeHistoryTableWithDetails(writer: *std.Io.Writer, p: HistoryPayload, color: Color, details: bool) !void {
     const items = p.items orelse &.{};
     if (items.len == 0) {
         try writer.writeAll("No confirmed history.\n");

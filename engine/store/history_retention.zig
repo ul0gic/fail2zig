@@ -101,7 +101,7 @@ pub fn Methods(comptime Store: type) type {
 
         pub fn effectiveHistoryLimitTx(self: *Store, jail: []const u8) Error!u16 {
             _ = detection.Name.init(jail) catch return error.InvalidApplicationHistoryQuery;
-            const policy = try self.readRetentionPolicy();
+            const policy = try readRetentionPolicy(self);
             if (self.schema_version < 27) return @intCast(policy.max_matches);
             var row = try self.statement("SELECT max_matches FROM history_jail_limits WHERE jail=?1;");
             defer row.deinit();
@@ -140,7 +140,7 @@ pub fn Methods(comptime Store: type) type {
                     count += 1;
                 }
             }
-            const current = try self.readRetentionPolicy();
+            const current = try readRetentionPolicy(self);
             if (equal and count == update.jails.len and current.max_matches == update.global_max_matches) return false;
             try self.exec("DELETE FROM history_jail_limits;");
             for (update.jails) |item| {
@@ -150,7 +150,7 @@ pub fn Methods(comptime Store: type) type {
                 if (item.max_matches) |value| try row.int(2, value) else try self.check(self.api.bind_null(row.ptr, 2));
                 try row.done();
             }
-            try self.advanceRetentionGenerationTx(update.global_max_matches, current.generation);
+            try advanceRetentionGenerationTx(self, update.global_max_matches, current.generation);
             return true;
         }
 
@@ -167,7 +167,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginWrite();
             errdefer self.rollback();
             if (self.schema_version < store.load_repair_schema) return error.MaintenanceStorageRequired;
-            const started = try self.beginRetentionGenerationTx(max_matches);
+            const started = try beginRetentionGenerationTx(self, max_matches);
             try self.commitTransaction();
             return started;
         }
@@ -183,24 +183,24 @@ pub fn Methods(comptime Store: type) type {
             if (self.api.changes(self.db) != 1) return error.StorageLimit;
         }
         fn beginRetentionGenerationTx(self: *Store, max_matches: i64) Error!bool {
-            const current = try self.readRetentionPolicy();
+            const current = try readRetentionPolicy(self);
             if (current.max_matches == max_matches) return false;
-            try self.advanceRetentionGenerationTx(max_matches, current.generation);
+            try advanceRetentionGenerationTx(self, max_matches, current.generation);
             return true;
         }
 
         pub fn retainDetailDeferredTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64) Error!void {
-            try self.accountRetainedDetailTx(family, subject, bytes, sequence, false);
+            try accountRetainedDetailTx(self, family, subject, bytes, sequence, false);
         }
         pub fn refreshRetainedSubjectTx(self: *Store, subject: detection.Subject) Error!void {
-            const policy = try self.readRetentionPolicy();
+            const policy = try readRetentionPolicy(self);
             switch (subject) {
-                .v4 => |value| try self.updateCandidateTx(4, &value, policy),
-                .v6 => |value| try self.updateCandidateTx(6, &value, policy),
+                .v4 => |value| try updateCandidateTx(self, 4, &value, policy),
+                .v6 => |value| try updateCandidateTx(self, 6, &value, policy),
             }
         }
         fn accountRetainedDetailTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64, local: bool) Error!void {
-            const policy = try self.readRetentionPolicy();
+            const policy = try readRetentionPolicy(self);
             var row = try self.statement("INSERT INTO retained_subject_summaries(family,subject,detail_count,evidence_bytes,earliest_sequence,earliest_evidence_sequence,evaluated_generation,candidate_sequence) VALUES(?1,?2,1,coalesce(?3,0),?4,CASE WHEN ?3 IS NOT NULL THEN ?4 END,?5,NULL) ON CONFLICT(family,subject) DO UPDATE SET detail_count=detail_count+1,evidence_bytes=evidence_bytes+excluded.evidence_bytes,earliest_sequence=min(earliest_sequence,excluded.earliest_sequence),earliest_evidence_sequence=CASE WHEN earliest_evidence_sequence IS NULL THEN excluded.earliest_evidence_sequence WHEN excluded.earliest_evidence_sequence IS NULL THEN earliest_evidence_sequence ELSE min(earliest_evidence_sequence,excluded.earliest_evidence_sequence) END;");
             defer row.deinit();
             try row.int(1, family);
@@ -209,7 +209,7 @@ pub fn Methods(comptime Store: type) type {
             try row.int(4, sequence);
             try row.int(5, policy.generation);
             try row.done();
-            if (local) try self.updateCandidateTx(family, subject, policy) else try self.updateGlobalCandidateTx(family, subject, policy);
+            if (local) try updateCandidateTx(self, family, subject, policy) else try updateGlobalCandidateTx(self, family, subject, policy);
         }
         fn updateGlobalCandidateTx(self: *Store, family: i64, subject: []const u8, policy: RetentionPolicy) Error!void {
             var row = try self.statement("UPDATE retained_subject_summaries SET candidate_sequence=CASE WHEN detail_count>?3 THEN earliest_sequence WHEN evidence_bytes>" ++ retained_evidence_limit ++ " THEN earliest_evidence_sequence END,evaluated_generation=?4 WHERE family=?1 AND subject=?2;");
@@ -248,7 +248,7 @@ pub fn Methods(comptime Store: type) type {
             return count;
         }
         fn updateCandidateTx(self: *Store, family: i64, subject: []const u8, policy: RetentionPolicy) Error!void {
-            try self.updateGlobalCandidateTx(family, subject, policy);
+            try updateGlobalCandidateTx(self, family, subject, policy);
             var summary = try self.statement("SELECT detail_count,candidate_sequence FROM retained_subject_summaries WHERE family=?1 AND subject=?2;");
             defer summary.deinit();
             try summary.int(1, family);
@@ -257,8 +257,8 @@ pub fn Methods(comptime Store: type) type {
             const count = try summary.signed(0);
             if (count <= 0 or count > policy.max_matches or try summary.optionalSigned(1) != null) return;
             var victims: [1024]i64 = undefined;
-            if (try self.localVictimsTx(family, subject, policy, count, &victims) == 0) return;
-            try self.setLocalCandidateTx(family, subject, victims[0]);
+            if (try localVictimsTx(self, family, subject, policy, count, &victims) == 0) return;
+            try setLocalCandidateTx(self, family, subject, victims[0]);
         }
         fn setLocalCandidateTx(self: *Store, family: i64, subject: []const u8, sequence: i64) Error!void {
             var row = try self.statement("UPDATE retained_subject_summaries SET candidate_sequence=?3 WHERE family=?1 AND subject=?2 AND candidate_sequence IS NULL;");
@@ -321,7 +321,7 @@ pub fn Methods(comptime Store: type) type {
                 try decrement.done();
                 if (self.api.changes(self.db) != 1) return error.InvalidApplicationHistoryRow;
             }
-            try self.updateGlobalCandidateTx(family, subject, policy);
+            try updateGlobalCandidateTx(self, family, subject, policy);
         }
 
         fn historyFence(self: *Store) Error!?i64 {
@@ -363,7 +363,7 @@ pub fn Methods(comptime Store: type) type {
                 defer row.deinit();
                 try row.int(1, family);
                 try row.blob(2, detail.subject[0..detail.subject_len]);
-                if (try row.row()) try self.updateCandidateTx(family, detail.subject[0..detail.subject_len], policy);
+                if (try row.row()) try updateCandidateTx(self, family, detail.subject[0..detail.subject_len], policy);
             }
         }
         fn detailAtSequenceTx(self: *Store, sequence: i64) Error!RetainedDetail {
@@ -413,15 +413,15 @@ pub fn Methods(comptime Store: type) type {
                 var accepted: usize = 0;
                 var budget: usize = 1024;
                 for (rows[0..count]) |detail| {
-                    if (!try self.reserveSubjectWindowTx(detail, rows[0..accepted], policy, &budget)) break;
-                    try self.deleteRetainedDetailTx(detail, policy);
+                    if (!try reserveSubjectWindowTx(self, detail, rows[0..accepted], policy, &budget)) break;
+                    try deleteRetainedDetailTx(self, detail, policy);
                     accepted += 1;
                 }
-                try self.refreshDetailsTx(rows[0..accepted], policy);
+                try refreshDetailsTx(self, rows[0..accepted], policy);
                 return accepted;
             }
             const sequence = competing orelse return 0;
-            const candidate = try self.detailAtSequenceTx(sequence);
+            const candidate = try detailAtSequenceTx(self, sequence);
             const family = candidate.family orelse return error.InvalidApplicationHistoryRow;
             const subject = candidate.subject[0..candidate.subject_len];
             var total: i64 = undefined;
@@ -439,19 +439,19 @@ pub fn Methods(comptime Store: type) type {
             }
             if (total <= policy.max_matches and bytes <= 16384) {
                 var victims: [1024]i64 = undefined;
-                const n = try self.localVictimsTx(family, subject, policy, total, &victims);
+                const n = try localVictimsTx(self, family, subject, policy, total, &victims);
                 if (n == 0 or victims[0] != sequence) return error.InvalidApplicationHistoryRow;
                 while (count < n and count < page and victims[count] <= fence) : (count += 1) {
-                    try self.deleteRetainedDetailTx(try self.detailAtSequenceTx(victims[count]), policy);
+                    try deleteRetainedDetailTx(self, try detailAtSequenceTx(self, victims[count]), policy);
                 }
-                if (count < n) try self.setLocalCandidateTx(family, subject, victims[count]);
+                if (count < n) try setLocalCandidateTx(self, family, subject, victims[count]);
                 return count;
             }
             var next: ?i64 = sequence;
             while (count < page) {
                 const selected = next orelse break;
                 if (selected > fence) break;
-                try self.deleteRetainedDetailTx(try self.detailAtSequenceTx(selected), policy);
+                try deleteRetainedDetailTx(self, try detailAtSequenceTx(self, selected), policy);
                 count += 1;
                 var row = try self.statement("SELECT candidate_sequence FROM retained_subject_summaries WHERE family=?1 AND subject=?2;");
                 defer row.deinit();
@@ -459,7 +459,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.blob(2, subject);
                 next = if (try row.row()) try row.optionalSigned(0) else null;
             }
-            try self.refreshDetailsTx(&.{candidate}, policy);
+            try refreshDetailsTx(self, &.{candidate}, policy);
             return count;
         }
 
@@ -476,7 +476,7 @@ pub fn Methods(comptime Store: type) type {
                     defer stream.deinit();
                     if (!try stream.row()) return error.HistoryGap;
                     const from = try stream.signed(0);
-                    if (from > try stream.signed(1) or from > fence) return self.finishPrefixTx(policy, touched[0..touched_count], pruned, overloaded, events, now_us);
+                    if (from > try stream.signed(1) or from > fence) return finishPrefixTx(self, policy, touched[0..touched_count], pruned, overloaded, events, now_us);
                     break :blk from;
                 };
                 const over = events >= history_overload_events;
@@ -493,8 +493,8 @@ pub fn Methods(comptime Store: type) type {
                     if (try detail.row()) {
                         const retained = try RetainedDetail.read(&detail);
                         if (retained.sequence != retained_from) return error.HistoryGap;
-                        if (!try self.reserveSubjectWindowTx(retained, touched[0..touched_count], policy, &budget)) break;
-                        try self.deleteRetainedDetailTx(retained, policy);
+                        if (!try reserveSubjectWindowTx(self, retained, touched[0..touched_count], policy, &budget)) break;
+                        try deleteRetainedDetailTx(self, retained, policy);
                         touched[touched_count] = retained;
                         touched_count += 1;
                     }
@@ -522,11 +522,11 @@ pub fn Methods(comptime Store: type) type {
                 events -= 1;
                 overloaded = overloaded or over;
             }
-            return self.finishPrefixTx(policy, touched[0..touched_count], pruned, overloaded, events, now_us);
+            return finishPrefixTx(self, policy, touched[0..touched_count], pruned, overloaded, events, now_us);
         }
         fn finishPrefixTx(self: *Store, policy: RetentionPolicy, touched: []const RetainedDetail, pruned: usize, overloaded: bool, events: i64, now_us: i64) Error!usize {
-            try self.refreshDetailsTx(touched, policy);
-            return self.prefixPruned(pruned, overloaded, events, now_us);
+            try refreshDetailsTx(self, touched, policy);
+            return prefixPruned(self, pruned, overloaded, events, now_us);
         }
         fn prefixPruned(self: *Store, pruned: usize, overloaded: bool, events: i64, now_us: i64) Error!usize {
             if (!overloaded) return pruned;
@@ -573,7 +573,7 @@ pub fn Methods(comptime Store: type) type {
             for (summaries[0..count]) |summary| {
                 if (summary.cost > budget) break;
                 budget -= summary.cost;
-                try self.updateCandidateTx(summary.family, summary.subject[0..summary.len], policy);
+                try updateCandidateTx(self, summary.family, summary.subject[0..summary.len], policy);
                 high = summary.rowid;
                 processed += 1;
             }
@@ -644,7 +644,7 @@ pub fn Methods(comptime Store: type) type {
                     if (self.api.changes(self.db) != 1) return error.InvalidApplicationHistoryRow;
                 }
             }
-            try self.advanceEvidenceCursorTx(false, if (count == quantum) ids[count - 1] else null);
+            try advanceEvidenceCursorTx(self, false, if (count == quantum) ids[count - 1] else null);
         }
         fn completeLegacySubjectTx(self: *Store, sequence: i64, policy: RetentionPolicy, fence: ?i64) Error!?RetainedDetail {
             var source: []u8 = undefined;
@@ -671,10 +671,10 @@ pub fn Methods(comptime Store: type) type {
                 const host = effects.Scope.fromCanonical(scope.canonical) catch return error.InvalidApplicationHistoryRow;
                 if (!std.mem.eql(u8, &try host.key(installation), &try Store.effectBlob(&row, 12, 32))) return error.InvalidApplicationHistoryRow;
                 if (try self.effectiveHistoryLimitTx(jail.slice()) == 0 and sequence <= (fence orelse -1)) {
-                    try self.deleteRetainedDetailTx(detail, policy);
+                    try deleteRetainedDetailTx(self, detail, policy);
                     return null;
                 }
-                recovered_family = @intFromEnum(host.canonical.subject.family);
+                recovered_family = @backingInt(host.canonical.subject.family);
                 recovered_len = if (recovered_family == 4) 4 else 16;
                 recovered_subject = host.canonical.subject.address;
                 decided = try row.signed(7);
@@ -702,7 +702,7 @@ pub fn Methods(comptime Store: type) type {
             defer self.allocator.free(source);
             defer self.allocator.free(occurrence);
             defer if (evidence) |value| self.allocator.free(value);
-            try self.deleteRetainedDetailTx(detail, policy);
+            try deleteRetainedDetailTx(self, detail, policy);
             {
                 var row = try self.statement("INSERT INTO confirmed_event_details(event_id,source,occurrence,decided_us,ordinal,evidence,family,subject,sequence,confirmed_us,evidence_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);");
                 defer row.deinit();
@@ -720,7 +720,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
                 self.insertedRows(.confirmed_event_details, 1);
             }
-            try self.accountRetainedDetailTx(recovered_family, recovered_subject[0..recovered_len], detail.bytes, sequence, false);
+            try accountRetainedDetailTx(self, recovered_family, recovered_subject[0..recovered_len], detail.bytes, sequence, false);
             detail.family = recovered_family;
             detail.subject = recovered_subject;
             detail.subject_len = recovered_len;
@@ -742,12 +742,12 @@ pub fn Methods(comptime Store: type) type {
             }
             var repaired: [32]RetainedDetail = undefined;
             var repaired_count: usize = 0;
-            for (ids[0..count]) |id| if (try self.completeLegacySubjectTx(id, policy, fence)) |detail| {
+            for (ids[0..count]) |id| if (try completeLegacySubjectTx(self, id, policy, fence)) |detail| {
                 repaired[repaired_count] = detail;
                 repaired_count += 1;
             };
-            try self.refreshDetailsTx(repaired[0..repaired_count], policy);
-            try self.advanceEvidenceCursorTx(true, if (count == quantum) ids[count - 1] else null);
+            try refreshDetailsTx(self, repaired[0..repaired_count], policy);
+            try advanceEvidenceCursorTx(self, true, if (count == quantum) ids[count - 1] else null);
         }
 
         fn hasRetentionCandidateTx(self: *Store) Error!bool {
@@ -759,10 +759,10 @@ pub fn Methods(comptime Store: type) type {
             try policy.validate();
             try self.beginWrite();
             errdefer self.rollback();
-            const outcome = self.historyRetentionTx(policy, now_us) catch |failure| {
+            const outcome = historyRetentionTx(self, policy, now_us) catch |failure| {
                 if (failure != error.Interrupted) return failure;
                 // Why: An interrupted step leaves nothing to commit, so the transaction is rolled back and the next page halved instead.
-                return self.yieldRetention();
+                return yieldRetention(self);
             };
             try self.fault(.before_history_retention_commit);
             try self.commitTransaction();
@@ -774,27 +774,27 @@ pub fn Methods(comptime Store: type) type {
             const schema = try self.integer("PRAGMA user_version;");
             if (schema < store.load_repair_schema) return error.MaintenanceStorageRequired;
             if (schema > latest_schema) return error.UnsupportedSchema;
-            var current = try self.readRetentionPolicy();
+            var current = try readRetentionPolicy(self);
             if (current.max_matches != policy.max_matches) {
-                _ = try self.beginRetentionGenerationTx(policy.max_matches);
-                current = try self.readRetentionPolicy();
+                _ = try beginRetentionGenerationTx(self, policy.max_matches);
+                current = try readRetentionPolicy(self);
             }
-            const fence = try self.historyFence();
+            const fence = try historyFence(self);
             const quantum = @min(@as(usize, 32), self.retention_page);
             if (self.retention_aux_turn == 0) if (current.subject_cursor) |cursor| {
-                try self.sweepLegacySubjectsTx(cursor, quantum, current, fence);
+                try sweepLegacySubjectsTx(self, cursor, quantum, current, fence);
                 return .rebuilt;
             };
             if (self.retention_aux_turn == 1) if (current.retry_cursor) |cursor| {
-                try self.sweepRetryEvidenceTx(cursor, quantum);
+                try sweepRetryEvidenceTx(self, cursor, quantum);
                 return .rebuilt;
             };
-            if (!current.published) return self.sweepCandidatesTx(current);
-            const consumed = fence orelse return if (current.subject_cursor != null or current.retry_cursor != null or try self.hasRetentionCandidateTx()) .yielded else .idle;
+            if (!current.published) return sweepCandidatesTx(self, current);
+            const consumed = fence orelse return if (current.subject_cursor != null or current.retry_cursor != null or try hasRetentionCandidateTx(self)) .yielded else .idle;
             const cutoff = std.math.sub(i64, now_us, policy.age_us) catch std.math.minInt(i64);
-            if (try self.deleteDetailPage(current, consumed, cutoff, self.retention_page) != 0) return .details;
-            if (try self.prunePrefixPage(current, consumed, cutoff, now_us) != 0) return .prefix;
-            return if (current.subject_cursor != null or current.retry_cursor != null or try self.hasRetentionCandidateTx()) .yielded else .idle;
+            if (try deleteDetailPage(self, current, consumed, cutoff, self.retention_page) != 0) return .details;
+            if (try prunePrefixPage(self, current, consumed, cutoff, now_us) != 0) return .prefix;
+            return if (current.subject_cursor != null or current.retry_cursor != null or try hasRetentionCandidateTx(self)) .yielded else .idle;
         }
         fn yieldRetention(self: *Store) Error!RetentionOutcome {
             const prior_rollback = self.rollback_error_code;
@@ -811,14 +811,14 @@ pub fn Methods(comptime Store: type) type {
         pub fn shedHistoryPage(self: *Store, kind: enum { details, prefix }, now_us: i64) Error!?usize {
             try self.beginClassWrite(.reclamation);
             errdefer self.rollback();
-            const current = try self.readRetentionPolicy();
-            const fence = if (current.published) try self.historyFence() else null;
+            const current = try readRetentionPolicy(self);
+            const fence = if (current.published) try historyFence(self) else null;
             const rows = if (fence) |consumed| (switch (kind) {
-                .details => self.deleteDetailPage(current, consumed, now_us, self.retention_page),
-                .prefix => self.prunePrefixPage(current, consumed, now_us, now_us),
+                .details => deleteDetailPage(self, current, consumed, now_us, self.retention_page),
+                .prefix => prunePrefixPage(self, current, consumed, now_us, now_us),
             }) catch |failure| {
                 if (failure != error.Interrupted) return failure;
-                _ = try self.yieldRetention();
+                _ = try yieldRetention(self);
                 return null;
             } else 0;
             try self.commitTransaction();

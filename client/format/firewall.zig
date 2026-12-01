@@ -102,21 +102,21 @@ pub const FirewallPayload = struct {
     next_cursor: ?[]const u8 = null,
 };
 
-pub fn formatFirewall(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatFirewall(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     return formatFirewallWithDetails(allocator, writer, payload_json, fmt, color, false);
 }
 
-pub fn formatFirewallDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatFirewallDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     return formatFirewallWithDetails(allocator, writer, payload_json, fmt, color, true);
 }
 
-fn formatFirewallWithDetails(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
+fn formatFirewallWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
     return formatFirewallForWidthDetailed(allocator, writer, payload_json, fmt, color, terminalColumns(), details);
 }
 
 fn formatFirewallForWidthDetailed(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload_json: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -140,12 +140,12 @@ fn formatFirewallForWidthDetailed(
     return writeFirewallTable(writer, parsed.value, color, columns, details);
 }
 
-fn firewallPlainText(writer: anytype, key: []const u8, value: ?[]const u8) !void {
+fn firewallPlainText(writer: *std.Io.Writer, key: []const u8, value: ?[]const u8) !void {
     var buffer: [diagnostic_max_bytes]u8 = undefined;
     try writer.print("{s}\t{s}\n", .{ key, if (value) |text| renderDiagnostic(&buffer, text) else "-" });
 }
 
-fn writeFirewallPlain(writer: anytype, payload: FirewallPayload) !void {
+fn writeFirewallPlain(writer: *std.Io.Writer, payload: FirewallPayload) !void {
     try plainInt(writer, "schema_version", payload.schema_version);
     try firewallPlainText(writer, "generation", payload.generation);
     try firewallPlainText(writer, "kind", payload.kind);
@@ -190,7 +190,7 @@ fn writeFirewallPlain(writer: anytype, payload: FirewallPayload) !void {
     try firewallPlainText(writer, "next_cursor", payload.next_cursor);
 }
 
-fn writeFirewallTable(writer: anytype, payload: FirewallPayload, color: Color, columns: usize, details: bool) !void {
+fn writeFirewallTable(writer: *std.Io.Writer, payload: FirewallPayload, color: Color, columns: usize, details: bool) !void {
     try color.on(writer, Color.bold);
     try writer.writeAll("OWNED FIREWALL");
     if (payload.installation) |installation| if (installation.backend) |backend| {
@@ -252,7 +252,7 @@ fn writeFirewallTable(writer: anytype, payload: FirewallPayload, color: Color, c
     }
 }
 
-fn writeFirewallStructure(writer: anytype, structure_opt: ?FirewallStructure, color: Color, columns: usize) !void {
+fn writeFirewallStructure(writer: *std.Io.Writer, structure_opt: ?FirewallStructure, color: Color, columns: usize) !void {
     const structure = structure_opt orelse {
         try writeFirewallSummaryRow(writer, "Structure: ", "unavailable (daemon did not provide a verified owned snapshot)", columns);
         return;
@@ -273,7 +273,7 @@ fn writeFirewallStructure(writer: anytype, structure_opt: ?FirewallStructure, co
     try writeFirewallStructureRules(writer, structure.rules orelse &.{}, color, columns);
 }
 
-fn writeFirewallStructureTables(writer: anytype, items: []const FirewallTable, color: Color, columns: usize) !void {
+fn writeFirewallStructureTables(writer: *std.Io.Writer, items: []const FirewallTable, color: Color, columns: usize) !void {
     if (items.len == 0) return;
     var widths = [_]usize{ "TABLE".len + 1, "FAMILY".len + 1 };
     for (items) |row| {
@@ -289,7 +289,7 @@ fn writeFirewallStructureTables(writer: anytype, items: []const FirewallTable, c
     for (items) |row| try writeStructureRow(writer, &.{ row.name, row.family }, &widths);
 }
 
-fn writeFirewallStructureChains(writer: anytype, items: []const FirewallChain, color: Color, columns: usize) !void {
+fn writeFirewallStructureChains(writer: *std.Io.Writer, items: []const FirewallChain, color: Color, columns: usize) !void {
     if (items.len == 0) return;
     var widths = [_]usize{ 6, 5, 5, 9, 7 };
     for (items) |row| {
@@ -324,7 +324,7 @@ fn writeFirewallStructureChains(writer: anytype, items: []const FirewallChain, c
     }
 }
 
-fn writeFirewallStructureSets(writer: anytype, items: []const FirewallSet, color: Color, columns: usize) !void {
+fn writeFirewallStructureSets(writer: *std.Io.Writer, items: []const FirewallSet, color: Color, columns: usize) !void {
     if (items.len == 0) return;
     var widths = [_]usize{ 4, 9 };
     for (items) |row| {
@@ -348,7 +348,7 @@ fn writeFirewallStructureSets(writer: anytype, items: []const FirewallSet, color
     }
 }
 
-fn writeFirewallStructureRules(writer: anytype, items: []const FirewallRule, color: Color, columns: usize) !void {
+fn writeFirewallStructureRules(writer: *std.Io.Writer, items: []const FirewallRule, color: Color, columns: usize) !void {
     if (items.len == 0) return;
     var widths = [_]usize{ 6, 6, 8, 9 };
     for (items) |row| {
@@ -402,7 +402,7 @@ fn sumWidths(widths: []const usize) usize {
     return total;
 }
 
-fn writeStructureHeader(writer: anytype, headers: []const []const u8, widths: []const usize, color: Color) !void {
+fn writeStructureHeader(writer: *std.Io.Writer, headers: []const []const u8, widths: []const usize, color: Color) !void {
     try color.on(writer, Color.bold);
     for (headers, widths) |header, width| try padRightPrint(writer, header, width);
     try color.off(writer);
@@ -413,7 +413,7 @@ fn writeStructureHeader(writer: anytype, headers: []const []const u8, widths: []
 
 const StructureField = struct { label: []const u8, value: ?[]const u8 };
 
-fn writeStructureFields(writer: anytype, fields: []const StructureField, columns: usize) !void {
+fn writeStructureFields(writer: *std.Io.Writer, fields: []const StructureField, columns: usize) !void {
     for (fields) |field| {
         var escaped: [diagnostic_max_bytes]u8 = undefined;
         var label: [64]u8 = undefined;
@@ -423,7 +423,7 @@ fn writeStructureFields(writer: anytype, fields: []const StructureField, columns
     try writer.writeAll("\n");
 }
 
-fn writeStructureContext(writer: anytype, family: ?[]const u8, table: ?[]const u8, columns: usize) !void {
+fn writeStructureContext(writer: *std.Io.Writer, family: ?[]const u8, table: ?[]const u8, columns: usize) !void {
     try writer.writeByte('\n');
     var family_buffer: [diagnostic_max_bytes]u8 = undefined;
     var table_buffer: [diagnostic_max_bytes]u8 = undefined;
@@ -431,7 +431,7 @@ fn writeStructureContext(writer: anytype, family: ?[]const u8, table: ?[]const u
     try writeFirewallSummaryRow(writer, "Table: ", if (table) |value| renderDiagnostic(&table_buffer, value) else "-", columns);
 }
 
-fn writeStructureRow(writer: anytype, values: []const ?[]const u8, widths: []const usize) !void {
+fn writeStructureRow(writer: *std.Io.Writer, values: []const ?[]const u8, widths: []const usize) !void {
     for (values, widths) |value, width| {
         var escaped: [diagnostic_max_bytes]u8 = undefined;
         try writeCell(writer, if (value) |text| renderDiagnostic(&escaped, text) else "-", width);
@@ -439,7 +439,7 @@ fn writeStructureRow(writer: anytype, values: []const ?[]const u8, widths: []con
     try writer.writeAll("\n");
 }
 
-fn writeFirewallSummaryRow(writer: anytype, label: []const u8, value: []const u8, columns: usize) !void {
+fn writeFirewallSummaryRow(writer: *std.Io.Writer, label: []const u8, value: []const u8, columns: usize) !void {
     try writer.writeAll(label);
     try writeCell(writer, value, @max(@as(usize, 4), columns -| label.len));
     try writer.writeAll("\n");
@@ -486,8 +486,8 @@ fn formatRemainingMilliseconds(buffer: []u8, value: ?u64) []const u8 {
 
 fn firewallCoverage(buffer: []u8, observation: FirewallObservation) []const u8 {
     const complete = if (observation.observation_complete == true) "complete readback" else "unknown completeness";
-    var stream = std.io.fixedBufferStream(buffer);
-    const writer = stream.writer();
+    var stream: std.Io.Writer = .fixed(buffer);
+    const writer = &stream;
     writer.writeAll(complete) catch return complete;
     if (observation.observed_total) |observed|
         writer.print("; {d} observed", .{observed}) catch return complete
@@ -498,7 +498,7 @@ fn firewallCoverage(buffer: []u8, observation: FirewallObservation) []const u8 {
     else
         writer.writeAll("; unknown retained") catch return complete;
     if (observation.sample_truncated == true) writer.writeAll("; sample truncated") catch return complete;
-    return stream.getWritten();
+    return stream.buffered();
 }
 
 fn firewallComparison(buffer: []u8, observation: FirewallObservation) []const u8 {
@@ -518,16 +518,16 @@ fn firewallAttempt(buffer: []u8, attempt_opt: ?FirewallAttempt) []const u8 {
     var cause_buffer: [diagnostic_max_bytes]u8 = undefined;
     var stage_buffer: [diagnostic_max_bytes]u8 = undefined;
     const outcome = if (attempt.outcome) |value| renderDiagnostic(&outcome_buffer, value) else "unknown";
-    var stream = std.io.fixedBufferStream(buffer);
-    const writer = stream.writer();
+    var stream: std.Io.Writer = .fixed(buffer);
+    const writer = &stream;
     writer.writeAll(outcome) catch return "unknown";
     if (attempt.cause) |cause| writer.print("; cause={s}", .{renderDiagnostic(&cause_buffer, cause)}) catch return "unknown";
     if (attempt.stage) |stage| writer.print("; stage={s}", .{renderDiagnostic(&stage_buffer, stage)}) catch return "unknown";
     if (attempt.age_ms) |age| writer.print("; {d} ms ago", .{age}) catch return "unknown";
-    return stream.getWritten();
+    return stream.buffered();
 }
 
-fn writeFirewallItems(writer: anytype, items: []const FirewallItem, color: Color, columns: usize, details: bool) !void {
+fn writeFirewallItems(writer: *std.Io.Writer, items: []const FirewallItem, color: Color, columns: usize, details: bool) !void {
     var widest_scope: usize = 0;
     var widest_match: usize = 0;
     var widest_origin: usize = 0;
@@ -538,7 +538,7 @@ fn writeFirewallItems(writer: anytype, items: []const FirewallItem, color: Color
         var origin: [diagnostic_max_bytes]u8 = undefined;
         widest_scope = @max(widest_scope, firewallScopeText(&address, &safe_address, item.scope).len);
         widest_match = @max(widest_match, scopeMatch(&match, item.scope).len);
-        widest_origin = @max(widest_origin, (if (item.origin) |value| renderDiagnostic(&origin, value) else "-").len);
+        widest_origin = @max(widest_origin, (if (item.origin) |value| renderDiagnostic(&origin, value) else @as([]const u8, "-")).len);
     }
     const scope_col = colWidth("SCOPE", widest_scope);
     const match_col = colWidth("MATCH", widest_match);
@@ -577,7 +577,7 @@ fn writeFirewallItems(writer: anytype, items: []const FirewallItem, color: Color
     try writer.print("Total: {d} sampled entries\n", .{items.len});
 }
 
-fn writeFirewallItemsStacked(writer: anytype, items: []const FirewallItem, color: Color, columns: usize, details: bool) !void {
+fn writeFirewallItemsStacked(writer: *std.Io.Writer, items: []const FirewallItem, color: Color, columns: usize, details: bool) !void {
     for (items, 0..) |item, index| {
         if (index != 0) try writer.writeAll("\n");
         var address: [64]u8 = undefined;
@@ -601,7 +601,7 @@ fn writeFirewallItemsStacked(writer: anytype, items: []const FirewallItem, color
     try writer.print("Total: {d} sampled entries\n", .{items.len});
 }
 
-fn writeFirewallPlacement(writer: anytype, placement_opt: ?FirewallPlacement, columns: usize) !void {
+fn writeFirewallPlacement(writer: *std.Io.Writer, placement_opt: ?FirewallPlacement, columns: usize) !void {
     const placement = placement_opt orelse return;
     var family: [diagnostic_max_bytes]u8 = undefined;
     var table: [diagnostic_max_bytes]u8 = undefined;

@@ -7,7 +7,7 @@
 set -u
 OUT="$F2Z_OUT"; K="$F2Z_HARNESS/kernel"; WALL=2040; MORE=50
 read -r -a NS <<< "${F2Z_NS_EXEC:-}"
-result() { echo "$1" | tee "$OUT/result.txt"; exit 0; }
+result() { echo "$1" | tee "$OUT/result.txt"; [[ "$1" == pass:* ]] && exit 0; exit 1; }
 [ "$F2Z_MODE" = target-upgrade ] || result "fail: needs --mode upgrade on the target (mode is $F2Z_MODE)"
 [ "$F2Z_SCENARIO" = v047-wall-2040 ] || result "fail: needs scenario v047-wall-2040 (scenario is $F2Z_SCENARIO)"
 status() { "$F2Z_BIN" --socket "$F2Z_SOCK" --timeout 5000 --output json status 2>/dev/null | tr -d '\n'; }

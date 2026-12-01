@@ -73,34 +73,34 @@ pub fn Methods(comptime Coordinator: type) type {
             return .{ .request = request, .phase = request.phase };
         }
         pub fn stageAdmin(self: *Coordinator, request: *AdminRequest, wait_ms: u64) Staged {
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             if (self.enqueueAdminLocked(request)) |rejected| {
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 return rejected;
             }
-            var timer = std.time.Timer.start() catch null;
+            var timer = shared.clock.Timer.start() catch null;
             while (request.phase != .done) {
                 const elapsed_ms: u64 = if (timer) |*t| t.read() / std.time.ns_per_ms else wait_ms;
                 if (elapsed_ms >= wait_ms) break;
-                self.reload_wake.timedWait(&self.mutex, (wait_ms - elapsed_ms) * std.time.ns_per_ms) catch {};
+                self.reload_wake.waitTimeout(shared.runtime.io(), &self.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds((wait_ms - elapsed_ms) * std.time.ns_per_ms) } }) catch {};
             }
             if (request.phase != .done) {
                 const expired = self.expireAdminWaitLocked(request, wait_ms);
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 return expired;
             }
             const out = request.outcome.?;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             return .{ .view = out, .owned = true };
         }
         pub fn completeAdmin(self: *Coordinator, request: *AdminRequest, outcome: AdminOutcomeView) void {
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             request.outcome = outcome;
             request.phase = .done;
             if (self.admin_request == request) self.admin_request = null;
             const abandoned = request.abandoned;
-            self.reload_wake.broadcast();
-            self.mutex.unlock();
+            self.reload_wake.broadcast(shared.runtime.io());
+            self.mutex.unlock(shared.runtime.io());
             if (abandoned) self.freeAdminRequest(request);
             std.log.info("native admin: kind={s} outcome={s}", .{ @tagName(outcome.kind), @tagName(outcome.outcome) });
         }
@@ -110,13 +110,13 @@ pub fn Methods(comptime Coordinator: type) type {
             out.generation = self.published_generation;
             const now = self.clock.wallUs();
             const revision = self.store.finishAdminRequest(.{ .request_id = request.request_id, .kind = request.kind, .subject = request.jailName(), .outcome = view.outcome, .generation = self.published_generation, .committed_us = @max(0, now), .detail = view.reason.slice(), .admission_revision = request.expected_revision }, state) catch |err| {
-                self.recoverAdminStorageIfNeeded(err);
+                recoverAdminStorageIfNeeded(self, err);
                 std.log.err("native admin: outcome {s} could not be recorded: {s}", .{ @tagName(view.outcome), @errorName(err) });
                 return (out.withOutcome(.uncertain)).withReason("{s} outcome not recorded: {s}; inspect before retrying", .{ @tagName(view.outcome), @errorName(err) });
             };
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             self.published_revision = revision;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             out.mutation_revision = revision;
             return out;
         }
@@ -151,10 +151,10 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                     if (request.pending_state) |state| if (self.findJail(state.jail)) |jail| {
                         setJailPaused(jail, !state.enabled or state.paused);
-                        self.mutex.lock();
+                        self.mutex.lockUncancelable(shared.runtime.io());
                         jail.admin_paused = state.paused;
                         jail.admin_enabled = state.enabled;
-                        self.mutex.unlock();
+                        self.mutex.unlock(shared.runtime.io());
                     };
                     break :blk self.adminDetail(request, failed, request.pending_state);
                 }
@@ -256,7 +256,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                 .{},
                             );
                             const revision = self.store.finishAdminRequest(.{ .request_id = request.request_id, .kind = kind, .subject = jail.name, .outcome = .partial, .generation = self.published_generation, .committed_us = @max(0, now), .detail = partial.reason.slice(), .admission_revision = request.expected_revision }, state) catch |failure| {
-                                self.recoverAdminStorageIfNeeded(failure);
+                                recoverAdminStorageIfNeeded(self, failure);
                                 return base.withOutcome(.uncertain).withReason("disable acceptance not confirmed: {s}; inspect status and replay the same request", .{@errorName(failure)});
                             };
                             request.mutation_committed = true;
@@ -264,14 +264,14 @@ pub fn Methods(comptime Coordinator: type) type {
                             jail.disable_progress = .{ .request_id = request.request_id };
                             setJailPaused(jail, true);
                             const deadline_ms = monotonic(self) + 2000;
-                            self.mutex.lock();
+                            self.mutex.lockUncancelable(shared.runtime.io());
                             self.published_revision = revision;
                             jail.admin_enabled = false;
                             jail.admin_paused = true;
                             jail.disable_cleanup_pending = true;
                             request.phase = .awaiting;
                             request.deadline_ms = deadline_ms;
-                            self.mutex.unlock();
+                            self.mutex.unlock(shared.runtime.io());
                             return partial;
                         },
                         else => unreachable,
@@ -280,11 +280,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (view.outcome != .applied) return view;
                     setJailPaused(jail, !state.enabled or state.paused);
                     if (state.enabled) jail.disable_progress = null;
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     jail.admin_paused = state.paused;
                     jail.admin_enabled = state.enabled;
                     if (state.enabled) jail.disable_cleanup_pending = false;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                     return view;
                 },
                 .ban, .unban => {
@@ -402,8 +402,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 request.mutation_committed = true;
                 jail.rekeyed = true;
                 self.gate.requestRebuild() catch |failure| std.log.warn(
-                    "native: jail={} source repaired; reading resumes with the next recovery: {s}",
-                    .{ std.zig.fmtEscapes(name), @errorName(failure) },
+                    "native: jail={f} source repaired; reading resumes with the next recovery: {s}",
+                    .{ shared.types.fmtEscapes(name), @errorName(failure) },
                 );
             }
             return self.adminDetail(request, base.withReason("{s}", .{source_repair.headline(outcome)}), null);
@@ -427,7 +427,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         pub fn formatAdminTarget(request: *const AdminRequest, buffer: *[64]u8) []const u8 {
             const address = request.address orelse return "-";
-            return (if (request.prefix) |prefix| std.fmt.bufPrint(buffer, "{}/{d}", .{ address, prefix }) else std.fmt.bufPrint(buffer, "{}", .{address})) catch "-";
+            return (if (request.prefix) |prefix| std.fmt.bufPrint(buffer, "{f}/{d}", .{ address, prefix }) else std.fmt.bufPrint(buffer, "{f}", .{address})) catch "-";
         }
         pub fn withdrawFirewall(self: *Coordinator, request: *AdminRequest) AdminOutcomeView {
             const base = AdminOutcomeView{ .outcome = .applied, .kind = request.kind, .generation = self.published_generation, .mutation_revision = self.published_revision };
@@ -513,9 +513,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     // Why: A disable outcome already recorded as applied is final; only partial or uncertain outcomes advance.
                     if (prior.kind != .group_disable or (prior.outcome != .partial and prior.outcome != .uncertain)) return;
                     if (try self.store.updateJailDisableOutcome(jail.name, progress.request_id, prior.outcome, next, detail, self.store.effect_publication_epoch, @max(0, self.clock.wallUs()))) |revision| {
-                        self.mutex.lock();
+                        self.mutex.lockUncancelable(shared.runtime.io());
                         self.published_revision = revision;
-                        self.mutex.unlock();
+                        self.mutex.unlock(shared.runtime.io());
                     }
                 },
             }
@@ -554,9 +554,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     try syncDisableOutcome(self, jail, .applied, "all jail owners released; current kernel readback coherent");
                     progress.phase = .complete;
                     progress.cause = null;
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     jail.disable_cleanup_pending = false;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                 } else try syncDisableOutcome(self, jail, .partial, "jail disabled; owner releases and kernel confirmation continue automatically");
                 return;
             }
@@ -644,14 +644,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     view.outcome = .applied;
                     settled = true;
                 } else {
-                    var found: ?effect.Entry = null;
-                    for (manager.live[0..manager.count]) |entry| if (std.mem.eql(u8, &entry.scope_key, &request.scope_key)) {
-                        found = entry;
-                    };
+                    const found = if (manager.findLive(request.scope_key)) |index| &manager.live[index] else null;
                     const now = self.clock.wallUs();
                     if (request.expect_absent) {
                         const owner = self.store.currentOwner(request.scope_key, request.jailName()) catch |failure| {
-                            self.recoverAdminStorageIfNeeded(failure);
+                            recoverAdminStorageIfNeeded(self, failure);
                             view = (view.withOutcome(.uncertain)).withReason("owner release could not be verified: {s}", .{@errorName(failure)});
                             self.completeAdmin(request, self.adminDetail(request, view, request.pending_state));
                             return;
@@ -778,9 +775,9 @@ pub fn Methods(comptime Coordinator: type) type {
             if (kind == .ignore_add or kind == .ignore_remove) {
                 var text: [shared.types.IgnoreEntry.max_text_bytes]u8 = undefined;
                 const printed = (if (request.prefix) |prefix|
-                    std.fmt.bufPrint(&text, "{}/{d}", .{ request.address.?, prefix })
+                    std.fmt.bufPrint(&text, "{f}/{d}", .{ request.address.?, prefix })
                 else
-                    std.fmt.bufPrint(&text, "{}", .{request.address.?})) catch return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "invalid address") } };
+                    std.fmt.bufPrint(&text, "{f}", .{request.address.?})) catch return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "invalid address") } };
                 request.ignore_entry = shared.types.IgnoreEntry.parse(printed) catch |failure| return .{ .err = .{
                     .code = 400,
                     .message = try a.dupe(u8, if (failure == error.InvalidPrefix) "invalid prefix" else "invalid address"),
@@ -792,40 +789,44 @@ pub fn Methods(comptime Coordinator: type) type {
             destroy_on_exit = staged.owned;
             const view = staged.view;
             auditAdmin(kind, body, view.outcome, peer_uid);
-            const w = out.writer(a);
-            try w.print(
-                "{{\"schema_version\":1,\"kind\":\"{s}\",\"outcome\":\"{s}\",\"generation\":\"{s}\",\"mutation_revision\":{d},\"enforced\":{},\"reasons\":[",
-                .{ @tagName(view.kind), @tagName(view.outcome), &std.fmt.bytesToHex(view.generation, .lower), view.mutation_revision, view.enforced },
-            );
-            const ignore_state: ?*const IgnoreWork = if (staged.owned) request.ignore else null;
-            var wrote_reason = false;
-            if (view.reason.len != 0) {
-                try std.json.encodeJsonString(view.reason.slice(), .{}, w);
-                wrote_reason = true;
+            {
+                var aw: std.Io.Writer.Allocating = .fromArrayList(a, out);
+                defer out.* = aw.toArrayList();
+                const w = &aw.writer;
+                try w.print(
+                    "{{\"schema_version\":1,\"kind\":\"{s}\",\"outcome\":\"{s}\",\"generation\":\"{s}\",\"mutation_revision\":{d},\"enforced\":{},\"reasons\":[",
+                    .{ @tagName(view.kind), @tagName(view.outcome), &std.fmt.bytesToHex(view.generation, .lower), view.mutation_revision, view.enforced },
+                );
+                const ignore_state: ?*const IgnoreWork = if (staged.owned) request.ignore else null;
+                var wrote_reason = false;
+                if (view.reason.len != 0) {
+                    try std.json.Stringify.encodeJsonString(view.reason.slice(), .{}, w);
+                    wrote_reason = true;
+                }
+                if (ignore_state) |value| if (body.unban orelse false) for (value.bans[0..value.ban_count]) |ban| if (ban.lift == .refused) {
+                    var scope_buffer: [64]u8 = undefined;
+                    var line_buffer: [240]u8 = undefined;
+                    const line = std.fmt.bufPrint(&line_buffer, "{s}: {s}", .{ try formatListSubject(ban.canonical.subject, &scope_buffer), ban.reason orelse "not lifted" }) catch line_buffer[0..0];
+                    if (wrote_reason) try w.writeByte(',');
+                    try std.json.Stringify.encodeJsonString(line, .{}, w);
+                    wrote_reason = true;
+                };
+                try w.writeAll("]");
+                if (staged.owned and kind == .ban and request.warning.len != 0) {
+                    try w.writeAll(",\"warning\":");
+                    try std.json.Stringify.encodeJsonString(request.warning.slice(), .{}, w);
+                }
+                if (staged.owned and kind == .repair_source) {
+                    if (request.repair_shape) |shape| try w.print(",\"shape\":\"{s}\"", .{@tagName(shape)});
+                    if (view.outcome == .applied) if (request.resumed_offset) |offset| try w.print(",\"resumed_offset\":{d}", .{offset});
+                }
+                if (kind == .ignore_add or kind == .ignore_remove) try writeIgnoreFields(w, kind, body, response_entry.?, ignore_state);
+                if (kind == .migration_activate or kind == .migration_rollback) try w.print(
+                    ",\"observed_protection\":{{\"destination\":\"{s}\",\"source\":\"unknown\"}}",
+                    .{view.destination orelse "unknown"},
+                );
+                try w.writeAll("}");
             }
-            if (ignore_state) |value| if (body.unban orelse false) for (value.bans[0..value.ban_count]) |ban| if (ban.lift == .refused) {
-                var scope_buffer: [64]u8 = undefined;
-                var line_buffer: [240]u8 = undefined;
-                const line = std.fmt.bufPrint(&line_buffer, "{s}: {s}", .{ try formatListSubject(ban.canonical.subject, &scope_buffer), ban.reason orelse "not lifted" }) catch line_buffer[0..0];
-                if (wrote_reason) try w.writeByte(',');
-                try std.json.encodeJsonString(line, .{}, w);
-                wrote_reason = true;
-            };
-            try w.writeAll("]");
-            if (staged.owned and kind == .ban and request.warning.len != 0) {
-                try w.writeAll(",\"warning\":");
-                try std.json.encodeJsonString(request.warning.slice(), .{}, w);
-            }
-            if (staged.owned and kind == .repair_source) {
-                if (request.repair_shape) |shape| try w.print(",\"shape\":\"{s}\"", .{@tagName(shape)});
-                if (view.outcome == .applied) if (request.resumed_offset) |offset| try w.print(",\"resumed_offset\":{d}", .{offset});
-            }
-            if (kind == .ignore_add or kind == .ignore_remove) try writeIgnoreFields(w, kind, body, response_entry.?, ignore_state);
-            if (kind == .migration_activate or kind == .migration_rollback) try w.print(
-                ",\"observed_protection\":{{\"destination\":\"{s}\",\"source\":\"unknown\"}}",
-                .{view.destination orelse "unknown"},
-            );
-            try w.writeAll("}");
             return switch (view.outcome) {
                 .applied => .{ .ok = .{ .payload = try out.toOwnedSlice(a) } },
                 .rejected => .{ .err = .{ .code = 409, .message = try out.toOwnedSlice(a) } },
@@ -834,26 +835,26 @@ pub fn Methods(comptime Coordinator: type) type {
                 .uncertain => .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } },
             };
         }
-        pub fn writeIgnoreEntries(w: anytype, entries: []const shared.types.IgnoreEntry) !void {
+        pub fn writeIgnoreEntries(w: *std.Io.Writer, entries: []const shared.types.IgnoreEntry) !void {
             try w.writeAll("[");
             for (entries, 0..) |item, i| {
                 if (i > 0) try w.writeByte(',');
                 var buffer: [64]u8 = undefined;
-                try std.json.encodeJsonString(item.canonical(&buffer), .{}, w);
+                try std.json.Stringify.encodeJsonString(item.canonical(&buffer), .{}, w);
             }
             try w.writeAll("]");
         }
-        pub fn writeIgnoreFields(w: anytype, kind: durable.Store.AdminKind, body: AdminBody, entry: shared.types.IgnoreEntry, ignore_state: ?*const IgnoreWork) !void {
+        pub fn writeIgnoreFields(w: *std.Io.Writer, kind: durable.Store.AdminKind, body: AdminBody, entry: shared.types.IgnoreEntry, ignore_state: ?*const IgnoreWork) !void {
             const add = kind == .ignore_add;
             var buffer: [64]u8 = undefined;
             try w.writeAll(",\"jail\":");
-            try std.json.encodeJsonString(body.jail orelse "", .{}, w);
+            try std.json.Stringify.encodeJsonString(body.jail orelse "", .{}, w);
             try w.writeAll(",\"address\":");
-            try std.json.encodeJsonString(entry.canonical(&buffer), .{}, w);
+            try std.json.Stringify.encodeJsonString(entry.canonical(&buffer), .{}, w);
             const state: IgnoreEntryState = if (ignore_state) |value| value.entry_state else .not_recorded;
             const reported = if (!add and state == .not_recorded) IgnoreEntryState.not_removed else state;
             try w.print(",\"entry\":\"{s}\",\"source\":", .{@tagName(reported)});
-            if (ignoreSourceText(if (ignore_state) |value| value.source else null)) |text| try std.json.encodeJsonString(text, .{}, w) else try w.writeAll("null");
+            if (ignoreSourceText(if (ignore_state) |value| value.source else null)) |text| try std.json.Stringify.encodeJsonString(text, .{}, w) else try w.writeAll("null");
             try w.writeAll(if (add) ",\"covered_by\":" else ",\"still_ignored_by\":");
             try writeIgnoreEntries(w, if (ignore_state) |value| value.configured[0..value.configured_count] else &.{});
             if (!add) return;
@@ -864,14 +865,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 var scope_buffer: [64]u8 = undefined;
                 if (i > 0) try w.writeByte(',');
                 try w.writeAll("{\"scope\":");
-                try std.json.encodeJsonString(try formatListSubject(ban.canonical.subject, &scope_buffer), .{}, w);
+                try std.json.Stringify.encodeJsonString(try formatListSubject(ban.canonical.subject, &scope_buffer), .{}, w);
                 try w.writeAll(",\"deadline_us\":");
                 if (ban.deadline_us) |deadline| try w.print("{d}", .{deadline}) else try w.writeAll("null");
                 try w.print(
                     ",\"permanent\":{},\"confirmed\":{},\"relation\":\"{s}\",\"lift\":\"{s}\",\"lift_reason\":",
                     .{ ban.deadline_us == null, ban.confirmed, @tagName(ban.relation), @tagName(ban.lift) },
                 );
-                if (ban.reason) |text| try std.json.encodeJsonString(text, .{}, w) else try w.writeAll("null");
+                if (ban.reason) |text| try std.json.Stringify.encodeJsonString(text, .{}, w) else try w.writeAll("null");
                 try w.writeAll("}");
             };
             try w.writeAll("]");

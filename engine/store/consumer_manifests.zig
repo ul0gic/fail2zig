@@ -182,7 +182,7 @@ pub fn Methods(comptime Store: type) type {
                     if (count == required.len) return error.ConsumerCapacity;
                     inline for (.{ 0, 5 }) |column| if (self.api.column_type(rows.ptr, column) != 1) return error.InvalidConsumer;
                     inline for (.{ 1, 2, 3 }) |column| if (self.api.column_type(rows.ptr, column) != 3) return error.InvalidConsumer;
-                    const kind = std.meta.intToEnum(consumers.Kind, try rows.signed(0)) catch return error.InvalidConsumer;
+                    const kind = std.enums.fromInt(consumers.Kind, try rows.signed(0)) orelse return error.InvalidConsumer;
                     const format = try rows.signed(5);
                     if (format <= 0 or format > std.math.maxInt(u16)) return error.InvalidConsumer;
                     required[count] = .{ .key = .{
@@ -296,7 +296,7 @@ pub fn Methods(comptime Store: type) type {
             for (manifest.required, saved_snapshot.states[0..saved_snapshot.count]) |requirement, state| {
                 try self.checkRequiredState(requirement, saved_snapshot.status == .first_use);
                 if (state.revision != 0 and state.format_version != requirement.format_version) return error.InvalidConsumer;
-                try self.checkConsumerRevision(requirement.key, state.revision, .{ .value = state.valid_until_us });
+                try checkConsumerRevision(self, requirement.key, state.revision, .{ .value = state.valid_until_us });
             }
             try self.commitTransaction();
         }
@@ -324,7 +324,7 @@ pub fn Methods(comptime Store: type) type {
             for (batch.dependencies) |dependency| {
                 for (manifest.required) |requirement| {
                     if (consumers.Key.eql(requirement.key, dependency.key)) break;
-                } else try self.checkSharedDnsDependency(manifest, batch, dependency);
+                } else try checkSharedDnsDependency(self, manifest, batch, dependency);
             }
             try self.checkConsumerBatch(batch, allow_history);
         }
@@ -363,10 +363,10 @@ pub fn Methods(comptime Store: type) type {
             try self.fault(.after_manifest_ready);
         }
         pub fn commitConsumerInput(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch) Error!void {
-            try self.consumerInput(manifest, batch, false);
+            try consumerInput(self, manifest, batch, false);
         }
         pub fn bootstrapConsumerManifest(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch) Error!void {
-            try self.consumerInput(manifest, batch, true);
+            try consumerInput(self, manifest, batch, true);
         }
         fn consumerInput(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, initialize: bool) Error!void {
             try self.beginAdmissionWrite();
@@ -398,7 +398,7 @@ pub fn Methods(comptime Store: type) type {
         };
         pub fn bindConsumerKey(row: *Stmt, key: *const consumers.Key) Error!void {
             try key.validate();
-            try row.int(1, @intFromEnum(key.kind));
+            try row.int(1, @backingInt(key.kind));
             try row.text(2, key.jail);
             try row.text(3, key.source);
             try row.text(4, key.rule);
@@ -437,7 +437,7 @@ pub fn Methods(comptime Store: type) type {
         }
         pub fn checkConsumerBatch(self: *Store, batch: consumers.Batch, allow_history: bool) Error!void {
             for (batch.dependencies) |dependency|
-                try self.checkConsumerRevision(dependency.key, dependency.expected_revision, .{ .value = dependency.valid_until_us });
+                try checkConsumerRevision(self, dependency.key, dependency.expected_revision, .{ .value = dependency.valid_until_us });
             for (batch.deltas) |delta| {
                 if (delta.key.kind == .history and !allow_history) return error.InvalidHistoryTransition;
                 if (dnsAuthority(delta.key) and (delta.expected_revision != 0 or delta.format_version != 1 or delta.valid_until_us != null or !std.mem.eql(
@@ -445,7 +445,7 @@ pub fn Methods(comptime Store: type) type {
                     delta.payload,
                     &delta.key.generation,
                 ))) return error.InvalidConsumer;
-                try self.checkConsumerRevision(delta.key, delta.expected_revision, null);
+                try checkConsumerRevision(self, delta.key, delta.expected_revision, null);
             }
             _ = try self.checkConsumerTime(batch);
         }
@@ -484,15 +484,15 @@ pub fn Methods(comptime Store: type) type {
         pub const OwnerHeld = struct { key: [32]u8, revision: u64, scope: [canonical_scope.encoded_bytes]u8, absent: bool };
 
         fn cursorBindingFragment(buffer: []u8, binding: [32]u8) Error![]const u8 {
-            var stream = std.io.fixedBufferStream(buffer);
-            const w = stream.writer();
+            var stream: std.Io.Writer = .fixed(buffer);
+            const w = &stream;
             w.writeAll("\"codec_configuration_hash\":[") catch return error.InvalidRecord;
             for (binding, 0..) |byte, i| {
                 if (i != 0) w.writeByte(',') catch return error.InvalidRecord;
                 w.print("{d}", .{byte}) catch return error.InvalidRecord;
             }
             w.writeByte(']') catch return error.InvalidRecord;
-            return stream.getWritten();
+            return stream.buffered();
         }
 
         pub fn rekeySavedGenerations(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, cursors: CursorRekey) Error!RekeyReport {
@@ -551,7 +551,7 @@ pub fn Methods(comptime Store: type) type {
             for ([_][:0]const u8{
                 "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
                 "UPDATE retry_escalation_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-            }) |sql| report.retry_rows = std.math.add(u32, report.retry_rows, try self.rekeyRows(sql, jail, legacy, planned)) catch return error.StorageLimit;
+            }) |sql| report.retry_rows = std.math.add(u32, report.retry_rows, try rekeyRows(self, sql, jail, legacy, planned)) catch return error.StorageLimit;
             try self.rekeyGenerationTablesTx(jail, legacy, planned, &report);
             switch (cursors) {
                 .none => {},
@@ -596,7 +596,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn rekeyGenerationTablesTx(self: *Store, jail: []const u8, old: [32]u8, new: [32]u8, report: *RekeyReport) Error!void {
             report.manifests = std.math.add(u32, report.manifests, try self.rekeyConsumerManifestsTx(jail, old, new)) catch return error.StorageLimit;
             for (generation_statements) |entry| {
-                const rows = try self.rekeyRows(entry.sql, jail, old, new);
+                const rows = try rekeyRows(self, entry.sql, jail, old, new);
                 const total: *u32 = switch (entry.counted) {
                     .pending => &report.pending_receipts,
                     .manifests => &report.manifests,
@@ -656,7 +656,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Moves the jail's owners to the planned generation; with now_us null it commits the effect clock only if one moved.
         pub fn rekeyOwnersTx(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, now_us: ?i64, stale_failure: error{ StaleEffect, StalePolicyTransition }) Error!bool {
-            var held = std.ArrayListUnmanaged(OwnerHeld){};
+            var held = std.ArrayListUnmanaged(OwnerHeld).empty;
             defer held.deinit(self.allocator);
             {
                 var owners = try self.statement("SELECT o.scope_key,o.revision,n.canonical_scope,o.lease_kind,o.deadline_us,EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.generation=o.generation AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind AND h.deadline_us IS o.deadline_us AND h.decided_us=o.decided_us) FROM effect_owners o JOIN native_effects n USING(scope_key) WHERE o.jail=?1 AND o.generation=?2 ORDER BY o.scope_key;");

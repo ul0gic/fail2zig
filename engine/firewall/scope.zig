@@ -66,7 +66,7 @@ pub const Subject = struct {
             .family = if (address == .ipv4) .v4 else .v6,
             .kind = kind,
             .prefix = prefix,
-            .address = [_]u8{0} ** 16,
+            .address = @as([16]u8, @splat(0)),
         };
         switch (address) {
             .ipv4 => |value| std.mem.writeInt(u32, result.address[0..4], value, .big),
@@ -172,7 +172,7 @@ pub const Protocols = struct {
     }
 
     fn bit(value: Protocol) u8 {
-        return @as(u8, 1) << @intCast(@intFromEnum(value));
+        return @as(u8, 1) << @intCast(@backingInt(value));
     }
 };
 
@@ -186,7 +186,7 @@ pub const PortRange = struct {
 };
 
 pub const Ports = struct {
-    ranges: [max_port_ranges]PortRange = [_]PortRange{.{ .first = 0, .last = 0 }} ** max_port_ranges,
+    ranges: [max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 }),
     len: u8 = 0,
     endpoint_units: u8 = 0,
 
@@ -197,7 +197,7 @@ pub const Ports = struct {
     pub fn list(values: []const PortRange) Error!Ports {
         if (values.len == 0) return error.InvalidPorts;
         if (values.len > max_port_ranges) return error.PortLimitExceeded;
-        var sorted: [max_port_ranges]PortRange = [_]PortRange{.{ .first = 0, .last = 0 }} ** max_port_ranges;
+        var sorted: [max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 });
         for (values, 0..) |value, index| {
             if (value.first == 0 or value.last < value.first) return error.InvalidPorts;
             sorted[index] = value;
@@ -310,22 +310,22 @@ pub const Scope = struct {
 
     pub fn encode(self: Scope) Error![encoded_bytes]u8 {
         try self.validate();
-        var bytes = [_]u8{0} ** encoded_bytes;
+        var bytes = @as([encoded_bytes]u8, @splat(0));
         bytes[0] = encoded_version;
-        bytes[1] = @intFromEnum(self.subject.family);
-        bytes[2] = @intFromEnum(self.subject.kind);
+        bytes[1] = @backingInt(self.subject.family);
+        bytes[2] = @backingInt(self.subject.kind);
         bytes[3] = self.subject.prefix;
         bytes[4] = self.protocols.mask;
         bytes[5] = self.ports.len;
         bytes[6] = self.ports.endpoint_units;
-        bytes[7] = @intFromEnum(self.topology.match);
-        bytes[8] = @intFromEnum(self.topology.hook);
-        bytes[9] = @intFromEnum(self.topology.plane);
-        bytes[10] = @intFromEnum(self.topology.path);
-        bytes[11] = @intFromEnum(self.topology.interface);
-        bytes[12] = @intFromEnum(self.topology.attachment);
-        bytes[13] = @intFromEnum(self.verdict);
-        bytes[14] = @intFromEnum(self.target);
+        bytes[7] = @backingInt(self.topology.match);
+        bytes[8] = @backingInt(self.topology.hook);
+        bytes[9] = @backingInt(self.topology.plane);
+        bytes[10] = @backingInt(self.topology.path);
+        bytes[11] = @backingInt(self.topology.interface);
+        bytes[12] = @backingInt(self.topology.attachment);
+        bytes[13] = @backingInt(self.verdict);
+        bytes[14] = @backingInt(self.target);
         @memcpy(bytes[16..32], &self.subject.address);
         for (self.ports.slice(), 0..) |value, index| {
             const at = 32 + index * 4;
@@ -337,16 +337,16 @@ pub const Scope = struct {
 
     pub fn decode(bytes: []const u8) Error!Scope {
         if (bytes.len != encoded_bytes or bytes[0] != encoded_version or bytes[15] != 0) return error.InvalidEncoding;
-        const family = std.meta.intToEnum(Family, bytes[1]) catch return error.InvalidEncoding;
-        const kind = std.meta.intToEnum(SubjectKind, bytes[2]) catch return error.InvalidEncoding;
-        const match = std.meta.intToEnum(MatchDirection, bytes[7]) catch return error.InvalidEncoding;
-        const hook = std.meta.intToEnum(Hook, bytes[8]) catch return error.InvalidEncoding;
-        const plane = std.meta.intToEnum(Plane, bytes[9]) catch return error.InvalidEncoding;
-        const path = std.meta.intToEnum(Path, bytes[10]) catch return error.InvalidEncoding;
-        const interface = std.meta.intToEnum(InterfaceScope, bytes[11]) catch return error.InvalidEncoding;
-        const attachment = std.meta.intToEnum(Attachment, bytes[12]) catch return error.InvalidEncoding;
-        const verdict = std.meta.intToEnum(Verdict, bytes[13]) catch return error.InvalidEncoding;
-        const target = std.meta.intToEnum(Target, bytes[14]) catch return error.InvalidEncoding;
+        const family = std.enums.fromInt(Family, bytes[1]) orelse return error.InvalidEncoding;
+        const kind = std.enums.fromInt(SubjectKind, bytes[2]) orelse return error.InvalidEncoding;
+        const match = std.enums.fromInt(MatchDirection, bytes[7]) orelse return error.InvalidEncoding;
+        const hook = std.enums.fromInt(Hook, bytes[8]) orelse return error.InvalidEncoding;
+        const plane = std.enums.fromInt(Plane, bytes[9]) orelse return error.InvalidEncoding;
+        const path = std.enums.fromInt(Path, bytes[10]) orelse return error.InvalidEncoding;
+        const interface = std.enums.fromInt(InterfaceScope, bytes[11]) orelse return error.InvalidEncoding;
+        const attachment = std.enums.fromInt(Attachment, bytes[12]) orelse return error.InvalidEncoding;
+        const verdict = std.enums.fromInt(Verdict, bytes[13]) orelse return error.InvalidEncoding;
+        const target = std.enums.fromInt(Target, bytes[14]) orelse return error.InvalidEncoding;
         if (bytes[5] > max_port_ranges) return error.InvalidEncoding;
         var ports = Ports{ .len = bytes[5], .endpoint_units = bytes[6] };
         for (ports.ranges[0..ports.len], 0..) |*value, index| {

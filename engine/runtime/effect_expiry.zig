@@ -4,6 +4,7 @@
 // Holds: An effect with a dispatch in flight or an unsettled marker is never counted due for expiry.
 
 const std = @import("std");
+const IpAddress = @import("shared").IpAddress;
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const durable = @import("../store/store.zig");
@@ -30,12 +31,19 @@ pub fn Methods(comptime Manager: type) type {
         pub fn settleExpiredBatch(self: *Manager, tokens: []const effect.Token) !Step {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.expiry) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
+            if (tokens.len == 0 or tokens.len > durable.Store.max_expiry_batch) return error.InvalidEffect;
+            var hosts: [durable.Store.max_expiry_batch]IpAddress = undefined;
+            var host_count: usize = 0;
             const sampled = try self.clock();
             for (tokens) |token_value| {
                 const index = self.findLive(token_value.scope_key) orelse return error.StaleEffect;
                 const entry = self.live[index];
                 if (!std.meta.eql(entry.token(), token_value)) return error.StaleEffect;
                 if (try self.settlementReadback(entry, sampled)) |outcome| return outcome;
+                if (self.events_subscribed) {
+                    hosts[host_count] = firewall.legacyAddress(entry.scope.canonical) catch continue;
+                    host_count += 1;
+                }
             }
             const held = &self.inventory.?;
             const pre = self.store.effect_publication_epoch;
@@ -47,20 +55,13 @@ pub fn Methods(comptime Manager: type) type {
                 std.log.warn("native: expiry settlement of {d} effects changed no row at epoch {d}", .{ tokens.len, pre });
                 return error.InvalidEffect;
             }
-            if (self.events_subscribed) try self.forgetExpired(tokens);
+            if (self.events_subscribed) try self.forgetExpired(hosts[0..host_count]);
             if (comptime build_options.diag) diag_mod.count(.expiries_settled, tokens.len);
             return .progress;
         }
-        pub fn forgetExpired(self: *Manager, tokens: []const effect.Token) !void {
+        pub fn forgetExpired(self: *Manager, hosts: []const IpAddress) !void {
             const held = &self.inventory.?;
-            for (self.live[0..self.count]) |entry| {
-                if (entry.scope.canonical.subject.kind != .host) continue;
-                for (tokens) |expired| if (std.mem.eql(u8, &expired.scope_key, &entry.scope_key)) {
-                    const host = firewall.legacyAddress(entry.scope.canonical) catch continue;
-                    _ = try held.snapshot.removeHost(.{ .address = host });
-                    break;
-                };
-            }
+            for (hosts) |host| _ = try held.snapshot.removeHost(.{ .address = host });
             self.inspector.retained_bytes = held.snapshot.entries.len * @sizeOf(firewall.Entry);
             _ = try self.recount();
         }
@@ -107,11 +108,15 @@ pub fn Methods(comptime Manager: type) type {
             return .progress;
         }
         pub fn expireDuringOutage(self: *Manager) !void {
-            self.status.ready = false;
-            errdefer |failure| {
+            return expireDuringOutageUnguarded(self) catch |failure| {
                 self.status.uncertain = true;
                 self.status.cause = failure;
-            }
+                return failure;
+            };
+        }
+
+        fn expireDuringOutageUnguarded(self: *Manager) !void {
+            self.status.ready = false;
             const clock_sample = try self.clock();
             self.status.overdue = 0;
             for (self.live[0..self.count]) |entry| if (entry.desired == .finite and !entry.desired.live(clock_sample.prepared_us)) {

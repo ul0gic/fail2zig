@@ -63,7 +63,7 @@ fn validateNested(bytes: []const u8, depth: usize) Error!void {
 }
 const Records = struct {
     allocator: mem.Allocator,
-    values: std.ArrayList([]u8),
+    values: std.array_list.Managed([]u8),
     bytes: usize = 0,
     pub fn deinit(self: *Records) void {
         for (self.values.items) |value| self.allocator.free(value);
@@ -101,8 +101,8 @@ pub fn scopeBuildError(err: anyerror) Error {
         else => error.UnsupportedScope,
     };
 }
-pub fn dump(self: *Inspector, sock: *nl.NetlinkSocket, request_type: u16, response_type: u16, request: []const u8, timer: *std.time.Timer, reserved: usize) Error!Records {
-    var records = Records{ .allocator = self.allocator, .values = std.ArrayList([]u8).init(self.allocator) };
+pub fn dump(self: *Inspector, sock: *nl.NetlinkSocket, request_type: u16, response_type: u16, request: []const u8, timer: *shared.clock.Timer, reserved: usize) Error!Records {
+    var records = Records{ .allocator = self.allocator, .values = std.array_list.Managed([]u8).init(self.allocator) };
     errdefer records.deinit();
     try self.checkTime(timer);
     var outgoing: [1024]u8 align(4) = undefined;
@@ -220,7 +220,7 @@ pub fn decodeSetElement(value: []const u8, family_index: usize) Error!Entry {
     return .{ .address = address, .remaining_ms = remaining };
 }
 
-pub fn readNft(self: *Inspector, builder: *Builder, timer: *std.time.Timer) Error!void {
+pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) Error!void {
     var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
     defer sock.close();
     var name_buf: [28]u8 = undefined;
@@ -285,7 +285,7 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *std.time.Timer) Erro
         var rules = try dump(self, &sock, nft.NFT_MSG.GETRULE, nft.NFT_MSG.NEWRULE, request, timer, 0);
         defer rules.deinit();
         var seen = [_]bool{ false, false };
-        var scoped = std.ArrayList(ScopedGroup).init(self.allocator);
+        var scoped = std.array_list.Managed(ScopedGroup).init(self.allocator);
         defer scoped.deinit();
         for (rules.values.items) |payload| {
             const a = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 6, 7, 8 });

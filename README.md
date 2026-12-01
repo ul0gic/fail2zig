@@ -6,7 +6,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ul0gic/fail2zig/ci.yml?branch=main&label=CI&logo=github)](https://github.com/ul0gic/fail2zig/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
-[![Zig](https://img.shields.io/badge/zig-0.14.1-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/download/)
+[![Zig](https://img.shields.io/badge/zig-0.17.1-F7A41D?logo=zig&logoColor=white)](https://ziglang.org/download/)
 [![Platform](https://img.shields.io/badge/platform-Debian%2013%20x86__64-lightgrey)](#platform-and-support)
 [![Version](https://img.shields.io/github/v/release/ul0gic/fail2zig?label=version&color=orange)](https://github.com/ul0gic/fail2zig/releases/latest)
 
@@ -186,10 +186,9 @@ enabling a jail.
 
 ## Platform and support
 
-The current release ships static musl executables for x86_64, AArch64, ARMv7 and
-both MIPS32r2 byte orders. Debian 13 x86_64 has selected live qualification.
-Other targets have cross-build and emulated checks; these do not qualify live
-kernel enforcement. Isolated Ubuntu 24.04 SSH log-source checks do not establish
+Releases ship static musl executables for x86_64 and AArch64. Debian 13 x86_64
+has selected live qualification. AArch64 has cross-build and emulated checks;
+these do not qualify live kernel enforcement. Isolated Ubuntu 24.04 SSH log-source checks do not establish
 full Ubuntu platform support. See [installation and upgrades](docs/operations/installation.md)
 for the release targets and validation limits.
 

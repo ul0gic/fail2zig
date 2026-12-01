@@ -4,6 +4,7 @@
 // Holds: Each case runs the built zig-out/bin/fail2zig on a config in a private temp directory and judges only exit code and output.
 
 const std = @import("std");
+const io = std.testing.io;
 const builtin = @import("builtin");
 
 const testing = std.testing;
@@ -23,7 +24,7 @@ const Run = struct {
 
     fn exitCode(self: *const Run) ?u8 {
         return switch (self.term) {
-            .Exited => |code| code,
+            .exited => |code| code,
             else => null,
         };
     }
@@ -31,23 +32,16 @@ const Run = struct {
 
 fn validateConfig(a: std.mem.Allocator, config_path: []const u8) !Run {
     const argv = [_][]const u8{ daemon_path, "--validate-config", "--config", config_path };
-    var child = std.process.Child.init(&argv, a);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
-
-    var out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer out.deinit(a);
-    var err_out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer err_out.deinit(a);
-    try child.collectOutput(a, &out, &err_out, max_output_bytes);
-    const term = try child.wait();
+    const r = try std.process.run(a, io, .{
+        .argv = &argv,
+        .stdout_limit = .limited(max_output_bytes),
+        .stderr_limit = .limited(max_output_bytes),
+    });
 
     return .{
-        .term = term,
-        .stdout = try out.toOwnedSlice(a),
-        .stderr = try err_out.toOwnedSlice(a),
+        .term = r.term,
+        .stdout = r.stdout,
+        .stderr = r.stderr,
     };
 }
 
@@ -91,12 +85,12 @@ const Fixture = struct {
 
     fn init(a: std.mem.Allocator) !Fixture {
         if (builtin.os.tag != .linux) return error.SkipZigTest;
-        std.fs.cwd().access(daemon_path, .{}) catch return error.SkipZigTest;
+        std.Io.Dir.cwd().access(io, daemon_path, .{}) catch return error.SkipZigTest;
 
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const abs = try tmp.dir.realpath(".", &abs_buf);
+        const abs = abs_buf[0..try tmp.dir.realPath(io, &abs_buf)];
         const root = try a.dupe(u8, abs);
         errdefer a.free(root);
         const config_path = try std.fmt.allocPrint(a, "{s}/config.toml", .{root});
@@ -112,17 +106,16 @@ const Fixture = struct {
     }
 
     fn write(self: *Fixture, text: []const u8) !void {
-        var f = try std.fs.cwd().createFile(self.config_path, .{ .truncate = true, .mode = 0o640 });
-        defer f.close();
-        try f.writeAll(text);
-        try f.chmod(0o640);
+        var f = try std.Io.Dir.cwd().createFile(io, self.config_path, .{ .truncate = true, .permissions = .fromMode(0o640) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, text);
+        try f.setPermissions(io, .fromMode(0o640));
     }
 
     fn fortyLineConfig(self: *Fixture, line37: []const u8) ![]u8 {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(self.a);
-        const w = buf.writer(self.a);
-        try w.print(
+        try buf.print(self.a,
             \\[global]
             \\socket_path = "{s}/sock/fail2zig.sock"
             \\state_file = "{s}/state.bin"
@@ -140,8 +133,8 @@ const Fixture = struct {
         , .{ self.root, self.root });
         // Why: Padding lines 14 to 30 are numbered by line, which puts line37 on line 37 of a 40-line file.
         var n: usize = 14;
-        while (n <= 30) : (n += 1) try w.print("# padding line {d}\n", .{n});
-        try w.print(
+        while (n <= 30) : (n += 1) try buf.print(self.a, "# padding line {d}\n", .{n});
+        try buf.print(self.a,
             \\[jails.sshd]
             \\enabled = true
             \\filter = "sshd"
@@ -480,9 +473,10 @@ test "integration: duration normalized seconds reach daemon effective policy" {
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     {
-        var f = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-        defer f.close();
-        try f.writer().print(
+        var f = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        var f_writer = f.writerStreaming(io, &.{});
+        try f_writer.interface.print(
             \\[global]
             \\state_file = "{s}"
             \\socket_path = "{s}"
@@ -504,15 +498,15 @@ test "integration: duration normalized seconds reach daemon effective policy" {
     }
     try h.startDaemon();
     defer _ = h.stopDaemon() catch {};
-    const r = try std.process.Child.run(.{
-        .allocator = a,
+    const r = try std.process.run(a, io, .{
         .argv = &.{ daemon_path, "--socket", h.socket_path, "--timeout", "5000", "--output", "json", "config" },
-        .max_output_bytes = max_output_bytes,
+        .stdout_limit = .limited(max_output_bytes),
+        .stderr_limit = .limited(max_output_bytes),
     });
     defer a.free(r.stdout);
     defer a.free(r.stderr);
-    try testing.expect(r.term == .Exited);
-    try testing.expectEqual(@as(u8, 0), r.term.Exited);
+    try testing.expect(r.term == .exited);
+    try testing.expectEqual(@as(u8, 0), r.term.exited);
     const doc = try std.json.parseFromSlice(std.json.Value, a, r.stdout, .{});
     defer doc.deinit();
     const jails = doc.value.object.get("jails").?.array.items;

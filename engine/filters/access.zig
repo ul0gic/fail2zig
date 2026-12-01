@@ -34,7 +34,7 @@ fn parse(line: []const u8) ?Access {
     const path = words.next() orelse return null;
     const protocol = words.next() orelse return null;
     if (!std.mem.startsWith(u8, protocol, "HTTP/") or words.next() != null) return null;
-    const tail = std.mem.trimLeft(u8, line[request.end..], " ");
+    const tail = std.mem.trimStart(u8, line[request.end..], " ");
     if (tail.len < 4 or tail[3] != ' ') return null;
     const status = std.fmt.parseInt(u16, tail[0..3], 10) catch return null;
     var agent: []const u8 = "";

@@ -4,6 +4,7 @@
 // Holds: A state whose schema version or installation differs from the snapshot taken before the backend probe is refused.
 
 const std = @import("std");
+const shared = @import("shared");
 const config = @import("../config/config.zig");
 const consumer_bridge = @import("../detect/consumer_coordinator.zig");
 const durable = @import("../store/store.zig");
@@ -36,10 +37,10 @@ pub fn Methods(comptime Coordinator: type) type {
             var verified: u64 = 0;
             var pending: ?readiness.Component = null;
             for (report.components, 0..) |state, i| {
-                if (state == .ok) verified += 1 else if (pending == null) pending = @enumFromInt(i);
+                if (state == .ok) verified += 1 else if (pending == null) pending = @fromBackingInt(@intCast(i));
             }
             const done = verified +| self.readiness_history_pages +| if (self.effects) |manager| manager.counters.install_batches else 0;
-            const now = std.time.nanoTimestamp();
+            const now = shared.clock.nanoTimestamp();
             if (self.readiness_progress_started_ns == null or done != self.readiness_progress_done) {
                 self.readiness_progress_started_ns = now;
                 self.readiness_progress_done = done;
@@ -54,13 +55,13 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.store.configureRuntimeLimits();
             try self.store.prepareCurrentSchema(.{
                 .maximum_pending = durable.Limits.pending_receipts,
-                .migration = self.loadRepairOptions(),
+                .migration = loadRepairOptions(self),
                 .progress = if (self.startup_progress) |progress| progress.migrationHook() else null,
             });
             try self.retireUnconfiguredJails();
             try self.retireUnusedSharedDns();
-            try self.rekeySavedGenerations();
-            try self.completeGenerationRekeys();
+            try rekeySavedGenerations(self);
+            try completeGenerationRekeys(self);
             try self.rebuildIgnoreLists();
             // Why: The new receipt limit is applied only after the retirements above have removed the old jail population's rows.
             const maximum_pending = self.jails.len * max_sources_per_jail;
@@ -86,11 +87,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 var state: durable.Store.JailAdminState = undefined;
                 if (try self.store.jailAdminState(jail.name, &state)) {
                     jail.disable_progress = if (state.enabled) null else .{ .request_id = state.request_id };
-                    self.mutex.lock();
+                    self.mutex.lockUncancelable(shared.runtime.io());
                     jail.admin_paused = state.paused;
                     jail.admin_enabled = state.enabled;
                     jail.disable_cleanup_pending = !state.enabled;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                 }
             }
         }
@@ -150,8 +151,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 const repair = try self.store.completeGenerationRekey(jail.name);
                 if (repair.receipts == 0 and repair.cursors == 0) continue;
                 std.log.info(
-                    "native storage: generation rekey completed: jail={} receipts={d} cursors={d}; left by an earlier policy reload; no ban, deadline, checkpoint position or record changed",
-                    .{ std.zig.fmtEscapes(jail.name), repair.receipts, repair.cursors },
+                    "native storage: generation rekey completed: jail={f} receipts={d} cursors={d}; left by an earlier policy reload; no ban, deadline, checkpoint position or record changed",
+                    .{ shared.types.fmtEscapes(jail.name), repair.receipts, repair.cursors },
                 );
             }
         }
@@ -225,7 +226,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn plannedGeneration(self: *Coordinator, jail: *Jail, mode: GenerationMode) ![32]u8 {
-            var registry = consumer_bridge.Registry.init([_]u8{0} ** 32);
+            var registry = consumer_bridge.Registry.init(@as([32]u8, @splat(0)));
             if (jail.custom_plan) |assets| {
                 var settings = assets.settings;
                 settings.journal_origin = switch (jail.plan) {

@@ -22,16 +22,16 @@ pub const Options = struct {
     token: []const u8,
 };
 
-pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) ExitClass {
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
         stdout.writeAll(usage_text) catch return .rejected;
         return .success;
     };
     const options = parseArgs(args, stderr) orelse return usage(stderr);
-    return execute(allocator, options, std.time.microTimestamp(), stdout, stderr);
+    return execute(allocator, options, shared.clock.microTimestamp(), stdout, stderr);
 }
 
-fn parseArgs(args: []const []const u8, stderr: anytype) ?Options {
+fn parseArgs(args: []const []const u8, stderr: *std.Io.Writer) ?Options {
     var config: []const u8 = default_config;
     var jail: ?[]const u8 = null;
     var source: ?[]const u8 = null;
@@ -68,7 +68,7 @@ fn parseArgs(args: []const []const u8, stderr: anytype) ?Options {
 
 const usage_text = cli.args.help_repair_source;
 
-fn usage(stderr: anytype) ExitClass {
+fn usage(stderr: *std.Io.Writer) ExitClass {
     stderr.writeAll(usage_text) catch {};
     return .usage;
 }
@@ -87,7 +87,7 @@ fn configuredLogpath(allocator: std.mem.Allocator, jail: config_mod.JailConfig, 
     return false;
 }
 
-pub fn execute(allocator: std.mem.Allocator, options: Options, now_us: i64, stdout: anytype, stderr: anytype) ExitClass {
+pub fn execute(allocator: std.mem.Allocator, options: Options, now_us: i64, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const cfg = config_mod.Config.loadFile(arena.allocator(), options.config) catch |err| {
@@ -123,7 +123,7 @@ pub fn execute(allocator: std.mem.Allocator, options: Options, now_us: i64, stdo
         return .rejected;
     };
     // Why: Defers run in reverse order, so the lock is released only after the store opened below has closed.
-    defer authority.close();
+    defer authority.close(shared.runtime.io());
     // Why: The lock is held on a descriptor, so each open by path is checked to still name the locked device and inode.
     if (!native_paths.stateMatchesAuthority(authority, state_path)) {
         stderr.print("repair-source: state {s} was replaced while locked; nothing was changed\n", .{state_path}) catch {};
@@ -157,7 +157,7 @@ pub fn execute(allocator: std.mem.Allocator, options: Options, now_us: i64, stdo
     return .success;
 }
 
-fn refusal(stderr: anytype, options: Options, err: repair.Error, diagnostic: repair.Diagnostic) void {
+fn refusal(stderr: *std.Io.Writer, options: Options, err: repair.Error, diagnostic: repair.Diagnostic) void {
     const reason: []const u8 = switch (err) {
         error.TokenUnknownStateMismatch => "token unknown; state no longer matches (repair may already be applied)",
         error.RepairTokenMismatch => "token was already used with a different jail or source; choose a new token",
@@ -201,24 +201,24 @@ fn formatUtc(buffer: *[32]u8, wall_us: i64) []const u8 {
 
 const SizeText = struct {
     size: ?u64,
-    pub fn format(self: SizeText, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+    pub fn format(self: SizeText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.size) |value| try writer.print("{d}", .{value}) else try writer.writeAll("unknown");
     }
 };
 
-fn reportRecorded(stdout: anytype, options: Options, recorded: repair.RecordedLoss) !void {
+fn reportRecorded(stdout: *std.Io.Writer, options: Options, recorded: repair.RecordedLoss) !void {
     var time_buffer: [32]u8 = undefined;
-    try stdout.print("repair-source: {s}\n  jail={} source=file\n  path={}\n", .{ repair.Headline.loss_recorded, std.zig.fmtEscapes(options.jail), std.zig.fmtEscapes(options.source) });
+    try stdout.print("repair-source: {s}\n  jail={f} source=file\n  path={f}\n", .{ repair.Headline.loss_recorded, shared.types.fmtEscapes(options.jail), shared.types.fmtEscapes(options.source) });
     try stdout.print(
-        "  loss event: {s} UTC truncated inode={d} committed_offset={d} size={}\n",
+        "  loss event: {s} UTC truncated inode={d} committed_offset={d} size={f}\n",
         .{ formatUtc(&time_buffer, recorded.wall_us), recorded.inode, recorded.committed_offset, SizeText{ .size = recorded.observed_size } },
     );
     try stdout.print("  reading resumed at offset 0 of inode {d}; no repair was performed and the token was not used\n", .{recorded.inode});
 }
 
-fn reportRemoved(stdout: anytype, options: Options, outcome: repair.Outcome, removed: repair.RemovedIncarnation) !void {
+fn reportRemoved(stdout: *std.Io.Writer, options: Options, outcome: repair.Outcome, removed: repair.RemovedIncarnation) !void {
     try stdout.print("repair-source: {s}\n", .{repair.headline(outcome)});
-    try stdout.print("  jail={} source=file\n  path={}\n", .{ std.zig.fmtEscapes(options.jail), std.zig.fmtEscapes(options.source) });
+    try stdout.print("  jail={f} source=file\n  path={f}\n", .{ shared.types.fmtEscapes(options.jail), shared.types.fmtEscapes(options.source) });
     try stdout.print("  removed inode={d}", .{removed.inode});
     if (removed.committed_offset) |offset| try stdout.print(" committed_offset={d}", .{offset});
     if (removed.last_size) |size| try stdout.print(" last_size={d}\n", .{size}) else if (outcome.replayed) try stdout.writeAll("\n") else try stdout.writeAll(" last_size=unknown\n");
@@ -241,19 +241,18 @@ fn reportRemoved(stdout: anytype, options: Options, outcome: repair.Outcome, rem
     );
 }
 
-fn report(stdout: anytype, options: Options, outcome: repair.Outcome) !void {
+fn report(stdout: *std.Io.Writer, options: Options, outcome: repair.Outcome) !void {
     if (outcome.removed) |removed| return reportRemoved(stdout, options, outcome, removed);
-    const hex = std.fmt.fmtSliceHexLower;
     try stdout.print("repair-source: {s}\n", .{repair.headline(outcome)});
     try stdout.print("  jail={s} source={s}\n  path={s}\n", .{ options.jail, outcome.source, options.source });
     try stdout.print(
-        "  generation={s}\n  checkpoint_revision={d} -> {d}\n  prior_cursor_sha256={s}\n",
-        .{ hex(&outcome.generation), outcome.prior_checkpoint_revision, outcome.prior_checkpoint_revision + 1, hex(&outcome.prior_cursor_sha256) },
+        "  generation={x}\n  checkpoint_revision={d} -> {d}\n  prior_cursor_sha256={x}\n",
+        .{ &outcome.generation, outcome.prior_checkpoint_revision, outcome.prior_checkpoint_revision + 1, &outcome.prior_cursor_sha256 },
     );
-    if (outcome.prior_incarnation) |incarnation| try stdout.print("  prior_incarnation={s} prior_offset={d}\n", .{ hex(&incarnation), outcome.prior_offset.? });
+    if (outcome.prior_incarnation) |incarnation| try stdout.print("  prior_incarnation={x} prior_offset={d}\n", .{ &incarnation, outcome.prior_offset.? });
     try stdout.print(
-        "  new_incarnation={s} new_offset=0\n  file device={d} inode={d} size={d} prefix_sha256={s}\n",
-        .{ hex(&outcome.new_incarnation), outcome.file.device, outcome.file.inode, outcome.file.size, hex(&outcome.file.prefix_sha256) },
+        "  new_incarnation={x} new_offset=0\n  file device={d} inode={d} size={d} prefix_sha256={x}\n",
+        .{ &outcome.new_incarnation, outcome.file.device, outcome.file.inode, outcome.file.size, &outcome.file.prefix_sha256 },
     );
     try stdout.writeAll(if (outcome.replaced_file) replaced_loss_text else truncated_loss_text);
     try stdout.writeAll(
@@ -290,7 +289,7 @@ const OnlineOutcome = struct {
     reasons: []const []const u8 = &.{},
 };
 
-fn online(allocator: std.mem.Allocator, socket_path: []const u8, options: Options, stdout: anytype, stderr: anytype) ?ExitClass {
+fn online(allocator: std.mem.Allocator, socket_path: []const u8, options: Options, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ?ExitClass {
     var diag: cli.socket.DiagBuf = .{};
     var client = cli.socket.connect(allocator, socket_path, cli.args.default_timeout_ms, &diag) catch |err| {
         if (err == error.DaemonUnreachable) return null;
@@ -322,17 +321,17 @@ fn online(allocator: std.mem.Allocator, socket_path: []const u8, options: Option
     };
 
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_bytes);
-    std.json.stringify(.{ .schema_version = @as(u32, 1), .kind = "repair_source", .jail = options.jail, .source = options.source, .token = options.token, .expected_generation = head.value.generation, .expected_mutation_revision = head.value.mutation_revision }, .{}, stream.writer()) catch {
+    var stream: std.Io.Writer = .fixed(&body_bytes);
+    std.json.Stringify.value(.{ .schema_version = @as(u32, 1), .kind = "repair_source", .jail = options.jail, .source = options.source, .token = options.token, .expected_generation = head.value.generation, .expected_mutation_revision = head.value.mutation_revision }, .{}, &stream) catch {
         refusal(stderr, options, error.InvalidRepairRequest, .{});
         return .rejected;
     };
-    const body = shared.Command.Body.init(stream.getWritten()) catch {
+    const body = shared.Command.Body.init(stream.buffered()) catch {
         refusal(stderr, options, error.InvalidRepairRequest, .{});
         return .rejected;
     };
     var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
-    std.crypto.random.bytes(&request_id);
+    shared.runtime.io().random(&request_id);
     const response = client.sendCommand(.{ .admin_v1 = .{ .request_id = request_id, .body = body } }) catch {
         stderr.print("repair-source: {s}; the outcome is unknown, repeat the same command to replay it\n", .{client.errorMessage()}) catch {};
         return .uncertain;
@@ -362,14 +361,14 @@ fn online(allocator: std.mem.Allocator, socket_path: []const u8, options: Option
 }
 
 fn repairError(name: []const u8) ?repair.Error {
-    inline for (@typeInfo(repair.Error).error_set.?) |member| {
-        if (std.mem.eql(u8, name, member.name)) return @field(repair.Error, member.name);
+    inline for (@typeInfo(repair.Error).error_set.error_names.?) |member| {
+        if (std.mem.eql(u8, name, member)) return @field(repair.Error, member);
     }
     return null;
 }
 
-fn reportOnline(stdout: anytype, options: Options, outcome: OnlineOutcome, title: []const u8) !void {
-    try stdout.print("repair-source: {s}\n  jail={} source=file\n  path={}\n", .{ title, std.zig.fmtEscapes(options.jail), std.zig.fmtEscapes(options.source) });
+fn reportOnline(stdout: *std.Io.Writer, options: Options, outcome: OnlineOutcome, title: []const u8) !void {
+    try stdout.print("repair-source: {s}\n  jail={f} source=file\n  path={f}\n", .{ title, shared.types.fmtEscapes(options.jail), shared.types.fmtEscapes(options.source) });
     if (std.mem.eql(u8, title, repair.Headline.loss_recorded)) {
         try stdout.writeAll("  no repair was performed and the token was not used\n");
         return;

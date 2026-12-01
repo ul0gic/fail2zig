@@ -4,6 +4,8 @@
 // Holds: A checkpoint advances only after the callback acknowledges its record; a file resumes only if device, inode and prefix hash match.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 // Why: F_DUPFD_CLOEXEC is F_LINUX_SPECIFIC_BASE + 6 = 1030 in include/uapi/linux/fcntl.h.
 const linux_dupfd_cloexec = 1030;
 const records = @import("source_record.zig");
@@ -31,7 +33,7 @@ pub const WallClock = struct {
     }
 };
 fn systemWallUs(_: ?*anyopaque) i64 {
-    return std.time.microTimestamp();
+    return shared.clock.microTimestamp();
 }
 pub const Start = enum { head, tail };
 pub const discovery_entries_per_turn: usize = 256;
@@ -130,10 +132,10 @@ pub const ContinuityFailure = struct {
     observed_device: ?u64 = null,
     observed_inode: ?u64 = null,
 
-    pub fn format(self: ContinuityFailure, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
-        try writer.print("kind={s} incarnation={s} committed_offset={d} committed_device={d} committed_inode={d} observed_size={?d} observed_device={?d} observed_inode={?d}", .{
-            @tagName(self.kind),  std.fmt.fmtSliceHexLower(&self.incarnation), self.committed_offset, self.committed_device,
-            self.committed_inode, self.observed_size,                          self.observed_device,  self.observed_inode,
+    pub fn format(self: ContinuityFailure, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("kind={s} incarnation={x} committed_offset={d} committed_device={d} committed_inode={d} observed_size={?d} observed_device={?d} observed_inode={?d}", .{
+            @tagName(self.kind),  &self.incarnation,  self.committed_offset, self.committed_device,
+            self.committed_inode, self.observed_size, self.observed_device,  self.observed_inode,
         });
     }
 };
@@ -142,23 +144,23 @@ pub fn truncatedInPlace(committed: Resume, device: u64, inode: u64, size: u64) b
     return device == committed.device and inode == committed.inode and (size < committed.offset or size < committed.prefix_len);
 }
 
-pub fn prefixDigest(file: std.fs.File, length: u8) ![32]u8 {
+pub fn prefixDigest(file: std.Io.File, length: u8) ![32]u8 {
     return FileSource.prefix(file, length);
 }
 
-pub fn restartedIncarnation(file: std.fs.File, committed: Resume) !Resume {
+pub fn restartedIncarnation(file: std.Io.File, committed: Resume) !Resume {
     var next = try FileSource.newResume(file, 0, committed.framing, committed.start);
     next.codec_configuration_hash = committed.codec_configuration_hash;
     return next;
 }
 
-pub fn openRegularAt(directory: std.fs.Dir, path: []const u8) !std.fs.File {
+pub fn openRegularAt(directory: std.Io.Dir, path: []const u8) !std.Io.File {
     // Why: O_NONBLOCK lets the open of a FIFO at the path return at once (fifo(7)), so the regular-file check can refuse it.
-    const fd = try std.posix.openat(directory.fd, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
-    errdefer std.posix.close(fd);
-    const stat = try std.posix.fstat(fd);
+    const fd = try std.posix.openat(directory.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    errdefer sys.close(fd);
+    const stat = try sys.fstat(fd);
     if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
-    return .{ .handle = fd };
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
 }
 
 pub const FileSource = struct {
@@ -171,17 +173,17 @@ pub const FileSource = struct {
         if (!std.mem.eql(u8, &binding, &old_binding)) return error.FramingProfileMismatch;
         if (position.offset % position.framing.width() != 0) return error.MisalignedOffset;
         position.codec_configuration_hash = new_binding;
-        return std.json.stringifyAlloc(allocator, position, .{});
+        return std.json.Stringify.valueAlloc(allocator, position, .{});
     }
     const ResumeSearch = struct {
-        directory: std.fs.Dir,
-        iterator: std.fs.Dir.Iterator,
+        directory: std.Io.Dir,
+        iterator: std.Io.Dir.Iterator,
         visited: usize = 0,
     };
     allocator: Allocator,
     path: []const u8,
     source_id: []const u8,
-    file: ?std.fs.File = null,
+    file: ?std.Io.File = null,
     start: Start,
     committed: ?Resume = null,
     health: records.Health = .waiting,
@@ -199,7 +201,7 @@ pub const FileSource = struct {
     continuity_reported: bool = false,
     policy: config.TruncationPolicy = .refuse,
     jail: []const u8 = "",
-    siblings: ?*const std.ArrayList(FileSource) = null,
+    siblings: ?*const std.array_list.Managed(FileSource) = null,
     awaiting_path: bool = false,
     awaiting_checked_s: i64 = 0,
     named_path: NamedPath = .present,
@@ -208,7 +210,7 @@ pub const FileSource = struct {
     pending_loss: ?PendingLoss = null,
     detected_s: i64 = 0,
     wall_clock: WallClock = .{},
-    read_prefix: *const fn (std.fs.File, u8) anyerror![32]u8 = prefix,
+    read_prefix: *const fn (std.Io.File, u8) anyerror![32]u8 = prefix,
 
     pub fn framingBinding(encoding: native_text.Encoding, configuration_hash: [32]u8, max_bytes: usize) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -269,25 +271,25 @@ pub const FileSource = struct {
 
     pub fn deinit(self: *FileSource) void {
         self.clearResumeSearch();
-        if (self.file) |f| f.close();
+        if (self.file) |f| f.close(shared.runtime.io());
         self.allocator.free(self.path);
         self.allocator.free(self.source_id);
         self.* = undefined;
     }
 
-    fn prefix(f: std.fs.File, n: u8) ![32]u8 {
+    fn prefix(f: std.Io.File, n: u8) ![32]u8 {
         var bytes: [64]u8 = undefined;
-        const got = try f.preadAll(bytes[0..n], 0);
+        const got = try f.readPositionalAll(shared.runtime.io(), bytes[0..n], 0);
         if (got != n) return error.ResumeLost;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes[0..n], &digest, .{});
         return digest;
     }
 
-    fn newResume(f: std.fs.File, offset: u64, framing: Framing, start: Start) !Resume {
-        const stat = try std.posix.fstat(f.handle);
+    fn newResume(f: std.Io.File, offset: u64, framing: Framing, start: Start) !Resume {
+        const stat = try sys.fstat(f.handle);
         var incarnation: [16]u8 = undefined;
-        std.crypto.random.bytes(&incarnation);
+        shared.runtime.io().random(&incarnation);
         const n: u8 = @intCast(@min(@as(u64, @intCast(stat.size)), 64));
         return .{
             .start = start,
@@ -304,7 +306,7 @@ pub const FileSource = struct {
 
     const Observed = struct { size: ?u64, device: u64, inode: u64 };
 
-    fn observe(stat: std.posix.Stat) Observed {
+    fn observe(stat: sys.Stat) Observed {
         return .{ .size = std.math.cast(u64, stat.size), .device = @intCast(stat.dev), .inode = @intCast(stat.ino) };
     }
 
@@ -332,7 +334,7 @@ pub const FileSource = struct {
         return error.ResumeLost;
     }
 
-    fn restartOn(self: *FileSource, file: std.fs.File, observed: Observed, reason: LossReason) !void {
+    fn restartOn(self: *FileSource, file: std.Io.File, observed: Observed, reason: LossReason) !void {
         const r = self.committed.?;
         const next = restartedIncarnation(file, r) catch |err| {
             if (err == error.ResumeLost) return self.continuityLost(if (reason == .replaced) .replaced else .truncated, observed);
@@ -360,13 +362,13 @@ pub const FileSource = struct {
         self.baseline_committed = false;
     }
 
-    fn lostOrRestarted(self: *FileSource, file: std.fs.File, r: Resume, observed: Observed) !void {
+    fn lostOrRestarted(self: *FileSource, file: std.Io.File, r: Resume, observed: Observed) !void {
         const kind = classify(r, observed);
         if (self.policy == .restart and kind == .truncated) return self.restartOn(file, observed, .truncated);
         return self.continuityLost(kind, observed);
     }
 
-    fn absent(self: *FileSource) error{ResumeLost}!?std.fs.File {
+    fn absent(self: *FileSource) error{ResumeLost}!?std.Io.File {
         if (self.policy != .restart) return self.continuityLost(.missing, null);
         self.awaiting_path = true;
         self.awaiting_checked_s = self.wall_clock.seconds();
@@ -383,10 +385,10 @@ pub const FileSource = struct {
         return false;
     }
 
-    fn restartOnReplacement(self: *FileSource) !std.fs.File {
-        const f = try openRegularAt(std.fs.cwd(), self.path);
-        errdefer f.close();
-        const stat = try std.posix.fstat(f.handle);
+    fn restartOnReplacement(self: *FileSource) !std.Io.File {
+        const f = try openRegularAt(std.Io.Dir.cwd(), self.path);
+        errdefer f.close(shared.runtime.io());
+        const stat = try sys.fstat(f.handle);
         const committed = self.committed.?;
         if (stat.dev == committed.device and stat.ino == committed.inode) return f;
         const observed = observe(stat);
@@ -401,8 +403,8 @@ pub const FileSource = struct {
         return loss;
     }
 
-    fn openIncarnation(self: *FileSource) !?std.fs.File {
-        const direct: ?std.fs.File = openRegularAt(std.fs.cwd(), self.path) catch |err| switch (err) {
+    fn openIncarnation(self: *FileSource) !?std.Io.File {
+        const direct: ?std.Io.File = openRegularAt(std.Io.Dir.cwd(), self.path) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -410,8 +412,8 @@ pub const FileSource = struct {
         if (direct == null and self.awaiting_path and self.resume_search == null and self.wall_clock.seconds() == self.awaiting_checked_s) return null;
         var replacement: ?Observed = null;
         if (direct) |f| {
-            const stat = std.posix.fstat(f.handle) catch |err| {
-                f.close();
+            const stat = sys.fstat(f.handle) catch |err| {
+                f.close(shared.runtime.io());
                 return err;
             };
             if (stat.dev == expected.device and stat.ino == expected.inode) {
@@ -419,10 +421,10 @@ pub const FileSource = struct {
                 return f;
             }
             replacement = observe(stat);
-            f.close();
+            f.close(shared.runtime.io());
         }
         if (self.resume_search == null) {
-            var parent = std.fs.cwd().openDir(std.fs.path.dirname(self.path) orelse ".", .{ .iterate = true }) catch |err| {
+            var parent = std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(self.path) orelse ".", .{ .iterate = true }) catch |err| {
                 if (err == error.FileNotFound) return self.absent();
                 return err;
             };
@@ -432,7 +434,7 @@ pub const FileSource = struct {
         defer if (!yielded) self.clearResumeSearch();
         const search = &self.resume_search.?;
         for (0..discovery_entries_per_turn) |_| {
-            const entry = (try search.iterator.next()) orelse {
+            const entry = (try search.iterator.next(shared.runtime.io())) orelse {
                 self.clearResumeSearch();
                 const seen = replacement orelse return self.absent();
                 if (self.policy == .restart) return try self.restartOnReplacement();
@@ -440,7 +442,7 @@ pub const FileSource = struct {
             };
             if (search.visited >= discovery_entries_per_episode) return error.DiscoveryEntryLimit;
             search.visited += 1;
-            const observed = std.posix.fstatat(search.directory.fd, entry.name, 0) catch |err| {
+            const observed = sys.fstatat(search.directory.handle, entry.name, 0) catch |err| {
                 if (err == error.FileNotFound) continue;
                 return err;
             };
@@ -449,22 +451,22 @@ pub const FileSource = struct {
                 if (err == error.FileNotFound or err == error.NotRegularFile) continue;
                 return err;
             };
-            const stat = std.posix.fstat(f.handle) catch |err| {
-                f.close();
+            const stat = sys.fstat(f.handle) catch |err| {
+                f.close(shared.runtime.io());
                 return err;
             };
             if (std.posix.S.ISREG(stat.mode) and stat.dev == expected.device and stat.ino == expected.inode) {
                 self.clearResumeSearch();
                 return f;
             }
-            f.close();
+            f.close(shared.runtime.io());
         }
         yielded = true;
         return error.SourceRepairPending;
     }
 
     fn clearResumeSearch(self: *FileSource) void {
-        if (self.resume_search) |*search| search.directory.close();
+        if (self.resume_search) |*search| search.directory.close(shared.runtime.io());
         self.resume_search = null;
     }
 
@@ -487,9 +489,9 @@ pub const FileSource = struct {
         return true;
     }
 
-    pub fn acceptDescriptor(self: *FileSource, f: std.fs.File) !void {
-        errdefer f.close();
-        const stat = try std.posix.fstat(f.handle);
+    pub fn acceptDescriptor(self: *FileSource, f: std.Io.File) !void {
+        errdefer f.close(shared.runtime.io());
+        const stat = try sys.fstat(f.handle);
         if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
         if (self.committed) |r| {
             const observed = observe(stat);
@@ -519,11 +521,11 @@ pub const FileSource = struct {
         self.continuity_reported = false;
     }
 
-    pub fn attachRetained(self: *FileSource, retained: std.fs.File) !void {
+    pub fn attachRetained(self: *FileSource, retained: std.Io.File) !void {
         if (self.file != null) return;
         if (self.committed == null) return error.MissingFileCheckpoint;
-        const fd = try std.posix.fcntl(retained.handle, linux_dupfd_cloexec, 3);
-        try self.acceptDescriptor(.{ .handle = @intCast(fd) });
+        const fd = try sys.fcntl(retained.handle, linux_dupfd_cloexec, 3);
+        try self.acceptDescriptor(.{ .handle = @intCast(fd), .flags = retained.flags });
     }
 
     pub fn verifyContinuity(self: *FileSource) !bool {
@@ -543,7 +545,7 @@ pub const FileSource = struct {
         if (!try self.attachTurn()) return false;
         const file = self.file.?;
         const r = self.committed.?;
-        const stat = std.posix.fstat(file.handle) catch |err| {
+        const stat = sys.fstat(file.handle) catch |err| {
             self.health = .read_failed;
             return err;
         };
@@ -568,7 +570,7 @@ pub const FileSource = struct {
         const now = self.wall_clock.seconds();
         if (self.named_checked_s == now) return;
         self.named_checked_s = now;
-        _ = std.posix.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| {
+        _ = sys.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| {
             if ((err == error.FileNotFound or err == error.NotDir) and self.named_path == .present) self.named_path = .absent;
             return;
         };
@@ -617,12 +619,12 @@ pub const FileSource = struct {
 
     pub fn replaced(self: *FileSource) !bool {
         if (self.file == null) return false;
-        const current = openRegularAt(std.fs.cwd(), self.path) catch |err| {
+        const current = openRegularAt(std.Io.Dir.cwd(), self.path) catch |err| {
             if (err == error.FileNotFound) return true;
             return err;
         };
-        defer current.close();
-        const stat = try std.posix.fstat(current.handle);
+        defer current.close(shared.runtime.io());
+        const stat = try sys.fstat(current.handle);
         const r = self.committed.?;
         return stat.dev != r.device or stat.ino != r.inode;
     }
@@ -631,12 +633,12 @@ pub const FileSource = struct {
         const f = self.file orelse return false;
         const r = self.committed orelse return false;
         if (!self.baseline_committed or self.pending_loss != null) return false;
-        const held = try std.posix.fstat(f.handle);
+        const held = try sys.fstat(f.handle);
         if (held.nlink != 0 or @as(u64, @intCast(held.size)) != r.offset) {
             self.unlinked_idle = null;
             return false;
         }
-        const named = std.posix.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| switch (err) {
+        const named = sys.fstatat(std.posix.AT.FDCWD, self.path, 0) catch |err| switch (err) {
             error.FileNotFound => {
                 const idle = self.unlinked_idle orelse return self.startUnlinkedIdle(r.offset, now_ms);
                 if (idle.size != r.offset) return self.startUnlinkedIdle(r.offset, now_ms);
@@ -768,7 +770,7 @@ pub const FileSource = struct {
         try self.finishEofCheck();
         const f = self.file.?;
         var r = self.committed.?;
-        const stat = try f.stat();
+        const stat = try f.stat(shared.runtime.io());
         const observed = Observed{ .size = stat.size, .device = r.device, .inode = r.inode };
         const shrunk = stat.size < r.offset or stat.size < r.prefix_len;
         const fingerprint = if (shrunk) r.prefix_hash else self.read_prefix(f, r.prefix_len) catch |err| {
@@ -789,17 +791,17 @@ pub const FileSource = struct {
             self.baseline_committed = false;
         }
         if (!self.baseline_committed) {
-            const cursor = try std.json.stringifyAlloc(self.allocator, r, .{});
+            const cursor = try std.json.Stringify.valueAlloc(self.allocator, r, .{});
             defer self.allocator.free(cursor);
             var id_buf: [128]u8 = undefined;
-            const id = try std.fmt.bufPrint(&id_buf, "file:baseline:{s}:{d}", .{ std.fmt.fmtSliceHexLower(&r.incarnation), r.offset });
-            callback(.{ .kind = .checkpoint, .source = self.source_id, .source_path = self.path, .occurrence = id, .cursor = cursor, .message = "", .raw_hash = [_]u8{0} ** 32 }, userdata) catch |err| {
+            const id = try std.fmt.bufPrint(&id_buf, "file:baseline:{x}:{d}", .{ &r.incarnation, r.offset });
+            callback(.{ .kind = .checkpoint, .source = self.source_id, .source_path = self.path, .occurrence = id, .cursor = cursor, .message = "", .raw_hash = @as([32]u8, @splat(0)) }, userdata) catch |err| {
                 self.health = .commit_failed;
                 return err;
             };
             self.baseline_committed = true;
         }
-        var line = std.ArrayList(u8).init(self.allocator);
+        var line = std.array_list.Managed(u8).init(self.allocator);
         defer line.deinit();
         var offset = r.offset;
         var chunk: [4096]u8 = undefined;
@@ -809,7 +811,7 @@ pub const FileSource = struct {
         var native_payload_len: ?usize = null;
         while (true) {
             const remaining = self.max_record_bytes -| line.items.len;
-            const count = f.pread(chunk[0..@min(chunk.len, remaining)], offset) catch |err| {
+            const count = f.readPositional(shared.runtime.io(), &.{chunk[0..@min(chunk.len, remaining)]}, offset) catch |err| {
                 self.health = .read_failed;
                 return err;
             };
@@ -819,7 +821,7 @@ pub const FileSource = struct {
                 return false;
             }
             if (self.frame_callback) |frame| {
-                const eof = count == 0 or offset + count >= (try f.stat()).size;
+                const eof = count == 0 or offset + count >= (try f.stat(shared.runtime.io())).size;
                 const framed = frame(self.path, line.items, eof, frame_arena.allocator(), self.frame_context) catch |err| {
                     self.health = switch (err) {
                         error.RecordTooLarge => .record_too_long,
@@ -869,13 +871,13 @@ pub const FileSource = struct {
             _ = frame_arena.reset(.retain_capacity);
         }
 
-        const after_read = try f.stat();
+        const after_read = try f.stat(shared.runtime.io());
         var next = r;
         next.offset = offset;
         next.observed_size = after_read.size;
         next.prefix_len = @max(r.prefix_len, @as(u8, @intCast(@min(offset, 64))));
         var captured_prefix: [64]u8 = undefined;
-        const captured = try f.preadAll(captured_prefix[0..next.prefix_len], 0);
+        const captured = try f.readPositionalAll(shared.runtime.io(), captured_prefix[0..next.prefix_len], 0);
         var prior_hash: [32]u8 = undefined;
         if (captured != next.prefix_len) {
             self.health = .resume_lost;
@@ -899,8 +901,8 @@ pub const FileSource = struct {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(line.items, &hash, .{});
         var identity_buf: [256]u8 = undefined;
-        const identity = try std.fmt.bufPrint(&identity_buf, "file:v1:{s}:{d}:{d}:{s}", .{ std.fmt.fmtSliceHexLower(&r.incarnation), r.offset, offset, std.fmt.fmtSliceHexLower(&hash) });
-        const cursor = try std.json.stringifyAlloc(self.allocator, next, .{});
+        const identity = try std.fmt.bufPrint(&identity_buf, "file:v1:{x}:{d}:{d}:{x}", .{ &r.incarnation, r.offset, offset, &hash });
+        const cursor = try std.json.Stringify.valueAlloc(self.allocator, next, .{});
         defer self.allocator.free(cursor);
         if (predecoded) |decoded| if (!std.mem.eql(u8, &decoded.raw_hash, &hash)) return error.InvalidFramingResult;
         const message = if (native_payload_len) |length| line.items[0..length] else if (predecoded != null) line.items else stripTerminator(self.framing, line.items);
@@ -922,7 +924,7 @@ pub const FileSource = struct {
     fn finishEofCheck(self: *FileSource) !void {
         if (!self.pending_eof_check) return;
         var byte: [1]u8 = undefined;
-        const count = self.file.?.pread(&byte, self.committed.?.offset) catch |err| {
+        const count = self.file.?.readPositional(shared.runtime.io(), &.{&byte}, self.committed.?.offset) catch |err| {
             self.health = .read_failed;
             return err;
         };

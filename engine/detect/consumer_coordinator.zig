@@ -4,6 +4,7 @@
 // Holds: Rule, allowlist and DNS state reach live state only in publish, and begin refuses a second batch while one is staged.
 
 const std = @import("std");
+const shared = @import("shared");
 const rules = @import("rules.zig");
 const rule = @import("rule_consumer.zig");
 const state = @import("consumer.zig");
@@ -30,7 +31,7 @@ pub const Settings = struct {
     turn: ?*const fn (?*anyopaque) u64 = null,
 };
 fn systemClock(_: ?*anyopaque) i64 {
-    return std.time.microTimestamp();
+    return shared.clock.microTimestamp();
 }
 pub const Saved = struct { key: state.Key, format_version: u16, revision: u64, payload: []const u8, valid_until_us: ?i64 = null };
 pub const StateStage = struct {
@@ -70,7 +71,7 @@ fn policyGeneration(settings: Settings, programs: []const *const rules.Program, 
         hash.update(&.{@intFromBool(initial.options.self_required)});
     }
     hash.update(&initial.options.resolver_generation);
-    hash.update(&.{ @intFromEnum(settings.family), @intFromBool(settings.journal) });
+    hash.update(&.{ @backingInt(settings.family), @intFromBool(settings.journal) });
     if (settings.journal_origin) |profile| hash.update(&profile.generation);
     if (resolver_generation) |resolver| {
         if (settings.authority_revision != 1) return error.DnsAuthorityRequired;
@@ -109,13 +110,13 @@ pub const Coordinator = struct {
     owners: []const *rule.Consumer,
     ignores: *ignore.Owner,
     cache: ?*dns.Cache,
-    revisions: [max_rules]u64 = [_]u64{0} ** max_rules,
+    revisions: [max_rules]u64 = @as([max_rules]u64, @splat(0)),
     ready: bool = false,
     busy: bool = false,
     published: bool = false,
     mode: enum { record, checkpoint, bootstrap, restore, dns_input, allowlist } = .record,
     ignore_stage: ?ignore.Owner.Stage = null,
-    stages: [max_rules]?rule.Prepared = [_]?rule.Prepared{null} ** max_rules,
+    stages: [max_rules]?rule.Prepared = @as([max_rules]?rule.Prepared, @splat(null)),
     restore_revisions: [max_rules]u64 = undefined,
     deltas: [state.max_deltas]state.Delta = undefined,
     delta_count: usize = 0,

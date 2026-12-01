@@ -52,7 +52,7 @@ pub const Result = union(enum) {
 pub const Callback = struct {
     ctx: ?*anyopaque,
     stamped: bool = false,
-    func: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) anyerror!void,
+    func: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, out: *std.array_list.Managed(u8)) anyerror!void,
 };
 
 pub const JailConfig = struct {
@@ -93,7 +93,7 @@ pub const Family = enum { v4, v6 };
 pub const SubjectKind = enum { host, network };
 pub const Protocol = enum { all, tcp, udp, icmp_v4, icmp_v6 };
 pub const ProtocolSet = struct {
-    values: [5]Protocol = [_]Protocol{.all} ** 5,
+    values: [5]Protocol = @as([5]Protocol, @splat(.all)),
     len: u8 = 1,
 
     pub fn slice(self: *const ProtocolSet) []const Protocol {
@@ -102,7 +102,7 @@ pub const ProtocolSet = struct {
 };
 pub const PortRange = struct { first: u16, last: u16 };
 pub const PortRanges = struct {
-    values: [canonical_scope.max_port_ranges]PortRange = [_]PortRange{.{ .first = 0, .last = 0 }} ** canonical_scope.max_port_ranges,
+    values: [canonical_scope.max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 }),
     len: u8 = 0,
 
     pub fn slice(self: *const PortRanges) []const PortRange {
@@ -141,7 +141,7 @@ pub fn projectScope(scope: canonical_scope.Scope) ScopeProjectionError!ScopeFiel
     }) |protocol| {
         if (scope.protocols.contains(protocol)) {
             // Why: Protocol repeats canonical_scope.Protocol value for value, so this cast holds only while both keep the same order.
-            protocols.values[protocols.len] = @enumFromInt(@intFromEnum(protocol));
+            protocols.values[protocols.len] = @fromBackingInt(@intCast(@backingInt(protocol)));
             protocols.len += 1;
         }
     }
@@ -183,7 +183,7 @@ pub fn projectScope(scope: canonical_scope.Scope) ScopeProjectionError!ScopeFiel
 
 pub const ItemKey = struct {
     len: u8 = 0,
-    bytes: [33]u8 = [_]u8{0} ** 33,
+    bytes: [33]u8 = @as([33]u8, @splat(0)),
 
     pub fn init(source: []const u8) ItemKey {
         var result = ItemKey{ .len = @intCast(source.len) };
@@ -208,7 +208,7 @@ pub const ScopeItem = struct {
     match: ?[]const u8 = null,
 };
 
-// Does:  One jail's items as a window: items is the slice that starts at offset, count is the jail's total.
+// Does:  One jail's items as a window: items starts at offset; count is the jail's total, or its live rows when the page ends inside them.
 pub const JailScopes = struct {
     name: []const u8,
     items: []const ScopeItem,
@@ -270,7 +270,7 @@ pub const HistoryRead = struct { more: bool, started_after: u64, resume_after: u
 pub const HistorySource = struct {
     ctx: ?*anyopaque,
     // Does:  A null after_sequence means no cursor: the source starts at its oldest retained record.
-    read: *const fn (ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.ArrayList(HistoryEvent)) anyerror!HistoryRead,
+    read: *const fn (ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.array_list.Managed(HistoryEvent)) anyerror!HistoryRead,
 };
 
 pub const FirewallUnavailableReason = enum { no_manager, memory_budget, allocation_failed, not_observed, clock_unavailable };
@@ -320,7 +320,7 @@ pub const Stats = struct {
     retirement_refused: ?u64 = null,
 };
 
-pub const JsonStream = std.json.WriteStream(BoundedSink.Writer, .{ .checked_to_fixed_depth = 256 });
+pub const JsonStream = std.json.Stringify;
 
 pub const IgnoreView = struct {
     ctx: ?*anyopaque,
@@ -389,7 +389,7 @@ pub fn handle(allocator: std.mem.Allocator, body: []const u8, peer_class: PeerCl
     if (kind == .stats and (parsed.jail != null or parsed.limit != null or parsed.cursor != null)) return fail(400, "stats query does not accept jail, limit or cursor");
     if (kind == .firewall and parsed.jail != null) return fail(400, "firewall query does not accept a jail filter");
 
-    var out = std.ArrayList(u8).init(allocator);
+    var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
     var sink = BoundedSink{ .list = &out };
     const writer = sink.writer();
@@ -406,32 +406,36 @@ pub fn handle(allocator: std.mem.Allocator, body: []const u8, peer_class: PeerCl
         .ignore => renderIgnore(arena, writer, sources.ignore, parsed.jail, peer_class, &generation_hex),
         .continuity => renderContinuity(arena, writer, sources.continuity, continuity_cursor, @intCast(limit), peer_class, &generation_hex),
     };
-    outcome catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ResponseTooLarge => {
-            out.deinit();
-            return fail(413, "response exceeds 1 MiB");
-        },
-        error.SourceUnavailable => {
-            out.deinit();
-            return fail(503, "query source is not available");
-        },
-        error.UnknownJail => {
-            out.deinit();
-            return fail(404, "unknown jail");
-        },
-        error.BadCursor => {
-            out.deinit();
-            return fail(400, "cursor is malformed");
-        },
-        error.InvalidatedCursor => {
-            out.deinit();
-            return fail(409, "cursor expired or observation changed; restart pagination without a cursor");
-        },
-        error.SourceFailed => {
-            out.deinit();
-            return fail(500, "query source failed");
-        },
+    outcome catch |raw| {
+        // Why: The writer interface reports only WriteFailed, so the sink's recorded cause stands in for it.
+        const err: RenderError = sink.failure orelse raw;
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ResponseTooLarge => {
+                out.deinit();
+                return fail(413, "response exceeds 1 MiB");
+            },
+            error.SourceUnavailable => {
+                out.deinit();
+                return fail(503, "query source is not available");
+            },
+            error.UnknownJail => {
+                out.deinit();
+                return fail(404, "unknown jail");
+            },
+            error.BadCursor => {
+                out.deinit();
+                return fail(400, "cursor is malformed");
+            },
+            error.InvalidatedCursor => {
+                out.deinit();
+                return fail(409, "cursor expired or observation changed; restart pagination without a cursor");
+            },
+            error.SourceFailed => {
+                out.deinit();
+                return fail(500, "query source failed");
+            },
+        }
     };
     return .{ .payload = try out.toOwnedSlice() };
 }
@@ -445,7 +449,7 @@ pub const Cursor = union(enum) {
         // Why: 96 raw bytes encode to exactly max_cursor_bytes of unpadded base64url.
         var raw: [96]u8 = undefined;
         const text = switch (self) {
-            .keyset => |k| std.fmt.bufPrint(&raw, "k:{d}:{s}", .{ k.jail, std.fmt.fmtSliceHexLower(k.key.slice()) }) catch return "",
+            .keyset => |k| std.fmt.bufPrint(&raw, "k:{d}:{x}", .{ k.jail, k.key.slice() }) catch return "",
             .history => |h| std.fmt.bufPrint(&raw, "h:{d}", .{h.after_sequence}) catch return "",
         };
         return std.base64.url_safe_no_pad.Encoder.encode(buffer, text);
@@ -502,24 +506,34 @@ const RenderError = error{ OutOfMemory, ResponseTooLarge, SourceUnavailable, Unk
 
 // Does:  Writer that refuses any byte past max_response_bytes.
 pub const BoundedSink = struct {
-    list: *std.ArrayList(u8),
+    list: *std.array_list.Managed(u8),
+    failure: ?WriteError = null,
+    interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
     const WriteError = error{ OutOfMemory, ResponseTooLarge };
-    const Writer = std.io.GenericWriter(*BoundedSink, WriteError, write);
-    fn write(self: *BoundedSink, bytes: []const u8) WriteError!usize {
-        if (self.list.items.len + bytes.len > max_response_bytes) return error.ResponseTooLarge;
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *BoundedSink = @fieldParentPtr("interface", w);
+        const count = std.Io.Writer.countSplat(data, splat);
+        if (self.list.items.len + count > max_response_bytes) {
+            self.failure = error.ResponseTooLarge;
+            return error.WriteFailed;
+        }
         // Why: Reserving the cap once keeps the list's capacity from doubling past max_response_bytes.
-        if (self.list.capacity < max_response_bytes) try self.list.ensureTotalCapacityPrecise(max_response_bytes);
-        self.list.appendSliceAssumeCapacity(bytes);
-        return bytes.len;
+        if (self.list.capacity < max_response_bytes) self.list.ensureTotalCapacityPrecise(max_response_bytes) catch {
+            self.failure = error.OutOfMemory;
+            return error.WriteFailed;
+        };
+        for (data[0 .. data.len - 1]) |bytes| self.list.appendSliceAssumeCapacity(bytes);
+        for (0..splat) |_| self.list.appendSliceAssumeCapacity(data[data.len - 1]);
+        return count;
     }
-    fn writer(self: *BoundedSink) Writer {
-        return .{ .context = self };
+    fn writer(self: *BoundedSink) *std.Io.Writer {
+        return &self.interface;
     }
 };
 
 // Does:  Runs a source callback and parses its JSON; the result must be an object so the envelope can be stamped onto it.
 fn runCallback(arena: std.mem.Allocator, allocator: std.mem.Allocator, callback: Callback) RenderError!std.json.Value {
-    var raw = std.ArrayList(u8).init(allocator);
+    var raw = std.array_list.Managed(u8).init(allocator);
     defer raw.deinit();
     callback.func(callback.ctx, allocator, &raw) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -535,17 +549,17 @@ fn runCallback(arena: std.mem.Allocator, allocator: std.mem.Allocator, callback:
     return value;
 }
 
-fn renderStats(writer: anytype, source: ?Stats, generation_hex: []const u8) RenderError!void {
+fn renderStats(writer: *std.Io.Writer, source: ?Stats, generation_hex: []const u8) RenderError!void {
     var snapshot = source orelse return error.SourceUnavailable;
     snapshot.generation = generation_hex;
-    std.json.stringify(snapshot, .{}, writer) catch |err| return mapWrite(err);
+    std.json.Stringify.value(snapshot, .{}, writer) catch |err| return mapWrite(err);
 }
 
-fn renderPassthrough(arena: std.mem.Allocator, allocator: std.mem.Allocator, writer: anytype, callback: ?Callback, generation_hex: []const u8) RenderError!void {
+fn renderPassthrough(arena: std.mem.Allocator, allocator: std.mem.Allocator, writer: *std.Io.Writer, callback: ?Callback, generation_hex: []const u8) RenderError!void {
     const source = callback orelse return error.SourceUnavailable;
     // Why: A stamped source already carries schema_version and generation, so its bytes pass through without a parse.
     if (source.stamped) {
-        var raw = std.ArrayList(u8).init(allocator);
+        var raw = std.array_list.Managed(u8).init(allocator);
         defer raw.deinit();
         source.func(source.ctx, allocator, &raw) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -557,32 +571,32 @@ fn renderPassthrough(arena: std.mem.Allocator, allocator: std.mem.Allocator, wri
     }
     var value = try runCallback(arena, allocator, source);
     try stampEnvelope(arena, &value.object, generation_hex);
-    std.json.stringify(value, .{}, writer) catch |err| return mapWrite(err);
+    std.json.Stringify.value(value, .{}, writer) catch |err| return mapWrite(err);
 }
 
-fn renderHealth(arena: std.mem.Allocator, allocator: std.mem.Allocator, writer: anytype, callback: ?Callback, generation_hex: []const u8) RenderError!void {
+fn renderHealth(arena: std.mem.Allocator, allocator: std.mem.Allocator, writer: *std.Io.Writer, callback: ?Callback, generation_hex: []const u8) RenderError!void {
     const source = callback orelse {
-        std.json.stringify(.{ .schema_version = schema_version, .generation = generation_hex, .ready = null, .components = null }, .{}, writer) catch |err| return mapWrite(err);
+        std.json.Stringify.value(.{ .schema_version = schema_version, .generation = generation_hex, .ready = null, .components = null }, .{}, writer) catch |err| return mapWrite(err);
         return;
     };
     var value = try runCallback(arena, allocator, source);
     try stampEnvelope(arena, &value.object, generation_hex);
-    std.json.stringify(value, .{}, writer) catch |err| return mapWrite(err);
+    std.json.Stringify.value(value, .{}, writer) catch |err| return mapWrite(err);
 }
 
-fn renderIgnore(arena: std.mem.Allocator, writer: anytype, view: ?IgnoreView, jail_filter: ?[]const u8, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
+fn renderIgnore(arena: std.mem.Allocator, writer: *std.Io.Writer, view: ?IgnoreView, jail_filter: ?[]const u8, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
     const source = view orelse return error.SourceUnavailable;
     const redact = peer_class == .monitor;
-    var out = std.json.writeStream(writer, .{});
+    var out = std.json.Stringify{ .writer = writer };
     openKindObject(&out, "ignore", redact, generation_hex) catch |err| return mapWrite(err);
     source.render(source.ctx, arena, jail_filter, redact, &out) catch |err| return mapViewFailure(err);
     out.endObject() catch |err| return mapWrite(err);
 }
 
-fn renderContinuity(arena: std.mem.Allocator, writer: anytype, view: ?ContinuityView, cursor: ?u64, limit: u16, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
+fn renderContinuity(arena: std.mem.Allocator, writer: *std.Io.Writer, view: ?ContinuityView, cursor: ?u64, limit: u16, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
     const source = view orelse return error.SourceUnavailable;
     const redact = peer_class == .monitor;
-    var out = std.json.writeStream(writer, .{});
+    var out = std.json.Stringify{ .writer = writer };
     openKindObject(&out, "continuity", redact, generation_hex) catch |err| return mapWrite(err);
     source.render(source.ctx, arena, cursor, limit, redact, &out) catch |err| return mapViewFailure(err);
     out.endObject() catch |err| return mapWrite(err);
@@ -607,9 +621,9 @@ fn mapViewFailure(err: anyerror) RenderError {
 }
 
 fn stampEnvelope(arena: std.mem.Allocator, object: *std.json.ObjectMap, generation_hex: []const u8) RenderError!void {
-    object.put("schema_version", .{ .integer = schema_version }) catch return error.OutOfMemory;
+    object.put(arena, "schema_version", .{ .integer = schema_version }) catch return error.OutOfMemory;
     const owned = arena.dupe(u8, generation_hex) catch return error.OutOfMemory;
-    object.put("generation", .{ .string = owned }) catch return error.OutOfMemory;
+    object.put(arena, "generation", .{ .string = owned }) catch return error.OutOfMemory;
 }
 
 fn mapWrite(err: anyerror) RenderError {
@@ -621,10 +635,10 @@ fn mapWrite(err: anyerror) RenderError {
 
 const redacted = "<redacted>";
 
-fn renderConfig(writer: anytype, view: ?ConfigView, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
+fn renderConfig(writer: *std.Io.Writer, view: ?ConfigView, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
     const config = view orelse return error.SourceUnavailable;
     const redact = peer_class == .monitor;
-    var out = std.json.writeStream(writer, .{});
+    var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
     field(&out, "redacted", redact) catch |err| return mapWrite(err);
@@ -692,7 +706,7 @@ fn stringList(out: anytype, name: []const u8, values: []const []const u8, redact
 }
 
 // Does:  Renders one page of ban scopes; the view arrives already positioned at the cursor through each jail's offset.
-fn renderScopes(writer: anytype, view: ?ScopesView, jail_filter: ?[]const u8, cursor_text: ?[]const u8, limit: u32, details: bool, generation_hex: []const u8) RenderError!void {
+fn renderScopes(writer: *std.Io.Writer, view: ?ScopesView, jail_filter: ?[]const u8, cursor_text: ?[]const u8, limit: u32, details: bool, generation_hex: []const u8) RenderError!void {
     const scopes = view orelse return error.SourceUnavailable;
     var first_jail: u32 = 0;
     var last_jail: u32 = @intCast(scopes.jails.len);
@@ -718,7 +732,7 @@ fn renderScopes(writer: anytype, view: ?ScopesView, jail_filter: ?[]const u8, cu
     }
     var last_key: ?ItemKey = null;
 
-    var out = std.json.writeStream(writer, .{});
+    var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
     out.objectField("items") catch |err| return mapWrite(err);
@@ -819,10 +833,10 @@ fn formatAddress(scope: ScopeFields, buffer: *[48]u8) []const u8 {
         .v4 => .{ .ipv4 = std.mem.readInt(u32, scope.address[0..4], .big) },
         .v6 => .{ .ipv6 = std.mem.readInt(u128, &scope.address, .big) },
     };
-    return std.fmt.bufPrint(buffer, "{}", .{address}) catch "?";
+    return std.fmt.bufPrint(buffer, "{f}", .{address}) catch "?";
 }
 
-fn renderFirewall(allocator: std.mem.Allocator, writer: anytype, source: ?FirewallSource, cursor: ?[]const u8, limit: u16, generation_hex: []const u8) RenderError!void {
+fn renderFirewall(allocator: std.mem.Allocator, writer: *std.Io.Writer, source: ?FirewallSource, cursor: ?[]const u8, limit: u16, generation_hex: []const u8) RenderError!void {
     const selected = source orelse return error.SourceUnavailable;
     switch (selected) {
         .unavailable => |reason| {
@@ -845,8 +859,8 @@ fn renderFirewall(allocator: std.mem.Allocator, writer: anytype, source: ?Firewa
     }
 }
 
-fn writeUnavailableFirewall(writer: anytype, generation_hex: []const u8, reason: FirewallUnavailableReason) RenderError!void {
-    var out = std.json.writeStream(writer, .{});
+fn writeUnavailableFirewall(writer: *std.Io.Writer, generation_hex: []const u8, reason: FirewallUnavailableReason) RenderError!void {
+    var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
     field(&out, "kind", "firewall") catch |err| return mapWrite(err);
@@ -866,10 +880,10 @@ fn writeUnavailableFirewall(writer: anytype, generation_hex: []const u8, reason:
     out.endObject() catch |err| return mapWrite(err);
 }
 
-fn writeFirewallPage(writer: anytype, generation_hex: []const u8, page: *const firewall_observation.Page, now_ms: ?u64, reader: FirewallReader) RenderError!void {
+fn writeFirewallPage(writer: *std.Io.Writer, generation_hex: []const u8, page: *const firewall_observation.Page, now_ms: ?u64, reader: FirewallReader) RenderError!void {
     const metadata = page.metadata;
     const available = metadata.state != .unavailable;
-    var out = std.json.writeStream(writer, .{});
+    var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
     field(&out, "kind", "firewall") catch |err| return mapWrite(err);
@@ -1083,7 +1097,7 @@ fn writeFirewallItem(out: anytype, entry: inspection.Entry, metadata: firewall_o
     try out.endObject();
 }
 
-fn renderHistory(arena: std.mem.Allocator, writer: anytype, source: ?HistorySource, jail_filter: ?[]const u8, cursor_text: ?[]const u8, limit: u16, details: bool, generation_hex: []const u8) RenderError!void {
+fn renderHistory(arena: std.mem.Allocator, writer: *std.Io.Writer, source: ?HistorySource, jail_filter: ?[]const u8, cursor_text: ?[]const u8, limit: u16, details: bool, generation_hex: []const u8) RenderError!void {
     const history = source orelse return error.SourceUnavailable;
     var after_sequence: ?u64 = null;
     if (cursor_text) |text| {
@@ -1091,7 +1105,7 @@ fn renderHistory(arena: std.mem.Allocator, writer: anytype, source: ?HistorySour
         if (cursor != .history) return error.BadCursor;
         after_sequence = cursor.history.after_sequence;
     }
-    var events = std.ArrayList(HistoryEvent).init(arena);
+    var events = std.array_list.Managed(HistoryEvent).init(arena);
     events.ensureTotalCapacity(limit) catch return error.OutOfMemory;
     const scanned = history.read(history.ctx, jail_filter, after_sequence, limit, &events) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1103,7 +1117,7 @@ fn renderHistory(arena: std.mem.Allocator, writer: anytype, source: ?HistorySour
     if (scanned.more and scanned.resume_after <= scanned.started_after) return error.SourceFailed;
     const items = events.items[0..@min(events.items.len, limit)];
 
-    var out = std.json.writeStream(writer, .{});
+    var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
     out.objectField("items") catch |err| return mapWrite(err);
@@ -1154,15 +1168,25 @@ pub const ByteSink = struct {
     out: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
     limit: usize,
+    failure: ?WriteError = null,
+    interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
     pub const WriteError = error{ OutOfMemory, ResponseTooLarge };
-    pub const Writer = std.io.GenericWriter(*ByteSink, WriteError, write);
-    fn write(self: *ByteSink, bytes: []const u8) WriteError!usize {
-        if (self.out.items.len > self.limit or bytes.len > self.limit - self.out.items.len) return error.ResponseTooLarge;
-        if (self.out.capacity < self.limit) try self.out.ensureTotalCapacityPrecise(self.allocator, self.limit);
-        self.out.appendSliceAssumeCapacity(bytes);
-        return bytes.len;
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *ByteSink = @fieldParentPtr("interface", w);
+        const count = std.Io.Writer.countSplat(data, splat);
+        if (self.out.items.len > self.limit or count > self.limit - self.out.items.len) {
+            self.failure = error.ResponseTooLarge;
+            return error.WriteFailed;
+        }
+        if (self.out.capacity < self.limit) self.out.ensureTotalCapacityPrecise(self.allocator, self.limit) catch {
+            self.failure = error.OutOfMemory;
+            return error.WriteFailed;
+        };
+        for (data[0 .. data.len - 1]) |bytes| self.out.appendSliceAssumeCapacity(bytes);
+        for (0..splat) |_| self.out.appendSliceAssumeCapacity(data[data.len - 1]);
+        return count;
     }
-    pub fn writer(self: *ByteSink) Writer {
-        return .{ .context = self };
+    pub fn writer(self: *ByteSink) *std.Io.Writer {
+        return &self.interface;
     }
 };

@@ -30,7 +30,7 @@ pub const AllocationPlan = struct {
 };
 pub const DnsOptions = struct {
     generation: [32]u8,
-    server: ?std.net.Address = null,
+    server: ?std.Io.net.IpAddress = null,
     capacity: usize,
     max_sources: usize,
     max_owned_bytes: usize,

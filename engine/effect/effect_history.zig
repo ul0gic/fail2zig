@@ -83,7 +83,7 @@ pub const Page = struct {
 pub fn generation(installation: effects.Installation, policy_generation: [32]u8) Error![32]u8 {
     installation.validate() catch return error.HistoryGenerationMismatch;
     if (std.mem.allEqual(u8, &policy_generation, 0)) return error.HistoryGenerationMismatch;
-    return effects.hashParts("fail2zig-native-confirmed-history-v1", &.{ &installation.id, &.{@intFromEnum(installation.backend)}, installation.selector(), &policy_generation });
+    return effects.hashParts("fail2zig-native-confirmed-history-v1", &.{ &installation.id, &.{@backingInt(installation.backend)}, installation.selector(), &policy_generation });
 }
 pub fn key(binding: [32]u8) state.Key {
     return .{ .kind = .history, .jail = "@history", .source = "confirmed-effects", .rule = "checkpoint", .generation = binding };
@@ -95,7 +95,7 @@ pub const Checkpoint = struct {
     last_sequence: u64 = 0,
     total_confirmed: u64 = 0,
     confirmed_watermark_us: i64 = 0,
-    rolling_digest: [32]u8 = [_]u8{0} ** 32,
+    rolling_digest: [32]u8 = @as([32]u8, @splat(0)),
 
     pub fn validate(self: Checkpoint) Error!void {
         if (std.mem.allEqual(u8, &self.generation, 0) or std.mem.allEqual(u8, &self.installation, 0) or

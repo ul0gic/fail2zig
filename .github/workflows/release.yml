@@ -98,12 +98,6 @@ jobs:
             cpu: baseline
           - target: aarch64-linux-musl
             cpu: baseline
-          - target: arm-linux-musleabihf
-            cpu: baseline
-          - target: mips-linux-musleabi
-            cpu: mips32r2
-          - target: mipsel-linux-musleabi
-            cpu: mips32r2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -127,6 +121,7 @@ jobs:
           TESTED_SHA256: ${{ needs.qualify.outputs.binary_sha256 }}
         run: |
           "$F2Z_ZIG" build -Dtarget="$TARGET" -Dcpu="$CPU" -Doptimize=ReleaseSafe -Dstrip=true -j2
+          "$F2Z_ZIG" build check-no-diag -Dcheck-binary=zig-out/bin/fail2zig
           test "$(find zig-out/bin -maxdepth 1 -type f | wc -l)" = 1
           if [ "$TARGET" = x86_64-linux-musl ]; then
             printf '%s  zig-out/bin/fail2zig\n' "$TESTED_SHA256" | sha256sum --check --strict

@@ -136,7 +136,7 @@ pub fn Methods(comptime Store: type) type {
             if (effect_revision > std.math.maxInt(i64)) return error.EffectCapacity;
             if (previous == null) {
                 if (try self.tableRows(.native_effects) >= effects.max_effects) return error.EffectCapacity;
-                const legacy_wire = change.scope.encode() catch [_]u8{0} ** effects.Scope.encoded_bytes;
+                const legacy_wire = change.scope.encode() catch @as([effects.Scope.encoded_bytes]u8, @splat(0));
                 const canonical_wire = try change.scope.encodeCanonical();
                 var row = try self.statement(if (self.schema_version >= 19)
                     "INSERT INTO native_effects(scope_key,scope,revision,lease_kind,canonical_scope) VALUES(?1,?2,0,0,?3);"
@@ -164,7 +164,7 @@ pub fn Methods(comptime Store: type) type {
                 try bindEffectLease(&owner, 6, change.lease);
                 try owner.int(8, change.decided_us);
                 if (self.schema_version >= origin_schema) {
-                    try owner.int(9, @intFromEnum(change.origin));
+                    try owner.int(9, @backingInt(change.origin));
                 } else if (change.origin != .detection) return error.EffectStorageRequired;
                 try owner.done();
                 if (replaced == null) self.insertedRows(.effect_owners, 1);

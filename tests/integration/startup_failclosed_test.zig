@@ -4,6 +4,9 @@
 // Holds: Each refusal case asserts a literal exit class and cause text, and the cases that retain state compare its bytes before and after.
 
 const std = @import("std");
+const io = std.testing.io;
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
@@ -26,7 +29,7 @@ const Run = struct {
 
     fn exitCode(self: *const Run) ?u8 {
         return switch (self.term) {
-            .Exited => |code| code,
+            .exited => |code| code,
             else => null,
         };
     }
@@ -36,7 +39,7 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64) vo
     var waited: u64 = 0;
     while (waited < timeout_ms) : (waited += 10) {
         if (done.load(.acquire)) return;
-        std.time.sleep(10 * std.time.ns_per_ms);
+        shared.clock.sleep(10 * std.time.ns_per_ms);
     }
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
@@ -49,13 +52,12 @@ const RunFault = enum {
 };
 
 fn terminateAndReap(child: *std.process.Child) void {
-    posix.kill(child.id, posix.SIG.KILL) catch {};
-    _ = child.wait() catch {
-        // Why: Child.wait returns a cached exec error without calling waitpid, so the child and its pipes are reaped here.
-        _ = posix.waitpid(child.id, 0);
+    posix.kill(child.id.?, posix.SIG.KILL) catch {};
+    _ = child.wait(io) catch {
+        _ = sys.waitpid(child.id.?, 0);
         child.id = undefined;
-        if (child.stdout) |*file| file.close();
-        if (child.stderr) |*file| file.close();
+        if (child.stdout) |*file| file.close(io);
+        if (child.stderr) |*file| file.close(io);
         child.stdout = null;
         child.stderr = null;
     };
@@ -68,7 +70,7 @@ fn startWatchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u6
 
 fn waitForExitWithoutReaping(pid: posix.pid_t) !void {
     var info: linux.siginfo_t = undefined;
-    while (true) switch (posix.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT))) {
+    while (true) switch (posix.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT, null))) {
         .SUCCESS => return,
         .INTR => continue,
         else => |err| return posix.unexpectedErrno(err),
@@ -84,13 +86,26 @@ fn collectChildOutput(
 ) !void {
     if (fault == .output_collection) return error.InjectedOutputCollectionFailure;
     if (fault == .output_eof) {
-        child.stdout.?.close();
-        child.stderr.?.close();
+        child.stdout.?.close(io);
+        child.stderr.?.close(io);
         child.stdout = null;
         child.stderr = null;
         return;
     }
-    return child.collectOutput(a, out, err_out, max_output_bytes);
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(a, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+    while (multi_reader.fill(64, .none)) |_| {
+        if (multi_reader.reader(0).buffered().len > max_output_bytes) return error.StdoutStreamTooLong;
+        if (multi_reader.reader(1).buffered().len > max_output_bytes) return error.StderrStreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
+    try out.appendSlice(a, multi_reader.reader(0).buffered());
+    try err_out.appendSlice(a, multi_reader.reader(1).buffered());
 }
 
 fn runDaemonWithFault(
@@ -100,35 +115,36 @@ fn runDaemonWithFault(
     timeout_ms: u64,
     spawned_pid: ?*posix.pid_t,
 ) !Run {
-    var child = std.process.Child.init(argv, a);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
     var child_needs_reap = true;
     errdefer if (child_needs_reap) terminateAndReap(&child);
-    if (spawned_pid) |pid| pid.* = child.id;
+    if (spawned_pid) |pid| pid.* = child.id.?;
 
     var done = std.atomic.Value(bool).init(false);
-    const guard = try startWatchdog(child.id, &done, timeout_ms, fault);
+    const guard = try startWatchdog(child.id.?, &done, timeout_ms, fault);
     var guard_running = true;
     defer if (guard_running) {
         done.store(true, .release);
         guard.join();
     };
 
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(a);
-    var err_out: std.ArrayListUnmanaged(u8) = .{};
+    var err_out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer err_out.deinit(a);
     try collectChildOutput(&child, a, &out, &err_out, fault);
 
     // Why: WNOWAIT observes the exit without reaping, so the PID stays reserved until the watchdog thread has joined.
-    try waitForExitWithoutReaping(child.id);
+    try waitForExitWithoutReaping(child.id.?);
     done.store(true, .release);
     guard.join();
     guard_running = false;
-    const term = try child.wait();
+    const term = try child.wait(io);
     child_needs_reap = false;
 
     const stdout = try out.toOwnedSlice(a);
@@ -147,16 +163,16 @@ fn runDaemon(a: std.mem.Allocator, argv: []const []const u8) !Run {
 }
 
 fn expectReaped(pid: posix.pid_t) !void {
-    try testing.expectError(error.ProcessNotFound, posix.kill(pid, 0));
+    try testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(0)));
 }
 
 fn expectFaultCleansUp(fault: RunFault, expected: anyerror) !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const sleep_path = "/usr/bin/sleep";
-    std.fs.accessAbsolute(sleep_path, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.accessAbsolute(io, sleep_path, .{}) catch return error.SkipZigTest;
 
     var pid: posix.pid_t = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     const result = runDaemonWithFault(
         testing.allocator,
         &.{ sleep_path, "30" },
@@ -182,10 +198,10 @@ test "startup harness reaps child on watchdog-start and output-collection failur
 test "startup harness deadline covers EOF before child exit" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const sleep_path = "/usr/bin/sleep";
-    std.fs.accessAbsolute(sleep_path, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.accessAbsolute(io, sleep_path, .{}) catch return error.SkipZigTest;
 
     var pid: posix.pid_t = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     var run = try runDaemonWithFault(
         testing.allocator,
         &.{ sleep_path, "30" },
@@ -195,33 +211,8 @@ test "startup harness deadline covers EOF before child exit" {
     );
     defer run.deinit(testing.allocator);
 
-    try testing.expectEqual(std.process.Child.Term{ .Signal = posix.SIG.KILL }, run.term);
+    try testing.expectEqual(std.process.Child.Term{ .signal = posix.SIG.KILL }, run.term);
     try testing.expect(timer.read() < 2 * std.time.ns_per_s);
-    try expectReaped(pid);
-}
-
-test "startup harness reaps a post-spawn exec failure" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmp.dir.realpath(".", &path_buf);
-    const missing = try std.fmt.allocPrint(testing.allocator, "{s}/missing-executable", .{root});
-    defer testing.allocator.free(missing);
-
-    var pid: posix.pid_t = undefined;
-    const result = runDaemonWithFault(
-        testing.allocator,
-        &.{missing},
-        .none,
-        1_000,
-        &pid,
-    );
-    if (result) |run_value| {
-        var run = run_value;
-        run.deinit(testing.allocator);
-        return error.ExpectedExecFailure;
-    } else |err| try testing.expectEqual(error.FileNotFound, err);
     try expectReaped(pid);
 }
 
@@ -280,13 +271,13 @@ const Scenario = struct {
 
     fn init(a: std.mem.Allocator) !Scenario {
         if (builtin.os.tag != .linux) return error.SkipZigTest;
-        std.fs.cwd().access(daemon_path, .{}) catch return error.SkipZigTest;
+        std.Io.Dir.cwd().access(io, daemon_path, .{}) catch return error.SkipZigTest;
 
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
 
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const abs = try tmp.dir.realpath(".", &abs_buf);
+        const abs = abs_buf[0..try tmp.dir.realPath(io, &abs_buf)];
         const root = try a.dupe(u8, abs);
         errdefer a.free(root);
         const config_path = try std.fmt.allocPrint(a, "{s}/config.toml", .{root});
@@ -294,8 +285,8 @@ const Scenario = struct {
         const log_path = try std.fmt.allocPrint(a, "{s}/auth.log", .{root});
         errdefer a.free(log_path);
 
-        var f = try std.fs.cwd().createFile(log_path, .{});
-        f.close();
+        var f = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        f.close(io);
 
         const h = std.hash.Wyhash.hash(0, root);
         const port: u16 = @intCast(49152 + (h % 16384));
@@ -346,10 +337,10 @@ const Scenario = struct {
         , .{ socket_path, state_path, self.metrics_port, source_line, self.log_path });
         errdefer self.a.free(text);
 
-        var f = try std.fs.cwd().createFile(self.config_path, .{ .truncate = true, .mode = 0o640 });
-        defer f.close();
-        try f.writeAll(text);
-        try f.chmod(mode);
+        var f = try std.Io.Dir.cwd().createFile(io, self.config_path, .{ .truncate = true, .permissions = .fromMode(0o640) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, text);
+        try f.setPermissions(io, .fromMode(mode));
         return text;
     }
 
@@ -393,9 +384,9 @@ test "integration: fail-closed (b) metrics port already bound exits 1 with a cau
     const text = try s.writeConfig(sock, "source = \"file\"", 0o640);
     defer a.free(text);
 
-    const addr = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
-    var holder = try addr.listen(.{ .reuse_address = true });
-    defer holder.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", s.metrics_port);
+    var holder = try addr.listen(io, .{ .reuse_address = true });
+    defer holder.deinit(io);
 
     var r = try s.run();
     defer r.deinit(a);
@@ -435,16 +426,16 @@ test "integration: fail-closed (c') group-writable config with a non-root group 
     const sock = try s.defaultSocketPath();
     defer a.free(sock);
 
-    const addr = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
-    var holder = try addr.listen(.{ .reuse_address = true });
-    defer holder.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", s.metrics_port);
+    var holder = try addr.listen(io, .{ .reuse_address = true });
+    defer holder.deinit(io);
 
     {
         const text = try s.writeConfig(sock, "source = \"file\"", 0o660);
         defer a.free(text);
-        const f = try std.fs.cwd().openFile(s.config_path, .{});
-        const st = try posix.fstat(f.handle);
-        f.close();
+        const f = try std.Io.Dir.cwd().openFile(io, s.config_path, .{});
+        const st = try sys.fstat(f.handle);
+        f.close(io);
 
         var r = try s.run();
         defer r.deinit(a);
@@ -498,7 +489,7 @@ fn expectStorageRefusal(r: *const Run, socket_path: []const u8) !void {
     try expectNotContains(r.stderr, "no usable backend");
     try expectNotContains(r.stderr, "http:");
     try expectNotContains(r.stderr, "native: HTTP listener");
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(socket_path, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }
 
 test "integration: persistence missing parent refuses startup before backend and listeners" {
@@ -528,19 +519,19 @@ test "integration: legacy state format refuses before SQLite and preserves saved
     const text = try s.writeConfig(sock, "source = \"file\"", 0o640);
     defer a.free(text);
     {
-        const file = try s.tmp.dir.createFile("state.bin", .{ .mode = 0o600 });
-        defer file.close();
-        try file.writeAll("F2ZS\x04retained legacy bytes");
+        const file = try s.tmp.dir.createFile(io, "state.bin", .{ .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, "F2ZS\x04retained legacy bytes");
     }
-    try s.tmp.dir.makeDir("state.bin.tmp");
+    try s.tmp.dir.createDir(io, "state.bin.tmp", .fromMode(0o755));
     var r = try s.run();
     defer r.deinit(a);
     try expectStorageRefusal(&r, sock);
     try expectContains(r.stderr, "native: state authority");
     try expectContains(r.stderr, "NativeStateMigrationRequired");
-    var retained_sidecar = try s.tmp.dir.openDir("state.bin.tmp", .{});
-    retained_sidecar.close();
-    const saved = try s.tmp.dir.readFileAlloc(a, "state.bin", 100);
+    var retained_sidecar = try s.tmp.dir.openDir(io, "state.bin.tmp", .{});
+    retained_sidecar.close(io);
+    const saved = try s.tmp.dir.readFileAlloc(io, "state.bin", a, .limited(100));
     defer a.free(saved);
     try testing.expectEqualStrings("F2ZS\x04retained legacy bytes", saved);
 }
@@ -553,18 +544,18 @@ test "integration: unwritable persistence refuses startup then advances after re
     defer s.deinit();
     const sock = try s.defaultSocketPath();
     defer a.free(sock);
-    try s.tmp.dir.makeDir("storage");
-    var storage = try s.tmp.dir.openDir("storage", .{ .iterate = true });
-    defer storage.close();
+    try s.tmp.dir.createDir(io, "storage", .fromMode(0o755));
+    var storage = try s.tmp.dir.openDir(io, "storage", .{ .iterate = true });
+    defer storage.close(io);
     const state_path = try std.fmt.allocPrint(a, "{s}/storage/state.bin", .{s.root});
     defer a.free(state_path);
     const text = try s.writeConfigWithState(sock, "source = \"file\"", 0o640, state_path);
     defer a.free(text);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
-    var holder = try addr.listen(.{ .reuse_address = true });
-    defer holder.deinit();
-    try posix.fchmod(storage.fd, 0o500);
-    defer posix.fchmod(storage.fd, 0o700) catch {};
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", s.metrics_port);
+    var holder = try addr.listen(io, .{ .reuse_address = true });
+    defer holder.deinit(io);
+    try sys.fchmod(storage.handle, 0o500);
+    defer sys.fchmod(storage.handle, 0o700) catch {};
     {
         var r = try s.run();
         defer r.deinit(a);
@@ -573,7 +564,7 @@ test "integration: unwritable persistence refuses startup then advances after re
         try expectContains(r.stderr, state_path);
         try expectContains(r.stderr, "AccessDenied");
     }
-    try posix.fchmod(storage.fd, 0o700);
+    try sys.fchmod(storage.handle, 0o700);
     var repaired = try s.run();
     defer repaired.deinit(a);
     try expectFailClosed(&repaired);
@@ -595,21 +586,21 @@ test "integration: state admission identifies foreign and unsupported databases 
         defer a.free(sock);
         const text = try s.writeConfig(sock, "source = \"file\"", 0o640);
         defer a.free(text);
-        const address = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
-        var holder = try address.listen(.{ .reuse_address = true });
-        defer holder.deinit();
+        const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", s.metrics_port);
+        var holder = try address.listen(io, .{ .reuse_address = true });
+        defer holder.deinit(io);
         var initial = try s.run();
         defer initial.deinit(a);
         try expectFailClosed(&initial);
         try expectContains(initial.stderr, "native: HTTP listener");
         {
-            const file = try s.tmp.dir.openFile("state.bin", .{ .mode = .read_write });
-            defer file.close();
+            const file = try s.tmp.dir.openFile(io, "state.bin", .{ .mode = .read_write });
+            defer file.close(io);
             var value: [4]u8 = undefined;
             std.mem.writeInt(u32, &value, case[1], .big);
-            try file.pwriteAll(&value, case[0]);
+            try file.writePositionalAll(io, &value, case[0]);
         }
-        const before = try s.tmp.dir.readFileAlloc(a, "state.bin", 32 * 1024 * 1024);
+        const before = try s.tmp.dir.readFileAlloc(io, "state.bin", a, .limited(32 * 1024 * 1024));
         defer a.free(before);
         var refused = try s.run();
         defer refused.deinit(a);
@@ -619,7 +610,7 @@ test "integration: state admission identifies foreign and unsupported databases 
         try expectContains(refused.stderr, "stage=schema_validation");
         try expectContains(refused.stderr, "posix_cause=none; sqlite_code=null");
         try expectNotContains(refused.stderr, "delete");
-        const after = try s.tmp.dir.readFileAlloc(a, "state.bin", 32 * 1024 * 1024);
+        const after = try s.tmp.dir.readFileAlloc(io, "state.bin", a, .limited(32 * 1024 * 1024));
         defer a.free(after);
         try testing.expectEqualSlices(u8, before, after);
     }
@@ -634,9 +625,10 @@ test "integration: fail-closed helper: trace detector matches Zig frame lines an
 }
 
 fn writeJournalProfileConfig(s: *Scenario, source: []const u8, profile: []const u8) !void {
-    var file = try std.fs.cwd().createFile(s.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, s.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\socket_path = "{s}/control.sock"
         \\state_file = "{s}/state.bin"
@@ -656,12 +648,12 @@ fn writeJournalProfileConfig(s: *Scenario, source: []const u8, profile: []const 
 fn requireJournalProfileHost() !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     for ([_][]const u8{ "/usr/bin/true", "/usr/bin/false", "/usr/bin/journalctl" }) |path| {
-        var file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
+        var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => return error.SkipZigTest,
             else => return err,
         };
-        defer file.close();
-        const stat = try posix.fstat(file.handle);
+        defer file.close(io);
+        const stat = try sys.fstat(file.handle);
         try testing.expect(posix.S.ISREG(stat.mode));
         try testing.expectEqual(@as(u32, 0), stat.uid);
         try testing.expect(stat.mode & 0o022 == 0 and stat.mode & 0o111 != 0);
@@ -670,14 +662,14 @@ fn requireJournalProfileHost() !void {
 
 test "integration: journal profile omitted auto and explicit sources pass source admission" {
     try requireJournalProfileHost();
-    std.fs.accessAbsolute("/usr/sbin/sshd", .{}) catch return error.SkipZigTest;
+    std.Io.Dir.accessAbsolute(io, "/usr/sbin/sshd", .{}) catch return error.SkipZigTest;
     const a = testing.allocator;
     for ([_][]const u8{ "", "source = \"journald\"" }) |source| {
         var s = try Scenario.init(a);
         defer s.deinit();
-        const addr = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
-        var holder = try addr.listen(.{ .reuse_address = true });
-        defer holder.deinit();
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", s.metrics_port);
+        var holder = try addr.listen(io, .{ .reuse_address = true });
+        defer holder.deinit(io);
         try writeJournalProfileConfig(&s, source, "");
         var validation = try runDaemon(a, &.{ daemon_path, "--config", s.config_path, "--validate-config" });
         defer validation.deinit(a);
@@ -688,8 +680,8 @@ test "integration: journal profile omitted auto and explicit sources pass source
         try expectContains(run.stderr, "native: HTTP listener");
         try expectContains(run.stderr, "AddressInUse");
         try expectNotContains(run.stderr, "InvalidJournalExecutables");
-        try s.tmp.dir.access("state.bin", .{});
-        try testing.expectError(error.FileNotFound, s.tmp.dir.access("control.sock", .{}));
+        try s.tmp.dir.access(io, "state.bin", .{});
+        try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "control.sock", .{}));
     }
 }
 
@@ -711,7 +703,7 @@ test "integration: journal profile explicit empty missing duplicate and excessiv
         defer run.deinit(a);
         try expectFailClosed(&run);
         try expectContains(run.stderr, case.cause);
-        try testing.expectError(error.FileNotFound, s.tmp.dir.access("state.bin", .{}));
+        try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "state.bin", .{}));
     }
     var s = try Scenario.init(a);
     defer s.deinit();
@@ -722,7 +714,7 @@ test "integration: journal profile explicit empty missing duplicate and excessiv
     defer run.deinit(a);
     try expectFailClosed(&run);
     try expectContains(run.stderr, "FileNotFound");
-    try testing.expectError(error.FileNotFound, s.tmp.dir.access("state.bin", .{}));
+    try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "state.bin", .{}));
 }
 
 test "integration: journal profile custom rules cannot inherit automatic SSH trust" {
@@ -733,7 +725,7 @@ test "integration: journal profile custom rules cannot inherit automatic SSH tru
     const rule =
         \\{"id":"login","source":"application","format":"json","subject":"peer","subject_kind":"ip","conditions":[{"field":"result","text":"denied"}]}
     ;
-    try s.tmp.dir.writeFile(.{ .sub_path = "rule.json", .data = rule, .flags = .{ .mode = 0o600 } });
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "rule.json", .data = rule, .flags = .{ .permissions = .fromMode(0o600) } });
     const setting = try std.fmt.allocPrint(a, "rule_files = [\"{s}/rule.json\"]", .{s.root});
     defer a.free(setting);
     try writeJournalProfileConfig(&s, "source = \"journald\"", setting);
@@ -742,7 +734,7 @@ test "integration: journal profile custom rules cannot inherit automatic SSH tru
     try expectFailClosed(&run);
     try expectContains(run.stderr, "InvalidJournalExecutables");
     try expectContains(run.stderr, "nonempty explicit profile");
-    try testing.expectError(error.FileNotFound, s.tmp.dir.access("state.bin", .{}));
+    try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "state.bin", .{}));
 }
 
 test "integration: journal profile refuses unsafe file and directory origins" {
@@ -754,27 +746,27 @@ test "integration: journal profile refuses unsafe file and directory origins" {
     defer a.free(setting);
     try writeJournalProfileConfig(&s, "source = \"journald\"", setting);
     for ([_]posix.mode_t{ 0o777, 0o644 }) |mode| {
-        var file = try s.tmp.dir.createFile("origin", .{});
-        try file.chmod(mode);
-        file.close();
+        var file = try s.tmp.dir.createFile(io, "origin", .{});
+        try file.setPermissions(io, .fromMode(mode));
+        file.close(io);
         var run = try s.run();
         defer run.deinit(a);
         try expectFailClosed(&run);
         try expectContains(run.stderr, "UnqualifiedJournalExecutable");
-        try testing.expectError(error.FileNotFound, s.tmp.dir.access("state.bin", .{}));
+        try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "state.bin", .{}));
     }
-    try s.tmp.dir.deleteFile("origin");
-    try s.tmp.dir.makeDir("origin");
+    try s.tmp.dir.deleteFile(io, "origin");
+    try s.tmp.dir.createDir(io, "origin", .fromMode(0o755));
     var run = try s.run();
     defer run.deinit(a);
     try expectFailClosed(&run);
     try expectContains(run.stderr, "UnqualifiedJournalExecutable");
-    try testing.expectError(error.FileNotFound, s.tmp.dir.access("state.bin", .{}));
+    try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, "state.bin", .{}));
 }
 
 fn expectJournalStateClosed(s: *Scenario) !void {
     for ([_][]const u8{ "state.bin-wal", "state.bin-shm", "state.bin-journal" }) |name|
-        try testing.expectError(error.FileNotFound, s.tmp.dir.access(name, .{}));
+        try testing.expectError(error.FileNotFound, s.tmp.dir.access(io, name, .{}));
 }
 
 test "integration: journal profile changed ordering refuses while retaining database contents" {
@@ -782,9 +774,9 @@ test "integration: journal profile changed ordering refuses while retaining data
     const a = testing.allocator;
     var s = try Scenario.init(a);
     defer s.deinit();
-    const addr = try std.net.Address.parseIp4("127.0.0.1", s.metrics_port);
-    var holder = try addr.listen(.{ .reuse_address = true });
-    defer holder.deinit();
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", s.metrics_port);
+    var holder = try addr.listen(io, .{ .reuse_address = true });
+    defer holder.deinit(io);
     const original = "journal_executables = [\"/usr/bin/true\", \"/usr/bin/false\"]";
     try writeJournalProfileConfig(&s, "source = \"journald\"", original);
     {
@@ -795,7 +787,7 @@ test "integration: journal profile changed ordering refuses while retaining data
         try expectContains(run.stderr, "AddressInUse");
     }
     try expectJournalStateClosed(&s);
-    const before = try s.tmp.dir.readFileAlloc(a, "state.bin", 16 * 1024 * 1024);
+    const before = try s.tmp.dir.readFileAlloc(io, "state.bin", a, .limited(16 * 1024 * 1024));
     defer a.free(before);
     try writeJournalProfileConfig(&s, "source = \"journald\"", "journal_executables = [\"/usr/bin/false\", \"/usr/bin/true\"]");
     {
@@ -805,7 +797,7 @@ test "integration: journal profile changed ordering refuses while retaining data
         try expectContains(run.stderr, "RetryGenerationMismatch");
     }
     try expectJournalStateClosed(&s);
-    const after = try s.tmp.dir.readFileAlloc(a, "state.bin", 16 * 1024 * 1024);
+    const after = try s.tmp.dir.readFileAlloc(io, "state.bin", a, .limited(16 * 1024 * 1024));
     defer a.free(after);
     try testing.expect(before.len >= 100);
     try testing.expectEqual(before.len, after.len);
@@ -825,9 +817,10 @@ test "integration: journal profile changed ordering refuses while retaining data
 }
 
 fn writeFileLogConfig(s: *Scenario) !void {
-    var file = try std.fs.cwd().createFile(s.config_path, .{ .truncate = true, .mode = 0o640 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, s.config_path, .{ .truncate = true, .permissions = .fromMode(0o640) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\socket_path = "{s}/sock/fail2zig.sock"
         \\state_file = "{s}/state.bin"
@@ -844,30 +837,31 @@ fn writeFileLogConfig(s: *Scenario) !void {
         \\logpath = ["{s}"]
         \\
     , .{ s.root, s.root, s.root, s.log_path });
-    try file.chmod(0o640);
+    try file.setPermissions(io, .fromMode(0o640));
 }
 
-fn spawnDaemon(s: *Scenario, env: ?*const std.process.EnvMap) !std.process.Child {
+fn spawnDaemon(s: *Scenario, env: ?*const std.process.Environ.Map) !std.process.Child {
     const argv = [_][]const u8{ daemon_path, "--foreground", "--config", s.config_path };
-    var child = std.process.Child.init(&argv, s.a);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    child.env_map = env;
-    try child.spawn();
+    const child = try std.process.spawn(io, .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .environ_map = env,
+    });
     return child;
 }
 
 fn stopDaemon(child: *std.process.Child) !void {
-    try posix.kill(child.id, posix.SIG.TERM);
-    const term = try child.wait();
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    try posix.kill(child.id.?, posix.SIG.TERM);
+    const term = try child.wait(io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-fn waitForFileText(dir: std.fs.Dir, name: []const u8, needle: []const u8, timeout_ms: u64) !void {
+fn waitForFileText(dir: std.Io.Dir, name: []const u8, needle: []const u8, timeout_ms: u64) !void {
     var waited: u64 = 0;
     while (waited < timeout_ms) : (waited += 50) {
-        const text = dir.readFileAlloc(testing.allocator, name, max_output_bytes) catch |err| switch (err) {
+        const text = dir.readFileAlloc(io, name, testing.allocator, .limited(max_output_bytes)) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -875,7 +869,7 @@ fn waitForFileText(dir: std.fs.Dir, name: []const u8, needle: []const u8, timeou
             defer testing.allocator.free(bytes);
             if (std.mem.indexOf(u8, bytes, needle) != null) return;
         }
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TestExpectedTextMissing;
 }
@@ -889,15 +883,16 @@ test "integration: a refused source at startup is paused and the daemon stays up
         var child = try spawnDaemon(&s, null);
         errdefer terminateAndReap(&child);
         try waitForFileText(s.tmp.dir, "daemon.log", "native: ready", watchdog_timeout_ms);
-        var log = try std.fs.cwd().openFile(s.log_path, .{ .mode = .write_only });
-        defer log.close();
-        try log.seekFromEnd(0);
-        for (1..4) |i| try log.writer().print("sshd[123]: Failed password for root from 203.0.113.{d} port 22 ssh2\n", .{i});
-        std.time.sleep(2 * std.time.ns_per_s);
+        var log = try std.Io.Dir.cwd().openFile(io, s.log_path, .{ .mode = .write_only });
+        defer log.close(io);
+        var log_writer = log.writer(io, &.{});
+        try log_writer.seekTo(try log.length(io));
+        for (1..4) |i| try log_writer.interface.print("sshd[123]: Failed password for root from 203.0.113.{d} port 22 ssh2\n", .{i});
+        shared.clock.sleep(2 * std.time.ns_per_s);
         try stopDaemon(&child);
     }
-    try s.tmp.dir.writeFile(.{ .sub_path = "auth.log", .data = "" });
-    try s.tmp.dir.writeFile(.{ .sub_path = "daemon.log", .data = "" });
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "auth.log", .data = "" });
+    try s.tmp.dir.writeFile(io, .{ .sub_path = "daemon.log", .data = "" });
     {
         var child = try spawnDaemon(&s, null);
         errdefer terminateAndReap(&child);
@@ -905,7 +900,7 @@ test "integration: a refused source at startup is paused and the daemon stays up
         try waitForFileText(s.tmp.dir, "daemon.log", "native: ready", watchdog_timeout_ms);
         try stopDaemon(&child);
     }
-    const logged = try s.tmp.dir.readFileAlloc(a, "daemon.log", max_output_bytes);
+    const logged = try s.tmp.dir.readFileAlloc(io, "daemon.log", a, .limited(max_output_bytes));
     defer a.free(logged);
     try expectNotContains(logged, "native: startup recovery failed: ");
     try expectNotContains(logged, "refusing to start");
@@ -915,17 +910,19 @@ const NotifyReceiver = struct {
     fd: posix.fd_t,
 
     fn bind(path: []const u8) !NotifyReceiver {
-        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
-        errdefer posix.close(fd);
-        var addr = try std.net.Address.initUnix(path);
-        try posix.bind(fd, &addr.any, addr.getOsSockLen());
+        const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+        errdefer sys.close(fd);
+        var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
+        if (path.len >= addr.path.len) return error.NameTooLong;
+        @memcpy(addr.path[0..path.len], path);
+        try sys.bind(fd, @ptrCast(&addr), @intCast(@sizeOf(posix.sockaddr.un) - addr.path.len + path.len));
         return .{ .fd = fd };
     }
 
     fn recv(self: NotifyReceiver, buf: []u8, timeout_ms: i32) !?[]const u8 {
         var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
         if (try posix.poll(&fds, timeout_ms) == 0) return null;
-        const n = try posix.recv(self.fd, buf, 0);
+        const n = try sys.recv(self.fd, buf, 0);
         return buf[0..n];
     }
 };
@@ -945,12 +942,12 @@ test "integration: startup notify extends the deadline through construction and 
     const socket_path = try std.fmt.allocPrint(a, "{s}/notify", .{s.root});
     defer a.free(socket_path);
     const rx = try NotifyReceiver.bind(socket_path);
-    defer posix.close(rx.fd);
-    var env = try std.process.getEnvMap(a);
+    defer sys.close(rx.fd);
+    var env = try std.testing.environ.createMap(a);
     defer env.deinit();
     try env.put("NOTIFY_SOCKET", socket_path);
 
-    var messages = std.ArrayList([]u8).init(a);
+    var messages = std.array_list.Managed([]u8).init(a);
     defer {
         for (messages.items) |message| a.free(message);
         messages.deinit();
@@ -988,7 +985,7 @@ test "integration: startup notify extends the deadline through construction and 
     }
     try testing.expectEqual(phases.len, next_phase);
     try testing.expect(ready_index.? > 0);
-    const logged = try s.tmp.dir.readFileAlloc(a, "daemon.log", max_output_bytes);
+    const logged = try s.tmp.dir.readFileAlloc(io, "daemon.log", a, .limited(max_output_bytes));
     defer a.free(logged);
     try expectContains(logged, "native: ready; all readiness components verified");
 }

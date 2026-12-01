@@ -4,6 +4,8 @@
 // Holds: A connection gets one response to one request of at most 8 KiB and is then closed; ban details are never served.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const posix = std.posix;
 const linux = std.os.linux;
@@ -28,7 +30,7 @@ pub const Error = error{
     AlreadyStarted,
     OutOfMemory,
     NotLinux,
-} || posix.BindError;
+} || sys.BindError;
 
 pub const MetricsSource = struct {
     ctx: ?*anyopaque = null,
@@ -86,7 +88,7 @@ pub const HttpServer = struct {
     metrics_source: MetricsSource = .{},
     status_source: StatusSource = .{},
     health_source: StatusSource = .{},
-    clients: [max_clients]?*ClientReg = [_]?*ClientReg{null} ** max_clients,
+    clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     accept_bucket_epoch_s: i64 = 0,
     accept_bucket_count: u32 = 0,
 
@@ -99,9 +101,9 @@ pub const HttpServer = struct {
         if (builtin.os.tag != .linux) return error.NotLinux;
 
         const stype: u32 = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-        const fd = posix.socket(posix.AF.INET, stype, 0) catch
+        const fd = sys.socket(posix.AF.INET, stype, 0) catch
             return error.SocketCreateFailed;
-        errdefer posix.close(fd);
+        errdefer sys.close(fd);
 
         const yes: i32 = 1;
         posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&yes)) catch
@@ -112,12 +114,12 @@ pub const HttpServer = struct {
             .family = linux.AF.INET,
             .port = std.mem.nativeToBig(u16, port),
             .addr = std.mem.nativeToBig(u32, parsed),
-            .zero = [_]u8{0} ** 8,
+            .zero = @as([8]u8, @splat(0)),
         };
         const addr_len: posix.socklen_t = @sizeOf(linux.sockaddr.in);
-        try posix.bind(fd, @ptrCast(&addr), addr_len);
+        try sys.bind(fd, @ptrCast(&addr), addr_len);
 
-        posix.listen(fd, @intCast(max_clients)) catch return error.ListenFailed;
+        sys.listen(fd, @intCast(max_clients)) catch return error.ListenFailed;
 
         return .{
             .allocator = allocator,
@@ -132,7 +134,7 @@ pub const HttpServer = struct {
         for (&self.clients) |*slot| {
             if (slot.*) |cli| {
                 self.loop.removeFd(cli.fd) catch {};
-                posix.close(cli.fd);
+                sys.close(cli.fd);
                 self.allocator.destroy(cli);
                 slot.* = null;
             }
@@ -142,7 +144,7 @@ pub const HttpServer = struct {
             self.started = false;
         }
         if (self.listen_fd != -1) {
-            posix.close(self.listen_fd);
+            sys.close(self.listen_fd);
             self.listen_fd = -1;
         }
         self.* = undefined;
@@ -186,7 +188,7 @@ pub const HttpServer = struct {
 
         while (true) {
             const accept_flags: u32 = posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-            const cfd = posix.accept(listen_fd, null, null, accept_flags) catch |err| switch (err) {
+            const cfd = sys.accept(listen_fd, null, null, accept_flags) catch |err| switch (err) {
                 error.WouldBlock => return,
                 else => {
                     std.log.warn("http: accept failed: {s}", .{@errorName(err)});
@@ -196,18 +198,18 @@ pub const HttpServer = struct {
             if (!self.consumeAcceptToken()) {
                 @branchHint(.unlikely);
                 std.log.warn("http: accept rate cap reached; dropping fd={d}", .{cfd});
-                posix.close(cfd);
+                sys.close(cfd);
                 continue;
             }
             self.admitClient(cfd) catch |err| {
                 std.log.warn("http: admit fd={d}: {s}", .{ cfd, @errorName(err) });
-                posix.close(cfd);
+                sys.close(cfd);
             };
         }
     }
 
     fn sweepDeadlines(self: *HttpServer) void {
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = shared.clock.milliTimestamp();
         for (&self.clients) |*slot| {
             if (slot.*) |cli| {
                 if (now_ms - cli.admitted_ms > client_read_deadline_ms) {
@@ -223,7 +225,7 @@ pub const HttpServer = struct {
     }
 
     fn consumeAcceptToken(self: *HttpServer) bool {
-        const now_s: i64 = @divTrunc(std.time.milliTimestamp(), 1000);
+        const now_s: i64 = @divTrunc(shared.clock.milliTimestamp(), 1000);
         if (now_s != self.accept_bucket_epoch_s) {
             self.accept_bucket_epoch_s = now_s;
             self.accept_bucket_count = 0;
@@ -245,7 +247,7 @@ pub const HttpServer = struct {
 
         const cli = try self.allocator.create(ClientReg);
         errdefer self.allocator.destroy(cli);
-        cli.* = .{ .server = self, .fd = fd, .admitted_ms = std.time.milliTimestamp() };
+        cli.* = .{ .server = self, .fd = fd, .admitted_ms = shared.clock.milliTimestamp() };
 
         try self.loop.addFd(fd, linux.EPOLL.IN, onClientReadable, @ptrCast(cli));
         self.clients[idx.?] = cli;
@@ -263,7 +265,7 @@ pub const HttpServer = struct {
     }
 
     fn handleClient(self: *HttpServer, cli: *ClientReg) void {
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = shared.clock.milliTimestamp();
         if (now_ms - cli.admitted_ms > client_read_deadline_ms) {
             @branchHint(.unlikely);
             std.log.info(
@@ -339,7 +341,7 @@ pub const HttpServer = struct {
     }
 
     fn respondMetrics(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .{};
+        var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
         self.metrics_source.write(self.metrics_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
@@ -357,7 +359,7 @@ pub const HttpServer = struct {
     }
 
     fn respondStatus(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .{};
+        var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
         self.status_source.write(self.status_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
@@ -374,7 +376,7 @@ pub const HttpServer = struct {
     }
 
     fn respondHealth(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .{};
+        var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
         self.health_source.write(self.health_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
@@ -405,7 +407,7 @@ pub const HttpServer = struct {
             }
         }
         self.loop.removeFd(cli.fd) catch {};
-        posix.close(cli.fd);
+        sys.close(cli.fd);
         self.allocator.destroy(cli);
     }
 };
@@ -463,7 +465,7 @@ fn writeSimpleResponse(
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var written: usize = 0;
     while (written < bytes.len) {
-        const n = try posix.write(fd, bytes[written..]);
+        const n = try sys.write(fd, bytes[written..]);
         if (n == 0) return error.ShortWrite;
         written += n;
     }

@@ -4,6 +4,8 @@
 // Holds: A rejected or restart-required reload leaves the generation unchanged, and a rejected one leaves the ban list unchanged.
 
 const std = @import("std");
+const io = std.testing.io;
+const shared = @import("shared");
 const harness = @import("harness.zig");
 
 const t = std.testing;
@@ -21,17 +23,18 @@ const Run = struct {
 };
 
 fn run(a: std.mem.Allocator, argv: []const []const u8) !Run {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = argv, .max_output_bytes = 1 << 20 });
+    const r = try std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) });
     return .{ .code = switch (r.term) {
-        .Exited => |c| c,
+        .exited => |c| c,
         else => 255,
     }, .stdout = r.stdout, .stderr = r.stderr };
 }
 
 fn writeConfig(h: *harness.Harness, maxretry: u32, bantime: u32, extra: []const u8) !void {
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -72,41 +75,41 @@ fn generation(a: std.mem.Allocator, h: *harness.Harness) ![]u8 {
 }
 
 fn waitHealthy(h: *harness.Harness) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if (std.mem.indexOf(u8, s, "\"storage\":\"healthy\"") != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitListContains(h: *harness.Harness, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const listing = try h.queryList();
         defer t.allocator.free(listing);
         if (std.mem.indexOf(u8, listing, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitJailsContains(a: std.mem.Allocator, h: *harness.Harness, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const r = try client(a, h, "jails");
         defer r.deinit(a);
         if (r.code == 0 and std.mem.indexOf(u8, r.stdout, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 test "reload: no-op, invalid, restart-only and live policy proposals return exact outcomes without disturbing protection" {
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h, 3, 60, "");
@@ -182,19 +185,19 @@ test "reload: no-op, invalid, restart-only and live policy proposals return exac
 
 test "reload: SIGHUP applies a live bantime change and the generation survives restart while a stopped-time edit still refuses" {
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h, 3, 60, "");
     try h.startDaemon();
     try waitHealthy(&h);
     try writeConfig(&h, 3, 120, "");
-    try std.posix.kill(h.child.?.id, std.posix.SIG.HUP);
+    try std.posix.kill(h.child.?.id.?, std.posix.SIG.HUP);
     try waitJailsContains(a, &h, "\"bantime\":120");
     try waitHealthy(&h);
     const g1 = try generation(a, &h);
     defer a.free(g1);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
 
     try h.startDaemon();
     try waitHealthy(&h);
@@ -202,7 +205,7 @@ test "reload: SIGHUP applies a live bantime change and the generation survives r
     defer a.free(g2);
     try t.expectEqualStrings(g1, g2);
     try waitJailsContains(a, &h, "\"bantime\":120");
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
 
     try writeConfig(&h, 5, 120, "");
     try t.expectError(error.DaemonUnavailable, h.startDaemon());

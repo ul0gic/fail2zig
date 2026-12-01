@@ -27,7 +27,7 @@ pub const Entry = struct {
     deadline_us: i64,
 };
 pub const State = struct {
-    entries: [capacity]?Entry = [_]?Entry{null} ** capacity,
+    entries: [capacity]?Entry = @as([capacity]?Entry, @splat(null)),
     watermark_us: ?i64 = null,
 };
 pub const Prepared = struct {

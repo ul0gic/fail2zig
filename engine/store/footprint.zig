@@ -68,7 +68,7 @@ pub fn Methods(comptime Store: type) type {
                 }
             }
             for (tables.items) |*table| {
-                const sql = try std.fmt.allocPrintZ(arena, "SELECT count(*) FROM \"{s}\";", .{table.name});
+                const sql = try std.fmt.allocPrintSentinel(arena, "SELECT count(*) FROM \"{s}\";", .{table.name}, 0);
                 table.rows = try unsigned(try self.integer(sql));
             }
             try self.commitTransaction();

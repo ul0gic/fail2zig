@@ -124,7 +124,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                 } else {
                     const decision = jail.active[item.index];
-                    slot.* = .{ .canonical = decisionScope(decision.subject), .key = [_]u8{0} ** 32, .deadline_us = leaseDeadline(decision.lease), .confirmed = false, .relation = item.relation };
+                    slot.* = .{ .canonical = decisionScope(decision.subject), .key = @as([32]u8, @splat(0)), .deadline_us = leaseDeadline(decision.lease), .confirmed = false, .relation = item.relation };
                 }
             }
         }
@@ -344,16 +344,16 @@ pub fn Methods(comptime Coordinator: type) type {
                 const lifting = if (request.unban) ignore_state.inside_total else 0;
                 if (lifting != 0)
                     std.log.info(
-                        "native: jail={} ignore entry added: {} (runtime); unban requested for {d} {s}",
-                        .{ std.zig.fmtEscapes(name), std.zig.fmtEscapes(canonical), lifting, if (lifting == 1) "ban" else "bans" },
+                        "native: jail={f} ignore entry added: {f} (runtime); unban requested for {d} {s}",
+                        .{ shared.types.fmtEscapes(name), shared.types.fmtEscapes(canonical), lifting, if (lifting == 1) "ban" else "bans" },
                     )
                 else
-                    std.log.info("native: jail={} ignore entry added: {} (runtime); existing bans unchanged", .{ std.zig.fmtEscapes(name), std.zig.fmtEscapes(canonical) });
+                    std.log.info("native: jail={f} ignore entry added: {f} (runtime); existing bans unchanged", .{ shared.types.fmtEscapes(name), shared.types.fmtEscapes(canonical) });
             }
             if (request.unban) self.liftIgnoredBans(request, jail);
             if (ignore_state.lifting) {
                 request.expect_absent = true;
-                request.scope_key = [_]u8{0} ** 32;
+                request.scope_key = @as([32]u8, @splat(0));
                 request.phase = .awaiting;
                 request.deadline_ms = monotonic(self) + ignore_lift_settle_ms;
                 return .{ .outcome = .applied, .kind = request.kind, .generation = self.published_generation };
@@ -441,8 +441,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 installed = true;
             };
             std.log.info(
-                "native: jail={} ignore entry removed: {} (runtime); configuration still covers it: {s}",
-                .{ std.zig.fmtEscapes(name), std.zig.fmtEscapes(canonical), if (ignore_state.configured_count != 0) "yes" else "no" },
+                "native: jail={f} ignore entry removed: {f} (runtime); configuration still covers it: {s}",
+                .{ shared.types.fmtEscapes(name), shared.types.fmtEscapes(canonical), if (ignore_state.configured_count != 0) "yes" else "no" },
             );
             return self.adminDetail(request, .{ .outcome = .applied, .kind = request.kind, .enforced = true }, null);
         }

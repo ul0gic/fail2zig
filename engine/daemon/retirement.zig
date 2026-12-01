@@ -4,6 +4,7 @@
 // Holds: A retry-retirement batch that yields halves the next batch size and never drops it below one row.
 
 const std = @import("std");
+const shared = @import("shared");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const durable = @import("../store/store.zig");
@@ -21,9 +22,9 @@ pub fn Methods(comptime Coordinator: type) type {
         const findConfigJail = Coordinator.findConfigJail;
 
         fn retirementWait(self: *Coordinator) void {
-            self.stop_mutex.lock();
-            defer self.stop_mutex.unlock();
-            if (!self.stopping) self.wake.timedWait(&self.stop_mutex, tick_wait_ns) catch {};
+            self.stop_mutex.lockUncancelable(shared.runtime.io());
+            defer self.stop_mutex.unlock(shared.runtime.io());
+            if (!self.stopping) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(tick_wait_ns) } }) catch {};
         }
 
         fn finishRetirementTurn(self: *Coordinator, intent: durable.Store.JailRetirementIntent, cursor: *effect_runtime.JailRetirementWithdrawalCursor) !?durable.Store.JailRetirementPage {
@@ -47,7 +48,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .idle, .progress => return null,
                     .stop => if (stopRequested(self)) return error.NativeStartupStopped else return null,
                     .wait => {
-                        if (self.gate.snapshot().phase != .healthy) self.retirementWait();
+                        if (self.gate.snapshot().phase != .healthy) retirementWait(self);
                         return null;
                     },
                 },
@@ -65,7 +66,7 @@ pub fn Methods(comptime Coordinator: type) type {
             while (true) {
                 if (stopRequested(self)) return error.NativeStartupStopped;
                 if (cursor.phase == .finish) {
-                    const finished = self.finishRetirementTurn(intent, &withdrawal) catch |failure| {
+                    const finished = finishRetirementTurn(self, intent, &withdrawal) catch |failure| {
                         if (failure != error.StaleEffect) return failure;
                         cursor = .{};
                         withdrawal = .{};
@@ -107,27 +108,27 @@ pub fn Methods(comptime Coordinator: type) type {
                         switch (outcome) {
                             .idle => break,
                             .progress => {},
-                            .wait => self.retirementWait(),
-                            .stop => if (stopRequested(self)) return error.NativeStartupStopped else self.retirementWait(),
+                            .wait => retirementWait(self),
+                            .stop => if (stopRequested(self)) return error.NativeStartupStopped else retirementWait(self),
                             .fatal => |failure| return failure,
                         }
                     }
                 }
             }
             std.log.info(
-                "native: jail={} retirement completed this start: {d} owner releases, {d} bans lifted, {d} operational rows deleted",
-                .{ std.zig.fmtEscapes(intent.jail.slice()), owners_released, bans_lifted, deleted_rows },
+                "native: jail={f} retirement completed this start: {d} owner releases, {d} bans lifted, {d} operational rows deleted",
+                .{ shared.types.fmtEscapes(intent.jail.slice()), owners_released, bans_lifted, deleted_rows },
             );
             if (self.findJail(intent.jail.slice())) |jail| if (jail.retiring) {
                 const index = (@intFromPtr(jail) - @intFromPtr(self.jails.ptr)) / @sizeOf(Jail);
-                try self.removeJail(index);
+                try removeJail(self, index);
             };
         }
 
         pub fn retireUnconfiguredJails(self: *Coordinator) !void {
             var intents: [max_jails]durable.Store.JailRetirementIntent = undefined;
             const pending = try self.store.jailRetirements(&intents);
-            for (intents[0..pending]) |intent| try self.completeStartupRetirement(intent);
+            for (intents[0..pending]) |intent| try completeStartupRetirement(self, intent);
             const cfg = self.live_cfg;
             const names = try self.allocator.alloc([]const u8, cfg.jails.len + self.jails.len);
             defer self.allocator.free(names);
@@ -146,7 +147,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 const name = std.mem.sliceTo(raw, 0);
                 const disabled = if (findConfigJail(cfg, name)) |jail| !jail.enabled else false;
                 try self.store.beginJailRetirement(name, disabled);
-                try self.completeStartupRetirement((try self.store.jailRetirement(name)).?);
+                try completeStartupRetirement(self, (try self.store.jailRetirement(name)).?);
             }
             if (self.retirement_manager_only) self.destroyEffects();
         }
@@ -172,7 +173,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn logJailRemoved(name: []const u8, bans_lifted: u32) void {
-            std.log.info("native: jail={} removed: {d} bans lifted", .{ std.zig.fmtEscapes(name), bans_lifted });
+            std.log.info("native: jail={f} removed: {d} bans lifted", .{ shared.types.fmtEscapes(name), bans_lifted });
         }
 
         pub fn retireRemovedJail(self: *Coordinator) !bool {
@@ -185,7 +186,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.effect_backlog = true;
                 const intent = try self.store.jailRetirement(jail.name) orelse return error.InvalidRecord;
                 if (jail.removal_cursor.phase == .finish) {
-                    const finished = self.finishRetirementTurn(intent, &jail.removal_withdrawal) catch |failure| {
+                    const finished = finishRetirementTurn(self, intent, &jail.removal_withdrawal) catch |failure| {
                         if (failure != error.StaleEffect) return failure;
                         jail.removal_cursor = .{};
                         jail.removal_withdrawal = .{};
@@ -193,7 +194,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                     if (finished == null) return false;
                     logJailRemoved(jail.name, jail.removal_bans_lifted);
-                    try self.removeJail(index);
+                    try removeJail(self, index);
                     return true;
                 }
                 const now = self.clock.wallUs();
@@ -224,13 +225,13 @@ pub fn Methods(comptime Coordinator: type) type {
             if (removed.source_snapshot) |value| value.destroy();
             removed.source_snapshot = null;
             if (removed.custom_plan != null) self.custom_jails -= 1;
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             var gone = removed.*;
             std.mem.copyForwards(Jail, self.jails[index..], self.jails[index + 1 ..]);
             self.jails = self.jail_storage[0 .. self.jails.len - 1];
             self.refreshRetirementHook();
             self.owner_read_epoch = null;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             self.releaseJail(&gone);
             try self.gate.requestRebuild();
         }
@@ -308,7 +309,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn releaseJail(self: *Coordinator, jail: *Jail) void {
             if (jail.reservation) |token| self.resources.release(token) catch |failure| {
-                std.log.err("native: jail={} reservation release failed: {s}", .{ std.zig.fmtEscapes(jail.name), @errorName(failure) });
+                std.log.err("native: jail={f} reservation release failed: {s}", .{ shared.types.fmtEscapes(jail.name), @errorName(failure) });
             };
             jail.reservation = null;
             if (jail.custom_plan) |value| value.destroy();

@@ -62,22 +62,22 @@ those two can mutate protection.
 The daemon and its tools start no other programs. Every external program is run
 with a fixed argument array, never through a shell. `support-bundle` additionally
 runs `journalctl` and `nft --version` to describe the host; a missing `nft` is
-recorded in the bundle and affects nothing else. The build has one optional
-dependency, the Tracy profiler, linked only in a diagnostic build and never in a
-release.
+recorded in the bundle and affects nothing else. The build has no
+external dependencies.
 
 ## Platform qualification
 
-Five Linux artifacts are published: x86_64, ARM64, ARM hard float, MIPS32r2
-big endian and MIPS32r2 little endian. Selected live qualification used Debian 13
-x86_64 before the version-only change from the unpublished 0.3.1 candidate.
+Two Linux artifacts are published: x86_64 and ARM64. Earlier releases also shipped
+other targets; [installation](../operations/installation.md) lists them. Selected
+live qualification used Debian 13 x86_64 before the version-only change from the
+unpublished 0.3.1 candidate.
 The 0.4.2 artifacts passed native/emulated command checks. Its firewall-observation
 path also received isolated live nftables and iptables checks on x86_64.
 
 The 0.4.3 PortSentry v2.0.7 recipe adds Debian 13 IPv4/IPv6 TCP-connect qualification
 through nftables ban, expiry and restored connectivity.
 
-Non-x86 targets have cross-build, static-inspection and QEMU smoke evidence;
+The ARM64 target has cross-build, static-inspection and QEMU smoke evidence;
 real-hardware/kernel enforcement is untested. Ubuntu checks cover the 0.4.1 SSH
 repair, not firewall support. Static musl linkage alone does not establish support
 on every distribution, router or container.

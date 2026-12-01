@@ -33,7 +33,7 @@ fn validRequest(jail: []const u8, entries: []const types.TimedEntry, out_len: us
 }
 
 fn bindKey(row: *Stmt, list: ConfigList, jail: []const u8, address: []const u8, duration_s: u64) Error!void {
-    try row.int(1, @intFromEnum(list));
+    try row.int(1, @backingInt(list));
     try row.text(2, jail);
     try row.text(3, address);
     try row.int(4, @intCast(duration_s));
@@ -98,7 +98,7 @@ pub fn Methods(comptime Store: type) type {
                 {
                     var rows = try self.statement("SELECT address,duration_s FROM config_timed_entries WHERE list=?1 AND jail=?2 ORDER BY address,duration_s;");
                     defer rows.deinit();
-                    try rows.int(1, @intFromEnum(list));
+                    try rows.int(1, @backingInt(list));
                     try rows.text(2, jail);
                     while (stale_count < stale_batch and try rows.row()) {
                         const address = try rows.boundedBytes(0, types.IgnoreEntry.max_text_bytes);
@@ -112,7 +112,7 @@ pub fn Methods(comptime Store: type) type {
                 for (stale[0..stale_count]) |*row| {
                     var delete = try self.statement("DELETE FROM config_timed_entries WHERE list=?1 AND jail=?2 AND address=?3 AND duration_s=?4;");
                     defer delete.deinit();
-                    try delete.int(1, @intFromEnum(list));
+                    try delete.int(1, @backingInt(list));
                     try delete.text(2, jail);
                     try delete.text(3, row.address[0..row.address_len]);
                     try delete.int(4, row.duration_s);

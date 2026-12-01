@@ -97,7 +97,7 @@ pub fn Methods(comptime Store: type) type {
             if (record.native_detections != null and schema < 12) return error.DetectionStorageRequired;
             for (detections) |value| {
                 if (schema < 6) return error.DetectionStorageRequired;
-                if (schema < 8 and @intFromEnum(value.kind) >= 7) return error.DetectionStorageRequired;
+                if (schema < 8 and @backingInt(value.kind) >= 7) return error.DetectionStorageRequired;
                 const outcome = record.native_time_outcome orelse return error.InvalidRecord;
                 value.validate(outcome) catch return error.InvalidRecord;
             }
@@ -233,7 +233,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.text(1, record.jail);
                 try row.text(2, record.source);
                 try row.text(3, record.occurrence);
-                try row.int(4, @intFromEnum(values.kind));
+                try row.int(4, @backingInt(values.kind));
                 if (values.original_us) |value| try row.int(5, value) else try self.check(self.api.bind_null(row.ptr, 5));
                 if (values.effective_us) |value| try row.int(6, value) else try self.check(self.api.bind_null(row.ptr, 6));
                 if (schema >= 5) {
@@ -249,7 +249,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.text(3, record.occurrence);
                 try row.blob(4, &zone.zone_digest);
                 try row.int(5, zone.offset_seconds);
-                try row.int(6, @intFromEnum(zone.ambiguity));
+                try row.int(6, @backingInt(zone.ambiguity));
                 try row.int(7, @intFromBool(zone.fold_selected));
                 try row.done();
             }
@@ -264,7 +264,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.text(2, record.source);
                 try row.text(3, record.occurrence);
                 try row.int(4, detection.version);
-                try row.int(5, @intFromEnum(value.kind));
+                try row.int(5, @backingInt(value.kind));
                 try row.blob(6, &value.generation);
                 try row.text(7, value.filter.slice());
                 if (value.pattern != null) try row.text(8, value.pattern.?.slice());
@@ -351,7 +351,7 @@ pub fn Methods(comptime Store: type) type {
                 const count = try self.retryDecisions(record.jail, record.source, record.occurrence, &decisions);
                 for (decisions[0..count]) |decision| if (decision.enforce and !decision.lease.live(now)) return error.EffectExpired;
             }
-            return .{ .result = .committed, .effect_changed = if (record.native_retry != null) try self.hasEnforcingDecision(record.*) else false };
+            return .{ .result = .committed, .effect_changed = if (record.native_retry != null) try hasEnforcingDecision(self, record.*) else false };
         }
         fn hasEnforcingDecision(self: *Store, record: Record) Error!bool {
             var row = try self.statement("SELECT EXISTS(SELECT 1 FROM retry_decisions WHERE jail=?1 AND source=?2 AND occurrence=?3 AND enforce=1);");

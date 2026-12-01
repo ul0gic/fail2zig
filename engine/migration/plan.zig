@@ -4,6 +4,7 @@
 // Holds: A plan file loads only with no unknown fields, schema version 1 and a digest that matches its content; anything else is refused.
 
 const std = @import("std");
+const shared = @import("shared");
 const inspect = @import("inspect.zig");
 const fail2ban = @import("../config/fail2ban.zig");
 const snapshot = @import("sqlite_snapshot.zig");
@@ -107,7 +108,7 @@ pub fn plan(allocator: std.mem.Allocator, options: PlanOptions) Error!Plan {
     std.mem.sort([]const u8, builder.secrets.items, {}, stringLessThan);
     std.mem.sort([]const u8, builder.selection.items, {}, stringLessThan);
 
-    var files = std.ArrayListUnmanaged(FileFingerprint){};
+    var files = std.ArrayListUnmanaged(FileFingerprint).empty;
     for (manifest.files) |f| try files.append(a, .{ .path = try a.dupe(u8, f.path), .sha256 = try hex(a, f.sha256) });
     const socket_path = options.runtime_socket orelse default_runtime_socket;
 
@@ -136,9 +137,9 @@ pub fn plan(allocator: std.mem.Allocator, options: PlanOptions) Error!Plan {
         .digest = "",
     };
     doc.digest = try computeDigest(a, &doc);
-    var counting = std.io.countingWriter(std.io.null_writer);
-    std.json.stringify(doc, .{}, counting.writer()) catch return error.OutOfMemory;
-    if (counting.bytes_written > max_plan_bytes) return error.PlanTooLarge;
+    var counting: std.Io.Writer.Discarding = .init(&.{});
+    std.json.Stringify.value(doc, .{}, &counting.writer) catch return error.OutOfMemory;
+    if (counting.fullCount() > max_plan_bytes) return error.PlanTooLarge;
     return .{ .arena = arena_state, .doc = doc, .plan_fp = null };
 }
 
@@ -146,11 +147,11 @@ const Builder = struct {
     a: std.mem.Allocator,
     options: PlanOptions,
     manifest: *const inspect.Manifest,
-    assumptions: std.ArrayListUnmanaged([]const u8) = .{},
-    changes: std.ArrayListUnmanaged(Change) = .{},
-    blockers: std.ArrayListUnmanaged(Blocker) = .{},
-    secrets: std.ArrayListUnmanaged([]const u8) = .{},
-    selection: std.ArrayListUnmanaged([]const u8) = .{},
+    assumptions: std.ArrayListUnmanaged([]const u8) = .empty,
+    changes: std.ArrayListUnmanaged(Change) = .empty,
+    blockers: std.ArrayListUnmanaged(Blocker) = .empty,
+    secrets: std.ArrayListUnmanaged([]const u8) = .empty,
+    selection: std.ArrayListUnmanaged([]const u8) = .empty,
     snapshot_record: ?SnapshotRecord = null,
     snapshot_fp: ?[]const u8 = null,
     snapshot_usable: bool = false,
@@ -247,7 +248,7 @@ const Builder = struct {
                 } else try self.addBlocker("*", "continuity", "replay-window-missing");
             },
             .lossless => {
-                var logs = std.ArrayListUnmanaged(LogRow){};
+                var logs = std.ArrayListUnmanaged(LogRow).empty;
                 if (self.snapshot_usable) try self.readLogs(&logs);
                 for (self.manifest.groups) |g| {
                     if (!g.enabled) continue;
@@ -301,7 +302,7 @@ fn isSecretParameter(name: []const u8) bool {
 
 // Does:  Reports absent only when the socket path does not exist; an existing path or any other error is unknown.
 fn runtimeState(socket_path: []const u8) []const u8 {
-    std.fs.cwd().access(socket_path, .{}) catch |err| switch (err) {
+    std.Io.Dir.cwd().access(shared.runtime.io(), socket_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return "absent",
         else => return "unknown",
     };
@@ -309,9 +310,9 @@ fn runtimeState(socket_path: []const u8) []const u8 {
 }
 
 fn manifestValue(a: std.mem.Allocator, manifest: *const inspect.Manifest) Error!std.json.Value {
-    var buf = std.ArrayListUnmanaged(u8){};
-    inspect.renderJson(manifest, buf.writer(a)) catch return error.OutOfMemory;
-    return std.json.parseFromSliceLeaky(std.json.Value, a, std.mem.trimRight(u8, buf.items, "\n"), .{}) catch return error.OutOfMemory;
+    var buf: std.Io.Writer.Allocating = .init(a);
+    inspect.renderJson(manifest, &buf.writer) catch return error.OutOfMemory;
+    return std.json.parseFromSliceLeaky(std.json.Value, a, std.mem.trimEnd(u8, buf.written(), "\n"), .{}) catch return error.OutOfMemory;
 }
 
 fn computeDigest(a: std.mem.Allocator, doc: *const Document) Error![]const u8 {
@@ -319,14 +320,14 @@ fn computeDigest(a: std.mem.Allocator, doc: *const Document) Error![]const u8 {
     // Why: The digest field is blanked so the digest covers every other field and never itself.
     copy.digest = "";
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var buf = std.ArrayListUnmanaged(u8){};
-    std.json.stringify(copy, .{}, buf.writer(a)) catch return error.OutOfMemory;
-    hasher.update(buf.items);
+    var buf: std.Io.Writer.Allocating = .init(a);
+    std.json.Stringify.value(copy, .{}, &buf.writer) catch return error.OutOfMemory;
+    hasher.update(buf.written());
     return try hex(a, hasher.finalResult());
 }
 
 fn hex(a: std.mem.Allocator, digest: [32]u8) Error![]const u8 {
-    return std.fmt.allocPrint(a, "{s}", .{std.fmt.fmtSliceHexLower(&digest)});
+    return std.fmt.allocPrint(a, "{x}", .{&digest});
 }
 
 fn stringLessThan(_: void, x: []const u8, y: []const u8) bool {
@@ -343,12 +344,12 @@ fn blockerLessThan(_: void, x: Blocker, y: Blocker) bool {
     return std.mem.order(u8, x.reason, y.reason) == .lt;
 }
 
-pub fn renderJson(p: *const Plan, writer: anytype) !void {
-    try std.json.stringify(p.doc, .{}, writer);
+pub fn renderJson(p: *const Plan, writer: *std.Io.Writer) !void {
+    try std.json.Stringify.value(p.doc, .{}, writer);
     try writer.writeByte('\n');
 }
 
-pub fn renderTable(p: *const Plan, writer: anytype) !void {
+pub fn renderTable(p: *const Plan, writer: *std.Io.Writer) !void {
     const d = &p.doc;
     try writer.print("plan: source {s}, created {d}, valid until {d}, continuity {s}\n", .{ d.source_dir, d.created_us, d.valid_until_us, d.continuity });
     if (d.snapshot) |s| try writer.print("snapshot: {s} (version {d}, {d} bans, {d} logs)\n", .{ s.path, s.version, s.bans, s.logs });
@@ -374,26 +375,27 @@ pub fn renderTable(p: *const Plan, writer: anytype) !void {
 }
 
 pub fn writePlanFile(p: *const Plan, path: []const u8) Error!void {
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(p.arena.child_allocator);
-    renderJson(p, buf.writer(p.arena.child_allocator)) catch return error.OutOfMemory;
-    if (buf.items.len > max_plan_bytes) return error.PlanTooLarge;
+    const io = shared.runtime.io();
+    var buf: std.Io.Writer.Allocating = .init(p.arena.child_allocator);
+    defer buf.deinit();
+    renderJson(p, &buf.writer) catch return error.OutOfMemory;
+    if (buf.written().len > max_plan_bytes) return error.PlanTooLarge;
     const dir_path = std.fs.path.dirname(path) orelse ".";
     const base = std.fs.path.basename(path);
-    var dir = std.fs.cwd().openDir(dir_path, .{}) catch return error.PlanWriteFailed;
-    defer dir.close();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.PlanWriteFailed;
+    defer dir.close(io);
     var tmp_name_buf: [std.fs.max_name_bytes]u8 = undefined;
     // Why: Writing a synced temporary file and renaming it (rename(2)) means the plan path never holds a partial plan.
     const tmp_name = std.fmt.bufPrint(&tmp_name_buf, ".{s}.tmp", .{base}) catch return error.PlanWriteFailed;
-    const file = dir.createFile(tmp_name, .{ .exclusive = true, .mode = 0o600 }) catch return error.PlanWriteFailed;
+    const file = dir.createFile(io, tmp_name, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return error.PlanWriteFailed;
     var committed = false;
-    defer if (!committed) dir.deleteFile(tmp_name) catch {};
+    defer if (!committed) dir.deleteFile(io, tmp_name) catch {};
     {
-        defer file.close();
-        file.writeAll(buf.items) catch return error.PlanWriteFailed;
-        file.sync() catch return error.PlanWriteFailed;
+        defer file.close(io);
+        file.writeStreamingAll(io, buf.written()) catch return error.PlanWriteFailed;
+        file.sync(io) catch return error.PlanWriteFailed;
     }
-    dir.rename(tmp_name, base) catch return error.PlanWriteFailed;
+    dir.rename(tmp_name, dir, base, io) catch return error.PlanWriteFailed;
     committed = true;
 }
 
@@ -401,8 +403,8 @@ pub fn readPlanFile(allocator: std.mem.Allocator, path: []const u8) Error!Plan {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const bytes = std.fs.cwd().readFileAlloc(a, path, max_plan_bytes) catch |err| switch (err) {
-        error.FileTooBig => return error.PlanTooLarge,
+    const bytes = std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, a, .limited(max_plan_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.PlanTooLarge,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.PlanUnreadable,
     };
@@ -444,7 +446,7 @@ pub fn validate(allocator: std.mem.Allocator, p: *const Plan, options: ValidateO
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
     const d = &p.doc;
-    var reasons = std.ArrayListUnmanaged([]const u8){};
+    var reasons = std.ArrayListUnmanaged([]const u8).empty;
     var stale = false;
     var drifted = false;
 

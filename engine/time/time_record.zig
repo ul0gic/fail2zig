@@ -88,7 +88,7 @@ pub const Stored = struct {
                     .receipt = receipt,
                     .inferred_year = self.inferred_year,
                 };
-                return if (@intFromEnum(self.kind) <= @intFromEnum(Kind.eligible_adjusted)) .{ .eligible = evidence } else .{ .obsolete = evidence };
+                return if (@backingInt(self.kind) <= @backingInt(Kind.eligible_adjusted)) .{ .eligible = evidence } else .{ .obsolete = evidence };
             },
             else => {
                 if (self.effective_us != null) return error.InvalidNativeTime;

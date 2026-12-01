@@ -129,10 +129,10 @@ pub const ValidationDiagnostic = struct {
     constraint: ValidationConstraint = .none,
     jail_len: u8 = 0,
     jail_truncated: bool = false,
-    jail_buf: [max_jail_bytes]u8 = [_]u8{0} ** max_jail_bytes,
+    jail_buf: [max_jail_bytes]u8 = @as([max_jail_bytes]u8, @splat(0)),
     entry_len: u16 = 0,
     entry_truncated: bool = false,
-    entry_buf: [max_entry_bytes]u8 = [_]u8{0} ** max_entry_bytes,
+    entry_buf: [max_entry_bytes]u8 = @as([max_entry_bytes]u8, @splat(0)),
 
     pub const max_jail_bytes: usize = shared.JailId.max_len;
     pub const max_entry_bytes: usize = 256;
@@ -374,7 +374,7 @@ pub fn validateDiag(cfg: *const Config, out: *ValidationDiagnostic) ValidationEr
         if (cfg.global.dns_port == 0) return validationFailure(out, .global, .dns_port, .port_greater_than_zero, null, error.InvalidNativeDns);
         if (std.mem.indexOfScalar(u8, server, 0) != null)
             return validationFailure(out, .global, .dns_server, .valid_ip_address, null, error.InvalidNativeDns);
-        _ = std.net.Address.parseIp(server, cfg.global.dns_port) catch
+        if (shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) == null)
             return validationFailure(out, .global, .dns_server, .valid_ip_address, null, error.InvalidNativeDns);
     } else if (cfg.global.dns_port != 53) {
         return validationFailure(out, .global, .dns_port, .default_port_without_server, null, error.InvalidNativeDns);
@@ -433,7 +433,7 @@ pub fn validateDiag(cfg: *const Config, out: *ValidationDiagnostic) ValidationEr
 
     const sock_dir = std.fs.path.dirname(cfg.global.socket_path) orelse "/";
     if (sock_dir.len > 0) {
-        std.fs.cwd().access(sock_dir, .{}) catch {
+        std.Io.Dir.cwd().access(shared.runtime.io(), sock_dir, .{}) catch {
             std.log.warn("config: socket_path parent directory not found (created at startup): {s}", .{sock_dir});
         };
     }
@@ -486,7 +486,7 @@ pub fn validateDiag(cfg: *const Config, out: *ValidationDiagnostic) ValidationEr
             return validationFailure(out, .jail, .banip, .banip_limit, j.name, error.BanListLimit);
 
         for (j.logpath) |lp| {
-            std.fs.cwd().access(lp, .{}) catch {
+            std.Io.Dir.cwd().access(shared.runtime.io(), lp, .{}) catch {
                 std.log.warn("config: jail '{s}' logpath not found (may appear later): {s}", .{ j.name, lp });
             };
         }

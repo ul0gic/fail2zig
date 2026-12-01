@@ -102,13 +102,13 @@ pub fn Methods(comptime Store: type) type {
                 if (ids[lowest].index != index) continue;
                 const scope = try entryScope(item.entry);
                 const key = try scope.key(installation);
-                const current = try self.jailOwner(key, jail);
+                const current = try jailOwner(self, key, jail);
                 const desired: effects.Lease = if (deadlines[index]) |deadline| .{ .finite = deadline } else .permanent;
                 const held = if (current) |owner| owner.origin == .config and std.mem.eql(u8, &owner.decision_id, &decision_id) else false;
                 if (desired == .finite and desired.finite <= current_us) {
                     change.expired += 1;
                     if (held and current.?.lease != .absent)
-                        try self.releaseConfigOwnerTx(jail, .{ .scope = scope.canonical, .generation = current.?.generation, .revision = current.?.revision }, decision_id, now);
+                        try releaseConfigOwnerTx(self, jail, .{ .scope = scope.canonical, .generation = current.?.generation, .revision = current.?.revision }, decision_id, now);
                     continue;
                 }
                 if (held and effects.Lease.eql(current.?.lease, desired)) {
@@ -135,7 +135,7 @@ pub fn Methods(comptime Store: type) type {
                 change.added += 1;
                 if (desired == .finite) earliest_deadline = @min(earliest_deadline orelse desired.finite, desired.finite);
             }
-            var stale = std.ArrayListUnmanaged(StaleOwner){};
+            var stale = std.ArrayListUnmanaged(StaleOwner).empty;
             defer stale.deinit(self.allocator);
             {
                 var row = try self.statement("SELECT n.canonical_scope,o.decision_id,o.revision,o.generation FROM effect_owners o JOIN native_effects n USING(scope_key) WHERE o.jail=?1 AND o.origin=3 AND o.lease_kind<>0 ORDER BY o.scope_key;");
@@ -154,7 +154,7 @@ pub fn Methods(comptime Store: type) type {
                 }
             }
             for (stale.items) |item| {
-                try self.releaseConfigOwnerTx(jail, item.owner, item.decision_id, now);
+                try releaseConfigOwnerTx(self, jail, item.owner, item.decision_id, now);
                 change.lifted += 1;
             }
             const changed = prior_revision != try self.integer("SELECT revision FROM effect_clock WHERE singleton=1;");

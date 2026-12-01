@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const cli = @import("cli");
 const durable = @import("../store/store.zig");
 const plan_mod = @import("../migration/plan.zig");
@@ -42,8 +43,8 @@ const Context = struct {
     loaded: *plan_mod.Plan,
     options: *const Options,
     run_id: [32]u8,
-    started: std.time.Timer,
-    stderr_buffer: std.ArrayList(u8),
+    started: shared.clock.Timer,
+    stderr_buffer: std.Io.Writer.Allocating,
 };
 
 pub fn exitFor(outcome: journal.Outcome, state: journal.State) ExitClass {
@@ -57,7 +58,7 @@ pub fn exitFor(outcome: journal.Outcome, state: journal.State) ExitClass {
     };
 }
 
-pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: anytype, stderr: anytype) ExitClass {
+pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     var loaded = plan_mod.readPlanFile(allocator, options.plan_path) catch |err| {
         stderr.print("migrate cutover: {s}: {s}\n", .{ options.plan_path, @errorName(err) }) catch {};
         return .usage;
@@ -93,8 +94,8 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: anytyp
         return .usage;
     };
     var run_id: [32]u8 = undefined;
-    if (options.run_id) |given| run_id = given else std.crypto.random.bytes(&run_id);
-    const now = std.time.microTimestamp();
+    if (options.run_id) |given| run_id = given else shared.runtime.io().random(&run_id);
+    const now = shared.clock.microTimestamp();
     var log = if (options.run_id != null)
         journal.Journal.open(allocator, &store, run_id, identity) catch |err| {
             stderr.print("migrate cutover: run {s}: {s}\n", .{ &std.fmt.bytesToHex(run_id, .lower), @errorName(err) }) catch {};
@@ -112,8 +113,8 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: anytyp
         .loaded = &loaded,
         .options = &options,
         .run_id = run_id,
-        .started = std.time.Timer.start() catch return .usage,
-        .stderr_buffer = std.ArrayList(u8).init(allocator),
+        .started = shared.clock.Timer.start() catch return .usage,
+        .stderr_buffer = .init(allocator),
     };
     defer ctx.stderr_buffer.deinit();
     stderr.print("migrate cutover: run {s}\n", .{&std.fmt.bytesToHex(run_id, .lower)}) catch {};
@@ -125,7 +126,7 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: anytyp
     }
     var iterations: u32 = 0;
     while (iterations < 32) : (iterations += 1) {
-        const decision = log.classify(.{ .ctx = &ctx, .observe = observe }, std.time.microTimestamp()) catch |err| {
+        const decision = log.classify(.{ .ctx = &ctx, .observe = observe }, shared.clock.microTimestamp()) catch |err| {
             stderr.print("migrate cutover: journal: {s}\n", .{@errorName(err)}) catch {};
             exit = .uncertain;
             break;
@@ -184,7 +185,7 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: anytyp
     return exit;
 }
 
-pub fn runStatus(allocator: std.mem.Allocator, options: Options, stdout: anytype, stderr: anytype) ExitClass {
+pub fn runStatus(allocator: std.mem.Allocator, options: Options, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     const run_id = options.run_id orelse {
         stderr.writeAll("error: migrate status requires --run-id <hex>\n") catch {};
         return .usage;
@@ -214,7 +215,7 @@ pub fn runStatus(allocator: std.mem.Allocator, options: Options, stdout: anytype
     return exitFor(report.outcome, report.state);
 }
 
-fn writeReport(report: *const journal.Report, output: Output, stdout: anytype) !void {
+fn writeReport(report: *const journal.Report, output: Output, stdout: *std.Io.Writer) !void {
     switch (output) {
         .json => {
             try report.writeJson(stdout);
@@ -256,7 +257,7 @@ fn identityFor(loaded: *const plan_mod.Plan, staging_dir: []const u8) !journal.I
         .source_cfg_fp = source_cfg_fp,
         .plan_fp = loaded.plan_fp orelse return error.PlanFingerprintMissing,
         .recovery_point = staging_dir,
-        .generation = [_]u8{0} ** 32,
+        .generation = @as([32]u8, @splat(0)),
     };
 }
 
@@ -272,12 +273,12 @@ fn faultAfterIntent(step: journal.Step) void {
 }
 // Does:  Exits with status 137 (128 + SIGKILL) when F2Z_MIGRATE_FAULT names this point, to rehearse resuming an interrupted run.
 fn faultNamed(name: []const u8) void {
-    const wanted = std.posix.getenv("F2Z_MIGRATE_FAULT") orelse return;
+    const wanted = sys.getenv("F2Z_MIGRATE_FAULT") orelse return;
     if (std.mem.eql(u8, wanted, name)) std.process.exit(137);
 }
 
-fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr: anytype) !Control {
-    const now = std.time.microTimestamp();
+fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr: *std.Io.Writer) !Control {
+    const now = shared.clock.microTimestamp();
     switch (step) {
         .validate_plan => {
             const pending = try log.begin(step, "", now);
@@ -285,11 +286,11 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
             var validation = try plan_mod.validate(ctx.allocator, ctx.loaded, .{ .now_us = now, .snapshot_path = ctx.loaded.doc.snapshot.?.path });
             defer validation.deinit();
             if (validation.outcome != .valid) {
-                try log.finish(pending, .validation_failed, @tagName(validation.outcome), .failed, std.time.microTimestamp());
+                try log.finish(pending, .validation_failed, @tagName(validation.outcome), .failed, shared.clock.microTimestamp());
                 for (validation.reasons) |reason| stderr.print("migrate cutover: plan {s}: {s}\n", .{ @tagName(validation.outcome), reason }) catch {};
                 return .{ .stop = .rejected };
             }
-            try log.finish(pending, .success, "valid", .validated, std.time.microTimestamp());
+            try log.finish(pending, .success, "valid", .validated, shared.clock.microTimestamp());
             return .next;
         },
         .check_drift => {
@@ -300,37 +301,38 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
             var boundary = try continuity.evaluate(ctx.allocator, .{ .doc = &ctx.loaded.doc, .logs = rows, .cutover_us = now });
             defer boundary.deinit();
             if (boundary.outcome == .blocked) {
-                try log.finish(pending, .validation_failed, "continuity blocked", .failed, std.time.microTimestamp());
+                try log.finish(pending, .validation_failed, "continuity blocked", .failed, shared.clock.microTimestamp());
                 stderr.writeAll("migrate cutover: source continuity is blocked for the requested mode:\n") catch {};
                 continuity.writeBoundaryJson(&boundary, stderr) catch {};
                 stderr.writeAll("\n") catch {};
                 return .{ .stop = .rejected };
             }
             if (boundary.outcome == .non_lossless) stderr.writeAll("migrate cutover: continuity is not lossless; the accepted replay window applies (see docs/operations/migration-continuity.md)\n") catch {};
-            try log.finish(pending, .success, @tagName(boundary.outcome), null, std.time.microTimestamp());
+            try log.finish(pending, .success, @tagName(boundary.outcome), null, shared.clock.microTimestamp());
             return .next;
         },
         .capture_recovery_point => {
             const pending = try log.begin(step, ctx.options.staging_dir, now);
             faultAfterIntent(step);
             var captured = snapshot.capture(ctx.allocator, ctx.loaded.doc.source_db.?, ctx.options.staging_dir, .{}) catch |err| {
-                try log.finish(pending, .operational_failure, @errorName(err), null, std.time.microTimestamp());
+                try log.finish(pending, .operational_failure, @errorName(err), null, shared.clock.microTimestamp());
                 return err;
             };
             defer captured.deinit(ctx.allocator);
             var recorded: [32]u8 = undefined;
             _ = try std.fmt.hexToBytes(&recorded, ctx.loaded.doc.snapshot.?.recorded_sha256);
             if (!std.mem.eql(u8, &recorded, &captured.destination_sha256)) {
-                try log.finish(pending, .validation_failed, "source database changed since the plan snapshot", .failed, std.time.microTimestamp());
+                try log.finish(pending, .validation_failed, "source database changed since the plan snapshot", .failed, shared.clock.microTimestamp());
                 stderr.writeAll("migrate cutover: the source database changed since the plan was made; plan again\n") catch {};
                 return .{ .stop = .rejected };
             }
             var name_buffer: [64]u8 = undefined;
             const name = recoveryPointName(&name_buffer, ctx.run_id);
-            var dir = try std.fs.openDirAbsolute(ctx.options.staging_dir, .{});
-            defer dir.close();
-            try dir.rename(std.fs.path.basename(captured.destination_path), name);
-            try log.finish(pending, .success, name, .recovery_point, std.time.microTimestamp());
+            const io = shared.runtime.io();
+            var dir = try std.Io.Dir.openDirAbsolute(io, ctx.options.staging_dir, .{});
+            defer dir.close(io);
+            try dir.rename(std.fs.path.basename(captured.destination_path), dir, name, io);
+            try log.finish(pending, .success, name, .recovery_point, shared.clock.microTimestamp());
             return .next;
         },
         .quiesce_source => {
@@ -338,11 +340,11 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
             faultAfterIntent(step);
             const quiet = try sourceQuiesced(ctx);
             if (!quiet.stopped) {
-                try log.finish(pending, .operational_failure, quiet.reason, null, std.time.microTimestamp());
+                try log.finish(pending, .operational_failure, quiet.reason, null, shared.clock.microTimestamp());
                 stderr.print("migrate cutover: the source writer is still active ({s}); stop fail2ban and rerun with --run-id\n", .{quiet.reason}) catch {};
                 return .{ .stop = .rejected };
             }
-            try log.finish(pending, .success, "writer stopped; database stable", .quiesced, std.time.microTimestamp());
+            try log.finish(pending, .success, "writer stopped; database stable", .quiesced, shared.clock.microTimestamp());
             return .next;
         },
         .stage_destination => {
@@ -351,12 +353,12 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
             var staging = try import_mod.import(ctx.allocator, .{ .snapshot_path = ctx.loaded.doc.snapshot.?.path, .document = &ctx.loaded.doc, .backend = ctx.options.backend, .now_us = now });
             defer staging.deinit();
             if (staging.report.blocked()) {
-                try log.finish(pending, .validation_failed, "import blockers", .failed, std.time.microTimestamp());
+                try log.finish(pending, .validation_failed, "import blockers", .failed, shared.clock.microTimestamp());
                 for (staging.report.blockers) |blocker| stderr.print("migrate cutover: import blocker {s}: {s}\n", .{ blocker.group, blocker.reason }) catch {};
                 return .{ .stop = .rejected };
             }
             import_mod.stage(ctx.store, ctx.run_id, &staging) catch |err| {
-                try log.finish(pending, .operational_failure, @errorName(err), null, std.time.microTimestamp());
+                try log.finish(pending, .operational_failure, @errorName(err), null, shared.clock.microTimestamp());
                 return err;
             };
             var detail: [128]u8 = undefined;
@@ -365,7 +367,7 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
                 "owners={d} history={d} expired={d} deduplicated={d}",
                 .{ staging.report.imported_owners, staging.report.imported_history, staging.report.skipped_expired, staging.report.double_count_avoided },
             ) catch "staged";
-            try log.finish(pending, .success, text, .staged, std.time.microTimestamp());
+            try log.finish(pending, .success, text, .staged, shared.clock.microTimestamp());
             return .next;
         },
         .activate_owners, .verify_protection, .complete => return activateThroughDaemon(ctx, stderr),
@@ -376,16 +378,16 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
     }
 }
 
-fn activateThroughDaemon(ctx: *Context, stderr: anytype) !Control {
-    var out = std.ArrayList(u8).init(ctx.allocator);
+fn activateThroughDaemon(ctx: *Context, stderr: *std.Io.Writer) !Control {
+    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer out.deinit();
     ctx.stderr_buffer.clearRetainingCapacity();
     const hex = std.fmt.bytesToHex(ctx.run_id, .lower);
     const code = cli.doAdmin(
         ctx.allocator,
         .{ .socket_path = ctx.options.socket_path, .timeout_ms = 30_000, .output = .json, .color = false },
-        out.writer(),
-        ctx.stderr_buffer.writer(),
+        &out.writer,
+        &ctx.stderr_buffer.writer,
         .{ .kind = "migration_activate", .run_id = &hex },
     );
     switch (code) {
@@ -397,14 +399,14 @@ fn activateThroughDaemon(ctx: *Context, stderr: anytype) !Control {
             return .{ .stop = .unavailable };
         },
         .client_error => {
-            stderr.print("migrate cutover: activation request failed: {s}\n", .{ctx.stderr_buffer.items}) catch {};
+            stderr.print("migrate cutover: activation request failed: {s}\n", .{ctx.stderr_buffer.written()}) catch {};
             return .{ .stop = .uncertain };
         },
         else => {},
     }
     const Outcome = struct { outcome: []const u8, reasons: []const []const u8 = &.{} };
-    const parsed = std.json.parseFromSlice(Outcome, ctx.allocator, out.items, .{ .ignore_unknown_fields = true }) catch {
-        stderr.print("migrate cutover: unreadable activation response: {s}\n", .{out.items}) catch {};
+    const parsed = std.json.parseFromSlice(Outcome, ctx.allocator, out.written(), .{ .ignore_unknown_fields = true }) catch {
+        stderr.print("migrate cutover: unreadable activation response: {s}\n", .{out.written()}) catch {};
         return .{ .stop = .uncertain };
     };
     defer parsed.deinit();
@@ -424,32 +426,33 @@ const Quiesce = struct { stopped: bool, reason: []const u8 };
 fn sourceQuiesced(ctx: *Context) !Quiesce {
     const socket_path = ctx.loaded.doc.drift.runtime_socket;
     if (socket_path.len != 0) {
-        if (std.fs.cwd().statFile(socket_path)) |_| {
+        if (std.Io.Dir.cwd().statFile(shared.runtime.io(), socket_path, .{})) |_| {
             return .{ .stopped = false, .reason = "control socket present" };
         } else |err| if (err != error.FileNotFound) return .{ .stopped = false, .reason = "control socket unreadable" };
     }
     if (try processRunning("fail2ban-server")) return .{ .stopped = false, .reason = "fail2ban-server process present" };
-    const first = try std.fs.cwd().statFile(ctx.loaded.doc.source_db.?);
-    std.time.sleep(quiesce_window_ns);
-    const second = try std.fs.cwd().statFile(ctx.loaded.doc.source_db.?);
-    if (first.size != second.size or first.mtime != second.mtime) return .{ .stopped = false, .reason = "source database still changing" };
+    const first = try std.Io.Dir.cwd().statFile(shared.runtime.io(), ctx.loaded.doc.source_db.?, .{});
+    shared.clock.sleep(quiesce_window_ns);
+    const second = try std.Io.Dir.cwd().statFile(shared.runtime.io(), ctx.loaded.doc.source_db.?, .{});
+    if (first.size != second.size or first.mtime.nanoseconds != second.mtime.nanoseconds) return .{ .stopped = false, .reason = "source database still changing" };
     return .{ .stopped = true, .reason = "" };
 }
 
 fn processRunning(comm: []const u8) !bool {
-    var proc = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return false;
-    defer proc.close();
+    const io = shared.runtime.io();
+    var proc = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return false;
+    defer proc.close(io);
     var it = proc.iterate();
     var seen: u32 = 0;
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         seen += 1;
         if (seen > 65536) break;
         if (entry.kind != .directory or entry.name.len == 0 or !std.ascii.isDigit(entry.name[0])) continue;
         var path_buffer: [64]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buffer, "/proc/{s}/comm", .{entry.name}) catch continue;
         var name_buffer: [64]u8 = undefined;
-        const name = std.fs.cwd().readFile(path, &name_buffer) catch continue;
-        if (std.mem.eql(u8, std.mem.trimRight(u8, name, "\n"), comm)) return true;
+        const name = std.Io.Dir.cwd().readFile(io, path, &name_buffer) catch continue;
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, name, "\n"), comm)) return true;
     }
     return false;
 }
@@ -464,7 +467,7 @@ fn observe(raw: ?*anyopaque, step: journal.Step, _: *const durable.Store.Migrati
         .activate_owners, .verify_protection, .complete => {
             const keys = try ctx.allocator.alloc([32]u8, 4096);
             defer ctx.allocator.free(keys);
-            const report = try ctx.store.migrationActivatedKeys(ctx.run_id, std.time.microTimestamp(), keys);
+            const report = try ctx.store.migrationActivatedKeys(ctx.run_id, shared.clock.microTimestamp(), keys);
             const destination: journal.Protection = if (report.expected == 0)
                 (if (staged.owners == 0) .present else .absent)
             else if (report.found == report.expected) .present else if (report.found == 0) .absent else .partial;
@@ -475,7 +478,7 @@ fn observe(raw: ?*anyopaque, step: journal.Step, _: *const durable.Store.Migrati
     }
 }
 
-pub fn runRollback(allocator: std.mem.Allocator, options: Options, stdout: anytype, stderr: anytype) ExitClass {
+pub fn runRollback(allocator: std.mem.Allocator, options: Options, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     const run_id = options.run_id orelse {
         stderr.writeAll("error: migrate rollback requires --run-id <hex>\n") catch {};
         return .usage;
@@ -514,8 +517,8 @@ pub fn runRollback(allocator: std.mem.Allocator, options: Options, stdout: anyty
         .loaded = &loaded,
         .options = &options,
         .run_id = run_id,
-        .started = std.time.Timer.start() catch return .usage,
-        .stderr_buffer = std.ArrayList(u8).init(allocator),
+        .started = shared.clock.Timer.start() catch return .usage,
+        .stderr_buffer = .init(allocator),
     };
     defer ctx.stderr_buffer.deinit();
     const exit = rollbackPhases(&ctx, &log, stderr) catch |err| {
@@ -556,13 +559,13 @@ const RestorePaths = struct {
         allocator.free(self.marker);
     }
     fn exists(path: []const u8) bool {
-        std.fs.accessAbsolute(path, .{}) catch return false;
+        std.Io.Dir.accessAbsolute(shared.runtime.io(), path, .{}) catch return false;
         return true;
     }
 };
 
-fn rollbackPhases(ctx: *Context, log: *journal.Journal, stderr: anytype) !ExitClass {
-    const now = std.time.microTimestamp();
+fn rollbackPhases(ctx: *Context, log: *journal.Journal, stderr: *std.Io.Writer) !ExitClass {
+    const now = shared.clock.microTimestamp();
     var expected: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected, ctx.loaded.doc.snapshot.?.recorded_sha256);
     var paths = try RestorePaths.init(ctx);
@@ -592,7 +595,7 @@ fn rollbackPhases(ctx: *Context, log: *journal.Journal, stderr: anytype) !ExitCl
     return restoreSource(ctx, log, step, expected, &paths, stderr);
 }
 
-fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, expected: [32]u8, paths: *RestorePaths, stderr: anytype) !ExitClass {
+fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, expected: [32]u8, paths: *RestorePaths, stderr: *std.Io.Writer) !ExitClass {
     if (!RestorePaths.exists(paths.source)) {
         if (RestorePaths.exists(paths.derived)) {
             const derived_sha = try snapshot.sha256File(paths.derived);
@@ -609,7 +612,7 @@ fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
             try moveDatabase(ctx.allocator, paths.kept, paths.source);
             return restoreSource(ctx, log, step, expected, paths, stderr);
         }
-        try log.finish(step, .rollback_failed, "source missing with no derived or kept file", .failed, std.time.microTimestamp());
+        try log.finish(step, .rollback_failed, "source missing with no derived or kept file", .failed, shared.clock.microTimestamp());
         stderr.print(
             "migrate rollback: {s} is missing and neither the derived nor the kept copy exists; restore the recovery point by hand and release the destination manually\n",
             .{paths.source},
@@ -621,34 +624,34 @@ fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
         return .uncertain;
     };
     if (std.mem.eql(u8, &current, &expected)) return restoreSource(ctx, log, step, expected, paths, stderr);
-    try log.finish(step, .rollback_failed, "source changed without a completed restore", .failed, std.time.microTimestamp());
+    try log.finish(step, .rollback_failed, "source changed without a completed restore", .failed, shared.clock.microTimestamp());
     stderr.print("migrate rollback: {s} differs from the snapshot but no restore completed; inspect it and the kept/derived copies before restoring by hand\n", .{paths.source}) catch {};
     return .partial;
 }
 
-fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, expected: [32]u8, paths: *RestorePaths, stderr: anytype) !ExitClass {
-    const now = std.time.microTimestamp();
+fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, expected: [32]u8, paths: *RestorePaths, stderr: *std.Io.Writer) !ExitClass {
+    const now = shared.clock.microTimestamp();
     var name_buffer: [64]u8 = undefined;
     const recovery_name = recoveryPointName(&name_buffer, ctx.run_id);
     const recovery_path = try std.fs.path.join(ctx.allocator, &.{ ctx.options.staging_dir, recovery_name });
     defer ctx.allocator.free(recovery_path);
     const recovery_sha = snapshot.sha256File(recovery_path) catch |err| {
-        try log.finish(step, .operational_failure, "recovery point unreadable", null, std.time.microTimestamp());
+        try log.finish(step, .operational_failure, "recovery point unreadable", null, shared.clock.microTimestamp());
         stderr.print("migrate rollback: recovery point {s}: {s}; fix access and rerun\n", .{ recovery_path, @errorName(err) }) catch {};
         return .rejected;
     };
     if (!std.mem.eql(u8, &recovery_sha, &expected)) {
-        try log.finish(step, .rollback_failed, "recovery point fingerprint mismatch", .failed, std.time.microTimestamp());
+        try log.finish(step, .rollback_failed, "recovery point fingerprint mismatch", .failed, shared.clock.microTimestamp());
         stderr.writeAll("migrate rollback: the recovery point does not match the plan's snapshot; do not restore from it\n") catch {};
         return .partial;
     }
     const source_sha = sourceFingerprint(ctx) catch |err| {
-        try log.finish(step, .operational_failure, "source unreadable", null, std.time.microTimestamp());
+        try log.finish(step, .operational_failure, "source unreadable", null, shared.clock.microTimestamp());
         stderr.print("migrate rollback: source {s}: {s}; fix access and rerun\n", .{ paths.source, @errorName(err) }) catch {};
         return .rejected;
     };
     if (!std.mem.eql(u8, &source_sha, &expected)) {
-        try log.finish(step, .rollback_failed, "source changed since quiescence", .failed, std.time.microTimestamp());
+        try log.finish(step, .rollback_failed, "source changed since quiescence", .failed, shared.clock.microTimestamp());
         stderr.print(
             "migrate rollback: {s} changed since the cutover quiesced it; nothing was written. Inspect it, then restore {s} by hand if that is what you want\n",
             .{ paths.source, recovery_path },
@@ -656,7 +659,7 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
         return .partial;
     }
     if (ctx.loaded.doc.selection.len > 64) {
-        try log.finish(step, .operational_failure, "more than 64 selected groups", null, std.time.microTimestamp());
+        try log.finish(step, .operational_failure, "more than 64 selected groups", null, shared.clock.microTimestamp());
         stderr.writeAll("migrate rollback: more than 64 selected groups is outside the supported rollback bound\n") catch {};
         return .rejected;
     }
@@ -665,21 +668,22 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
     const deltas = try ctx.allocator.alloc(durable.Store.MigrationDelta, 4096);
     defer ctx.allocator.free(deltas);
     const delta_count = ctx.store.planMigrationDeltas(ctx.run_id, jail_names[0..ctx.loaded.doc.selection.len], now, deltas) catch |err| {
-        try log.finish(step, .operational_failure, @errorName(err), null, std.time.microTimestamp());
+        try log.finish(step, .operational_failure, @errorName(err), null, shared.clock.microTimestamp());
         stderr.print("migrate rollback: delta computation: {s} (the 4096-delta bound or storage); nothing was written\n", .{@errorName(err)}) catch {};
         return .rejected;
     };
     try ctx.store.recordMigrationDeltas(ctx.run_id, deltas[0..delta_count], false, now);
-    const original = std.fs.openFileAbsolute(paths.source, .{}) catch |err| {
-        try log.finish(step, .operational_failure, "source unreadable", null, std.time.microTimestamp());
+    const io = shared.runtime.io();
+    const original = std.Io.Dir.openFileAbsolute(io, paths.source, .{}) catch |err| {
+        try log.finish(step, .operational_failure, "source unreadable", null, shared.clock.microTimestamp());
         stderr.print("migrate rollback: source {s}: {s}\n", .{ paths.source, @errorName(err) }) catch {};
         return .rejected;
     };
-    const original_stat = try std.posix.fstat(original.handle);
-    original.close();
+    const original_stat = try sys.fstat(original.handle);
+    original.close(io);
     // Why: The copy stays owner-only until it takes the source's owner and mode once the deltas are written.
-    std.fs.copyFileAbsolute(recovery_path, paths.derived, .{ .override_mode = 0o600 }) catch |err| {
-        try log.finish(step, .operational_failure, "derived database not written", null, std.time.microTimestamp());
+    std.Io.Dir.copyFileAbsolute(recovery_path, paths.derived, io, .{ .permissions = .fromMode(0o600) }) catch |err| {
+        try log.finish(step, .operational_failure, "derived database not written", null, shared.clock.microTimestamp());
         stderr.print("migrate rollback: cannot write {s}: {s}; free space or fix access and rerun\n", .{ paths.derived, @errorName(err) }) catch {};
         return .rejected;
     };
@@ -687,7 +691,7 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
     var unsupported: usize = 0;
     {
         var derived_z: [std.fs.max_path_bytes]u8 = undefined;
-        const path_z = std.fmt.bufPrintZ(&derived_z, "{s}", .{paths.derived}) catch return error.PathTooLong;
+        const path_z = std.fmt.bufPrintSentinel(&derived_z, "{s}", .{paths.derived}, 0) catch return error.PathTooLong;
         var conn = try fail2ban_db.Connection.open(path_z, fail2ban_db.open_flags.readwrite);
         defer conn.close();
         for (deltas[0..delta_count]) |delta| {
@@ -709,19 +713,19 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
         }
     }
     {
-        const derived_file = try std.fs.openFileAbsolute(paths.derived, .{});
-        defer derived_file.close();
+        const derived_file = try std.Io.Dir.openFileAbsolute(io, paths.derived, .{});
+        defer derived_file.close(io);
         // Why: The derived database reaches disk before the rename below makes it the source.
-        try derived_file.sync();
-        try derived_file.chown(original_stat.uid, original_stat.gid);
-        try derived_file.chmod(@intCast(original_stat.mode & 0o7777));
+        try derived_file.sync(io);
+        try derived_file.setOwner(io, original_stat.uid, original_stat.gid);
+        try derived_file.setPermissions(io, .fromMode(@intCast(original_stat.mode & 0o7777)));
     }
     const derived_sha = try snapshot.sha256File(paths.derived);
     faultNamed("rollback_derived");
     const recheck = try sourceFingerprint(ctx);
     if (!std.mem.eql(u8, &recheck, &expected)) {
-        std.fs.deleteFileAbsolute(paths.derived) catch {};
-        try log.finish(step, .rollback_failed, "source changed during restore", .failed, std.time.microTimestamp());
+        std.Io.Dir.deleteFileAbsolute(io, paths.derived) catch {};
+        try log.finish(step, .rollback_failed, "source changed during restore", .failed, shared.clock.microTimestamp());
         stderr.writeAll("migrate rollback: the source changed while the restore was prepared; nothing replaced\n") catch {};
         return .partial;
     }
@@ -729,7 +733,7 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
     faultNamed("rollback_swap");
     finishSwap(ctx, paths) catch |err| {
         moveDatabase(ctx.allocator, paths.kept, paths.source) catch {};
-        try log.finish(step, .operational_failure, "restore rename failed", null, std.time.microTimestamp());
+        try log.finish(step, .operational_failure, "restore rename failed", null, shared.clock.microTimestamp());
         stderr.print("migrate rollback: rename into place failed: {s}; the original is back at {s}, rerun after fixing the directory\n", .{ @errorName(err), paths.source }) catch {};
         return .rejected;
     };
@@ -745,42 +749,43 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
 
 fn finishSwap(ctx: *Context, paths: *RestorePaths) !void {
     _ = ctx;
-    try std.fs.renameAbsolute(paths.derived, paths.source);
+    try std.Io.Dir.renameAbsolute(paths.derived, paths.source, shared.runtime.io());
     // Why: A rename is durable only once its directory is fsynced (fsync(2)).
     const dir_path = std.fs.path.dirname(paths.source) orelse ".";
-    const fd = try std.posix.open(dir_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    defer std.posix.close(fd);
+    const fd = try sys.open(dir_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    defer sys.close(fd);
     const rc = std.os.linux.fsync(fd);
-    if (std.os.linux.E.init(rc) != .SUCCESS) return error.DirectorySyncFailed;
+    if (sys.linuxErrno(rc) != .SUCCESS) return error.DirectorySyncFailed;
 }
 
 fn moveDatabase(allocator: std.mem.Allocator, from: []const u8, to: []const u8) !void {
-    try std.fs.renameAbsolute(from, to);
+    try std.Io.Dir.renameAbsolute(from, to, shared.runtime.io());
     // Why: In WAL mode SQLite keeps uncheckpointed transactions in -wal and its index in -shm beside the database (sqlite.org/wal.html).
     inline for (.{ "-wal", "-shm" }) |suffix| {
         const from_side = try std.fmt.allocPrint(allocator, "{s}{s}", .{ from, suffix });
         defer allocator.free(from_side);
         const to_side = try std.fmt.allocPrint(allocator, "{s}{s}", .{ to, suffix });
         defer allocator.free(to_side);
-        std.fs.renameAbsolute(from_side, to_side) catch |err| if (err != error.FileNotFound) return err;
+        std.Io.Dir.renameAbsolute(from_side, to_side, shared.runtime.io()) catch |err| if (err != error.FileNotFound) return err;
     }
 }
 
 fn writeMarker(path: []const u8, derived_sha: [32]u8) !void {
-    var file = try std.fs.createFileAbsolute(path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writeAll(&std.fmt.bytesToHex(derived_sha, .lower));
-    try file.sync();
+    const io = shared.runtime.io();
+    var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, &std.fmt.bytesToHex(derived_sha, .lower));
+    try file.sync(io);
 }
 
-fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pending, stderr: anytype) !ExitClass {
+fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pending, stderr: *std.Io.Writer) !ExitClass {
     if (!ctx.options.source_verified) {
         stderr.writeAll("migrate rollback: the source is restored but destination ownership is still held; rerun with --source-verified once the source service protects again\n") catch {};
         return .unavailable;
     }
     const socket_path = ctx.loaded.doc.drift.runtime_socket;
     if (socket_path.len != 0) {
-        _ = std.fs.cwd().statFile(socket_path) catch {
+        _ = std.Io.Dir.cwd().statFile(shared.runtime.io(), socket_path, .{}) catch {
             stderr.print("migrate rollback: the source control socket {s} is absent; start the source service before releasing the destination\n", .{socket_path}) catch {};
             return .unavailable;
         };
@@ -789,14 +794,14 @@ fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pendin
         stderr.writeAll("migrate rollback: no fail2ban-server process is running; a stale socket is not a running service\n") catch {};
         return .unavailable;
     }
-    var out = std.ArrayList(u8).init(ctx.allocator);
+    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer out.deinit();
     const hex = std.fmt.bytesToHex(ctx.run_id, .lower);
     const code = cli.doAdmin(
         ctx.allocator,
         .{ .socket_path = ctx.options.socket_path, .timeout_ms = 30_000, .output = .json, .color = false },
-        out.writer(),
-        ctx.stderr_buffer.writer(),
+        &out.writer,
+        &ctx.stderr_buffer.writer,
         .{ .kind = "migration_rollback", .run_id = &hex },
     );
     switch (code) {
@@ -805,20 +810,20 @@ fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pendin
             return .unavailable;
         },
         .client_error => {
-            stderr.print("migrate rollback: release request not accepted: {s}; nothing changed, rerun once resolved\n", .{ctx.stderr_buffer.items}) catch {};
+            stderr.print("migrate rollback: release request not accepted: {s}; nothing changed, rerun once resolved\n", .{ctx.stderr_buffer.written()}) catch {};
             return .unavailable;
         },
         else => {},
     }
     const Outcome = struct { outcome: []const u8, reasons: []const []const u8 = &.{} };
-    const parsed = std.json.parseFromSlice(Outcome, ctx.allocator, out.items, .{ .ignore_unknown_fields = true }) catch {
-        stderr.print("migrate rollback: unreadable release response: {s}; the step stays open\n", .{out.items}) catch {};
+    const parsed = std.json.parseFromSlice(Outcome, ctx.allocator, out.written(), .{ .ignore_unknown_fields = true }) catch {
+        stderr.print("migrate rollback: unreadable release response: {s}; the step stays open\n", .{out.written()}) catch {};
         return .uncertain;
     };
     defer parsed.deinit();
     for (parsed.value.reasons) |reason| stderr.print("migrate rollback: daemon: {s}\n", .{reason}) catch {};
     if (std.mem.eql(u8, parsed.value.outcome, "applied")) {
-        try log.finish(step, .success, "destination released", .rolled_back, std.time.microTimestamp());
+        try log.finish(step, .success, "destination released", .rolled_back, shared.clock.microTimestamp());
         return .success;
     }
     if (std.mem.eql(u8, parsed.value.outcome, "partial")) {
@@ -840,7 +845,7 @@ fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pendin
 fn sourceFingerprint(ctx: *Context) ![32]u8 {
     var captured = try snapshot.capture(ctx.allocator, ctx.loaded.doc.source_db.?, ctx.options.staging_dir, .{});
     defer captured.deinit(ctx.allocator);
-    std.fs.deleteFileAbsolute(captured.destination_path) catch {};
+    std.Io.Dir.deleteFileAbsolute(shared.runtime.io(), captured.destination_path) catch {};
     return captured.destination_sha256;
 }
 
@@ -881,13 +886,43 @@ fn subjectText(buffer: []u8, subject: anytype) ![]const u8 {
     const address = switch (subject.family) {
         .v4 => try std.fmt.bufPrint(&address_buffer, "{d}.{d}.{d}.{d}", .{ subject.address[0], subject.address[1], subject.address[2], subject.address[3] }),
         .v6 => blk: {
-            const v6 = std.net.Ip6Address.init(subject.address, 0, 0, 0);
-            var stream = std.io.fixedBufferStream(&address_buffer);
-            try stream.writer().print("{}", .{v6});
-            const written = stream.getWritten();
-            // Why: std.net.Ip6Address formats as [address]:port, so the address is taken from between the brackets.
-            const close = std.mem.lastIndexOfScalar(u8, written, ']') orelse return error.InvalidSubject;
-            break :blk written[1..close];
+            var stream: std.Io.Writer = .fixed(&address_buffer);
+            const bytes = subject.address;
+            if (std.mem.eql(u8, bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) {
+                try stream.print("::ffff:{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
+                break :blk stream.buffered();
+            }
+            var parts: [8]u16 = undefined;
+            for (&parts, 0..) |*part, i| part.* = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .big);
+            // Why: The longest run of two or more zero groups is written as "::" (RFC 5952 section 4.2), with no NAT64 dotted form.
+            var longest_start: usize = parts.len;
+            var longest_len: usize = 0;
+            var run_start: usize = 0;
+            var run_len: usize = 0;
+            for (parts, 0..) |part, i| {
+                if (part != 0) {
+                    run_len = 0;
+                    continue;
+                }
+                if (run_len == 0) run_start = i;
+                run_len += 1;
+                if (run_len > longest_len) {
+                    longest_start = run_start;
+                    longest_len = run_len;
+                }
+            }
+            if (longest_len < 2) longest_start = parts.len;
+            var i: usize = 0;
+            while (i < parts.len) : (i += 1) {
+                if (i == longest_start) {
+                    try stream.writeAll(if (i == 0) "::" else ":");
+                    i += longest_len - 1;
+                    continue;
+                }
+                try stream.print("{x}", .{parts[i]});
+                if (i != parts.len - 1) try stream.writeAll(":");
+            }
+            break :blk stream.buffered();
         },
     };
     if (subject.prefix == full) return std.fmt.bufPrint(buffer, "{s}", .{address});

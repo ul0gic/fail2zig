@@ -51,7 +51,7 @@ pub fn Methods(comptime Coordinator: type) type {
             } else try out.write(null);
         }
         pub const HistoryQuery = struct { coordinator: *Coordinator, generation: [32]u8, details: bool, memory: ?*CaptureMemory };
-        pub fn historyRead(ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.ArrayList(query_v1.HistoryEvent)) anyerror!query_v1.HistoryRead {
+        pub fn historyRead(ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.array_list.Managed(query_v1.HistoryEvent)) anyerror!query_v1.HistoryRead {
             const query: *HistoryQuery = @ptrCast(@alignCast(ctx.?));
             const self = query.coordinator;
             if (!query.details) return historyReadPlain(self, jail, after_sequence, limit, out);
@@ -101,7 +101,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (after < floor_after) return error.InvalidatedCursor;
             return after;
         }
-        fn appendHistoryMatches(memory: *CaptureMemory, reader: *durable.Store, installation: effect.Installation, events: []const history.Event, out: *std.ArrayList(query_v1.HistoryEvent)) !void {
+        fn appendHistoryMatches(memory: *CaptureMemory, reader: *durable.Store, installation: effect.Installation, events: []const history.Event, out: *std.array_list.Managed(query_v1.HistoryEvent)) !void {
             var lines: [history.max_page]?[]u8 = undefined;
             try reader.retainedMatchesForEventsTx(memory.fixed.allocator(), installation, events, lines[0..events.len]);
             for (events, lines[0..events.len]) |event, line| {
@@ -120,7 +120,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         // Why: A jail filter can skip every event, so one page scans at most 16 store pages and returns where to resume.
         const history_scan_pages = 16;
-        fn historyReadPlain(ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.ArrayList(query_v1.HistoryEvent)) anyerror!query_v1.HistoryRead {
+        fn historyReadPlain(ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.array_list.Managed(query_v1.HistoryEvent)) anyerror!query_v1.HistoryRead {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             const reader = if (self.history_reader) |*value| value else return error.HistoryUnavailable;
             const installation = try reader.readInstallation() orelse {

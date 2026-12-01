@@ -4,6 +4,7 @@
 // Holds: Ban IP, jail and matched-line text pass through renderDiagnostic or the escaping matched-line writer before reaching the terminal.
 
 const std = @import("std");
+const shared = @import("shared");
 const OutputFormat = @import("shared.zig").OutputFormat;
 const Color = @import("shared.zig").Color;
 const terminalColumns = @import("shared.zig").terminalColumns;
@@ -12,6 +13,7 @@ const renderDiagnostic = @import("shared.zig").renderDiagnostic;
 const repeatChar = @import("shared.zig").repeatChar;
 const matchedText = @import("shared.zig").matchedText;
 const writeMatchedLine = @import("shared.zig").writeMatchedLine;
+const Forwarding = @import("shared.zig").Forwarding;
 const padRightPrint = @import("shared.zig").padRightPrint;
 const formatRemaining = @import("shared.zig").formatRemaining;
 const formatOptU32Local = @import("shared.zig").formatOptU32Local;
@@ -35,7 +37,7 @@ pub const BanEntry = struct {
 
 pub fn formatList(
     allocator: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     payload_json: []const u8,
     fmt: OutputFormat,
     color: Color,
@@ -43,15 +45,15 @@ pub fn formatList(
     try formatListWithDetails(allocator, writer, payload_json, fmt, color, false);
 }
 
-pub fn formatListDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatListDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     try formatListWithDetails(allocator, writer, payload_json, fmt, color, true);
 }
 
-fn formatListWithDetails(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
+fn formatListWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
     try formatListForWidthDetailed(allocator, writer, payload_json, fmt, color, terminalColumns(), details);
 }
 
-fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
+fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
     switch (fmt) {
         .json => {
             try writer.writeAll(payload_json);
@@ -71,12 +73,17 @@ fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: anytype, pay
             };
             defer parsed.deinit();
 
-            const now = std.time.timestamp();
+            const now = shared.clock.timestamp();
+            // Why: Rows go out a cell and a padding byte at a time and stdout has no buffer, so without this each one is its own write.
+            var buffer: [4096]u8 = undefined;
+            var forwarding = Forwarding.init(writer, &buffer);
+            const out = &forwarding.interface;
             if (fmt == .plain) {
-                try writeListPlain(writer, parsed.value, now, details);
+                try writeListPlain(out, parsed.value, now, details);
             } else {
-                try writeListTable(writer, parsed.value, color, now, columns, details);
+                try writeListTable(out, parsed.value, color, now, columns, details);
             }
+            try out.flush();
         },
     }
 }
@@ -86,7 +93,7 @@ fn remainingFromExpiry(ban_expiry: ?i64, now: i64) ?i64 {
     return std.math.sub(i64, exp, now) catch if (exp < now) std.math.minInt(i64) else std.math.maxInt(i64);
 }
 
-fn writeListPlain(writer: anytype, entries: []const BanEntry, now: i64, details: bool) !void {
+fn writeListPlain(writer: *std.Io.Writer, entries: []const BanEntry, now: i64, details: bool) !void {
     for (entries) |e| {
         var ip_buffer: [diagnostic_max_bytes]u8 = undefined;
         var jail_buffer: [diagnostic_max_bytes]u8 = undefined;
@@ -104,7 +111,7 @@ fn writeListPlain(writer: anytype, entries: []const BanEntry, now: i64, details:
     }
 }
 
-fn writeListTable(writer: anytype, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
+fn writeListTable(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
     if (entries.len == 0) {
         try writer.writeAll("No active bans.\n");
         return;
@@ -131,7 +138,7 @@ fn writeListTable(writer: anytype, entries: []const BanEntry, color: Color, now:
     try writeListStacked(writer, entries, color, now, columns, details);
 }
 
-fn writeListColumns(writer: anytype, entries: []const BanEntry, color: Color, now: i64, ip_col: usize, jail_col: usize, origin_col: usize, time_col: usize, confirmation_col: usize, count_col: usize, include_count: bool, columns: usize, details: bool) !void {
+fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, ip_col: usize, jail_col: usize, origin_col: usize, time_col: usize, confirmation_col: usize, count_col: usize, include_count: bool, columns: usize, details: bool) !void {
     try color.on(writer, Color.bold);
     try padRightPrint(writer, "IP ADDRESS", ip_col);
     try padRightPrint(writer, "JAIL", jail_col);
@@ -169,7 +176,7 @@ fn writeListColumns(writer: anytype, entries: []const BanEntry, color: Color, no
     try writer.print("Total: {d} active bans\n", .{entries.len});
 }
 
-fn writeListStacked(writer: anytype, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
+fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
     const value_width = @max(@as(usize, 4), columns -| "CONFIRMATION: ".len);
     for (entries, 0..) |e, index| {
         var ip_buffer: [diagnostic_max_bytes]u8 = undefined;

@@ -131,7 +131,7 @@ pub fn Methods(comptime Store: type) type {
             if (max_rows == 0 or max_rows > 64) return error.InvalidEffect;
             try self.beginWrite();
             errdefer self.rollback();
-            return self.retireJailPageTx(jail, cursor, max_rows, now_us, clock) catch |failure| {
+            return retireJailPageTx(self, jail, cursor, max_rows, now_us, clock) catch |failure| {
                 if (failure != error.Interrupted) return failure;
                 const prior_rollback = self.rollback_error_code;
                 self.rollback_error_code = null;
@@ -414,11 +414,11 @@ pub fn Methods(comptime Store: type) type {
             }
             var page: JailRetirementPage = .{ .next = .{ .phase = .done }, .done = true };
             inline for (.{ "DELETE FROM retry_retired_totals WHERE jail=?1;", "DELETE FROM retry_escalation_policies WHERE jail=?1;", "DELETE FROM retry_policies WHERE jail=?1;", "DELETE FROM checkpoints WHERE jail=?1;" }) |sql| {
-                try self.deleteRetirementParent(sql, jail);
+                try deleteRetirementParent(self, sql, jail);
                 page.deleted_rows += @intCast(self.api.changes(self.db));
             }
             try self.retireRetryProjectionJailTx(jail);
-            try self.deleteRetirementParent("DELETE FROM jail_retirements WHERE jail=?1;", jail);
+            try deleteRetirementParent(self, "DELETE FROM jail_retirements WHERE jail=?1;", jail);
             if (self.api.changes(self.db) != 1) return error.InvalidRecord;
             page.deleted_rows += 1;
             _ = try self.commitEffectClock(clock);
@@ -434,7 +434,7 @@ pub fn Methods(comptime Store: type) type {
             try row.done();
         }
         const DiscoveryJail = struct {
-            bytes: [64]u8 = [_]u8{0} ** 64,
+            bytes: [64]u8 = @as([64]u8, @splat(0)),
             len: usize = 0,
 
             fn init(value: []const u8) DiscoveryJail {
@@ -514,7 +514,7 @@ pub fn Methods(comptime Store: type) type {
             var count: usize = 0;
             var after: ?DiscoveryJail = null;
             while (true) {
-                const candidates = try self.nextDiscoveryNames(after);
+                const candidates = try nextDiscoveryNames(self, after);
                 var jail = candidates.policy orelse candidates.owner orelse return count;
                 if (candidates.owner) |owner| {
                     if (std.mem.order(u8, jail.slice(), owner.slice()) == .gt) jail = owner;
@@ -524,7 +524,7 @@ pub fn Methods(comptime Store: type) type {
                     if (std.mem.eql(u8, name, jail.slice())) break;
                 } else {
                     const from_policy = if (candidates.policy) |policy| std.mem.eql(u8, policy.slice(), jail.slice()) else false;
-                    if (!from_policy and !try self.discoveryOwnerHasLease(&jail)) continue;
+                    if (!from_policy and !try discoveryOwnerHasLease(self, &jail)) continue;
                     if (count == out.len) return error.StorageLimit;
                     out[count] = jail.bytes;
                     count += 1;

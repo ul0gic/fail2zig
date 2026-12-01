@@ -7,7 +7,7 @@
 set -euo pipefail
 
 fail() { echo "release: $*" >&2; exit 1; }
-targets=(x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mips-linux-musleabi mipsel-linux-musleabi)
+targets=(x86_64-linux-musl aarch64-linux-musl)
 payloads=(LICENSE SQLITE-NOTICE.md fail2zig.1 fail2zig.service fail2zig.toml.5 fail2zig.toml.example install.sh)
 
 inputs() {
@@ -240,9 +240,6 @@ elf_check() {
         case "$target" in
             x86_64-*) expected='ELF 64-bit LSB.*x86-64' ;;
             aarch64-*) expected='ELF 64-bit LSB.*ARM aarch64' ;;
-            arm-*) expected='ELF 32-bit LSB.*ARM' ;;
-            mips-*) expected='ELF 32-bit MSB.*MIPS' ;;
-            mipsel-*) expected='ELF 32-bit LSB.*MIPS' ;;
         esac
         description=$(file "$artifact")
         [[ $description =~ $expected && $description == *', stripped'* ]] || fail "wrong ELF/strip for $target"

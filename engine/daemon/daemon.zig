@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const config = @import("../config/config.zig");
 const projection = @import("../config/file_detection.zig");
 const retry_config = @import("../config/retry_policy.zig");
@@ -112,7 +113,7 @@ pub const Source = union(enum) {
                 .internal => return 0,
             };
             if (delivered == 0) break;
-            if (comptime build_options.diag) diag_mod.count(if (self == .file) .file_records else .journal_records, delivered);
+            if (comptime build_options.diag) if (self == .journal) diag_mod.count(.journal_records, delivered);
             admitted += delivered;
         }
         if (comptime build_options.diag) if (turns == ingest_burst) diag_mod.count(.ingest_full_bursts, 1);
@@ -256,7 +257,7 @@ pub const SourceSignature = struct {
     configured: usize = 0,
     presence_revision: u64 = 0,
     presence_known: bool = true,
-    causes: [max_sources_per_jail + 1]?anyerror = [_]?anyerror{null} ** (max_sources_per_jail + 1),
+    causes: [max_sources_per_jail + 1]?anyerror = @as([(max_sources_per_jail + 1)]?anyerror, @splat(null)),
     loss_sequence: u64 = 0,
     stuck: ?anyerror = null,
     built: bool = false,
@@ -267,8 +268,8 @@ pub fn logSandboxHint(err: anyerror, path: []const u8, kind: WritablePath) void 
     if (err != error.ReadOnlyFileSystem and err != error.AccessDenied) return;
     const dir = std.fs.path.dirname(path) orelse "/";
     std.log.err(
-        "native: the service cannot write the {s} directory '{'}'; the shipped systemd unit allows writes only to directories it grants (ProtectSystem=strict); add the unit override from the installation guide, \"Custom state directory under systemd\" (the installer prints it for your configuration)",
-        .{ @tagName(kind), std.zig.fmtEscapes(dir[0..@min(dir.len, 256)]) },
+        "native: the service cannot write the {s} directory '{f}'; the shipped systemd unit allows writes only to directories it grants (ProtectSystem=strict); add the unit override from the installation guide, \"Custom state directory under systemd\" (the installer prints it for your configuration)",
+        .{ @tagName(kind), shared.types.fmtEscapesSingleQuote(dir[0..@min(dir.len, 256)]) },
     );
 }
 pub fn destroyZone(a: std.mem.Allocator, zone: ?*timezone.Zone) void {
@@ -333,8 +334,8 @@ fn logInstallationConflict(cfg: *const config.Config, saved: effect.Installation
     else
         "running DEGRADED as log-only per on_no_backend";
     if (!std.mem.eql(u8, saved.selector(), cfg.global.firewall_namespace)) {
-        const message = "firewall: saved namespace selector '{'}' conflicts with requested selector '{'}' (InstallationMismatch); restore the previous firewall_namespace with the existing state database; {s}";
-        const args = .{ std.zig.fmtEscapes(saved.selector()), std.zig.fmtEscapes(cfg.global.firewall_namespace), disposition };
+        const message = "firewall: saved namespace selector '{f}' conflicts with requested selector '{f}' (InstallationMismatch); restore the previous firewall_namespace with the existing state database; {s}";
+        const args = .{ shared.types.fmtEscapesSingleQuote(saved.selector()), shared.types.fmtEscapesSingleQuote(cfg.global.firewall_namespace), disposition };
         if (fail_closed) std.log.err(message, args) else std.log.warn(message, args);
     } else {
         const message = "firewall: saved backend '{s}' conflicts with requested backend '{s}' (InstallationMismatch); restore firewall = \"{s}\" or \"auto\" with the existing state database; {s}";
@@ -345,24 +346,24 @@ fn logInstallationConflict(cfg: *const config.Config, saved: effect.Installation
 
 pub fn logStateOpenFailure(operation: []const u8, path: []const u8, failure: anyerror, detail: durable.OpenDiagnostic) void {
     const prefix = path[0..@min(path.len, 256)];
-    std.log.warn("native: state {s} failed: {s}; stage={s}; posix_cause={s}; sqlite_code={?d}; path='{'}'{s}", .{
+    std.log.warn("native: state {s} failed: {s}; stage={s}; posix_cause={s}; sqlite_code={?d}; path='{f}'{s}", .{
         operation,                                                @errorName(failure),
         if (detail.stage) |stage| @tagName(stage) else "unknown", if (detail.posix_cause) |cause| @tagName(cause) else "none",
-        detail.sqlite_code,                                       std.zig.fmtEscapes(prefix),
+        detail.sqlite_code,                                       shared.types.fmtEscapesSingleQuote(prefix),
         if (prefix.len != path.len) " [path truncated]" else "",
     });
 }
 
-pub fn lockFirewallNamespace(cfg: *const config.Config) !std.fs.File {
-    const file = try std.fs.openFileAbsolute(cfg.global.firewall_namespace, .{});
-    errdefer file.close();
-    const current = try std.fs.openFileAbsolute("/proc/self/ns/net", .{});
-    defer current.close();
-    const selected = try std.posix.fstat(file.handle);
-    const active = try std.posix.fstat(current.handle);
+pub fn lockFirewallNamespace(cfg: *const config.Config) !std.Io.File {
+    const file = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), cfg.global.firewall_namespace, .{});
+    errdefer file.close(shared.runtime.io());
+    const current = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), "/proc/self/ns/net", .{});
+    defer current.close(shared.runtime.io());
+    const selected = try sys.fstat(file.handle);
+    const active = try sys.fstat(current.handle);
     if (selected.dev != active.dev or selected.ino != active.ino) return error.FirewallNamespaceMismatch;
     // Why: The exclusive lock on the namespace file refuses a second daemon enforcing in the same network namespace.
-    if (!try file.tryLock(.exclusive)) return error.NativeNamespaceAlreadyRunning;
+    if (!try file.tryLock(shared.runtime.io(), .exclusive)) return error.NativeNamespaceAlreadyRunning;
     return file;
 }
 // Holds: Only reads the kernel; a saved installation whose selector or backend differs from the configuration is refused as a mismatch.
@@ -380,7 +381,7 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
     else
         firewall_backend.detect(a, requestedBackend(cfg.global.firewall))) catch |cause| return .{ .unavailable = cause };
     var id: [16]u8 = undefined;
-    std.crypto.random.bytes(&id);
+    shared.runtime.io().random(&id);
     const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected.tag()), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
     var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), .{}) catch |cause| {
         std.log.warn("firewall {s}: admission probe open failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
@@ -445,15 +446,15 @@ pub const Coordinator = struct {
     store_open: bool = false,
     last_open_failure: ?durable.OpenDiagnostic = null,
     last_identity_failure: ?anyerror = null,
-    authority_lock: ?std.fs.File = null,
-    namespace_lock: ?std.fs.File = null,
+    authority_lock: ?std.Io.File = null,
+    namespace_lock: ?std.Io.File = null,
     retirement_effect_reservation: ?resource.Token = null,
     retirement_manager_only: bool = false,
     retirement_namespace_only: bool = false,
     effects: ?*effect_runtime.Manager = null,
     dns: ?*consumer_runtime.DnsRuntime = null,
-    dns_generation: [32]u8 = [_]u8{0} ** 32,
-    dns_server: ?std.net.Address = null,
+    dns_generation: [32]u8 = @as([32]u8, @splat(0)),
+    dns_server: ?std.Io.net.IpAddress = null,
     history_consumer: ?history.Consumer = null,
     history_page: ?history.PageToken = null,
     history_commit_pages: u8 = durable.Store.max_history_commit_pages,
@@ -462,7 +463,7 @@ pub const Coordinator = struct {
     published_view: PublishedView = .{},
     published_stats: query_v1.Stats = .{},
     stats_published_ms: ?u64 = null,
-    stats_generation: [32]u8 = [_]u8{0} ** 32,
+    stats_generation: [32]u8 = @as([32]u8, @splat(0)),
     published_backend: []const u8 = "none",
     startup_backend: ?effect.Backend = null,
     startup_installation: ?effect.Installation = null,
@@ -492,9 +493,9 @@ pub const Coordinator = struct {
     maintenance_validated: bool = false,
     ownership_fenced: bool = false,
     fairness: health.Fairness = .{},
-    mutex: std.Thread.Mutex = .{},
-    stop_mutex: std.Thread.Mutex = .{},
-    wake: std.Thread.Condition = .{},
+    mutex: std.Io.Mutex = .init,
+    stop_mutex: std.Io.Mutex = .init,
+    wake: std.Io.Condition = .init,
     stopping: bool = false,
     effect_backlog: bool = false,
     disable_next_jail: usize = 0,
@@ -547,7 +548,7 @@ pub const Coordinator = struct {
     live_arena: ?*std.heap.ArenaAllocator = null,
     reload_request: ?*ReloadRequest = null,
     admin_request: ?*AdminRequest = null,
-    reload_wake: std.Thread.Condition = .{},
+    reload_wake: std.Io.Condition = .init,
     published_revision: u64 = 0,
     withdrawn_warned_ms: ?u64 = null,
     notifier: ?*const sd_notify.Notifier = null,
@@ -560,8 +561,8 @@ pub const Coordinator = struct {
     readiness_history_head: ?u64 = null,
     history_reader: ?durable.Store = null,
     admin_serving: ?*const std.atomic.Value(bool) = null,
-    published_generation: [32]u8 = [_]u8{0} ** 32,
-    published_config_digest: [32]u8 = [_]u8{0} ** 32,
+    published_generation: [32]u8 = @as([32]u8, @splat(0)),
+    published_config_digest: [32]u8 = @as([32]u8, @splat(0)),
     generation_admitted: bool = false,
     jail_storage: []Jail = &.{},
     self_addresses: ?shared.self_addresses.SelfAddresses = null,
@@ -575,7 +576,7 @@ pub const Coordinator = struct {
     pub const ReloadKind = enum { applied, noop, rejected, restart_required, uncertain, partial };
     pub const ReloadOutcome = struct {
         kind: ReloadKind,
-        generation: [32]u8 = [_]u8{0} ** 32,
+        generation: [32]u8 = @as([32]u8, @splat(0)),
         reasons: [reload_mod.max_reasons]reload_mod.Reason = undefined,
         reason_count: u8 = 0,
         pub fn single(kind: ReloadKind, comptime fmt: []const u8, args: anytype) ReloadOutcome {
@@ -608,7 +609,7 @@ pub const Coordinator = struct {
     pub const AdminOutcomeView = struct {
         outcome: durable.Store.AdminOutcome,
         kind: durable.Store.AdminKind,
-        generation: [32]u8 = [_]u8{0} ** 32,
+        generation: [32]u8 = @as([32]u8, @splat(0)),
         mutation_revision: u64 = 0,
         enforced: bool = false,
         reason: reload_mod.Reason = .{},
@@ -639,7 +640,7 @@ pub const Coordinator = struct {
         expected_revision: u64,
         phase: AdminPhase = .staged,
         deadline_ms: u64 = 0,
-        scope_key: [32]u8 = [_]u8{0} ** 32,
+        scope_key: [32]u8 = @as([32]u8, @splat(0)),
         expect_absent: bool = false,
         pending_state: ?durable.Store.JailAdminState = null,
         mutation_committed: bool = false,
@@ -663,9 +664,53 @@ pub const Coordinator = struct {
             return self.jail[0..self.jail_len];
         }
     };
-    pub usingnamespace @import("admin.zig").Methods(@This());
-    pub usingnamespace @import("admin_ignore.zig").Methods(@This());
-    pub usingnamespace @import("admin_migration.zig").Methods(@This());
+    const AdminMethods = @import("admin.zig").Methods(@This());
+    pub const max_listed_bans = AdminMethods.max_listed_bans;
+    pub const freeAdminRequest = AdminMethods.freeAdminRequest;
+    pub const Staged = AdminMethods.Staged;
+    pub const enqueueAdminLocked = AdminMethods.enqueueAdminLocked;
+    pub const expireAdminWaitLocked = AdminMethods.expireAdminWaitLocked;
+    pub const adminWorkLocked = AdminMethods.adminWorkLocked;
+    pub const stageAdmin = AdminMethods.stageAdmin;
+    pub const completeAdmin = AdminMethods.completeAdmin;
+    pub const adminDetail = AdminMethods.adminDetail;
+    pub const adminScope = AdminMethods.adminScope;
+    pub const executeAdmin = AdminMethods.executeAdmin;
+    pub const executeAdminInner = AdminMethods.executeAdminInner;
+    pub const executeRepairSource = AdminMethods.executeRepairSource;
+    pub const hostSubject = AdminMethods.hostSubject;
+    pub const noteIgnoredTarget = AdminMethods.noteIgnoredTarget;
+    pub const formatAdminTarget = AdminMethods.formatAdminTarget;
+    pub const withdrawFirewall = AdminMethods.withdrawFirewall;
+    pub const advanceDisabledJails = AdminMethods.advanceDisabledJails;
+    pub const settleAdmin = AdminMethods.settleAdmin;
+    pub const auditCommand = AdminMethods.auditCommand;
+    pub const auditAdmin = AdminMethods.auditAdmin;
+    pub const adminResponse = AdminMethods.adminResponse;
+    pub const writeIgnoreEntries = AdminMethods.writeIgnoreEntries;
+    pub const writeIgnoreFields = AdminMethods.writeIgnoreFields;
+    const AdminIgnoreMethods = @import("admin_ignore.zig").Methods(@This());
+    pub const ignoreRefusal = AdminIgnoreMethods.ignoreRefusal;
+    pub const ignoreUncertain = AdminIgnoreMethods.ignoreUncertain;
+    pub const recordConfiguredCover = AdminIgnoreMethods.recordConfiguredCover;
+    pub const entryLess = AdminIgnoreMethods.entryLess;
+    pub const subjectEntry = AdminIgnoreMethods.subjectEntry;
+    pub const banRelation = AdminIgnoreMethods.banRelation;
+    pub const relatedLess = AdminIgnoreMethods.relatedLess;
+    pub const collectRelatedBans = AdminIgnoreMethods.collectRelatedBans;
+    pub const leaseDeadline = AdminIgnoreMethods.leaseDeadline;
+    pub const decisionScope = AdminIgnoreMethods.decisionScope;
+    pub const liftIgnoredBans = AdminIgnoreMethods.liftIgnoredBans;
+    pub const settleIgnoreLifts = AdminIgnoreMethods.settleIgnoreLifts;
+    pub const finishIgnoreAdd = AdminIgnoreMethods.finishIgnoreAdd;
+    pub const executeIgnoreAdd = AdminIgnoreMethods.executeIgnoreAdd;
+    pub const executeIgnoreRemove = AdminIgnoreMethods.executeIgnoreRemove;
+    const AdminMigrationMethods = @import("admin_migration.zig").Methods(@This());
+    pub const activateMigration = AdminMigrationMethods.activateMigration;
+    pub const rollbackMigration = AdminMigrationMethods.rollbackMigration;
+    pub const closeInterruptedMigrationStep = AdminMigrationMethods.closeInterruptedMigrationStep;
+    pub const settleMigration = AdminMigrationMethods.settleMigration;
+    pub const finishMigrationVerify = AdminMigrationMethods.finishMigrationVerify;
     pub const max_lifted_bans = 256;
     const max_wider_bans = 128;
     pub const IgnoreEntryState = enum { added, present, removed, config_only, absent, not_recorded, not_removed };
@@ -733,8 +778,8 @@ pub const Coordinator = struct {
     }
     pub fn stopRequested(ctx: ?*anyopaque) bool {
         const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-        self.stop_mutex.lock();
-        defer self.stop_mutex.unlock();
+        self.stop_mutex.lockUncancelable(shared.runtime.io());
+        defer self.stop_mutex.unlock(shared.runtime.io());
         return self.stopping;
     }
     pub fn effectSlice(self: *Coordinator, manager: *effect_runtime.Manager) !bool {
@@ -758,7 +803,7 @@ pub const Coordinator = struct {
         return self.clock.wallUs();
     }
     pub fn observationMs() ?u64 {
-        const sample = std.posix.clock_gettime(.MONOTONIC) catch return null;
+        const sample = sys.clock_gettime(.MONOTONIC) catch return null;
         if (sample.sec < 0 or sample.nsec < 0 or sample.nsec >= std.time.ns_per_s) return null;
         return std.math.cast(u64, @as(i128, sample.sec) * 1000 + @divTrunc(sample.nsec, std.time.ns_per_ms));
     }
@@ -801,15 +846,59 @@ pub const Coordinator = struct {
     }
     fn invalidateEffectPublication(ctx: ?*anyopaque) void {
         const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         // Why: The store calls this before an effect COMMIT; authority is withdrawn and the prior expiry kept until a current publication.
         self.worker_observation.publication(observationMs(), self.observationWall(), null, false);
     }
-    fn resolverGeneration(server: ?std.net.Address) ![32]u8 {
-        const selected = server orelse return [_]u8{0} ** 32;
+    fn resolverGeneration(server: ?std.Io.net.IpAddress) ![32]u8 {
+        const selected = server orelse return @as([32]u8, @splat(0));
         var bytes: [128]u8 = undefined;
-        const canonical = try std.fmt.bufPrint(&bytes, "{}", .{selected});
+        const canonical = switch (selected) {
+            .ip4 => try std.fmt.bufPrint(&bytes, "{f}", .{selected}),
+            // Why: This text is hashed into the stored resolver generation, so IPv6 keeps the exact rendering earlier releases hashed.
+            .ip6 => |ip6| text: {
+                var w: std.Io.Writer = .fixed(&bytes);
+                const addr = ip6.bytes;
+                if (std.mem.eql(u8, addr[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) {
+                    try w.print("[::ffff:{d}.{d}.{d}.{d}]:{d}", .{ addr[12], addr[13], addr[14], addr[15], ip6.port });
+                    break :text w.buffered();
+                }
+                var parts: [8]u16 = undefined;
+                for (&parts, 0..) |*part, i| part.* = std.mem.readInt(u16, addr[i * 2 ..][0..2], .big);
+                var longest_start: usize = 8;
+                var longest_len: usize = 0;
+                var current_start: usize = 0;
+                var current_len: usize = 0;
+                for (parts, 0..) |part, i| {
+                    if (part == 0) {
+                        if (current_len == 0) current_start = i;
+                        current_len += 1;
+                        if (current_len > longest_len) {
+                            longest_start = current_start;
+                            longest_len = current_len;
+                        }
+                    } else current_len = 0;
+                }
+                if (longest_len < 2) {
+                    longest_start = 8;
+                    longest_len = 0;
+                }
+                try w.writeAll("[");
+                var i: usize = 0;
+                while (i < parts.len) : (i += 1) {
+                    if (i == longest_start) {
+                        try w.writeAll(if (i == 0) "::" else ":");
+                        i += longest_len - 1;
+                        continue;
+                    }
+                    try w.print("{x}", .{parts[i]});
+                    if (i != parts.len - 1) try w.writeAll(":");
+                }
+                try w.print("]:{d}", .{ip6.port});
+                break :text w.buffered();
+            },
+        };
         return effect.hashParts("fail2zig-native-resolver-udp-v1", &.{canonical});
     }
     pub fn internalGeneration(jail: []const u8, policy: retry.Policy, form: retry.HashForm) ![32]u8 {
@@ -848,7 +937,7 @@ pub const Coordinator = struct {
             .bytes = try std.math.mul(usize, effect.max_live_owners, 2 * (@sizeOf(durable.Store.OperatorOwner) + @sizeOf(bool))),
             .allocations = 4,
         });
-        const dns_server = if (cfg.global.dns_server) |server| try std.net.Address.parseIp(server, cfg.global.dns_port) else null;
+        const dns_server = if (cfg.global.dns_server) |server| shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat else null;
         if (custom != 0) try plan.include(try resource.dnsCost(.{
             .generation = try resolverGeneration(dns_server),
             .server = dns_server,
@@ -894,7 +983,20 @@ pub const Coordinator = struct {
             try plan.include(try resource.consumerCost(try consumer_runtime.JailRuntime.capacityPlan(jail.rule_files.len, capacity), 64 + capacity * (8 + jail.rule_files.len * 2)));
         }
     }
-    pub usingnamespace @import("reload.zig").Methods(@This());
+    const ReloadMethods = @import("reload.zig").Methods(@This());
+    pub const jailReservationCost = ReloadMethods.jailReservationCost;
+    pub const stageReload = ReloadMethods.stageReload;
+    pub const applyReload = ReloadMethods.applyReload;
+    pub const notifyReloadReady = ReloadMethods.notifyReloadReady;
+    pub const namedIn = ReloadMethods.namedIn;
+    pub const applyReloadInner = ReloadMethods.applyReloadInner;
+    pub const hasAllowlistFiles = ReloadMethods.hasAllowlistFiles;
+    pub const inspectPublicationLocked = ReloadMethods.inspectPublicationLocked;
+    pub const classifyReloadLocked = ReloadMethods.classifyReloadLocked;
+    pub const replaceLiveConfigLocked = ReloadMethods.replaceLiveConfigLocked;
+    pub const ignoreFilePath = ReloadMethods.ignoreFilePath;
+    pub const auditReload = ReloadMethods.auditReload;
+    pub const reloadResponse = ReloadMethods.reloadResponse;
     fn releaseResources(self: *Coordinator) void {
         if (self.resource_reservation) |reservation| self.resources.release(reservation) catch |failure| {
             std.log.err("native resource reservation release failed: {s}", .{@errorName(failure)});
@@ -920,18 +1022,18 @@ pub const Coordinator = struct {
             requested_enforcing = requested_enforcing or jail.effectiveBanaction(cfg.defaults) != .@"log-only";
         };
         if (count == 0 or count > max_jails) return error.NativeJailLimit;
-        var namespace_lock: ?std.fs.File = null;
-        errdefer if (namespace_lock) |file| file.close();
+        var namespace_lock: ?std.Io.File = null;
+        errdefer if (namespace_lock) |file| file.close(shared.runtime.io());
         if (requested_enforcing) namespace_lock = try lockFirewallNamespace(cfg);
         var authority_lock = path_guard.lockStateIfPresent(cfg.global.state_file) catch |err| {
             std.log.err(
-                "native: state authority admission failed: {s}; path='{'}'{s}",
-                .{ @errorName(err), std.zig.fmtEscapes(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
+                "native: state authority admission failed: {s}; path='{f}'{s}",
+                .{ @errorName(err), shared.types.fmtEscapesSingleQuote(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
             );
             logSandboxHint(err, cfg.global.state_file, .state);
             return err;
         };
-        errdefer if (authority_lock) |file| file.close();
+        errdefer if (authority_lock) |file| file.close(shared.runtime.io());
         var open_diag: durable.OpenDiagnostic = .{};
         const snapshot: durable.Store.InstallationSnapshot = if (authority_lock != null)
             durable.Store.installationSnapshotDetailed(a, cfg.global.state_file, &open_diag) catch |err| {
@@ -967,7 +1069,7 @@ pub const Coordinator = struct {
             },
         };
         if (!runtime_enforcing and namespace_lock != null) {
-            namespace_lock.?.close();
+            namespace_lock.?.close(shared.runtime.io());
             namespace_lock = null;
         }
         var selected_sources: [max_jails]config.LogSource = undefined;
@@ -997,8 +1099,8 @@ pub const Coordinator = struct {
         self.startup_progress = progress;
         authority_lock = null;
         namespace_lock = null;
-        errdefer if (self.namespace_lock) |file| file.close();
-        errdefer if (self.authority_lock) |file| file.close();
+        errdefer if (self.namespace_lock) |file| file.close(shared.runtime.io());
+        errdefer if (self.authority_lock) |file| file.close(shared.runtime.io());
         self.worker_observation = health.WorkerObservation.init(observationMs(), self.observationWall());
         self.resource_reservation = try self.resources.reserve(.other, requirements.cost);
         errdefer self.releaseResources();
@@ -1018,7 +1120,7 @@ pub const Coordinator = struct {
         errdefer a.free(self.jail_storage);
         self.jails = self.jail_storage[0..count];
         if (cfg.global.dns_server) |server| {
-            self.dns_server = try std.net.Address.parseIp(server, cfg.global.dns_port);
+            self.dns_server = shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat;
             self.dns_generation = try resolverGeneration(self.dns_server);
         }
         self.gate = health.Gate.init(.{ .context = self, .read = monotonic });
@@ -1036,8 +1138,8 @@ pub const Coordinator = struct {
         }
         if (self.authority_lock == null) self.authority_lock = path_guard.lockAbsentState(cfg.global.state_file) catch |err| {
             std.log.err(
-                "native: state authority admission failed: {s}; path='{'}'{s}",
-                .{ @errorName(err), std.zig.fmtEscapes(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
+                "native: state authority admission failed: {s}; path='{f}'{s}",
+                .{ @errorName(err), shared.types.fmtEscapesSingleQuote(cfg.global.state_file[0..@min(cfg.global.state_file.len, 256)]), if (cfg.global.state_file.len > 256) " [path truncated]" else "" },
             );
             logSandboxHint(err, cfg.global.state_file, .state);
             return err;
@@ -1110,7 +1212,7 @@ pub const Coordinator = struct {
             if (admitted_state.receipt_clock_floor_us != null) return error.ReceiptClockReversed;
             return error.NativeRecoveryLimit;
         }
-        var policies: [max_jails]?PreparedCustomPolicy = [_]?PreparedCustomPolicy{null} ** max_jails;
+        var policies: [max_jails]?PreparedCustomPolicy = @as([max_jails]?PreparedCustomPolicy, @splat(null));
         defer for (&policies) |*value| if (value.*) |*policy| policy.deinit(self);
         for (self.jails, 0..) |*jail, i| {
             policies[i] = try self.prepareCustomPolicy(jail, self.live_cfg, self.clock.wallUs(), true);
@@ -1142,7 +1244,7 @@ pub const Coordinator = struct {
         selected_cfg.jails = @constCast((&selected)[0..1]);
         const assets = if (selected.rule_files.len != 0) try consumer_plan.Prepared.create(a, &selected_cfg, 0, self.dns_generation) else null;
         errdefer if (assets) |value| value.destroy();
-        const parent_generation = if (assets) |value| value.parent_generation else [_]u8{0} ** 32;
+        const parent_generation = if (assets) |value| value.parent_generation else @as([32]u8, @splat(0));
         if (selected.timezone != null and (selected.source != .file or selected.timestamp != .syslog or selected.timezone_offset_minutes != null)) return error.InvalidNativeTimezone;
         if (selected.timezone_ambiguity != null and selected.timezone == null) return error.UnusedTimezoneAmbiguity;
         const zone = if (selected.timezone) |id| try loadZone(a, cfg.global.timezone_root, id, selected.timezone_ambiguity orelse .reject) else null;
@@ -1202,7 +1304,7 @@ pub const Coordinator = struct {
                 }
                 const executables = if (discovered) |*value| value.executables() else selected.journal_executables;
                 const matches: []const []const u8 = if (discovered != null and discovered.?.has_auth_helper) auth_ssh_matches else legacy_ssh_matches;
-                const machine = try std.fs.cwd().readFileAlloc(a, "/etc/machine-id", 33);
+                const machine = try std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), "/etc/machine-id", a, .limited(33 + 1));
                 defer a.free(machine);
                 break :blk .{ .journal = try journal_projection.Plan.create(
                     a,
@@ -1275,7 +1377,7 @@ pub const Coordinator = struct {
     }
     pub fn configDigest(self: *Coordinator) ![32]u8 {
         if (self.config_path.len == 0) return error.ConfigPathRequired;
-        const bytes = try std.fs.cwd().readFileAlloc(self.allocator, self.config_path, 16 * 1024 * 1024);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), self.config_path, self.allocator, .limited(16 * 1024 * 1024 + 1));
         defer self.allocator.free(bytes);
         return reload_mod.digestBytes(bytes);
     }
@@ -1310,13 +1412,13 @@ pub const Coordinator = struct {
     }
     pub const OptionalNumber = struct {
         value: ?u64,
-        pub fn format(self: OptionalNumber, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+        pub fn format(self: OptionalNumber, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             if (self.value) |number| try writer.print("{d}", .{number}) else try writer.writeAll("unknown");
         }
     };
     pub const ControlEscaped = struct {
         text: []const u8,
-        pub fn format(self: ControlEscaped, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+        pub fn format(self: ControlEscaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             for (self.text) |byte| {
                 if (byte < 0x20 or byte == 0x7f) try writer.print("\\x{x:0>2}", .{byte}) else try writer.writeByte(byte);
             }
@@ -1327,10 +1429,42 @@ pub const Coordinator = struct {
         for (jail.source_status) |entry| if (entry.state == .paused) return true;
         return false;
     }
-    pub usingnamespace @import("query.zig").Methods(@This());
-    pub usingnamespace @import("query_status.zig").Methods(@This());
-    pub usingnamespace @import("query_bans.zig").Methods(@This());
-    pub usingnamespace @import("query_history.zig").Methods(@This());
+    const QueryMethods = @import("query.zig").Methods(@This());
+    pub const redacted_text = QueryMethods.redacted_text;
+    pub const captureBan = QueryMethods.captureBan;
+    pub const readExpired = QueryMethods.readExpired;
+    pub const beginConfigRead = QueryMethods.beginConfigRead;
+    pub const unchanged = QueryMethods.unchanged;
+    pub const expiredKey = QueryMethods.expiredKey;
+    pub const expiredIndex = QueryMethods.expiredIndex;
+    pub const expiredScopeItem = QueryMethods.expiredScopeItem;
+    pub const jailNameLess = QueryMethods.jailNameLess;
+    pub const firewallOrigin = QueryMethods.firewallOrigin;
+    pub const firewallRead = QueryMethods.firewallRead;
+    pub const queryResponse = QueryMethods.queryResponse;
+    pub const decisionKey = QueryMethods.decisionKey;
+    pub const keysetStart = QueryMethods.keysetStart;
+    const QueryStatusMethods = @import("query_status.zig").Methods(@This());
+    pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
+    pub const ageMs = QueryStatusMethods.ageMs;
+    pub const metrics = QueryStatusMethods.metrics;
+    pub const sourceState = QueryStatusMethods.sourceState;
+    pub const healthView = QueryStatusMethods.healthView;
+    pub const StatusQuery = QueryStatusMethods.StatusQuery;
+    pub const statusCallback = QueryStatusMethods.statusCallback;
+    pub const healthCallback = QueryStatusMethods.healthCallback;
+    pub const lossJson = QueryStatusMethods.lossJson;
+    pub const statusPayload = QueryStatusMethods.statusPayload;
+    pub const statusPayloadLimit = QueryStatusMethods.statusPayloadLimit;
+    const QueryBansMethods = @import("query_bans.zig").Methods(@This());
+    pub const writeBans = QueryBansMethods.writeBans;
+    pub const writeIgnoreJail = QueryBansMethods.writeIgnoreJail;
+    pub const hostnameLess = QueryBansMethods.hostnameLess;
+    pub const ignoreRender = QueryBansMethods.ignoreRender;
+    const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
+    pub const continuityRender = QueryHistoryMethods.continuityRender;
+    pub const HistoryQuery = QueryHistoryMethods.HistoryQuery;
+    pub const historyRead = QueryHistoryMethods.historyRead;
     pub const quiet_interval_ms: u64 = 1000;
     pub const maintenance_idle_ms: u64 = 30 * quiet_interval_ms;
     pub const verify_interval_ns: u64 = 5 * std.time.ns_per_s;
@@ -1357,8 +1491,8 @@ pub const Coordinator = struct {
         if (self.owner_scratch_confirmed.len != 0) self.allocator.free(self.owner_scratch_confirmed);
         if (self.owner_confirmed.len != 0) self.allocator.free(self.owner_confirmed);
         if (self.store_open) self.store.close();
-        if (self.authority_lock) |file| file.close();
-        if (self.namespace_lock) |file| file.close();
+        if (self.authority_lock) |file| file.close(shared.runtime.io());
+        if (self.namespace_lock) |file| file.close(shared.runtime.io());
         self.allocator.free(self.jail_storage);
         self.releaseResources();
         self.allocator.destroy(self);
@@ -1385,13 +1519,74 @@ pub const Coordinator = struct {
         cause: ?anyerror,
         diagnostic: ?journal_sessions.FailureDiagnostic,
     };
-    pub usingnamespace @import("startup.zig").Methods(@This());
-    pub usingnamespace @import("retirement.zig").Methods(@This());
-    pub usingnamespace @import("ignore.zig").Methods(@This());
-    pub usingnamespace @import("recovery.zig").Methods(@This());
-    pub usingnamespace @import("publish.zig").Methods(@This());
-    pub usingnamespace @import("worker.zig").Methods(@This());
-    pub usingnamespace @import("command.zig").Methods(@This());
+    const StartupMethods = @import("startup.zig").Methods(@This());
+    pub const reportStartup = StartupMethods.reportStartup;
+    pub const reportReadinessProgress = StartupMethods.reportReadinessProgress;
+    pub const prepareStore = StartupMethods.prepareStore;
+    pub const admitStore = StartupMethods.admitStore;
+    pub const readAdminState = StartupMethods.readAdminState;
+    pub const validatePreflightInstallation = StartupMethods.validatePreflightInstallation;
+    pub const admitConfigGeneration = StartupMethods.admitConfigGeneration;
+    pub const validateAdmission = StartupMethods.validateAdmission;
+    pub const plannedGeneration = StartupMethods.plannedGeneration;
+    const RetirementMethods = @import("retirement.zig").Methods(@This());
+    pub const retireUnconfiguredJails = RetirementMethods.retireUnconfiguredJails;
+    pub const retireUnusedSharedDns = RetirementMethods.retireUnusedSharedDns;
+    pub const retireRemovedJail = RetirementMethods.retireRemovedJail;
+    pub const retirementStep = RetirementMethods.retirementStep;
+    pub const releaseJail = RetirementMethods.releaseJail;
+    const IgnoreMethods = @import("ignore.zig").Methods(@This());
+    pub const ignoreCell = IgnoreMethods.ignoreCell;
+    pub const prepareCustomPolicy = IgnoreMethods.prepareCustomPolicy;
+    pub const configuredIgnoreDeadlines = IgnoreMethods.configuredIgnoreDeadlines;
+    pub const prepareIgnoreDeadlines = IgnoreMethods.prepareIgnoreDeadlines;
+    pub const selfAddressList = IgnoreMethods.selfAddressList;
+    pub const readSelfAddresses = IgnoreMethods.readSelfAddresses;
+    pub const effectiveIgnore = IgnoreMethods.effectiveIgnore;
+    pub const effectiveIgnoreWithDeadlines = IgnoreMethods.effectiveIgnoreWithDeadlines;
+    pub const previewIgnoreDeadlines = IgnoreMethods.previewIgnoreDeadlines;
+    pub const replaceIgnoreList = IgnoreMethods.replaceIgnoreList;
+    pub const applyIgnoreDeadlines = IgnoreMethods.applyIgnoreDeadlines;
+    pub const rebuildIgnoreLists = IgnoreMethods.rebuildIgnoreLists;
+    pub const ignoreSourceText = IgnoreMethods.ignoreSourceText;
+    pub const expireIgnoreEntries = IgnoreMethods.expireIgnoreEntries;
+    const RecoveryMethods = @import("recovery.zig").Methods(@This());
+    pub const driver = RecoveryMethods.driver;
+    pub const effectBindings = RecoveryMethods.effectBindings;
+    pub const verifyStateIdentity = RecoveryMethods.verifyStateIdentity;
+    pub const destroyEffects = RecoveryMethods.destroyEffects;
+    pub const ensureRetirementEffects = RecoveryMethods.ensureRetirementEffects;
+    pub const dropRuntimeJail = RecoveryMethods.dropRuntimeJail;
+    pub const destroyRuntime = RecoveryMethods.destroyRuntime;
+    pub const prepareRetryProjection = RecoveryMethods.prepareRetryProjection;
+    pub const clearRetryPublication = RecoveryMethods.clearRetryPublication;
+    pub const consumeHistory = RecoveryMethods.consumeHistory;
+    const PublishMethods = @import("publish.zig").Methods(@This());
+    pub const publishPool = PublishMethods.publishPool;
+    pub const publishJail = PublishMethods.publishJail;
+    pub const retryPublicationPending = PublishMethods.retryPublicationPending;
+    pub const publishOwners = PublishMethods.publishOwners;
+    pub const publishSource = PublishMethods.publishSource;
+    pub const publishBlocked = PublishMethods.publishBlocked;
+    pub const startupSourceRefusal = PublishMethods.startupSourceRefusal;
+    pub const refreshSourceStatus = PublishMethods.refreshSourceStatus;
+    pub const journalFailureDetail = PublishMethods.journalFailureDetail;
+    pub const logJournalFailure = PublishMethods.logJournalFailure;
+    pub const publishHealth = PublishMethods.publishHealth;
+    const WorkerMethods = @import("worker.zig").Methods(@This());
+    pub const start = WorkerMethods.start;
+    pub const stop = WorkerMethods.stop;
+    const CommandMethods = @import("command.zig").Methods(@This());
+    pub const status = CommandMethods.status;
+    pub const knowledge = CommandMethods.knowledge;
+    pub const confirmationKnown = CommandMethods.confirmationKnown;
+    pub const confirmedCount = CommandMethods.confirmedCount;
+    pub const formatListSubject = CommandMethods.formatListSubject;
+    pub const commandAuth = CommandMethods.commandAuth;
+    pub const readinessReport = CommandMethods.readinessReport;
+    pub const initializeObservationCache = CommandMethods.initializeObservationCache;
+    pub const findConfigJail = CommandMethods.findConfigJail;
+    pub const command = CommandMethods.command;
 };
 
 const Shutdown = struct { loop: *loop_mod.EventLoop, coordinator: *Coordinator };

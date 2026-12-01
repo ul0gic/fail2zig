@@ -29,12 +29,12 @@ pub const Policy = struct {
 
     pub fn encode(self: Policy) Error![encoded_bytes]u8 {
         try self.validate();
-        var bytes = [_]u8{0} ** encoded_bytes;
+        var bytes = @as([encoded_bytes]u8, @splat(0));
         @memcpy(bytes[0..4], "F2ES");
         bytes[4] = 1;
         bytes[5] = @intFromBool(self.enabled);
-        bytes[6] = @intFromEnum(self.formula);
-        bytes[7] = @intFromEnum(self.scope);
+        bytes[6] = @backingInt(self.formula);
+        bytes[7] = @backingInt(self.scope);
         std.mem.writeInt(u64, bytes[8..16], @bitCast(self.multiplier), .little);
         std.mem.writeInt(u64, bytes[16..24], @bitCast(self.factor), .little);
         std.mem.writeInt(i64, bytes[24..32], self.max_duration_us, .little);
@@ -46,8 +46,8 @@ pub const Policy = struct {
         if (bytes.len != encoded_bytes or !std.mem.eql(u8, bytes[0..4], "F2ES") or bytes[4] != 1 or bytes[5] > 1) return error.InvalidEscalationPolicy;
         const result = Policy{
             .enabled = bytes[5] == 1,
-            .formula = std.meta.intToEnum(Formula, bytes[6]) catch return error.InvalidEscalationPolicy,
-            .scope = std.meta.intToEnum(Scope, bytes[7]) catch return error.InvalidEscalationPolicy,
+            .formula = std.enums.fromInt(Formula, bytes[6]) orelse return error.InvalidEscalationPolicy,
+            .scope = std.enums.fromInt(Scope, bytes[7]) orelse return error.InvalidEscalationPolicy,
             .multiplier = @bitCast(std.mem.readInt(u64, bytes[8..16], .little)),
             .factor = @bitCast(std.mem.readInt(u64, bytes[16..24], .little)),
             .max_duration_us = std.mem.readInt(i64, bytes[24..32], .little),

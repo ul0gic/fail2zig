@@ -48,12 +48,12 @@ const header_bytes = alignMessage(@sizeOf(linux.nlmsghdr));
 
 pub fn read(allocator: mem.Allocator) Error!SelfAddresses {
     const opened = linux.socket(linux.AF.NETLINK, linux.SOCK.RAW | linux.SOCK.CLOEXEC, linux.NETLINK.ROUTE);
-    if (linux.E.init(opened) != .SUCCESS) return error.KernelUnavailable;
+    if (linux.errno(opened) != .SUCCESS) return error.KernelUnavailable;
     const fd: i32 = @intCast(opened);
     defer _ = linux.close(fd);
 
     var local = linux.sockaddr.nl{ .pid = 0, .groups = 0 };
-    if (linux.E.init(linux.bind(fd, @ptrCast(&local), @sizeOf(linux.sockaddr.nl))) != .SUCCESS)
+    if (linux.errno(linux.bind(fd, @ptrCast(&local), @sizeOf(linux.sockaddr.nl))) != .SUCCESS)
         return error.KernelUnavailable;
 
     const request = Request{
@@ -68,7 +68,7 @@ pub fn read(allocator: mem.Allocator) Error!SelfAddresses {
     };
     var kernel = linux.sockaddr.nl{ .pid = 0, .groups = 0 };
     const sent = linux.sendto(fd, mem.asBytes(&request), @sizeOf(Request), 0, @ptrCast(&kernel), @sizeOf(linux.sockaddr.nl));
-    if (linux.E.init(sent) != .SUCCESS or sent != @sizeOf(Request)) return error.KernelUnavailable;
+    if (linux.errno(sent) != .SUCCESS or sent != @sizeOf(Request)) return error.KernelUnavailable;
 
     const buffer = try allocator.alloc(u8, receive_buffer_bytes);
     defer allocator.free(buffer);
@@ -83,7 +83,7 @@ pub fn read(allocator: mem.Allocator) Error!SelfAddresses {
         while (offset < received.len) {
             const tail = received[offset..];
             if (tail.len < header_bytes) return error.KernelUnavailable;
-            const header: linux.nlmsghdr = @bitCast(tail[0..@sizeOf(linux.nlmsghdr)].*);
+            const header = mem.bytesToValue(linux.nlmsghdr, tail[0..@sizeOf(linux.nlmsghdr)]);
             const length: usize = header.len;
             if (length < header_bytes or length > tail.len) return error.KernelUnavailable;
             offset += @min(alignMessage(length), tail.len);
@@ -115,7 +115,7 @@ fn receive(fd: i32, buffer: []u8) Error![]const u8 {
         var sender_len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
         // Why: MSG_TRUNC makes the call return the full datagram length (recv(2)), so a datagram larger than the buffer is refused.
         const rc = linux.recvfrom(fd, buffer.ptr, buffer.len, linux.MSG.TRUNC, @ptrCast(&sender), &sender_len);
-        switch (linux.E.init(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             else => return error.KernelUnavailable,
@@ -142,8 +142,8 @@ fn hostAddress(payload: []const u8) Error!?IpAddress {
         if (length < @sizeOf(linux.rtattr) or length > tail.len) return error.KernelUnavailable;
         offset += @min(alignMessage(length), tail.len);
         const value = tail[@sizeOf(linux.rtattr)..length];
-        if (kind == @intFromEnum(linux.IFA.LOCAL)) local = value;
-        if (kind == @intFromEnum(linux.IFA.ADDRESS)) peer = value;
+        if (kind == @backingInt(linux.IFA.LOCAL)) local = value;
+        if (kind == @backingInt(linux.IFA.ADDRESS)) peer = value;
     }
     // Why: On a point-to-point link IFA_ADDRESS is the peer and IFA_LOCAL this host (include/uapi/linux/if_addr.h).
     const bytes = local orelse peer orelse return null;

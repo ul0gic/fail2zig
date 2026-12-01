@@ -6,6 +6,7 @@
 const std = @import("std");
 const mem = std.mem;
 const shared = @import("shared");
+const sys = shared.sys;
 const backend = @import("backend.zig");
 pub const command = @import("command.zig");
 
@@ -111,7 +112,7 @@ pub fn parseListOutput(
     allocator: std.mem.Allocator,
     stdout: []const u8,
 ) std.mem.Allocator.Error![]shared.IpAddress {
-    var list = std.ArrayList(shared.IpAddress).init(allocator);
+    var list = std.array_list.Managed(shared.IpAddress).init(allocator);
     errdefer list.deinit();
 
     var line_it = mem.splitScalar(u8, stdout, '\n');
@@ -138,9 +139,9 @@ pub fn runCommand(
 ) backend.BackendError!ExitClass {
     const result = try command.run(allocator, argv, 2000);
     defer result.deinit(allocator);
-    if (result.code != 0 and (std.ascii.indexOfIgnoreCase(result.stderr, "permission denied") != null or
-        std.ascii.indexOfIgnoreCase(result.stderr, "must be root") != null or
-        std.ascii.indexOfIgnoreCase(result.stderr, "operation not permitted") != null)) return error.PermissionDenied;
+    if (result.code != 0 and (std.ascii.findIgnoreCase(result.stderr, "permission denied") != null or
+        std.ascii.findIgnoreCase(result.stderr, "must be root") != null or
+        std.ascii.findIgnoreCase(result.stderr, "operation not permitted") != null)) return error.PermissionDenied;
     return classifyExit(result.code, result.stderr);
 }
 
@@ -165,7 +166,7 @@ pub fn probeAvailable() bool {
 }
 
 fn binaryExistsOnPath(name: []const u8) bool {
-    const path_env = std.posix.getenv("PATH") orelse return false;
+    const path_env = sys.getenv("PATH") orelse return false;
     var it = mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
@@ -176,7 +177,7 @@ fn binaryExistsOnPath(name: []const u8) bool {
         stack_buf[dir.len] = '/';
         @memcpy(stack_buf[dir.len + 1 .. total_len], name);
         const full = stack_buf[0..total_len];
-        std.posix.access(full, std.posix.X_OK) catch continue;
+        sys.access(full, std.posix.X_OK) catch continue;
         return true;
     }
     return false;
@@ -242,7 +243,7 @@ fn banImpl(
     };
 
     var ip_buf: [48]u8 = undefined;
-    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch {
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch {
         return error.SystemError;
     };
 
@@ -278,7 +279,7 @@ fn unbanImpl(
     const builder: CommandBuilder = .{ .binary = binaryFor(ip), .chain = chain };
 
     var ip_buf: [48]u8 = undefined;
-    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch {
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch {
         return error.SystemError;
     };
 

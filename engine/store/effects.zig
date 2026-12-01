@@ -19,7 +19,8 @@ pub const origin_schema: i64 = 26;
 
 pub fn Methods(comptime Store: type) type {
     return struct {
-        pub usingnamespace @import("memory_caps.zig").Methods(Store);
+        const MemoryCapsMethods = @import("memory_caps.zig").Methods(Store);
+        pub const evictMemoryRows = MemoryCapsMethods.evictMemoryRows;
         pub fn enableEffects(self: *Store) Error!void {
             try self.beginWrite();
             errdefer self.rollback();
@@ -87,10 +88,10 @@ pub fn Methods(comptime Store: type) type {
             return if (self.schema_version >= origin_schema) head ++ column ++ tail else head ++ "1" ++ tail;
         }
         pub fn storedOrigin(row: *Stmt, column: c_int) Error!effects.Origin {
-            return std.meta.intToEnum(effects.Origin, try row.signed(column)) catch error.InvalidEffect;
+            return std.enums.fromInt(effects.Origin, try row.signed(column)) orelse error.InvalidEffect;
         }
         pub fn bindEffectLease(row: *Stmt, index: c_int, lease: effects.Lease) Error!void {
-            try row.int(index, @intFromEnum(lease));
+            try row.int(index, @backingInt(lease));
             if (lease == .finite) try row.int(index + 1, lease.finite) else try row.store.check(row.store.api.bind_null(row.ptr, index + 1));
         }
         pub fn readInstallation(self: *Store) Error!?effects.Installation {
@@ -99,7 +100,7 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             if (!try row.row()) return null;
             if (try row.signed(0) != 1 or self.api.column_type(row.ptr, 3) != 3) return error.InvalidEffect;
-            const backend = std.meta.intToEnum(effects.Backend, try row.signed(2)) catch return error.InvalidEffect;
+            const backend = std.enums.fromInt(effects.Backend, try row.signed(2)) orelse return error.InvalidEffect;
             const result = try effects.Installation.init(try effectBlob(&row, 1, 16), backend, try row.boundedBytes(3, 256));
             if (try row.row()) return error.InvalidEffect;
             return result;
@@ -118,7 +119,7 @@ pub fn Methods(comptime Store: type) type {
                 var row = try self.statement("INSERT INTO effect_installation VALUES(1,?1,?2,?3);");
                 defer row.deinit();
                 try row.blob(1, &installation.id);
-                try row.int(2, @intFromEnum(installation.backend));
+                try row.int(2, @backingInt(installation.backend));
                 try row.text(3, installation.selector());
                 try row.done();
             }
@@ -233,29 +234,47 @@ pub fn Methods(comptime Store: type) type {
             if (self.api.changes(self.db) != 1) return error.LiveOwnerCounterInvalid;
         }
 
-        // Why: Each rowid window is its own read transaction with a fresh work budget, so the scan finishes at any ban count.
-        const owner_scan_rows: i64 = 8192;
+        // Why: Start each bounded rowid window at a surviving owner so pruning gaps do not consume read transactions.
+        const owner_rowid_window: i64 = 8192;
         fn ownersWithoutRevisions(self: *Store) Error!i64 {
-            const last = try self.integer("SELECT coalesce(max(rowid),0) FROM effect_owners;");
+            const last = blk: {
+                var fence = try self.statement("SELECT rowid FROM effect_owners ORDER BY rowid DESC LIMIT 1;");
+                defer fence.deinit();
+                if (!try fence.row()) return 0;
+                break :blk try fence.signed(0);
+            };
             var missing: i64 = 0;
-            var after: i64 = 0;
-            while (after < last) {
-                const until = after + owner_scan_rows;
+            var first: i64 = std.math.minInt(i64);
+            while (true) {
                 try self.beginRead();
                 errdefer self.rollback();
-                var row = try self.statement("SELECT count(*) FROM effect_owners o WHERE o.rowid>?1 AND o.rowid<=?2 AND NOT EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind);");
-                defer row.deinit();
-                try row.int(1, after);
-                try row.int(2, until);
-                if (!try row.row()) return error.InvalidEffect;
-                missing += try row.signed(0);
+                const next: ?i64 = blk: {
+                    var seek = try self.statement("SELECT rowid FROM effect_owners WHERE rowid BETWEEN ?1 AND ?2 ORDER BY rowid LIMIT 1;");
+                    defer seek.deinit();
+                    try seek.int(1, first);
+                    try seek.int(2, last);
+                    break :blk if (try seek.row()) try seek.signed(0) else null;
+                };
+                const low = next orelse {
+                    try self.commitTransaction();
+                    return missing;
+                };
+                const high = @min(low +| (owner_rowid_window - 1), last);
+                {
+                    var row = try self.statement("SELECT count(*) FROM effect_owners o WHERE o.rowid BETWEEN ?1 AND ?2 AND NOT EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind);");
+                    defer row.deinit();
+                    try row.int(1, low);
+                    try row.int(2, high);
+                    if (!try row.row()) return error.InvalidEffect;
+                    missing += try row.signed(0);
+                }
                 try self.commitTransaction();
-                after = until;
+                if (high == last) return missing;
+                first = high + 1;
             }
-            return missing;
         }
         pub fn reconcileLiveOwners(self: *Store) Error!?LiveOwnerRecount {
-            if (self.schema_version >= store.load_repair_schema and try self.ownersWithoutRevisions() != 0) return error.InvalidEffect;
+            if (self.schema_version >= store.load_repair_schema and try ownersWithoutRevisions(self) != 0) return error.InvalidEffect;
             try self.beginAdmissionWrite();
             errdefer self.rollback();
             if (self.schema_version < store.load_repair_schema) {
@@ -269,7 +288,7 @@ pub fn Methods(comptime Store: type) type {
                 if (!try row.row() or !std.mem.eql(u8, try row.bytes(0), trigger.sql) or try row.row()) return error.LiveOwnerCounterInvalid;
             }
             if (try self.integer("SELECT count(*) FROM effect_owner_live;") != 1) return error.LiveOwnerCounterInvalid;
-            if (self.schema_version >= budget.owed_work_schema) try self.reconcileOwedWork();
+            if (self.schema_version >= budget.owed_work_schema) try reconcileOwedWork(self);
             const stored = try self.integer("SELECT live FROM effect_owner_live WHERE id=1;");
             const streak = try self.integer("SELECT mismatch_streak FROM effect_owner_live WHERE id=1;");
             if (streak < 0) return error.LiveOwnerCounterInvalid;
@@ -288,7 +307,13 @@ pub fn Methods(comptime Store: type) type {
             try self.commitTransaction();
             return .{ .stored = stored, .counted = counted, .prior_streak = streak };
         }
+        pub const EffectWithOwners = struct { entry: effects.Entry, owners: []const effects.Owner };
+
         pub fn decodeEffect(self: *Store, row: *Stmt, installation: effects.Installation) Error!effects.Entry {
+            var owners: [effects.max_page]effects.Owner = undefined;
+            return (try decodeEffectWithOwners(self, row, installation, &owners)).entry;
+        }
+        fn decodeEffectWithOwners(self: *Store, row: *Stmt, installation: effects.Installation, owner_rows: *[effects.max_page]effects.Owner) Error!EffectWithOwners {
             const scope_key = try effectBlob(row, 0, 32);
             const scope = try self.decodeStoredScope(row, 1);
             if (!std.mem.eql(u8, &scope_key, &try scope.key(installation))) return error.InvalidEffect;
@@ -296,7 +321,7 @@ pub fn Methods(comptime Store: type) type {
             if (effect_revision <= 0 or effect_revision != try row.signed(8)) return error.InvalidEffect;
             const desired = try effectLease(row, 3, 4);
             const intent_id = try effectBlob(row, 5, 32);
-            const status = std.meta.intToEnum(effects.Status, try row.signed(6)) catch return error.InvalidEffect;
+            const status = std.enums.fromInt(effects.Status, try row.signed(6)) orelse return error.InvalidEffect;
             const decision_id = try effectBlob(row, 7, 32);
             if (!effects.Lease.eql(desired, try effectLease(row, 9, 10)) or !std.mem.eql(
                 u8,
@@ -322,8 +347,7 @@ pub fn Methods(comptime Store: type) type {
             const effect_floor = try floor_row.optionalSigned(0) orelse return error.InvalidEffect;
             if (created > effect_floor or (dispatched != null and dispatched.? > effect_floor) or (observed != null and observed.? > effect_floor)) return error.InvalidEffect;
 
-            var owner_rows: [effects.max_page]effects.Owner = undefined;
-            const owner_count = try self.readOwners(scope_key, &owner_rows);
+            const owner_count = try self.readOwners(scope_key, owner_rows);
             if (owner_count == 0) return error.InvalidEffect;
             var aggregate: effects.Lease = .absent;
             for (owner_rows[0..owner_count]) |owner| {
@@ -337,7 +361,7 @@ pub fn Methods(comptime Store: type) type {
                 }
             }
             if (!effects.Lease.eql(aggregate, desired)) return error.InvalidEffect;
-            return .{
+            return .{ .entry = .{
                 .installation = installation,
                 .scope = scope,
                 .scope_key = scope_key,
@@ -346,9 +370,15 @@ pub fn Methods(comptime Store: type) type {
                 .intent_id = intent_id,
                 .status = status,
                 .intent_us = created,
-            };
+            }, .owners = owner_rows[0..owner_count] };
         }
         pub fn readEffect(self: *Store, key: effects.Hash, installation: effects.Installation) Error!?effects.Entry {
+            var owners: [effects.max_page]effects.Owner = undefined;
+            const found = try self.readEffectWithOwners(key, installation, &owners) orelse return null;
+            return found.entry;
+        }
+        // Holds: The owners borrow the caller's buffer and describe the effect in the transaction that read it.
+        pub fn readEffectWithOwners(self: *Store, key: effects.Hash, installation: effects.Installation, owners: *[effects.max_page]effects.Owner) Error!?EffectWithOwners {
             var row = try self.statement(if (self.schema_version >= 19)
                 "SELECT e.scope_key,e.canonical_scope,e.revision,e.lease_kind,e.deadline_us,e.intent_id,i.status,i.decision_id,i.revision,i.lease_kind,i.deadline_us,i.created_us,i.dispatch_us,i.observed_us,i.fingerprint FROM native_effects e LEFT JOIN effect_intents i ON i.intent_id=e.intent_id WHERE e.scope_key=?1;"
             else
@@ -356,9 +386,13 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             try row.blob(1, &key);
             if (!try row.row()) return null;
-            return try self.decodeEffect(&row, installation);
+            return try decodeEffectWithOwners(self, &row, installation, owners);
         }
         pub fn effectPage(self: *Store, after: ?effects.Hash, expected_revision: ?u64, output: []effects.Entry) Error!effects.Page {
+            return self.effectPageWithOwners(after, expected_revision, output, {});
+        }
+        // Holds: The visitor sees the validated owners only while their effect's page transaction is open.
+        pub fn effectPageWithOwners(self: *Store, after: ?effects.Hash, expected_revision: ?u64, output: []effects.Entry, visitor: anytype) Error!effects.Page {
             if (output.len == 0 or output.len > effects.max_page) return error.EffectCapacity;
             try self.beginRead();
             errdefer self.rollback();
@@ -377,7 +411,7 @@ pub fn Methods(comptime Store: type) type {
                 else
                     "SELECT e.scope_key,e.scope,e.revision,e.lease_kind,e.deadline_us,e.intent_id,i.status,i.decision_id,i.revision,i.lease_kind,i.deadline_us,i.created_us,i.dispatch_us,i.observed_us,i.fingerprint FROM native_effects e LEFT JOIN effect_intents i ON i.intent_id=e.intent_id WHERE e.scope_key>?1 ORDER BY e.scope_key LIMIT ?2;"));
             defer row.deinit();
-            const after_key = after orelse ([_]u8{0} ** 32);
+            const after_key = after orelse (@as([32]u8, @splat(0)));
             if (after != null) try row.blob(1, &after_key);
             try row.int(if (after == null) 1 else 2, @intCast(output.len + 1));
             var count: usize = 0;
@@ -387,7 +421,10 @@ pub fn Methods(comptime Store: type) type {
                     more = true;
                     break;
                 }
-                output[count] = try self.decodeEffect(&row, installation);
+                var owners: [effects.max_page]effects.Owner = undefined;
+                const found = try decodeEffectWithOwners(self, &row, installation, &owners);
+                output[count] = found.entry;
+                if (comptime @TypeOf(visitor) != void) visitor.visit(count, found.owners);
                 count += 1;
             }
             try self.commitTransaction();
@@ -428,11 +465,13 @@ pub fn Methods(comptime Store: type) type {
             try self.beginRead();
             errdefer self.rollback();
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
-            const entry = try self.readEffect(key, installation) orelse return error.StaleEffect;
-            if (entry.revision != expected_revision) return error.StaleEffect;
-            const count = try self.readOwners(key, output);
+            var owners: [effects.max_page]effects.Owner = undefined;
+            const found = try self.readEffectWithOwners(key, installation, &owners) orelse return error.StaleEffect;
+            if (found.entry.revision != expected_revision) return error.StaleEffect;
+            if (found.owners.len > output.len) return error.EffectCapacity;
+            @memcpy(output[0..found.owners.len], found.owners);
             try self.commitTransaction();
-            return count;
+            return found.owners.len;
         }
 
         pub const OperatorOwner = struct {
@@ -492,11 +531,11 @@ pub fn Methods(comptime Store: type) type {
                         }
                         while (try row.row()) {
                             const jail = try row.boundedBytes(2, 64);
-                            last_raw = .{ .jail = [_]u8{0} ** 64, .jail_len = jail.len, .key = try effectBlob(&row, 0, 32) };
+                            last_raw = .{ .jail = @as([64]u8, @splat(0)), .jail_len = jail.len, .key = try effectBlob(&row, 0, 32) };
                             @memcpy(last_raw.jail[0..jail.len], jail);
                             scanned += 1;
                             if (!(try effectLease(&row, 4, 5)).live(now_us)) continue;
-                            output[count] = try self.decodeOperatorOwner(&row, installation, if (floor) |value| value.us else null, now_us);
+                            output[count] = try decodeOperatorOwner(self, &row, installation, if (floor) |value| value.us else null, now_us);
                             count += 1;
                             // Why: Later rows are left for the next call, which resumes after this live row.
                             if (count == output.len) break;
@@ -553,7 +592,7 @@ pub fn Methods(comptime Store: type) type {
             var count: usize = 0;
             while (try row.row()) {
                 if (count == output.len) return error.EffectCapacity;
-                output[count] = try self.decodeOperatorOwner(&row, installation, if (floor) |value| value.us else null, now_us);
+                output[count] = try decodeOperatorOwner(self, &row, installation, if (floor) |value| value.us else null, now_us);
                 count += 1;
             }
             try self.commitTransaction();

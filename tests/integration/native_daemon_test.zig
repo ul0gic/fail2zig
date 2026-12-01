@@ -4,6 +4,9 @@
 // Holds: A daemon that enforces is started only after unsharing a network namespace distinct from the parent's; others run log-only.
 
 const std = @import("std");
+const io = std.testing.io;
+const shared_module = @import("shared");
+const sys = @import("shared").sys;
 const t = std.testing;
 const engine = @import("engine");
 const harness = @import("harness.zig");
@@ -24,10 +27,11 @@ extern "c" fn sqlite3_column_blob(*SqliteStatement, c_int) ?*const anyopaque;
 extern "c" fn sqlite3_column_bytes(*SqliteStatement, c_int) c_int;
 
 fn writeConfig(h: *harness.Harness) !void {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -49,9 +53,10 @@ fn writeConfig(h: *harness.Harness) !void {
 fn writeEnforcingConfig(h: *harness.Harness, level: []const u8) ![]u8 {
     const daemon_log = try std.fmt.allocPrint(t.allocator, "{s}/daemon-{s}.log", .{ h.tmp_abs, level });
     errdefer t.allocator.free(daemon_log);
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -76,10 +81,11 @@ fn writeEnforcingConfig(h: *harness.Harness, level: []const u8) ![]u8 {
     return daemon_log;
 }
 fn writePortSentryConfig(h: *harness.Harness) !void {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -99,10 +105,11 @@ fn writePortSentryConfig(h: *harness.Harness) !void {
     , .{ h.state_path, h.socket_path, h.log_path });
 }
 fn writeEscalationCleanupConfig(h: *harness.Harness) !void {
-    const enforcing = std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    const enforcing = sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -110,23 +117,23 @@ fn writeEscalationCleanupConfig(h: *harness.Harness) !void {
         \\metrics_enabled = false
         \\
     , .{ h.state_path, h.socket_path });
-    if (enforcing) try file.writer().print(
+    if (enforcing) try file_writer.interface.print(
         \\firewall = "nftables"
         \\firewall_namespace = "/proc/{d}/ns/net"
         \\
     , .{linux.getpid()});
-    try file.writer().writeAll(
+    try file_writer.interface.writeAll(
         \\[defaults]
         \\
     );
-    if (enforcing) try file.writer().writeAll(
+    if (enforcing) try file_writer.interface.writeAll(
         \\enforce = true
         \\
-    ) else try file.writer().writeAll(
+    ) else try file_writer.interface.writeAll(
         \\banaction = "log-only"
         \\
     );
-    try file.writer().print(
+    try file_writer.interface.print(
         \\maxretry = 1
         \\findtime = 5
         \\bantime = 5
@@ -140,12 +147,12 @@ fn writeEscalationCleanupConfig(h: *harness.Harness) !void {
     , .{h.log_path});
 }
 fn waitStatus(h: *harness.Harness, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.queryStatus();
         defer t.allocator.free(result);
         if (std.mem.indexOf(u8, result, needle) != null) return;
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     const last = try h.queryStatus();
     defer t.allocator.free(last);
@@ -155,12 +162,12 @@ fn waitStatus(h: *harness.Harness, needle: []const u8) !void {
 
 fn waitReady(h: *harness.Harness) !void {
     const shared = @import("shared");
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") });
         defer t.allocator.free(result);
         if (std.mem.indexOf(u8, result, "\"ready\":true") != null) return;
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -183,7 +190,7 @@ fn waitLiveStats(h: *harness.Harness) !LiveStats {
         pending_live_dispatches: ?u64,
         accepted_readbacks: ?u64,
     };
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"stats\"}") });
         defer t.allocator.free(result);
@@ -203,34 +210,34 @@ fn waitLiveStats(h: *harness.Harness) !LiveStats {
                 .entries = stats.view_entries.?,
             };
         }
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitDaemonLog(path: []const u8, needle: []const u8) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 12 * std.time.ns_per_s) {
-        const log = std.fs.cwd().readFileAlloc(t.allocator, path, 256 * 1024) catch |err| switch (err) {
+        const log = std.Io.Dir.cwd().readFileAlloc(io, path, t.allocator, .limited(256 * 1024)) catch |err| switch (err) {
             error.FileNotFound => {
-                std.time.sleep(50 * std.time.ns_per_ms);
+                shared_module.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             },
             else => return err,
         };
         defer t.allocator.free(log);
         if (std.mem.indexOf(u8, log, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitKernelAddresses(reader: *engine.firewall.inspection.Inspector, expected: []const @import("shared").IpAddress) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         var snapshot = reader.inspect() catch |cause| {
             if (cause == error.Changed) {
-                std.time.sleep(20 * std.time.ns_per_ms);
+                shared_module.clock.sleep(20 * std.time.ns_per_ms);
                 continue;
             }
             return cause;
@@ -251,17 +258,17 @@ fn waitKernelAddresses(reader: *engine.firewall.inspection.Inspector, expected: 
             }
             if (complete) return;
         }
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn enterNestedNetworkNamespace() !void {
-    const parent = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    const parent = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var current_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &current_buffer);
+    const current = current_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &current_buffer)];
     try t.expect(!std.mem.eql(u8, parent, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 }
 
 fn expectUnhealthySourceSummary(text: []const u8) !void {
@@ -285,12 +292,12 @@ fn expectContainsDiagnostic(context: []const u8, actual: []const u8, expected: [
     return error.TestExpectedContains;
 }
 fn waitRevision(h: *harness.Harness, expected: u32) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         const result = try h.sendCommand(.{ .list_jails = {} });
         defer t.allocator.free(result);
         if ((harness.parseJsonUintField(result, "revision") orelse 0) >= expected) return;
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     const last = try h.sendCommand(.{ .list_jails = {} });
     defer t.allocator.free(last);
@@ -322,7 +329,7 @@ fn formatPortSentryTimestamp(buffer: []u8, timestamp_us: i64) ![]const u8 {
     const month_day = year_day.calculateMonthDay();
     return std.fmt.bufPrint(buffer, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}+0000", .{
         year_day.year,
-        @intFromEnum(month_day.month),
+        @backingInt(month_day.month),
         @as(u16, month_day.day_index) + 1,
         day_seconds.getHoursIntoDay(),
         day_seconds.getMinutesIntoHour(),
@@ -337,7 +344,7 @@ fn expectPortSentryNonmatchCount(store: *engine.native_store_mod.Store, line: []
     hash.update("\n");
     var digest: [32]u8 = undefined;
     hash.final(&digest);
-    const query = try std.fmt.allocPrintZ(t.allocator, "SELECT count(*) FROM records r JOIN record_detections d USING(jail,source,occurrence) WHERE r.jail='portsentry' AND r.disposition='time-eligible-event' AND d.kind=3 AND r.raw_hash=x'{s}';", .{std.fmt.fmtSliceHexLower(&digest)});
+    const query = try std.fmt.allocPrintSentinel(t.allocator, "SELECT count(*) FROM records r JOIN record_detections d USING(jail,source,occurrence) WHERE r.jail='portsentry' AND r.disposition='time-eligible-event' AND d.kind=3 AND r.raw_hash=x'{s}';", .{&std.fmt.bytesToHex(digest, .lower)}, 0);
     defer t.allocator.free(query);
     try t.expectEqual(expected, try store.inspectInteger(query));
 }
@@ -349,7 +356,7 @@ fn expectPortSentryState(path: []const u8, cursor_offset: u64, original_us: i64,
     try t.expectEqual(@as(i64, 1), try store.inspectInteger("SELECT count(*) FROM record_detections WHERE jail='portsentry' AND filter='portsentry' AND kind=6 AND family=4 AND subject=x'C0000202';"));
     try t.expectEqual(@as(i64, 1), try store.inspectInteger("SELECT count(*) FROM record_detections WHERE jail='portsentry' AND filter='portsentry' AND kind=3;"));
     try t.expectEqual(@as(i64, 1), try store.inspectInteger("SELECT count(*) FROM retry_decisions WHERE jail='portsentry' AND family=4 AND subject=x'C0000202' AND enforce=0;"));
-    const event_query = try std.fmt.allocPrintZ(t.allocator, "SELECT count(*) FROM records r JOIN record_detections d USING(jail,source,occurrence) WHERE r.jail='portsentry' AND d.kind=6 AND r.original_us={d} AND r.effective_us={d} AND r.receipt_us>r.original_us;", .{ original_us, original_us });
+    const event_query = try std.fmt.allocPrintSentinel(t.allocator, "SELECT count(*) FROM records r JOIN record_detections d USING(jail,source,occurrence) WHERE r.jail='portsentry' AND d.kind=6 AND r.original_us={d} AND r.effective_us={d} AND r.receipt_us>r.original_us;", .{ original_us, original_us }, 0);
     defer t.allocator.free(event_query);
     try t.expectEqual(@as(i64, 1), try store.inspectInteger(event_query));
     for (retained) |line| try expectPortSentryNonmatchCount(&store, line, 1);
@@ -385,12 +392,12 @@ fn expectActionTargets(path: []const u8) !void {
 }
 
 test "kernel: native daemon: enforcing source commits targets before ack and restart does not duplicate outcomes" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &buffer);
+    const current = buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
@@ -412,8 +419,8 @@ test "kernel: native daemon: enforcing source commits targets before ack and res
     defer parsed_bans.deinit();
     try t.expectEqual(@as(usize, stats.entries), parsed_bans.value.len);
     try t.expectEqualStrings("203.0.113.7", parsed_bans.value[0].ip);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
-    const info_log = try std.fs.cwd().readFileAlloc(t.allocator, info_log_path, 256 * 1024);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
+    const info_log = try std.Io.Dir.cwd().readFileAlloc(io, info_log_path, t.allocator, .limited(256 * 1024));
     defer t.allocator.free(info_log);
     try expectContainsDiagnostic("info daemon log", info_log, "native: ready");
     try t.expect(std.mem.indexOf(u8, info_log, "native: effect view:") == null);
@@ -426,7 +433,7 @@ test "kernel: native daemon: enforcing source commits targets before ack and res
     try waitStatus(&h, "\"decisions_total\":1");
     _ = try waitLiveStats(&h);
     try waitDaemonLog(debug_log_path, "native: effect view:");
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try expectActionTargets(h.state_path);
 }
 
@@ -434,7 +441,7 @@ test "native daemon: portsentry 2.x history file preserves whole record time and
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     try writePortSentryConfig(&h);
-    const positive_us = @divFloor(std.time.microTimestamp() - 5 * std.time.us_per_s, std.time.us_per_ms) * std.time.us_per_ms;
+    const positive_us = @divFloor(shared_module.clock.microTimestamp() - 5 * std.time.us_per_s, std.time.us_per_ms) * std.time.us_per_ms;
     const stamps_us = [_]i64{ positive_us, positive_us + std.time.us_per_s, positive_us + 2 * std.time.us_per_s, positive_us + 3 * std.time.us_per_s };
     var timestamp_buffers: [4][32]u8 = undefined;
     const positive = try std.fmt.allocPrint(t.allocator, "{s} {s}", .{ try formatPortSentryTimestamp(&timestamp_buffers[0], stamps_us[0]), portsentry_positive_body });
@@ -452,7 +459,7 @@ test "native daemon: portsentry 2.x history file preserves whole record time and
     try waitStatus(&h, "\"state\":\"log-only\"");
     try waitRevision(&h, 5);
     try waitStatus(&h, "\"decisions_total\":1");
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try expectPortSentryState(h.state_path, history.len, positive_us, &.{nonmatch}, &.{ ignored, prethreshold });
 }
 
@@ -466,42 +473,42 @@ test "native daemon: file retry history and original decision deadline survive g
     try h.writeLine(failure);
     try waitRevision(&h, 3);
     try waitStatus(&h, "\"decisions_total\":0");
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try h.startDaemon();
     try waitRevision(&h, 3);
     try h.writeLine(failure);
     try waitStatus(&h, "\"decisions_total\":1");
     const expiry = try savedDeadline(&h);
-    try std.posix.kill(h.child.?.id, std.posix.SIG.KILL);
-    const killed = try h.child.?.wait();
+    try std.posix.kill(h.child.?.id.?, std.posix.SIG.KILL);
+    const killed = try h.child.?.wait(io);
     h.child = null;
-    try t.expectEqual(std.process.Child.Term{ .Signal = std.posix.SIG.KILL }, killed);
+    try t.expectEqual(std.process.Child.Term{ .signal = std.posix.SIG.KILL }, killed);
     try h.startDaemon();
     try waitStatus(&h, "\"decisions_total\":1");
     try t.expectEqual(expiry, try savedDeadline(&h));
     try h.writeLine(failure);
     try waitRevision(&h, 5);
     try t.expectEqual(expiry, try savedDeadline(&h));
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
-    var state = try std.fs.cwd().openFile(h.state_path, .{});
-    defer state.close();
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
+    var state = try std.Io.Dir.cwd().openFile(io, h.state_path, .{});
+    defer state.close(io);
     var header: [16]u8 = undefined;
-    try t.expectEqual(@as(usize, 16), try state.readAll(&header));
+    try t.expectEqual(@as(usize, 16), try state.readPositionalAll(io, &header, 0));
     try t.expectEqualStrings("SQLite format 3\x00", &header);
     var sidecar_buffer: [4096]u8 = undefined;
     const state_dir = std.fs.path.dirname(h.state_path) orelse ".";
     const sidecar = try std.fmt.bufPrint(&sidecar_buffer, "{s}/journald-cursors.bin", .{state_dir});
-    try t.expectError(error.FileNotFound, std.fs.cwd().access(sidecar, .{}));
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sidecar, .{}));
 }
 
 test "native daemon: ingests a new decision after obsolete detail capacity is reclaimed" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null) return error.SkipZigTest;
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeEscalationCleanupConfig(&h);
     try h.startDaemon();
     try waitReady(&h);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     {
         var store = try engine.native_store_mod.Store.open(t.allocator, h.state_path);
         defer store.close();
@@ -512,15 +519,15 @@ test "native daemon: ingests a new decision after obsolete detail capacity is re
     try waitReady(&h);
     try h.writeLine(failure);
     try waitStatus(&h, "\"decisions_total\":1");
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     const reclaimed = while (timer.read() < 30 * std.time.ns_per_s) {
         var probe = try engine.native_store_mod.Store.openReadOnly(t.allocator, h.state_path);
         defer probe.close();
         if (try probe.inspectInteger("SELECT count(*) FROM retry_decision_details;") < 65536) break true;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     } else false;
     try t.expect(reclaimed);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     var store = try engine.native_store_mod.Store.openReadOnly(t.allocator, h.state_path);
     defer store.close();
     try t.expect(try store.inspectInteger("SELECT count(*) FROM retry_decision_details;") < 65536);
@@ -545,10 +552,10 @@ test "native daemon: blocked SQLite writer leaves IPC responsive and resumes exa
     try h.writeLine(failure);
     try waitStatus(&h, "\"storage\":\"paused\"");
     try waitStatus(&h, "\"state\":\"degraded\"");
-    const visible = try std.process.Child.run(.{ .allocator = t.allocator, .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", "plain", "status" }, .max_output_bytes = 65536 });
+    const visible = try std.process.run(t.allocator, io, .{ .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", "plain", "status" }, .stdout_limit = .limited(65536), .stderr_limit = .limited(65536) });
     defer t.allocator.free(visible.stdout);
     defer t.allocator.free(visible.stderr);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, visible.term);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, visible.term);
     try t.expect(std.mem.indexOf(u8, visible.stdout, "storage\tpaused") != null);
     try t.expect(std.mem.indexOf(u8, visible.stdout, "cause\tBusy") != null);
     try t.expect(std.mem.indexOf(u8, visible.stdout, "sqlite_code\t5") != null);
@@ -561,23 +568,23 @@ test "native daemon: blocked SQLite writer leaves IPC responsive and resumes exa
     try h.writeLine(failure);
     try waitStatus(&h, "\"decisions_total\":1");
     _ = try savedDeadline(&h);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
 }
 
 test "native daemon: invalid escalation refuses before state access and changed generations preserve history" {
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h);
-    const original = try std.fs.cwd().readFileAlloc(t.allocator, h.config_path, 8192);
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, h.config_path, t.allocator, .limited(8192));
     defer t.allocator.free(original);
     const unsupported = try std.mem.replaceOwned(u8, t.allocator, original, "bantime = 60", "bantime = \"permanent\"\nbantime_increment_enabled = true");
     defer t.allocator.free(unsupported);
-    try std.fs.cwd().writeFile(.{ .sub_path = h.config_path, .data = unsupported });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = h.config_path, .data = unsupported });
     try t.expectError(error.DaemonUnavailable, h.startDaemon());
-    try t.expectError(error.FileNotFound, std.fs.cwd().access(h.state_path, .{}));
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, h.state_path, .{}));
     const supported = try std.mem.replaceOwned(u8, t.allocator, original, "banaction = \"log-only\"", "banaction = \"log-only\"\nbantime_increment_enabled = true");
     defer t.allocator.free(supported);
-    try std.fs.cwd().writeFile(.{ .sub_path = h.config_path, .data = supported });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = h.config_path, .data = supported });
     try h.startDaemon();
     try waitReady(&h);
     try h.writeLine(failure);
@@ -585,7 +592,7 @@ test "native daemon: invalid escalation refuses before state access and changed 
     _ = try h.stopDaemon();
     const changed = try std.mem.replaceOwned(u8, t.allocator, supported, "maxretry = 3", "maxretry = 2");
     defer t.allocator.free(changed);
-    try std.fs.cwd().writeFile(.{ .sub_path = h.config_path, .data = changed });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = h.config_path, .data = changed });
     try t.expectError(error.DaemonUnavailable, h.startDaemon());
     var store = try engine.native_store_mod.Store.open(t.allocator, h.state_path);
     defer store.close();
@@ -597,19 +604,19 @@ test "native daemon: only explicit recidive may use the bounded internal source"
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h);
-    const original = try std.fs.cwd().readFileAlloc(t.allocator, h.config_path, 8192);
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, h.config_path, t.allocator, .limited(8192));
     defer t.allocator.free(original);
     const invalid = try std.mem.replaceOwned(u8, t.allocator, original, "source = \"file\"", "source = \"internal\"");
     defer t.allocator.free(invalid);
-    try std.fs.cwd().writeFile(.{ .sub_path = h.config_path, .data = invalid });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = h.config_path, .data = invalid });
     try t.expectError(error.DaemonUnavailable, h.startDaemon());
-    try t.expectError(error.FileNotFound, std.fs.cwd().access(h.state_path, .{}));
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, h.state_path, .{}));
 
     {
-        var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-        defer file.close();
-        try file.writeAll(original);
-        try file.writeAll(
+        var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, original);
+        try file.writeStreamingAll(io,
             \\[jails.recidive]
             \\filter = "recidive"
             \\source = "internal"
@@ -625,7 +632,7 @@ test "native daemon: only explicit recidive may use the bounded internal source"
     defer t.allocator.free(jails);
     try t.expect(std.mem.indexOf(u8, jails, "\"name\":\"recidive\"") != null);
     try t.expect(std.mem.indexOf(u8, jails, "\"source\":\"internal\"") != null);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
 }
 
 const malformed_line = "untrusted request \xff client: 203.0.113.99\n";
@@ -645,15 +652,15 @@ fn expectMalformedDispositions(path: []const u8, decisions: i64) !void {
         expected_offset += line.len;
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(line, &hash, .{});
-        const query = try std.fmt.allocPrintZ(t.allocator, "SELECT count(*) FROM records WHERE disposition='time-eligible-receipt-encoding-replaced' AND raw_hash=x'{s}';", .{std.fmt.fmtSliceHexLower(&hash)});
+        const query = try std.fmt.allocPrintSentinel(t.allocator, "SELECT count(*) FROM records WHERE disposition='time-eligible-receipt-encoding-replaced' AND raw_hash=x'{s}';", .{&std.fmt.bytesToHex(hash, .lower)}, 0);
         defer t.allocator.free(query);
         const retained = try store.inspectInteger(query);
         if (index == 0) try t.expectEqual(@as(i64, 2), retained) else try t.expect(retained <= 2);
-        const decision_query = try std.fmt.allocPrintZ(t.allocator, "SELECT count(*) FROM records r JOIN retry_decisions d USING(jail,source,occurrence) WHERE r.raw_hash=x'{s}';", .{std.fmt.fmtSliceHexLower(&hash)});
+        const decision_query = try std.fmt.allocPrintSentinel(t.allocator, "SELECT count(*) FROM records r JOIN retry_decisions d USING(jail,source,occurrence) WHERE r.raw_hash=x'{s}';", .{&std.fmt.bytesToHex(hash, .lower)}, 0);
         defer t.allocator.free(decision_query);
         // Why: Only the damaged username keeps a valid failure and address; damage alone or a damaged address yields no decision.
         try t.expectEqual(@as(i64, if (index == 0) 2 else 0), try store.inspectInteger(decision_query));
-        const cursor_query = try std.fmt.allocPrintZ(t.allocator, "SELECT cursor FROM records WHERE raw_hash=x'{s}';", .{std.fmt.fmtSliceHexLower(&hash)});
+        const cursor_query = try std.fmt.allocPrintSentinel(t.allocator, "SELECT cursor FROM records WHERE raw_hash=x'{s}';", .{&std.fmt.bytesToHex(hash, .lower)}, 0);
         defer t.allocator.free(cursor_query);
         var stmt: ?*SqliteStatement = null;
         if (sqlite3_prepare_v2(@ptrCast(store.db), cursor_query, -1, &stmt, null) != 0 or stmt == null) return error.TestSqlFailed;
@@ -698,31 +705,32 @@ fn malformedCursorsComplete(store: *engine.native_store_mod.Store, after_restart
 }
 
 fn waitMalformedCursors(path: []const u8, after_restart: bool) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 8 * std.time.ns_per_s) {
         {
             var store = try engine.native_store_mod.Store.openReadOnly(t.allocator, path);
             defer store.close();
             if (try malformedCursorsComplete(&store, after_restart)) return;
         }
-        std.time.sleep(20 * std.time.ns_per_ms);
+        shared_module.clock.sleep(20 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 test "kernel: native daemon: malformed shared source advances durably and stays ready across restart" {
-    const enforcing = std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
+    const enforcing = sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") != null;
     if (enforcing) try enterNestedNetworkNamespace();
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();
     const good_path = try std.fmt.allocPrint(t.allocator, "{s}/good.log", .{h.tmp_abs});
     defer t.allocator.free(good_path);
-    var good = try std.fs.cwd().createFile(good_path, .{});
-    defer good.close();
+    var good = try std.Io.Dir.cwd().createFile(io, good_path, .{});
+    defer good.close(io);
     {
-        var conf = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-        defer conf.close();
-        try conf.writer().print(
+        var conf = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+        defer conf.close(io);
+        var conf_writer = conf.writerStreaming(io, &.{});
+        try conf_writer.interface.print(
             \\[global]
             \\native_ingestion = true
             \\state_file = "{s}"
@@ -730,14 +738,14 @@ test "kernel: native daemon: malformed shared source advances durably and stays 
             \\metrics_enabled = false
             \\
         , .{ h.state_path, h.socket_path });
-        if (enforcing) try conf.writer().print(
+        if (enforcing) try conf_writer.interface.print(
             \\firewall = "nftables"
             \\firewall_namespace = "/proc/{d}/ns/net"
             \\
         , .{linux.getpid()});
-        try conf.writeAll("[defaults]\nmaxretry = 1\nfindtime = 600\nbantime = 60\n");
-        try conf.writeAll(if (enforcing) "enforce = true\n" else "banaction = \"log-only\"\n");
-        for ([_][]const u8{ "sshd", "shared", "good" }) |name| try conf.writer().print(
+        try conf_writer.interface.writeAll("[defaults]\nmaxretry = 1\nfindtime = 600\nbantime = 60\n");
+        try conf_writer.interface.writeAll(if (enforcing) "enforce = true\n" else "banaction = \"log-only\"\n");
+        for ([_][]const u8{ "sshd", "shared", "good" }) |name| try conf_writer.interface.print(
             \\[jails.{s}]
             \\filter = "sshd"
             \\source = "file"
@@ -749,7 +757,7 @@ test "kernel: native daemon: malformed shared source advances durably and stays 
     try h.startDaemon();
     try waitReady(&h);
     try h.writeLine(damaged_prefix ++ failure);
-    try good.writeAll(failure ++ "\n");
+    try good.writeStreamingAll(io, failure ++ "\n");
     try waitStatus(&h, "\"decisions_total\":3");
     try waitMalformedCursors(h.state_path, false);
     try waitReady(&h);
@@ -767,20 +775,20 @@ test "kernel: native daemon: malformed shared source advances durably and stays 
         inspector = try engine.firewall.inspection.Inspector.open(t.allocator, .{ .id = installation.id, .transport = .nftables }, .{});
         if (inspector) |*reader| try waitKernelAddresses(reader, &.{first});
     }
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try expectMalformedDispositions(h.state_path, 3);
     try h.startDaemon();
     try waitReady(&h);
     try waitStatus(&h, "\"decisions_total\":3");
     try waitMalformedCursors(h.state_path, false);
     try h.writeLine(following_failure);
-    try good.writeAll(following_failure ++ "\n");
+    try good.writeStreamingAll(io, following_failure ++ "\n");
     try waitStatus(&h, "\"decisions_total\":6");
     try waitMalformedCursors(h.state_path, true);
     try waitReady(&h);
     try waitStatus(&h, "\"unhealthy_sources\":0");
     if (inspector) |*reader| try waitKernelAddresses(reader, &.{ first, second });
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try expectMalformedDispositions(h.state_path, 6);
 }
 
@@ -790,11 +798,12 @@ test "native daemon: oversized source isolates its jail while independent file d
     try writeConfig(&h);
     const good_path = try std.fmt.allocPrint(t.allocator, "{s}/good.log", .{h.tmp_abs});
     defer t.allocator.free(good_path);
-    var good = try std.fs.cwd().createFile(good_path, .{});
-    defer good.close();
-    var conf = try std.fs.cwd().openFile(h.config_path, .{ .mode = .write_only });
-    try conf.seekFromEnd(0);
-    try conf.writer().print(
+    var good = try std.Io.Dir.cwd().createFile(io, good_path, .{});
+    defer good.close(io);
+    var conf = try std.Io.Dir.cwd().openFile(io, h.config_path, .{ .mode = .write_only });
+    var conf_writer = conf.writer(io, &.{});
+    try conf_writer.seekTo(try conf.length(io));
+    try conf_writer.interface.print(
         \\
         \\[jails.good]
         \\filter = "sshd"
@@ -804,12 +813,12 @@ test "native daemon: oversized source isolates its jail while independent file d
         \\logpath = ["{s}"]
         \\
     , .{good_path});
-    conf.close();
+    conf.close(io);
     try h.startDaemon();
     try waitStatus(&h, "\"state\":\"log-only\"");
-    try h.writeLine(&([_]u8{'x'} ** 2048));
+    try h.writeLine(&(@as([2048]u8, @splat('x'))));
     try waitStatus(&h, "\"state\":\"degraded\"");
-    try good.writeAll(failure ++ "\n");
+    try good.writeStreamingAll(io, failure ++ "\n");
     try waitStatus(&h, "\"decisions_total\":1");
     try waitStatus(&h, "\"storage\":\"healthy\"");
     const jails = try h.sendCommand(.{ .list_jails = {} });
@@ -841,10 +850,10 @@ test "native daemon: oversized source isolates its jail while independent file d
         .{ .format = "table", .command = "jails", .needle = cause_text },
     };
     for (checks) |check| {
-        const result = try std.process.Child.run(.{ .allocator = t.allocator, .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", check.format, check.command }, .max_output_bytes = 65536 });
+        const result = try std.process.run(t.allocator, io, .{ .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", check.format, check.command }, .stdout_limit = .limited(65536), .stderr_limit = .limited(65536) });
         defer t.allocator.free(result.stdout);
         defer t.allocator.free(result.stderr);
-        if (!std.meta.eql(std.process.Child.Term{ .Exited = 0 }, result.term)) {
+        if (!std.meta.eql(std.process.Child.Term{ .exited = 0 }, result.term)) {
             std.debug.print("native daemon: delivered {s} {s} expected exit 0; actual term {any}; stderr first {d}/{d} bytes: {s}\n", .{ check.format, check.command, result.term, @min(result.stderr.len, 2048), result.stderr.len, result.stderr[0..@min(result.stderr.len, 2048)] });
             return error.TestExpectedEqual;
         }
@@ -874,10 +883,10 @@ test "native daemon: delivered client renders native status jails version and de
     const commands = [_][]const u8{ "status", "jails", "version", "list" };
     const expected = [_][]const u8{ "log-only", "sshd", "daemon\t" ++ engine.version, "203.0.113.7" };
     for (commands, expected) |command, text| {
-        const result = try std.process.Child.run(.{ .allocator = t.allocator, .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", "plain", command }, .max_output_bytes = 65536 });
+        const result = try std.process.run(t.allocator, io, .{ .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", "plain", command }, .stdout_limit = .limited(65536), .stderr_limit = .limited(65536) });
         defer t.allocator.free(result.stdout);
         defer t.allocator.free(result.stderr);
-        try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, result.term);
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
         try t.expect(std.mem.indexOf(u8, result.stdout, text) != null);
         try t.expect(std.mem.indexOf(u8, result.stdout, "could not parse") == null);
     }
@@ -889,10 +898,11 @@ test "native daemon: retained rotation and detected copytruncate preserve retry 
     defer h.deinit();
     try writeConfig(&h);
     {
-        var config = try std.fs.cwd().openFile(h.config_path, .{ .mode = .write_only });
-        defer config.close();
-        try config.seekFromEnd(0);
-        try config.writeAll("on_truncation = \"restart\"\n");
+        var config = try std.Io.Dir.cwd().openFile(io, h.config_path, .{ .mode = .write_only });
+        defer config.close(io);
+        var config_writer = config.writer(io, &.{});
+        try config_writer.seekTo(try config.length(io));
+        try config_writer.interface.writeAll("on_truncation = \"restart\"\n");
     }
     try h.startDaemon();
     try waitStatus(&h, "\"state\":\"log-only\"");
@@ -901,30 +911,32 @@ test "native daemon: retained rotation and detected copytruncate preserve retry 
     try waitRevision(&h, 3);
     const rotated = try std.fmt.allocPrint(t.allocator, "{s}.1", .{h.log_path});
     defer t.allocator.free(rotated);
-    var old = try std.fs.cwd().openFile(h.log_path, .{ .mode = .write_only });
-    defer old.close();
-    try old.seekFromEnd(0);
-    try std.fs.cwd().rename(h.log_path, rotated);
-    var replacement = try std.fs.cwd().createFile(h.log_path, .{});
-    defer replacement.close();
-    try old.writeAll(failure ++ "\n");
-    try replacement.writeAll(failure ++ "\n");
+    var old = try std.Io.Dir.cwd().openFile(io, h.log_path, .{ .mode = .write_only });
+    defer old.close(io);
+    var old_writer = old.writer(io, &.{});
+    try old_writer.seekTo(try old.length(io));
+    try std.Io.Dir.cwd().rename(h.log_path, std.Io.Dir.cwd(), rotated, io);
+    var replacement = try std.Io.Dir.cwd().createFile(io, h.log_path, .{});
+    defer replacement.close(io);
+    var replacement_writer = replacement.writer(io, &.{});
+    try old_writer.interface.writeAll(failure ++ "\n");
+    try replacement_writer.interface.writeAll(failure ++ "\n");
     try waitRevision(&h, 6);
     try waitStatus(&h, "\"decisions_total\":1");
     const expiry = try savedDeadline(&h);
-    try replacement.setEndPos(0);
-    try replacement.seekTo(0);
-    try replacement.writeAll("ignored\n");
+    try replacement.setLength(io, 0);
+    try replacement_writer.seekTo(0);
+    try replacement_writer.interface.writeAll("ignored\n");
     try waitRevision(&h, 8);
     try waitStatus(&h, "\"loss_events\":1");
-    try std.posix.kill(h.child.?.id, std.posix.SIG.KILL);
-    try t.expectEqual(std.process.Child.Term{ .Signal = std.posix.SIG.KILL }, try h.child.?.wait());
+    try std.posix.kill(h.child.?.id.?, std.posix.SIG.KILL);
+    try t.expectEqual(std.process.Child.Term{ .signal = std.posix.SIG.KILL }, try h.child.?.wait(io));
     h.child = null;
     try h.startDaemon();
     try waitStatus(&h, "\"state\":\"log-only\"");
     try waitRevision(&h, 8);
     try t.expectEqual(expiry, try savedDeadline(&h));
-    try old.writeAll("ignored\n");
+    try old_writer.interface.writeAll("ignored\n");
     try waitRevision(&h, 9);
     try t.expectEqual(expiry, try savedDeadline(&h));
     _ = try h.stopDaemon();
@@ -953,14 +965,14 @@ test "native daemon: killed writer pause and downtime rotation retain unacknowle
     try h.writeLine(failure);
     try waitStatus(&h, "\"storage\":\"paused\"");
     try t.expectEqual(@as(u64, 3), try blocker.revision("sshd"));
-    try std.posix.kill(h.child.?.id, std.posix.SIG.KILL);
-    try t.expectEqual(std.process.Child.Term{ .Signal = std.posix.SIG.KILL }, try h.child.?.wait());
+    try std.posix.kill(h.child.?.id.?, std.posix.SIG.KILL);
+    try t.expectEqual(std.process.Child.Term{ .signal = std.posix.SIG.KILL }, try h.child.?.wait(io));
     h.child = null;
     const rotated = try std.fmt.allocPrint(t.allocator, "{s}.1", .{h.log_path});
     defer t.allocator.free(rotated);
-    try std.fs.cwd().rename(h.log_path, rotated);
-    const replacement = try std.fs.cwd().createFile(h.log_path, .{});
-    replacement.close();
+    try std.Io.Dir.cwd().rename(h.log_path, std.Io.Dir.cwd(), rotated, io);
+    const replacement = try std.Io.Dir.cwd().createFile(io, h.log_path, .{});
+    replacement.close(io);
     try t.expectEqual(@as(c_int, 0), blocker.api.exec(blocker.db, "ROLLBACK;", null, null, null));
     locked = false;
     try h.startDaemon();

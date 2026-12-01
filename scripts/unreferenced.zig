@@ -53,14 +53,14 @@ const Finding = struct {
     }
 };
 
-pub fn main() !void {
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+pub fn main(init: std.process.Init) !void {
+    var arena_state = std.heap.ArenaAllocator.init(init.gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    const args = try std.process.argsAlloc(a);
+    const args = try init.minimal.args.toSlice(a);
     var why: ?[]const u8 = null;
-    var inputs = std.ArrayList([]const u8).init(a);
+    var inputs = std.array_list.Managed([]const u8).init(a);
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--why")) {
@@ -71,18 +71,18 @@ pub fn main() !void {
     }
     if (inputs.items.len < 2) return error.UsageBuildFileThenFolders;
 
-    var paths = std.ArrayList([]const u8).init(a);
+    var paths = std.array_list.Managed([]const u8).init(a);
     try paths.append(try std.fs.path.resolve(a, &.{inputs.items[0]}));
-    for (inputs.items[1..]) |folder| try collect(a, folder, &paths);
+    for (inputs.items[1..]) |folder| try collect(a, init.io, folder, &paths);
 
     var by_path = std.StringHashMap(usize).init(a);
     for (paths.items, 0..) |path, file| try by_path.put(path, file);
 
     const files = try a.alloc(File, paths.items.len);
-    for (paths.items, 0..) |path, file| files[file] = try load(a, path, by_path);
+    for (paths.items, 0..) |path, file| files[file] = try load(a, init.io, path, by_path);
     try markRoots(a, &files[0], files, by_path);
 
-    var findings = std.ArrayList(Finding).init(a);
+    var findings = std.array_list.Managed(Finding).init(a);
     var global = Counts.init(a);
     var pass: usize = 1;
     // Why: A dead referrer keeps its target looking alive, so each pass drops what the last one found and counts again.
@@ -117,8 +117,9 @@ pub fn main() !void {
     }
     std.mem.sort(Finding, findings.items, {}, Finding.before);
 
-    var buffered = std.io.bufferedWriter(std.io.getStdOut().writer());
-    const out = buffered.writer();
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    const out = &stdout.interface;
     if (why) |target| {
         try explain(a, out, files, by_path, target);
     } else {
@@ -129,30 +130,30 @@ pub fn main() !void {
         }
         try out.print("unreferenced: {d} findings in {d} files read, {d} passes\n", .{ findings.items.len, files.len, pass });
     }
-    try buffered.flush();
+    try out.flush();
 }
 
-fn collect(a: std.mem.Allocator, folder: []const u8, paths: *std.ArrayList([]const u8)) !void {
-    var dir = try std.fs.cwd().openDir(folder, .{ .iterate = true });
-    defer dir.close();
+fn collect(a: std.mem.Allocator, io: std.Io, folder: []const u8, paths: *std.array_list.Managed([]const u8)) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    defer dir.close(io);
     var walker = try dir.walk(a);
     defer walker.deinit();
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         try paths.append(try std.fs.path.resolve(a, &.{ folder, entry.path }));
     }
 }
 
-fn load(a: std.mem.Allocator, path: []const u8, by_path: std.StringHashMap(usize)) !File {
-    const source = try std.fs.cwd().readFileAllocOptions(a, path, max_source_bytes, null, @alignOf(u8), 0);
-    const tree = try Ast.parse(a, source, .zig);
+fn load(a: std.mem.Allocator, io: std.Io, path: []const u8, by_path: std.StringHashMap(usize)) !File {
+    const source = try std.Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(max_source_bytes + 1), .of(u8), 0);
+    const tree = try Ast.parse(a, source, .{ .mode = .zig });
     if (tree.errors.len != 0) {
         std.debug.print("unreferenced: {s} does not parse\n", .{path});
         return error.SourceDoesNotParse;
     }
     const tags = tree.tokens.items(.tag);
 
-    var imports = std.ArrayList(Import).init(a);
+    var imports = std.array_list.Managed(Import).init(a);
     for (tags, 0..) |tag, at| {
         if (tag != .string_literal or at < 2 or tags[at - 2] != .builtin) continue;
         const token: Ast.TokenIndex = @intCast(at);
@@ -163,9 +164,10 @@ fn load(a: std.mem.Allocator, path: []const u8, by_path: std.StringHashMap(usize
         if (by_path.get(resolved)) |target| try imports.append(.{ .token = token, .target = target });
     }
 
-    var declarations = std.ArrayList(Declaration).init(a);
-    var node: Ast.Node.Index = 0;
-    while (node < tree.nodes.len) : (node += 1) {
+    var declarations = std.array_list.Managed(Declaration).init(a);
+    var at: u32 = 0;
+    while (at < tree.nodes.len) : (at += 1) {
+        const node: Ast.Node.Index = @fromBackingInt(at);
         var container_buffer: [2]Ast.Node.Index = undefined;
         const container = tree.fullContainerDecl(&container_buffer, node) orelse continue;
         for (container.ast.members) |member| {
@@ -205,7 +207,7 @@ fn markRoots(a: std.mem.Allocator, build_file: *File, files: []File, by_path: st
 
 // Does:  Marks live every file reachable from a root through imports that sit outside dead declarations, recording who reached it.
 fn reach(a: std.mem.Allocator, files: []File) !void {
-    var queue = std.ArrayList(usize).init(a);
+    var queue = std.array_list.Managed(usize).init(a);
     for (files, 0..) |*file, at| {
         file.live = file.root;
         file.parent = null;
@@ -263,15 +265,15 @@ fn ownMentions(file: *const File, declaration: Declaration, name: []const u8) u3
 }
 
 // Does:  Answers --why: for a file, the import chain from a build root; for a name, where live code mentions it.
-fn explain(a: std.mem.Allocator, out: anytype, files: []File, by_path: std.StringHashMap(usize), target: []const u8) !void {
+fn explain(a: std.mem.Allocator, out: *std.Io.Writer, files: []File, by_path: std.StringHashMap(usize), target: []const u8) !void {
     if (by_path.get(try std.fs.path.resolve(a, &.{target}))) |wanted| {
         if (!files[wanted].live) return out.print("{s}: no build root reaches this file\n", .{files[wanted].path});
-        var chain = std.ArrayList(usize).init(a);
+        var chain = std.array_list.Managed(usize).init(a);
         var at: ?usize = wanted;
         while (at) |file| : (at = files[file].parent) try chain.append(file);
         std.mem.reverse(usize, chain.items);
         for (chain.items, 0..) |file, depth| {
-            try out.writeByteNTimes(' ', depth * 2);
+            try out.splatByteAll(' ', depth * 2);
             try out.print("{s}{s}\n", .{ files[file].path, if (depth == 0) " (build root)" else "" });
         }
         return;

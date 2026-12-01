@@ -36,7 +36,7 @@ pub const Profile = struct {
         const values = fields orelse return .origin_missing;
         if (values.len > 256) return .origin_ambiguous;
         const names = [_][]const u8{ "_MACHINE_ID", "_UID", "_EXE", "_TRANSPORT" };
-        var found = [_]?[]const u8{null} ** names.len;
+        var found = @as([names.len]?[]const u8, @splat(null));
         for (values) |field| for (names, 0..) |name, index| {
             if (std.mem.eql(u8, field.name, name)) {
                 if (found[index] != null) return .origin_ambiguous;

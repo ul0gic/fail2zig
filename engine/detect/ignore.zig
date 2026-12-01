@@ -63,9 +63,9 @@ pub const Snapshot = struct {
     fn buildVersion(allocator: std.mem.Allocator, options: Options, entries: []Entry, format_version: u16) !*Snapshot {
         const owner = try allocator.create(Snapshot);
         errdefer allocator.destroy(owner);
-        var bytes = std.ArrayList(u8).init(allocator);
+        var bytes = std.array_list.Managed(u8).init(allocator);
         errdefer bytes.deinit();
-        var header = [_]u8{0} ** 80;
+        var header = @as([80]u8, @splat(0));
         @memcpy(header[0..4], "F2NI");
         std.mem.writeInt(u16, header[4..6], format_version, .little);
         header[6] = @intFromBool(options.self_required);

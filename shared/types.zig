@@ -62,12 +62,7 @@ pub const IpAddress = union(enum) {
         }
     }
 
-    pub fn format(
-        self: IpAddress,
-        comptime _: []const u8,
-        _: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
+    pub fn format(self: IpAddress, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .ipv4 => |v| try writer.print("{}.{}.{}.{}", .{
                 (v >> 24) & 0xff,
@@ -108,12 +103,130 @@ pub const IpAddress = union(enum) {
         return (result << 8) | current;
     }
 
-    fn parseIpv6(s: []const u8) ?u128 {
-        const addr = std.net.Ip6Address.parse(s, 0) catch return null;
-        return std.mem.readInt(u128, &addr.sa.addr, .big);
+    // Does:  Parses IPv6 text by the daemon's own fixed rules, so a library change cannot alter which address a log line names.
+    pub fn parseIpv6(s: []const u8) ?u128 {
+        const parsed = parseIpv6Scoped(s) orelse return null;
+        return std.mem.readInt(u128, &parsed.bytes, .big);
     }
 
-    fn formatIpv6(v: u128, writer: anytype) !void {
+    // Does:  Parses a literal IPv4 or IPv6 address, with an optional numeric `%scope`, into the library's address type.
+    // Holds: Accepts and rejects exactly what Zig 0.14.1 std.net.Address.parseIp did, so a saved configuration keeps loading.
+    pub fn parseSocketAddress(text: []const u8, port: u16) ?std.Io.net.IpAddress {
+        if (parseMappedIpv4(text)) |bytes| return .{ .ip4 = .{ .bytes = bytes, .port = port } };
+        const parsed = parseIpv6Scoped(text) orelse return null;
+        return .{ .ip6 = .{ .bytes = parsed.bytes, .port = port, .interface = .{ .index = parsed.scope } } };
+    }
+
+    const ScopedIpv6 = struct { bytes: [16]u8, scope: u32 };
+
+    // Holds: Accepts and rejects exactly the texts Zig 0.14.1 std.net.Ip6Address.parse did and yields the same sixteen bytes.
+    fn parseIpv6Scoped(buf: []const u8) ?ScopedIpv6 {
+        var out: [16]u8 = undefined;
+        var ip_slice: []u8 = out[0..];
+        var tail: [16]u8 = undefined;
+        var scope: u32 = 0;
+        var x: u16 = 0;
+        var saw_any_digits = false;
+        var index: u8 = 0;
+        var scope_id = false;
+        var abbrv = false;
+        for (buf, 0..) |c, i| {
+            if (scope_id) {
+                if (c < '0' or c > '9') return null;
+                const scaled = @mulWithOverflow(scope, 10);
+                if (scaled[1] != 0) return null;
+                const summed = @addWithOverflow(scaled[0], c - '0');
+                if (summed[1] != 0) return null;
+                scope = summed[0];
+            } else if (c == ':') {
+                if (!saw_any_digits) {
+                    if (abbrv) return null;
+                    if (i != 0) abbrv = true;
+                    @memset(ip_slice[index..], 0);
+                    ip_slice = tail[0..];
+                    index = 0;
+                    continue;
+                }
+                if (index == 14) return null;
+                ip_slice[index] = @truncate(x >> 8);
+                index += 1;
+                ip_slice[index] = @truncate(x);
+                index += 1;
+                x = 0;
+                saw_any_digits = false;
+            } else if (c == '%') {
+                if (!saw_any_digits) return null;
+                scope_id = true;
+                saw_any_digits = false;
+            } else if (c == '.') {
+                if (!abbrv or ip_slice[0] != 0xff or ip_slice[1] != 0xff) return null;
+                const start_index = std.mem.lastIndexOfScalar(u8, buf[0..i], ':').? + 1;
+                const mapped = parseMappedIpv4(buf[start_index..]) orelse return null;
+                out[10] = 0xff;
+                out[11] = 0xff;
+                out[12..16].* = mapped;
+                return .{ .bytes = out, .scope = scope };
+            } else {
+                const digit = std.fmt.charToDigit(c, 16) catch return null;
+                const scaled = @mulWithOverflow(x, 16);
+                if (scaled[1] != 0) return null;
+                const summed = @addWithOverflow(scaled[0], digit);
+                if (summed[1] != 0) return null;
+                x = summed[0];
+                saw_any_digits = true;
+            }
+        }
+        if (!saw_any_digits and !abbrv) return null;
+        if (!abbrv and index < 14) return null;
+        if (index == 14) {
+            ip_slice[14] = @truncate(x >> 8);
+            ip_slice[15] = @truncate(x);
+            return .{ .bytes = out, .scope = scope };
+        }
+        ip_slice[index] = @truncate(x >> 8);
+        index += 1;
+        ip_slice[index] = @truncate(x);
+        index += 1;
+        @memcpy(out[16 - index ..][0..index], ip_slice[0..index]);
+        return .{ .bytes = out, .scope = scope };
+    }
+
+    // Holds: Dotted IPv4 text follows the 0.14.1 rules: four decimal octets, no leading zero, nothing after.
+    fn parseMappedIpv4(buf: []const u8) ?[4]u8 {
+        var out: [4]u8 = undefined;
+        var x: u8 = 0;
+        var index: u8 = 0;
+        var saw_any_digits = false;
+        var has_zero_prefix = false;
+        for (buf) |c| {
+            if (c == '.') {
+                if (!saw_any_digits or index == 3) return null;
+                out[index] = x;
+                index += 1;
+                x = 0;
+                saw_any_digits = false;
+                has_zero_prefix = false;
+            } else if (c >= '0' and c <= '9') {
+                if (c == '0' and !saw_any_digits) {
+                    has_zero_prefix = true;
+                } else if (has_zero_prefix) {
+                    return null;
+                }
+                saw_any_digits = true;
+                x = std.math.mul(u8, x, 10) catch return null;
+                x = std.math.add(u8, x, c - '0') catch return null;
+            } else {
+                return null;
+            }
+        }
+        if (index == 3 and saw_any_digits) {
+            out[index] = x;
+            return out;
+        }
+        return null;
+    }
+
+    fn formatIpv6(v: u128, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var groups: [8]u16 = undefined;
         inline for (0..8) |i| {
             const shift: u7 = @intCast((7 - i) * 16);
@@ -178,7 +291,7 @@ pub const IgnoreEntry = struct {
             std.fmt.parseInt(u8, text[index + 1 ..], 10) catch return error.InvalidPrefix
         else
             null;
-        var address = [_]u8{0} ** 16;
+        var address: [16]u8 = @splat(0);
         switch (ip) {
             .ipv4 => |bits| {
                 const prefix = requested orelse 32;
@@ -205,9 +318,9 @@ pub const IgnoreEntry = struct {
     pub fn canonical(self: IgnoreEntry, buf: *[64]u8) []const u8 {
         const full_prefix: u8 = if (self.family == .v4) 32 else 128;
         const printed = if (self.prefix == full_prefix)
-            std.fmt.bufPrint(buf, "{}", .{self.network()})
+            std.fmt.bufPrint(buf, "{f}", .{self.network()})
         else
-            std.fmt.bufPrint(buf, "{}/{d}", .{ self.network(), self.prefix });
+            std.fmt.bufPrint(buf, "{f}/{d}", .{ self.network(), self.prefix });
         // Why: The longest text is a 39-byte IPv6 address plus "/128", so the 64-byte buffer cannot overflow.
         return printed catch unreachable;
     }
@@ -220,7 +333,7 @@ pub const IgnoreEntry = struct {
     }
 
     pub fn order(a: IgnoreEntry, b: IgnoreEntry) std.math.Order {
-        const family = std.math.order(@intFromEnum(a.family), @intFromEnum(b.family));
+        const family = std.math.order(@backingInt(a.family), @backingInt(b.family));
         if (family != .eq) return family;
         const address = std.mem.order(u8, &a.address, &b.address);
         if (address != .eq) return address;
@@ -264,7 +377,7 @@ pub const TimedEntry = struct {
 };
 
 pub const JailId = struct {
-    bytes: [max_len]u8 = [_]u8{0} ** max_len,
+    bytes: [max_len]u8 = @splat(0),
     len: u8 = 0,
 
     pub const max_len: usize = 64;
@@ -288,12 +401,36 @@ pub const JailId = struct {
         return std.mem.eql(u8, a.bytes[0..a.len], b.bytes[0..b.len]);
     }
 
-    pub fn format(
-        self: JailId,
-        comptime _: []const u8,
-        _: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
+    pub fn format(self: JailId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll(self.bytes[0..self.len]);
     }
 };
+
+// Does:  Bytes printed with `{f}` as the inside of a quoted string: escapes control and non-ASCII bytes as \xNN and one kind of quote.
+pub const EscapedBytes = struct {
+    bytes: []const u8,
+    single_quoted: bool,
+
+    // Holds: Output is byte-identical to Zig 0.14.1 std.zig.fmtEscapes, `{}` when single_quoted is false and `{'}` when true.
+    pub fn format(self: EscapedBytes, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const hex = "0123456789abcdef";
+        for (self.bytes) |byte| switch (byte) {
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            '\\' => try writer.writeAll("\\\\"),
+            '"' => if (self.single_quoted) try writer.writeByte('"') else try writer.writeAll("\\\""),
+            '\'' => if (self.single_quoted) try writer.writeAll("\\'") else try writer.writeByte('\''),
+            ' ', '!', '#'...'&', '('...'[', ']'...'~' => try writer.writeByte(byte),
+            else => try writer.writeAll(&.{ '\\', 'x', hex[byte >> 4], hex[byte & 0x0f] }),
+        };
+    }
+};
+
+pub fn fmtEscapes(bytes: []const u8) EscapedBytes {
+    return .{ .bytes = bytes, .single_quoted = false };
+}
+
+pub fn fmtEscapesSingleQuote(bytes: []const u8) EscapedBytes {
+    return .{ .bytes = bytes, .single_quoted = true };
+}

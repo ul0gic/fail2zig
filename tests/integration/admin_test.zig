@@ -4,6 +4,9 @@
 // Holds: Cases that touch firewall rules require a network namespace other than F2Z_NATIVE_PARENT_NETNS, then unshare a fresh one.
 
 const std = @import("std");
+const io = std.testing.io;
+const shared_module = @import("shared");
+const sys = @import("shared").sys;
 const harness = @import("harness.zig");
 
 const t = std.testing;
@@ -29,17 +32,18 @@ const AdminWireResponse = struct {
 };
 
 fn run(a: std.mem.Allocator, argv: []const []const u8) !Run {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = argv, .max_output_bytes = 1 << 20 });
+    const r = try std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) });
     return .{ .code = switch (r.term) {
-        .Exited => |c| c,
+        .exited => |c| c,
         else => 255,
     }, .stdout = r.stdout, .stderr = r.stderr };
 }
 
 fn writeConfig(h: *harness.Harness) !void {
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -60,7 +64,7 @@ fn writeConfig(h: *harness.Harness) !void {
 }
 
 fn admin(a: std.mem.Allocator, h: *harness.Harness, argv: []const []const u8) !Run {
-    var full = std.ArrayList([]const u8).init(a);
+    var full = std.array_list.Managed([]const u8).init(a);
     defer full.deinit();
     try full.appendSlice(&.{ exe, "--socket", h.socket_path, "--timeout", "5000", "--output", "json" });
     try full.appendSlice(argv);
@@ -69,12 +73,17 @@ fn admin(a: std.mem.Allocator, h: *harness.Harness, argv: []const []const u8) !R
 
 fn sendAdminFrame(a: std.mem.Allocator, h: *harness.Harness, request_id: [32]u8, body: []const u8) !AdminWireResponse {
     const shared = @import("shared");
-    const stream = try std.net.connectUnixSocket(h.socket_path);
-    defer stream.close();
+    const stream = try (try std.Io.net.UnixAddress.init(h.socket_path)).connect(io);
+    defer stream.close(io);
     const timeout = std.posix.timeval{ .sec = 5, .usec = 0 };
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-    try shared.protocol.serializeCommand(.{ .admin_v1 = .{ .request_id = request_id, .body = try shared.Command.Body.init(body) } }, stream.writer());
-    const response = try shared.protocol.deserializeResponse(stream.reader(), a);
+    try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+    var stream_write_buffer: [4096]u8 = undefined;
+    var stream_writer = stream.writer(io, &stream_write_buffer);
+    try shared.protocol.serializeCommand(.{ .admin_v1 = .{ .request_id = request_id, .body = try shared.Command.Body.init(body) } }, &stream_writer.interface);
+    try stream_writer.interface.flush();
+    var stream_read_buffer: [4096]u8 = undefined;
+    var stream_reader = stream.reader(io, &stream_read_buffer);
+    const response = try shared.protocol.deserializeResponse(&stream_reader.interface, a);
     return switch (response) {
         .ok => |ok| .{ .code = 200, .body = ok.payload },
         .err => |err| .{ .code = err.code, .body = err.message },
@@ -88,34 +97,34 @@ fn generationFromStatus(status: []const u8) ![]const u8 {
 }
 
 fn waitHealthy(h: *harness.Harness) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if (std.mem.indexOf(u8, s, "\"storage\":\"healthy\"") != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitListContains(h: *harness.Harness, needle: []const u8, timeout_ms: u64) !bool {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const listing = try h.queryList();
         defer t.allocator.free(listing);
         if (std.mem.indexOf(u8, listing, needle) != null) return true;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return false;
 }
 
 fn waitRecords(h: *harness.Harness, minimum: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 10 * std.time.ns_per_s) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if ((harness.parseJsonUintField(s, "committed_records") orelse 0) >= minimum) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -138,12 +147,17 @@ test "admin: prefix without address returns 400 and keeps serving" {
     const start = (std.mem.indexOf(u8, status, "\"generation\":\"") orelse return error.MissingField) + 14;
     var buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&buffer, "{{\"schema_version\":1,\"kind\":\"group_pause\",\"jail\":\"sshd\",\"prefix\":8,\"expected_generation\":\"{s}\",\"expected_mutation_revision\":0}}", .{status[start .. start + 64]});
-    const stream = try std.net.connectUnixSocket(h.socket_path);
-    defer stream.close();
+    const stream = try (try std.Io.net.UnixAddress.init(h.socket_path)).connect(io);
+    defer stream.close(io);
     const timeout = std.posix.timeval{ .sec = 2, .usec = 0 };
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-    try shared.protocol.serializeCommand(.{ .admin_v1 = .{ .request_id = [_]u8{32} ** 32, .body = try shared.Command.Body.init(body) } }, stream.writer());
-    const response = try shared.protocol.deserializeResponse(stream.reader(), a);
+    try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+    var stream_write_buffer: [4096]u8 = undefined;
+    var stream_writer = stream.writer(io, &stream_write_buffer);
+    try shared.protocol.serializeCommand(.{ .admin_v1 = .{ .request_id = @as([32]u8, @splat(32)), .body = try shared.Command.Body.init(body) } }, &stream_writer.interface);
+    try stream_writer.interface.flush();
+    var stream_read_buffer: [4096]u8 = undefined;
+    var stream_reader = stream.reader(io, &stream_read_buffer);
+    const response = try shared.protocol.deserializeResponse(&stream_reader.interface, a);
     switch (response) {
         .err => |err| {
             defer a.free(err.message);
@@ -177,7 +191,7 @@ test "admin: unrecorded outcome is uncertain and the request remains fresh" {
     const generation = try generationFromStatus(status);
     var body_buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"schema_version\":1,\"kind\":\"group_pause\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":0}}", .{generation});
-    const request_id = [_]u8{25} ** 32;
+    const request_id = @as([32]u8, @splat(25));
 
     const engine = @import("engine");
     var probe = try engine.native_store_mod.Store.open(a, h.state_path);
@@ -212,7 +226,7 @@ test "admin: unrecorded outcome is uncertain and the request remains fresh" {
 
 test "admin: pause suppresses decisions while consuming records, resume re-admits, state survives restart" {
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h);
@@ -242,7 +256,7 @@ test "admin: pause suppresses decisions while consuming records, resume re-admit
     try waitRecords(&h, committed + 3);
     try t.expect(!try waitListContains(&h, "203.0.113.7", 1500));
 
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try h.startDaemon();
     try waitHealthy(&h);
     const after = try admin(a, &h, &.{"jails"});
@@ -336,7 +350,7 @@ test "admin: pause suppresses decisions while consuming records, resume re-admit
 
 test "admin: log-only bans are rejected, unknown jails are absent, legacy ids and stale revisions are refused" {
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h);
@@ -386,7 +400,7 @@ test "admin: log-only bans are rejected, unknown jails are absent, legacy ids an
     const gen_start = (std.mem.indexOf(u8, status, "\"generation\":\"") orelse return error.MissingField) + 14;
     const generation = status[gen_start .. gen_start + 64];
     const body = try std.fmt.bufPrint(&stale_body, "{{\"schema_version\":1,\"kind\":\"group_pause\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":99}}", .{generation});
-    const request = @import("shared").Command.Request{ .request_id = [_]u8{9} ** 32, .body = try @import("shared").Command.Body.init(body) };
+    const request = @import("shared").Command.Request{ .request_id = @as([32]u8, @splat(9)), .body = try @import("shared").Command.Body.init(body) };
     try t.expectError(error.UnexpectedResponse, h.sendCommand(.{ .admin_v1 = request }));
     const jails = try admin(a, &h, &.{"jails"});
     defer jails.deinit(a);
@@ -396,9 +410,10 @@ test "admin: log-only bans are rejected, unknown jails are absent, legacy ids an
 const linux = std.os.linux;
 
 fn writeEnforcingConfigForBackend(h: *harness.Harness, bantime: u32, backend: []const u8) !void {
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -425,9 +440,10 @@ fn writeEnforcingConfig(h: *harness.Harness, bantime: u32) !void {
 }
 
 fn writeOverlapConfig(h: *harness.Harness, bantime: u32) !void {
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -463,10 +479,10 @@ fn kernelHas(a: std.mem.Allocator, needle: []const u8) !bool {
 }
 
 fn waitKernel(a: std.mem.Allocator, needle: []const u8, present: bool, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if (try kernelHas(a, needle) == present) return;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -479,22 +495,22 @@ fn nftKernelHas(a: std.mem.Allocator, needle: []const u8) !bool {
 }
 
 fn waitNftKernel(a: std.mem.Allocator, needle: []const u8, present: bool, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if (try nftKernelHas(a, needle) == present) return;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitReady(h: *harness.Harness, timeout_ms: u64) !void {
     const shared = @import("shared");
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const health = try h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") });
         defer t.allocator.free(health);
         if (std.mem.indexOf(u8, health, "\"ready\":true") != null) return;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -504,18 +520,18 @@ fn waitStatus(h: *harness.Harness, needle: []const u8) !void {
 }
 
 fn waitStatusFor(h: *harness.Harness, needle: []const u8, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const s = try h.queryStatus();
         defer t.allocator.free(s);
         if (std.mem.indexOf(u8, s, needle) != null) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitListCount(h: *harness.Harness, expected: usize, timeout_ms: u64) ![]const u8 {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const listing = try h.queryList();
         const parsed = parseValue(t.allocator, listing) catch {
@@ -526,18 +542,18 @@ fn waitListCount(h: *harness.Harness, expected: usize, timeout_ms: u64) ![]const
         parsed.deinit();
         if (count == expected) return listing;
         t.allocator.free(listing);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
 
 fn waitActiveBans(h: *harness.Harness, expected: u32, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         const status = try h.queryStatus();
         defer t.allocator.free(status);
         if ((harness.parseJsonUintField(status, "active_bans") orelse std.math.maxInt(u32)) == expected) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -551,12 +567,12 @@ fn ownerExpiry(items: []const std.json.Value, jail: []const u8) !i64 {
 }
 
 test "kernel: admin: nftables network ban list and unban preserve CIDR" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
+    const current = namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &namespace_buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 
     const a = t.allocator;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
@@ -581,7 +597,7 @@ test "kernel: admin: nftables network ban list and unban preserve CIDR" {
 }
 
 fn waitOverlapJailBans(h: *harness.Harness, sshd: u32, secondary: u32) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < 5 * std.time.ns_per_s) {
         const listed = try admin(t.allocator, h, &.{"jails"});
         defer listed.deinit(t.allocator);
@@ -599,7 +615,7 @@ fn waitOverlapJailBans(h: *harness.Harness, sshd: u32, secondary: u32) !void {
             if (std.mem.eql(u8, name, "secondary")) second = count.integer == @as(i64, secondary);
         }
         if (first and second) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -617,12 +633,12 @@ fn expectKernelHostRules(a: std.mem.Allocator, address: []const u8, expected: us
 }
 
 test "kernel: admin: shared-owner unban preserves finite and permanent protection" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
+    const current = namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &namespace_buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 
     const a = t.allocator;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
@@ -670,7 +686,7 @@ test "kernel: admin: shared-owner unban preserves finite and permanent protectio
     try waitOverlapJailBans(&h, 1, 1);
     try expectKernelHostRules(a, "203.0.113.7", 1);
 
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try h.startDaemon();
     try waitReady(&h, 15_000);
     try waitKernel(a, "203.0.113.7", true, 5000);
@@ -686,7 +702,7 @@ test "kernel: admin: shared-owner unban preserves finite and permanent protectio
     try waitOverlapJailBans(&h, 1, 1);
     try expectKernelHostRules(a, "203.0.113.7", 1);
 
-    var release_timer = try std.time.Timer.start();
+    var release_timer = try shared_module.clock.Timer.start();
     const release_first = try admin(a, &h, &.{ "unban", "203.0.113.7", "--jail", "sshd" });
     defer release_first.deinit(a);
     std.debug.print("shared-owner unban: finite-owner release completed in {d} ms\n", .{release_timer.read() / std.time.ns_per_ms});
@@ -718,10 +734,11 @@ test "kernel: admin: shared-owner unban preserves finite and permanent protectio
         try t.expectEqual(secondary_expiry, try probe.inspectInteger("SELECT deadline_us FROM effect_owners WHERE jail='secondary' AND lease_kind!=0;"));
         try t.expectEqual(@as(i64, 1), try probe.inspectInteger("SELECT count(*) FROM native_effects WHERE lease_kind!=0;"));
         var query_buffer: [512]u8 = undefined;
-        const query = try std.fmt.bufPrintZ(
+        const query = try std.fmt.bufPrintSentinel(
             &query_buffer,
             "SELECT count(*) FROM admin_requests WHERE kind=7 AND outcome=1 AND subject=CAST('sshd' AS BLOB) AND mutation_revision={d};",
             .{released.value.object.get("mutation_revision").?.integer},
+            0,
         );
         try t.expectEqual(@as(i64, 1), try probe.inspectInteger(query));
     }
@@ -785,7 +802,7 @@ test "kernel: admin: shared-owner unban preserves finite and permanent protectio
         try t.expectEqual(@as(i64, 0), try probe.inspectInteger("SELECT count(*) FROM effect_owners WHERE jail='sshd' AND lease_kind!=0;"));
         try t.expectEqual(@as(i64, 1), try probe.inspectInteger("SELECT count(*) FROM effect_owners WHERE jail='secondary' AND lease_kind=2 AND deadline_us IS NULL;"));
         try expectKernelHostRules(a, "192.0.2.39", 1);
-        try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
         try probe.inspectExec("DROP TRIGGER shared_unban_settlement_failure;");
         installed = false;
     }
@@ -827,12 +844,12 @@ fn expectRemainingDisableOwners(probe: *@import("engine").native_store_mod.Store
 }
 
 test "kernel: admin: a failure after one committed release page is partial and replay-fenced" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
+    const current = namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &namespace_buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 
     const a = t.allocator;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
@@ -856,7 +873,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
     try t.expectEqual(@as(?u32, 66), harness.parseJsonUintField(status, "mutation_revision"));
     var body_buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"schema_version\":1,\"kind\":\"group_disable\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":66}}", .{generation});
-    const request_id = [_]u8{33} ** 32;
+    const request_id = @as([32]u8, @splat(33));
 
     const engine = @import("engine");
     var probe = try engine.native_store_mod.Store.open(a, h.state_path);
@@ -879,12 +896,13 @@ test "kernel: admin: a failure after one committed release page is partial and r
     const remaining_second = (try probe.currentOwner(remaining_keys[1], "sshd")) orelse return error.MissingOwner;
     const maximum_key = std.fmt.bytesToHex(remaining_keys[0], .lower);
     var trigger_buffer: [512]u8 = undefined;
-    const trigger = try std.fmt.bufPrintZ(
+    const trigger = try std.fmt.bufPrintSentinel(
         &trigger_buffer,
         "CREATE TRIGGER fail_second_page BEFORE UPDATE OF lease_kind ON effect_owners " ++
             "WHEN OLD.jail='sshd' AND OLD.lease_kind!=0 AND NEW.lease_kind=0 AND OLD.scope_key=x'{s}' " ++
             "BEGIN SELECT RAISE(FAIL,'injected final-key failure after 65 attempted releases'); END;",
         .{maximum_key},
+        0,
     );
     try probe.inspectExec(trigger);
     var trigger_installed = true;
@@ -906,7 +924,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
     try expectRemainingDisableOwners(&probe, remaining_keys, remaining_first, remaining_second);
     try t.expectEqual(@as(i64, 67), try probe.inspectInteger("SELECT mutation_revision FROM admin_revision WHERE id=1;"));
 
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try h.startDaemon();
     const restarted = try sendAdminFrame(a, &h, request_id, body);
     defer restarted.deinit(a);
@@ -916,7 +934,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
     try probe.inspectExec("DROP TRIGGER fail_second_page;");
     trigger_installed = false;
 
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     var completed = false;
     while (timer.read() < 15 * std.time.ns_per_s) {
         const resumed = try sendAdminFrame(a, &h, request_id, body);
@@ -928,7 +946,7 @@ test "kernel: admin: a failure after one committed release page is partial and r
             break;
         }
         try t.expectEqual(@as(u16, 507), resumed.code);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     try t.expect(completed);
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger("SELECT count(*) FROM effect_owners WHERE jail='sshd' AND lease_kind!=0;"));
@@ -954,12 +972,12 @@ fn savedAdminSourceCursor(a: std.mem.Allocator, probe: *@import("engine").native
 }
 
 test "kernel: admin: disabled resume consumes input without decisions and defers configured bans through reload and restart" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
+    const current = namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &namespace_buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
     const a = t.allocator;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
@@ -976,7 +994,7 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
     const revision = harness.parseJsonUintField(initial, "mutation_revision") orelse return error.MissingField;
     var body_buffer: [512]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"schema_version\":1,\"kind\":\"group_disable\",\"jail\":\"sshd\",\"expected_generation\":\"{s}\",\"expected_mutation_revision\":{d}}}", .{ generation, revision });
-    const request_id = [_]u8{159} ** 32;
+    const request_id = @as([32]u8, @splat(159));
     const disabled = try sendAdminFrame(a, &h, request_id, body);
     defer disabled.deinit(a);
     try t.expectEqual(@as(u16, 200), disabled.code);
@@ -994,7 +1012,7 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
     defer a.free(manual_status);
     var manual_buffer: [512]u8 = undefined;
     const manual_body = try std.fmt.bufPrint(&manual_buffer, "{{\"schema_version\":1,\"kind\":\"ban\",\"jail\":\"sshd\",\"address\":\"198.51.100.158\",\"duration_s\":3600,\"expected_generation\":\"{s}\",\"expected_mutation_revision\":{d}}}", .{ try generationFromStatus(manual_status), harness.parseJsonUintField(manual_status, "mutation_revision") orelse return error.MissingField });
-    const manual = try sendAdminFrame(a, &h, [_]u8{158} ** 32, manual_body);
+    const manual = try sendAdminFrame(a, &h, @as([32]u8, @splat(158)), manual_body);
     defer manual.deinit(a);
     try t.expectEqual(@as(u16, 409), manual.code);
     try t.expect(std.mem.indexOf(u8, manual.body, "\"outcome\":\"rejected\"") != null);
@@ -1003,16 +1021,17 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
 
     for (0..3) |phase| {
         if (phase == 1) {
-            var config_file = try std.fs.cwd().openFile(h.config_path, .{ .mode = .write_only });
-            defer config_file.close();
-            try config_file.seekFromEnd(0);
-            try config_file.writeAll("banip = [\"198.51.100.159\"]\n");
+            var config_file = try std.Io.Dir.cwd().openFile(io, h.config_path, .{ .mode = .write_only });
+            defer config_file.close(io);
+            var config_file_writer = config_file.writer(io, &.{});
+            try config_file_writer.seekTo(try config_file.length(io));
+            try config_file_writer.interface.writeAll("banip = [\"198.51.100.159\"]\n");
             const reloaded = try admin(a, &h, &.{"reload"});
             defer reloaded.deinit(a);
             try t.expectEqual(@as(u8, 0), reloaded.code);
             try t.expect(std.mem.indexOf(u8, reloaded.stdout, "\"outcome\":\"applied\"") != null);
         } else if (phase == 2) {
-            try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+            try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
             try h.startDaemon();
             try waitReady(&h, 15_000);
         }
@@ -1054,12 +1073,12 @@ test "kernel: admin: disabled resume consumes input without decisions and defers
 }
 
 test "kernel: admin: post-removal settlement failure stays uncertain and reconciles after restart" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
+    const current = namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &namespace_buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 
     const a = t.allocator;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
@@ -1109,13 +1128,14 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     }
     const scope_hex = std.fmt.bytesToHex(scope_key, .lower);
     var pending_buffer: [1024]u8 = undefined;
-    const pending_query = try std.fmt.bufPrintZ(
+    const pending_query = try std.fmt.bufPrintSentinel(
         &pending_buffer,
         "SELECT count(*) FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id " ++
             "WHERE e.scope_key=x'{s}' AND e.lease_kind=0 AND i.lease_kind=0 AND i.status=1 " ++
             "AND i.dispatch_us IS NULL AND i.observed_us IS NULL AND i.fingerprint IS NULL " ++
             "AND NOT EXISTS(SELECT 1 FROM effect_observations o WHERE o.intent_id=i.intent_id);",
         .{scope_hex},
+        0,
     );
     try probe.inspectExec(
         "CREATE TRIGGER fail_settlement BEFORE UPDATE OF status ON effect_intents " ++
@@ -1124,7 +1144,7 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     );
     var trigger_installed = true;
     defer if (trigger_installed) probe.inspectExec("DROP TRIGGER fail_settlement;") catch {};
-    const request_id = [_]u8{35} ** 32;
+    const request_id = @as([32]u8, @splat(35));
     const uncertain = try sendAdminFrame(a, &h, request_id, body);
     defer uncertain.deinit(a);
     try t.expectEqual(@as(u16, 508), uncertain.code);
@@ -1136,11 +1156,12 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger("SELECT count(*) FROM effect_owners WHERE jail='sshd' AND lease_kind!=0;"));
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger("SELECT count(*) FROM jail_admin_states WHERE jail='sshd' AND enabled=0 AND paused=1 AND request_id=x'2323232323232323232323232323232323232323232323232323232323232323';"));
     var outcome_buffer: [512]u8 = undefined;
-    const uncertain_query = try std.fmt.bufPrintZ(
+    const uncertain_query = try std.fmt.bufPrintSentinel(
         &outcome_buffer,
         "SELECT count(*) FROM admin_requests WHERE request_id=x'2323232323232323232323232323232323232323232323232323232323232323' " ++
             "AND kind=2 AND outcome=5 AND admission_revision={d};",
         .{revision},
+        0,
     );
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger(uncertain_query));
     const uncertain_revision = try probe.inspectInteger("SELECT mutation_revision FROM admin_requests WHERE request_id=x'2323232323232323232323232323232323232323232323232323232323232323';");
@@ -1157,14 +1178,14 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger(pending_query));
     try t.expectEqual(uncertain_revision, try probe.inspectInteger("SELECT mutation_revision FROM admin_requests WHERE request_id=x'2323232323232323232323232323232323232323232323232323232323232323';"));
 
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger(pending_query));
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger(uncertain_query));
     try probe.inspectExec("DROP TRIGGER fail_settlement;");
     trigger_installed = false;
     try h.startDaemon();
     try waitReady(&h, 15_000);
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     var completed = false;
     while (timer.read() < 15 * std.time.ns_per_s) {
         const resumed = try sendAdminFrame(a, &h, request_id, body);
@@ -1175,7 +1196,7 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
             break;
         }
         try t.expect(resumed.code == 507 or resumed.code == 508);
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     try t.expect(completed);
     try t.expect(!try kernelHas(a, "192.0.2.36"));
@@ -1184,17 +1205,17 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
     a.free(empty);
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger("SELECT count(*) FROM effect_owners WHERE jail='sshd' AND lease_kind!=0;"));
     var unsettled_buffer: [512]u8 = undefined;
-    const unsettled_query = try std.fmt.bufPrintZ(&unsettled_buffer, "SELECT count(*) FROM effect_intents WHERE scope_key=x'{s}' AND status IN(1,2);", .{scope_hex});
+    const unsettled_query = try std.fmt.bufPrintSentinel(&unsettled_buffer, "SELECT count(*) FROM effect_intents WHERE scope_key=x'{s}' AND status IN(1,2);", .{scope_hex}, 0);
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger(unsettled_query));
     var current_buffer: [512]u8 = undefined;
-    const current_query = try std.fmt.bufPrintZ(&current_buffer, "SELECT count(*) FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id " ++
-        "WHERE e.scope_key=x'{s}' AND (e.lease_kind!=0 OR i.lease_kind!=0 OR i.status!=4 OR i.dispatch_us IS NULL OR i.observed_us IS NULL OR i.fingerprint IS NULL);", .{scope_hex});
+    const current_query = try std.fmt.bufPrintSentinel(&current_buffer, "SELECT count(*) FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id " ++
+        "WHERE e.scope_key=x'{s}' AND (e.lease_kind!=0 OR i.lease_kind!=0 OR i.status!=4 OR i.dispatch_us IS NULL OR i.observed_us IS NULL OR i.fingerprint IS NULL);", .{scope_hex}, 0);
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger(current_query));
     var targets_buffer: [512]u8 = undefined;
-    const targets_query = try std.fmt.bufPrintZ(&targets_buffer, "SELECT count(*) FROM action_targets WHERE scope_key=x'{s}' AND status IN(1,2,5);", .{scope_hex});
+    const targets_query = try std.fmt.bufPrintSentinel(&targets_buffer, "SELECT count(*) FROM action_targets WHERE scope_key=x'{s}' AND status IN(1,2,5);", .{scope_hex}, 0);
     try t.expectEqual(@as(i64, 0), try probe.inspectInteger(targets_query));
-    const final_query = try std.fmt.bufPrintZ(&outcome_buffer, "SELECT count(*) FROM admin_requests WHERE request_id=x'2323232323232323232323232323232323232323232323232323232323232323' " ++
-        "AND kind=2 AND outcome=1 AND admission_revision={d};", .{revision});
+    const final_query = try std.fmt.bufPrintSentinel(&outcome_buffer, "SELECT count(*) FROM admin_requests WHERE request_id=x'2323232323232323232323232323232323232323232323232323232323232323' " ++
+        "AND kind=2 AND outcome=1 AND admission_revision={d};", .{revision}, 0);
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger(final_query));
     try t.expectEqual(@as(i64, 1), try probe.inspectInteger("SELECT count(*) FROM jail_admin_states WHERE jail='sshd' AND enabled=0 AND paused=1 AND request_id=x'2323232323232323232323232323232323232323232323232323232323232323';"));
     const final_revision = try probe.inspectInteger("SELECT mutation_revision FROM admin_requests WHERE request_id=x'2323232323232323232323232323232323232323232323232323232323232323';");
@@ -1220,14 +1241,14 @@ test "kernel: admin: post-removal settlement failure stays uncertain and reconci
 }
 
 test "kernel: admin: enforcing manual ban, unban and disable settle only by kernel readback; reload re-key keeps the rule" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &buffer);
+    const current = buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeEnforcingConfig(&h, 600);
@@ -1249,8 +1270,8 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     try t.expectEqual(@as(u8, 0), reload.code);
     try t.expect(std.mem.indexOf(u8, reload.stdout, "\"outcome\":\"applied\"") != null);
     // Why: Reload commits before health is republished, so wait for a kernel readback newer than the reload in confirmed_at_us.
-    const reloaded_us = std.time.microTimestamp();
-    var reload_timer = try std.time.Timer.start();
+    const reloaded_us = shared_module.clock.microTimestamp();
+    var reload_timer = try shared_module.clock.Timer.start();
     while (true) {
         const snapshot = try h.queryStatus();
         defer a.free(snapshot);
@@ -1258,7 +1279,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
         defer view.deinit();
         if ((view.value.confirmed_at_us orelse 0) >= reloaded_us) break;
         if (reload_timer.read() >= 10 * std.time.ns_per_s) return error.TimedOut;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     try waitReady(&h, 10_000);
     try waitStatus(&h, "\"state\":\"active\"");
@@ -1318,7 +1339,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     const again = try activate(a, &h, &run_hex);
     defer a.free(again.out);
     try t.expectEqual(@as(u8, 0), again.code);
-    const unknown = try activate(a, &h, "ff" ** 32);
+    const unknown = try activate(a, &h, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
     defer a.free(unknown.out);
     try t.expectEqual(@as(u8, 1), unknown.code);
     try t.expect(std.mem.indexOf(u8, unknown.out, "\"outcome\":\"absent\"") != null);
@@ -1334,15 +1355,15 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     const db_path = try std.fs.path.join(a, &.{ root, "fail2ban.sqlite3" });
     defer a.free(db_path);
-    try engine.migration_fixture_mod.build(db_path, .{ .omit_sentinel = true, .now = std.time.timestamp() });
+    try engine.migration_fixture_mod.build(db_path, .{ .omit_sentinel = true, .now = shared_module.clock.timestamp() });
     const staging = try std.fs.path.join(a, &.{ root, "staging" });
     defer a.free(staging);
-    try std.fs.cwd().makeDir(staging);
-    try std.posix.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
+    try std.Io.Dir.cwd().createDir(io, staging, .fromMode(0o755));
+    try sys.fchmodat(std.posix.AT.FDCWD, staging, 0o700, 0);
     const plan_path = try std.fs.path.join(a, &.{ root, "plan.json" });
     defer a.free(plan_path);
     const source_socket = try std.fs.path.join(a, &.{ root, "f2b.sock" });
@@ -1383,7 +1404,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
         try h.writeLine("Failed password for root from 192.0.2.10 port 22 ssh2");
     }
     try waitRecords(&h, records_before_lines + 4);
-    std.time.sleep(500 * std.time.ns_per_ms);
+    shared_module.clock.sleep(500 * std.time.ns_per_ms);
     {
         var probe = try engine.native_store_mod.Store.open(a, h.state_path);
         defer probe.close();
@@ -1395,7 +1416,7 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     try t.expectEqualStrings(before_lines, after_lines);
     const before_rows = try ownerDigest(a, h.state_path);
     defer a.free(before_rows);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try h.stopDaemon());
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
     try waitKernel(a, "198.51.100.7", true, 5000);
     try t.expect(try kernelHas(a, "192.0.2.10"));
     const after_stop = try ownerDigest(a, h.state_path);
@@ -1403,10 +1424,10 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     try t.expectEqualStrings(before_rows, after_stop);
 
     var stopped_namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const stopped_namespace = try std.fs.readLinkAbsolute("/proc/self/ns/net", &stopped_namespace_buffer);
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    const stopped_namespace = stopped_namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &stopped_namespace_buffer)];
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
     var fresh_namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const fresh_namespace = try std.fs.readLinkAbsolute("/proc/self/ns/net", &fresh_namespace_buffer);
+    const fresh_namespace = fresh_namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &fresh_namespace_buffer)];
     try t.expect(!std.mem.eql(u8, stopped_namespace, fresh_namespace));
     const empty_rules = try run(a, &.{ "iptables", "-S" });
     defer empty_rules.deinit(a);
@@ -1469,10 +1490,10 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
         try t.expectEqual(@as(?i64, 1), try conn.scalarInt("SELECT count(*) FROM bips WHERE ip='198.51.100.7' AND bantime=-1"));
     }
     var kept_found = false;
-    var dir = try std.fs.openDirAbsolute(root, .{ .iterate = true });
-    defer dir.close();
+    var dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
+    defer dir.close(io);
     var it = dir.iterate();
-    while (try it.next()) |entry| if (std.mem.indexOf(u8, entry.name, ".pre-rollback-") != null) {
+    while (try it.next(io)) |entry| if (std.mem.indexOf(u8, entry.name, ".pre-rollback-") != null) {
         kept_found = true;
     };
     try t.expect(kept_found);
@@ -1485,9 +1506,9 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     defer attested_early.deinit(a);
     try t.expectEqual(@as(u8, 3), attested_early.code);
     try t.expect(std.mem.indexOf(u8, attested_early.stderr, "control socket") != null);
-    const address = try std.net.Address.initUnix(source_socket);
-    var server = try address.listen(.{});
-    defer server.deinit();
+    const address = try std.Io.net.UnixAddress.init(source_socket);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
     const socket_only = try run(a, &.{ exe, "migrate", "rollback", "--plan", plan_path, "--state-file", h.state_path, "--staging-dir", staging, "--backend", "iptables", "--socket", h.socket_path, "--run-id", cutover_run, "--source-verified" });
     defer socket_only.deinit(a);
     try t.expectEqual(@as(u8, 3), socket_only.code);
@@ -1495,11 +1516,10 @@ test "kernel: admin: enforcing manual ban, unban and disable settle only by kern
     const stand_in = try std.fs.path.join(a, &.{ root, "fail2ban-server" });
     defer a.free(stand_in);
     // Why: Rollback with --source-verified requires a running process named fail2ban-server, so a copy of sleep stands in under that name.
-    try std.fs.copyFileAbsolute("/bin/sleep", stand_in, .{ .override_mode = 0o755 });
-    var service = std.process.Child.init(&.{ stand_in, "300" }, a);
-    try service.spawn();
+    try std.Io.Dir.copyFileAbsolute("/bin/sleep", stand_in, io, .{ .permissions = .fromMode(0o755) });
+    var service = try std.process.spawn(io, .{ .argv = &.{ stand_in, "300" } });
     defer {
-        _ = service.kill() catch {};
+        service.kill(io);
     }
     const released = try run(a, &.{ exe, "migrate", "rollback", "--plan", plan_path, "--state-file", h.state_path, "--staging-dir", staging, "--backend", "iptables", "--socket", h.socket_path, "--run-id", cutover_run, "--source-verified" });
     defer released.deinit(a);
@@ -1528,9 +1548,9 @@ fn ownerDigest(a: std.mem.Allocator, state_path: []const u8) ![]u8 {
     const engine = @import("engine");
     var store = try engine.native_store_mod.Store.open(a, state_path);
     defer store.close();
-    var out = std.ArrayList(u8).init(a);
+    var out = std.array_list.Managed(u8).init(a);
     errdefer out.deinit();
-    try out.writer().print("live={d} permanent={d} deadlines={d} decided={d} revisions={d} confirmed={d}", .{
+    try out.print("live={d} permanent={d} deadlines={d} decided={d} revisions={d} confirmed={d}", .{
         try store.inspectInteger("SELECT count(*) FROM effect_owners WHERE lease_kind!=0;"),
         try store.inspectInteger("SELECT count(*) FROM effect_owners WHERE lease_kind=2;"),
         try store.inspectInteger("SELECT coalesce(sum(deadline_us),0) FROM effect_owners WHERE lease_kind=1;"),
@@ -1542,7 +1562,7 @@ fn ownerDigest(a: std.mem.Allocator, state_path: []const u8) ![]u8 {
 }
 
 fn stagedRunId() [32]u8 {
-    return [_]u8{0xa5} ** 32;
+    return @as([32]u8, @splat(0xa5));
 }
 
 fn stageMigration(a: std.mem.Allocator, state_path: []const u8, base: u8) !void {
@@ -1552,8 +1572,8 @@ fn stageMigration(a: std.mem.Allocator, state_path: []const u8, base: u8) !void 
     var store = try durable.Store.open(a, state_path);
     defer store.close();
     const run_id = stagedRunId();
-    try store.createMigrationRun(.{ .run_id = run_id, .host_id = [_]u8{1} ** 32, .source_db_fp = [_]u8{2} ** 32, .source_cfg_fp = [_]u8{3} ** 32, .plan_fp = [_]u8{4} ** 32, .recovery_point = "recovery.sqlite3", .generation = [_]u8{0} ** 32, .state = .planned, .created_us = 100, .updated_us = 100 });
-    const far = std.time.microTimestamp() + 300 * std.time.us_per_s;
+    try store.createMigrationRun(.{ .run_id = run_id, .host_id = @as([32]u8, @splat(1)), .source_db_fp = @as([32]u8, @splat(2)), .source_cfg_fp = @as([32]u8, @splat(3)), .plan_fp = @as([32]u8, @splat(4)), .recovery_point = "recovery.sqlite3", .generation = @as([32]u8, @splat(0)), .state = .planned, .created_us = 100, .updated_us = 100 });
+    const far = shared_module.clock.microTimestamp() + 300 * std.time.us_per_s;
     const owners = [_]durable.Store.StagedOwnerRow{
         .{ .jail = "sshd", .scope = try (canonical.Scope{ .subject = canonical.Subject.host(.{ .ipv4 = (192 << 24) | (2 << 8) | @as(u32, base + 0) }) }).encode(), .lease_kind = 1, .deadline_us = far, .source_event_us = 1_000_000, .source_row = 1 },
         .{ .jail = "sshd", .scope = try (canonical.Scope{ .subject = canonical.Subject.host(.{ .ipv4 = (192 << 24) | (2 << 8) | @as(u32, base + 1) }) }).encode(), .lease_kind = 2, .deadline_us = null, .source_event_us = 1_000_000, .source_row = 2 },
@@ -1570,17 +1590,17 @@ fn stageMigration(a: std.mem.Allocator, state_path: []const u8, base: u8) !void 
 
 fn activate(a: std.mem.Allocator, h: *harness.Harness, run_id_hex: []const u8) !struct { code: u8, out: []u8 } {
     const cli = @import("engine").cli_mod;
-    var out = std.ArrayList(u8).init(a);
+    var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    var err = std.ArrayList(u8).init(a);
+    var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const code = cli.doAdmin(a, .{ .socket_path = h.socket_path, .timeout_ms = 8000, .output = .json }, out.writer(), err.writer(), .{ .kind = "migration_activate", .run_id = run_id_hex });
-    return .{ .code = @intFromEnum(code), .out = try out.toOwnedSlice() };
+    const code = cli.doAdmin(a, .{ .socket_path = h.socket_path, .timeout_ms = 8000, .output = .json }, &out.writer, &err.writer, .{ .kind = "migration_activate", .run_id = run_id_hex });
+    return .{ .code = @backingInt(code), .out = try out.toOwnedSlice() };
 }
 
 test "admin: staged migration owners stay outside authority and a log-only destination refuses activation" {
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeConfig(&h);
@@ -1618,9 +1638,10 @@ test "admin: staged migration owners stay outside authority and a log-only desti
 const history_retention_s = 6;
 
 fn writeRetentionConfig(h: *harness.Harness) !void {
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\state_file = "{s}"
@@ -1644,7 +1665,7 @@ fn writeRetentionConfig(h: *harness.Harness) !void {
 }
 
 const HistoryPage = struct {
-    sequences: std.ArrayList(u64),
+    sequences: std.array_list.Managed(u64),
     next: ?[]u8,
     fn deinit(self: *HistoryPage, a: std.mem.Allocator) void {
         self.sequences.deinit();
@@ -1653,7 +1674,7 @@ const HistoryPage = struct {
 };
 
 fn readHistory(a: std.mem.Allocator, h: *harness.Harness, limit: []const u8, cursor: ?[]const u8) !HistoryPage {
-    var args = std.ArrayList([]const u8).init(a);
+    var args = std.array_list.Managed([]const u8).init(a);
     defer args.deinit();
     try args.appendSlice(&.{ "history", "--limit", limit });
     if (cursor) |value| try args.appendSlice(&.{ "--cursor", value });
@@ -1665,7 +1686,7 @@ fn readHistory(a: std.mem.Allocator, h: *harness.Harness, limit: []const u8, cur
     }
     const doc = try parseValue(a, result.stdout);
     defer doc.deinit();
-    var page = HistoryPage{ .sequences = std.ArrayList(u64).init(a), .next = null };
+    var page = HistoryPage{ .sequences = std.array_list.Managed(u64).init(a), .next = null };
     errdefer page.deinit(a);
     for (doc.value.object.get("items").?.array.items) |item| try page.sequences.append(@intCast(item.object.get("sequence").?.integer));
     const next = doc.value.object.get("next_cursor").?;
@@ -1685,15 +1706,15 @@ fn banHost(a: std.mem.Allocator, h: *harness.Harness, address: []const u8) !void
 }
 
 test "kernel: admin: history without a cursor starts at the oldest retained record after retention pruned the first records" {
-    if (std.posix.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
-    const prior = std.posix.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
+    if (sys.getenv("F2Z_NATIVE_DAEMON_ENFORCEMENT") == null) return error.SkipZigTest;
+    const prior = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.MissingIsolationCookie;
     var namespace_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const current = try std.fs.readLinkAbsolute("/proc/self/ns/net", &namespace_buffer);
+    const current = namespace_buffer[0..try std.Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &namespace_buffer)];
     try t.expect(!std.mem.eql(u8, prior, current));
-    if (linux.E.init(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
+    if (linux.errno(linux.unshare(linux.CLONE.NEWNET)) != .SUCCESS) return error.IsolationFailed;
 
     const a = t.allocator;
-    std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
     var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
     defer h.deinit();
     try writeRetentionConfig(&h);
@@ -1705,13 +1726,13 @@ test "kernel: admin: history without a cursor starts at the oldest retained reco
     try banHost(a, &h, "192.0.2.12");
 
     var early: HistoryPage = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (true) {
         early = try readHistory(a, &h, "50", null);
         if (early.sequences.items.len >= 2) break;
         early.deinit(a);
         if (timer.read() > 5 * std.time.ns_per_s) return error.TimedOut;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     defer early.deinit(a);
     try expectContiguousFrom(1, early.sequences.items);
@@ -1722,7 +1743,7 @@ test "kernel: admin: history without a cursor starts at the oldest retained reco
     const stale_cursor = first_page.next orelse return error.MissingNextCursor;
 
     // Why: Retention removes only records at least history_retention old, so the first two must age before two newer bans arrive.
-    std.time.sleep((history_retention_s * 1000 + 500) * std.time.ns_per_ms);
+    shared_module.clock.sleep((history_retention_s * 1000 + 500) * std.time.ns_per_ms);
     try banHost(a, &h, "192.0.2.13");
     try banHost(a, &h, "192.0.2.14");
 
@@ -1734,14 +1755,14 @@ test "kernel: admin: history without a cursor starts at the oldest retained reco
         if (retained.sequences.items[0] >= pruned_through + 1) break;
         retained.deinit(a);
         if (timer.read() > 20 * std.time.ns_per_s) return error.TimedOut;
-        std.time.sleep(100 * std.time.ns_per_ms);
+        shared_module.clock.sleep(100 * std.time.ns_per_ms);
     }
     defer retained.deinit(a);
     try t.expectEqual(pruned_through + 1, retained.sequences.items[0]);
     try expectContiguousFrom(pruned_through + 1, retained.sequences.items);
     try t.expect(retained.sequences.items.len >= 2);
 
-    var paged = std.ArrayList(u64).init(a);
+    var paged = std.array_list.Managed(u64).init(a);
     defer paged.deinit();
     var cursor: ?[]u8 = null;
     defer if (cursor) |value| a.free(value);

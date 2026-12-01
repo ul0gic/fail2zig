@@ -15,16 +15,28 @@ pub fn Methods(comptime Manager: type) type {
         const BatchState = enum { desired, mismatch };
         pub fn settleBatch(self: *Manager, bindings: []const Binding, indices: []const usize, dispatch_us: i64, observed_us: i64, state: BatchState, fingerprint: effect.Hash) !void {
             var items: [firewall.max_install_messages]durable.Store.InstallItem = undefined;
+            if (indices.len == 0 or indices.len > items.len) return error.InvalidEffect;
             for (indices, 0..) |index, k| {
                 const entry = self.live[index];
                 items[k] = .{ .token = entry.token(), .state = if (state == .desired) entry.desired else null };
             }
-            const pre = self.store.effect_publication_epoch;
-            {
-                errdefer self.writeFailed(pre);
-                _ = try self.store.settleInstalled(items[0..indices.len], dispatch_us, fingerprint, observed_us, try self.clock());
+            // Why: A kernel batch can exceed one SQLite work budget, so each smaller commit uses the original kernel proof.
+            var offset: usize = 0;
+            var window: usize = durable.Store.attribution_batch;
+            while (offset < indices.len) {
+                const count = @min(window, indices.len - offset);
+                const end = offset + count;
+                const clock = try self.clock();
+                const pre = self.store.effect_publication_epoch;
+                _ = self.store.settleInstalled(items[offset..end], dispatch_us, fingerprint, observed_us, clock) catch |failure| {
+                    self.writeFailed(pre);
+                    if (count == 1 or self.store.effect_publication_epoch != pre or !self.store.canRetryInterrupted(failure)) return failure;
+                    window = count / 2;
+                    continue;
+                };
+                try self.attributeBatch(bindings, indices[offset..end], pre);
+                offset = end;
             }
-            try self.attributeBatch(bindings, indices, pre);
         }
         pub fn attributeBatch(self: *Manager, bindings: []const Binding, indices: []const usize, pre: u64) !void {
             const post = self.store.effect_publication_epoch;
@@ -36,21 +48,43 @@ pub fn Methods(comptime Manager: type) type {
                 return error.InvalidEffect;
             }
             if (!current or post < pre or post - pre != 1 or self.staged_revision != null) return;
+            if (try readSettled(self, bindings, indices, .all) and self.store.effect_publication_epoch == post) self.cached_epoch = post;
+        }
+        const RefreshMode = enum { all, pending };
+        fn readSettled(self: *Manager, bindings: []const Binding, indices: []const usize, mode: RefreshMode) !bool {
+            var offset: usize = 0;
+            var window: usize = durable.Store.attribution_batch;
+            while (offset < indices.len) {
+                const count = @min(window, indices.len - offset);
+                const end = offset + count;
+                const found = readSettledPage(self, bindings, indices[offset..end], mode) catch |failure| {
+                    // Why: This group has already committed, so only its view read can be retried here.
+                    if (count == 1 or !self.store.canRetryInterrupted(failure)) return failure;
+                    window = count / 2;
+                    continue;
+                };
+                if (!found) return false;
+                offset = end;
+            }
+            return true;
+        }
+        fn readSettledPage(self: *Manager, bindings: []const Binding, indices: []const usize, mode: RefreshMode) !bool {
             try self.store.beginRead();
             errdefer self.store.rollback();
             const installation = try self.store.readInstallation() orelse return error.InstallationRequired;
             for (indices) |index| {
-                const entry = try self.store.readEffect(self.live[index].scope_key, installation) orelse break;
+                if (mode == .pending and self.live[index].status != .pending) continue;
                 var owners: [effect.max_page]effect.Owner = undefined;
-                const count = try self.store.readOwners(entry.scope_key, &owners);
-                const owner_deadline = try self.ownerDeadline(bindings, owners[0..count]);
-                try self.replaceAt(index, entry, owner_deadline);
-            } else {
-                try self.store.commitTransaction();
-                if (self.store.effect_publication_epoch == post) self.cached_epoch = post;
-                return;
+                const found = try self.store.readEffectWithOwners(self.live[index].scope_key, installation, &owners) orelse {
+                    if (mode == .pending) continue;
+                    try self.store.commitTransaction();
+                    return false;
+                };
+                const owner_deadline = try self.ownerDeadline(bindings, found.owners);
+                try self.replaceAt(index, found.entry, owner_deadline);
             }
             try self.store.commitTransaction();
+            return true;
         }
         pub fn settleMarker(self: *Manager, bindings: []const Binding, index: usize) !Step {
             const marker = self.markers[index].?;
@@ -158,17 +192,7 @@ pub fn Methods(comptime Manager: type) type {
             var stale = false;
             for (indices) |index| stale = stale or self.live[index].status == .pending;
             if (!stale) return;
-            try self.store.beginRead();
-            errdefer self.store.rollback();
-            const installation = try self.store.readInstallation() orelse return error.InstallationRequired;
-            for (indices) |index| {
-                if (self.live[index].status != .pending) continue;
-                const entry = try self.store.readEffect(self.live[index].scope_key, installation) orelse continue;
-                var owners: [effect.max_page]effect.Owner = undefined;
-                const count = try self.store.readOwners(entry.scope_key, &owners);
-                try self.replaceAt(index, entry, try self.ownerDeadline(bindings, owners[0..count]));
-            }
-            try self.store.commitTransaction();
+            _ = try readSettled(self, bindings, indices, .pending);
         }
         pub fn settle(self: *Manager, bindings: []const Binding, index: usize, entry: effect.Entry, dispatch_us: i64, observed: effect.Observation) !void {
             const pre = self.store.effect_publication_epoch;

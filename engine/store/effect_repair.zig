@@ -36,7 +36,7 @@ pub fn Methods(comptime Store: type) type {
                 var row = try self.statement("SELECT i.status,i.created_us,i.dispatch_us,i.observed_us,i.fingerprint,c.floor_us FROM native_effects n JOIN effect_intents i ON i.intent_id=n.intent_id CROSS JOIN effect_clock c WHERE n.scope_key=?1 AND c.singleton=1;");
                 defer row.deinit();
                 try row.blob(1, &key);
-                if (!try row.row() or try row.signed(0) != @intFromEnum(effects.Status.absent)) return error.InvalidEffect;
+                if (!try row.row() or try row.signed(0) != @backingInt(effects.Status.absent)) return error.InvalidEffect;
                 const created = try row.signed(1);
                 candidate.stamp = try row.signed(2);
                 if (try row.signed(3) != candidate.stamp or candidate.stamp >= created) return error.InvalidEffect;
@@ -69,7 +69,7 @@ pub fn Methods(comptime Store: type) type {
                     if (self.api.column_type(rows.ptr, 5) != 5) return error.InvalidEffect;
                     break :blk null;
                 } else try Store.effectLease(&rows, 4, 5);
-                const status = std.meta.intToEnum(effects.Status, try rows.signed(6)) catch return error.InvalidEffect;
+                const status = std.enums.fromInt(effects.Status, try rows.signed(6)) orelse return error.InvalidEffect;
                 const expected: effects.Status = if (state != null and state.? == .absent) .absent else .pending;
                 if (status != expected or observed < dispatched or observed > floor) return error.InvalidEffect;
                 const expected_id = Store.effectObservationId(candidate.entry.intent_id, dispatched, observed, fingerprint, state, status);
@@ -108,7 +108,7 @@ pub fn Methods(comptime Store: type) type {
             if (count != 0) {
                 const installation = try self.readInstallation() orelse return error.InstallationRequired;
                 for (keys[0..count]) |key| {
-                    const candidate = try self.effectEvidenceCandidate(key, installation) orelse continue;
+                    const candidate = try effectEvidenceCandidate(self, key, installation) orelse continue;
                     result.eligible += 1;
                     if (!repair) continue;
                     {

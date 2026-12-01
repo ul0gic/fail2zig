@@ -39,8 +39,9 @@ pub const Api = struct {
 };
 pub const api: Api = blk: {
     var value: Api = undefined;
-    for (std.meta.fields(Api)) |field| {
-        @field(value, field.name) = @extern(field.type, .{ .name = "sqlite3_" ++ field.name });
+    const info = @typeInfo(Api).@"struct";
+    for (info.field_names, info.field_types) |name, field_type| {
+        @field(value, name) = @extern(field_type, .{ .name = "sqlite3_" ++ name });
     }
     break :blk value;
 };
@@ -395,7 +396,7 @@ pub const Reader = struct {
     allocator: std.mem.Allocator,
 
     pub fn open(allocator: std.mem.Allocator, snapshot_path: []const u8) Error!Reader {
-        const path_z = allocator.dupeZ(u8, snapshot_path) catch return error.OutOfMemory;
+        const path_z = allocator.dupeSentinel(u8, snapshot_path, 0) catch return error.OutOfMemory;
         defer allocator.free(path_z);
         var conn = try Connection.open(path_z, open_flags.readonly);
         errdefer conn.close();

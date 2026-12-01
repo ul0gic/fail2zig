@@ -105,23 +105,13 @@ fi
 
 
 detect_target() {
-  local arch endian
+  local arch
   arch="$(uname -m)"
   case "${arch}" in
     x86_64|amd64) echo "x86_64-linux-musl" ;;
     aarch64|arm64) echo "aarch64-linux-musl" ;;
-    armv7l|armv8l) echo "arm-linux-musleabihf" ;;
-    mips|mipsel)
-      require_cmd od
-      # Why: ELF header byte 5 is EI_DATA: 1 is little-endian, 2 big-endian (/usr/include/elf.h).
-      endian="$(od -An -tu1 -j5 -N1 /proc/self/exe)"
-      case "${endian//[[:space:]]/}" in
-        1) echo "mipsel-linux-musleabi" ;;
-        2) echo "mips-linux-musleabi" ;;
-        *) die "cannot determine MIPS ELF endianness" ;;
-      esac ;;
     *)
-      die "unsupported architecture: ${arch}"
+      die "unsupported architecture: ${arch}. fail2zig is built for x86_64 and aarch64 only; nothing was installed"
       ;;
   esac
 }
@@ -302,8 +292,10 @@ SERVICE_UID="$(id -u "$SYSTEM_USER" 2>/dev/null || :)"
 SOCKET_PATH=/run/fail2zig/fail2zig.sock
 if [ -f "$CONFIG_DIR/config.toml" ]; then
   [ ! -L "$CONFIG_DIR/config.toml" ] || die "refusing symlink configuration"
-  effective="$("$DAEMON_STAGED" --config "$CONFIG_DIR/config.toml" --test-config 2>/dev/null)" ||
-    die "configuration does not validate with this release; run: ${DAEMON_STAGED} --config ${CONFIG_DIR}/config.toml --test-config"
+  # Why: curl creates the verified release file without execute permission, and dry-run also runs this check.
+  chmod 0700 "$DAEMON_STAGED"
+  effective="$("$DAEMON_STAGED" --config "$CONFIG_DIR/config.toml" --test-config)" ||
+    die "staged fail2zig could not check ${CONFIG_DIR}/config.toml (exit $?)"
   STATE_FILE="$(printf '%s\n' "$effective" | sed -n 's/^config: state_file=//p')"
   SOCKET_PATH="$(printf '%s\n' "$effective" | sed -n 's/^config: socket_path=//p')"
   for path in "$STATE_FILE" "$SOCKET_PATH"; do

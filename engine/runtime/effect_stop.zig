@@ -42,10 +42,14 @@ pub fn Methods(comptime Manager: type) type {
                 self.stop_retries = 0;
                 self.status.ready = false;
             }
-            errdefer |failure| {
+            return stopStepInnerUnguarded(self) catch |failure| {
                 self.status.uncertain = true;
                 self.status.cause = failure;
-            }
+                return failure;
+            };
+        }
+
+        fn stopStepInnerUnguarded(self: *Manager) !Step {
             const sampled = try self.clock();
             while (self.stop_cursor < self.count) {
                 var tokens: [firewall.max_withdraw_messages]firewall.DispatchToken = undefined;

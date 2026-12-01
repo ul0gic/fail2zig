@@ -27,15 +27,20 @@ On an existing installation the installer also sets `config.toml` to owner
 when a `fail2zig` account already exists with a login shell or a home directory
 other than `/nonexistent`.
 
-The v0.4.11 release provides one combined daemon/admin executable per target:
+Each release provides one combined daemon/admin executable per target:
 
 | Target | Qualification |
 |---|---|
 | `x86_64-linux-musl` | Selected live Debian 13 qualification; isolated Ubuntu 24.04 SSH log-source checks do not establish full platform support |
 | `aarch64-linux-musl` | Cross-build, static inspection and QEMU smoke |
-| `arm-linux-musleabihf` | Cross-build, static inspection and QEMU smoke |
-| `mips-linux-musleabi` | Cross-build, static inspection and QEMU smoke |
-| `mipsel-linux-musleabi` | Cross-build, static inspection and QEMU smoke |
+
+Releases up to v0.4.11 also shipped `arm-linux-musleabihf`, `mips-linux-musleabi`
+and `mipsel-linux-musleabi`; later releases do not. On any other architecture the
+installer stops before changing anything:
+
+```text
+unsupported architecture: armv7l. fail2zig is built for x86_64 and aarch64 only; nothing was installed
+```
 
 Emulated checks do not qualify real hardware or kernel enforcement. Journal input
 requires `journalctl`; iptables and ipset backends require their host tools.
@@ -44,11 +49,11 @@ requires `journalctl`; iptables and ipset backends require their host tools.
 
 If the installer is unsuitable, download only the needed executable and support
 files from the same release, then verify each against `SHA256SUMS` before use. For
-v0.4.11 on x86_64:
+v0.4.12 on x86_64:
 
 ```bash
 set -euo pipefail
-VERSION=v0.4.11
+VERSION=v0.4.12
 ARCH=x86_64-linux-musl
 BASE="https://github.com/ul0gic/fail2zig/releases/download/${VERSION}"
 for file in \
@@ -490,13 +495,13 @@ defaults above.
 
 ## Build from source
 
-Zig 0.14.1 is required. A ReleaseSafe build puts the combined executable in
+Zig 0.17.1 is required. A ReleaseSafe build puts the combined executable in
 `zig-out/bin/fail2zig`:
 
 ```bash
 zig build -Doptimize=ReleaseSafe
 ```
 
-Release maintainers use `make release-all` to build the five targets before the
+Release maintainers use `make release-all` to build both targets before the
 [release workflow](../../.github/workflows/release.yml) verifies and publishes
 them. A cross-build alone does not qualify live kernel enforcement.

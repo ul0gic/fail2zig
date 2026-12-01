@@ -4,6 +4,9 @@
 // Holds: Lifecycle claims come from datagrams on a private NOTIFY_SOCKET, and a notification that must not be sent fails expectSilence.
 
 const std = @import("std");
+const io = std.testing.io;
+const shared_module = @import("shared");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const linux = std.os.linux;
 const harness = @import("harness.zig");
@@ -29,12 +32,12 @@ const Paths = struct {
         errdefer a.free(notify);
         // Why: sockaddr_un.sun_path holds 108 bytes including the terminating NUL (unix(7)), so a longer notify path cannot bind.
         if (notify.len >= 108) return error.SkipZigTest;
-        try std.fs.cwd().makePath(state_dir);
+        _ = try std.Io.Dir.cwd().createDirPathStatus(io, state_dir, .fromMode(0o755));
         return .{ .state_dir = state_dir, .state_file = state_file, .log_target = log_target, .notify = notify };
     }
 
     fn deinit(self: *Paths, a: std.mem.Allocator) void {
-        posix.fchmodat(posix.AT.FDCWD, self.state_dir, 0o750, 0) catch {};
+        sys.fchmodat(posix.AT.FDCWD, self.state_dir, 0o750, 0) catch {};
         a.free(self.state_dir);
         a.free(self.state_file);
         a.free(self.log_target);
@@ -54,9 +57,10 @@ const ConfigOptions = struct {
 };
 
 fn writeConfig(h: *harness.Harness, p: *const Paths, opts: ConfigOptions) !void {
-    var file = try std.fs.cwd().createFile(h.config_path, .{ .mode = 0o600 });
-    defer file.close();
-    const w = file.writer();
+    var file = try std.Io.Dir.cwd().createFile(io, h.config_path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var file_writer = file.writerStreaming(io, &.{});
+    const w = &file_writer.interface;
     try w.print(
         \\[global]
         \\native_ingestion = true
@@ -108,25 +112,25 @@ const NotifyReceiver = struct {
     fd: posix.fd_t,
 
     fn bind(path: []const u8) !NotifyReceiver {
-        const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
-        errdefer posix.close(fd);
-        var addr: linux.sockaddr.un = .{ .path = [_]u8{0} ** 108 };
+        const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+        errdefer sys.close(fd);
+        var addr: linux.sockaddr.un = .{ .path = @as([108]u8, @splat(0)) };
         @memcpy(addr.path[0..path.len], path);
-        try posix.bind(fd, @ptrCast(&addr), @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1));
+        try sys.bind(fd, @ptrCast(&addr), @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1));
         return .{ .fd = fd };
     }
 
     fn deinit(self: NotifyReceiver) void {
-        posix.close(self.fd);
+        sys.close(self.fd);
     }
 
     fn next(self: NotifyReceiver, buf: []u8, timeout_ns: u64) !?[]const u8 {
-        var timer = try std.time.Timer.start();
+        var timer = try shared_module.clock.Timer.start();
         while (true) {
-            const n = posix.recvfrom(self.fd, buf, 0, null, null) catch |err| switch (err) {
+            const n = sys.recvfrom(self.fd, buf, 0, null, null) catch |err| switch (err) {
                 error.WouldBlock => {
                     if (timer.read() >= timeout_ns) return null;
-                    std.time.sleep(10 * std.time.ns_per_ms);
+                    shared_module.clock.sleep(10 * std.time.ns_per_ms);
                     continue;
                 },
                 else => return err,
@@ -158,56 +162,57 @@ const NotifyReceiver = struct {
 
 const Daemon = struct {
     child: std.process.Child,
-    env: std.process.EnvMap,
+    env: std.process.Environ.Map,
 
     fn spawn(a: std.mem.Allocator, h: *const harness.Harness, notify_path: []const u8, capture_stderr: bool) !Daemon {
-        var env = try std.process.getEnvMap(a);
+        var env = try std.testing.environ.createMap(a);
         errdefer env.deinit();
         try env.put("NOTIFY_SOCKET", notify_path);
-        var child = std.process.Child.init(&.{ exe, "--foreground", "--config", h.config_path }, a);
-        child.env_map = &env;
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Ignore;
-        child.stderr_behavior = if (capture_stderr) .Pipe else .Inherit;
-        try child.spawn();
-        child.env_map = null;
+        const child = try std.process.spawn(io, .{
+            .argv = &.{ exe, "--foreground", "--config", h.config_path },
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = if (capture_stderr) .pipe else .inherit,
+        });
         return .{ .child = child, .env = env };
     }
 
-    fn signal(self: *Daemon, sig: u8) !void {
-        try posix.kill(self.child.id, sig);
+    fn signal(self: *Daemon, sig: posix.SIG) !void {
+        try posix.kill(self.child.id.?, sig);
     }
 
     fn wait(self: *Daemon) !std.process.Child.Term {
-        return self.child.wait();
+        return self.child.wait(io);
     }
 
     fn waitBounded(self: *Daemon, timeout_ns: u64) !std.process.Child.Term {
-        var timer = try std.time.Timer.start();
+        var timer = try shared_module.clock.Timer.start();
         while (timer.read() < timeout_ns) {
             var status: u32 = 0;
-            const pid = linux.wait4(self.child.id, &status, linux.W.NOHANG, null);
-            if (@as(isize, @bitCast(pid)) == self.child.id) {
+            const pid = linux.wait4(self.child.id.?, @ptrCast(&status), linux.W.NOHANG, null);
+            if (@as(isize, @bitCast(pid)) == self.child.id.?) {
                 self.child.id = 0;
-                if (linux.W.IFEXITED(status)) return .{ .Exited = linux.W.EXITSTATUS(status) };
-                if (linux.W.IFSIGNALED(status)) return .{ .Signal = linux.W.TERMSIG(status) };
-                return .{ .Unknown = status };
+                if (linux.W.IFEXITED(status)) return .{ .exited = linux.W.EXITSTATUS(status) };
+                if (linux.W.IFSIGNALED(status)) return .{ .signal = linux.W.TERMSIG(status) };
+                return .{ .unknown = status };
             }
-            std.time.sleep(20 * std.time.ns_per_ms);
+            shared_module.clock.sleep(20 * std.time.ns_per_ms);
         }
         return error.DaemonHung;
     }
 
     fn readStderr(self: *Daemon, a: std.mem.Allocator) ![]u8 {
         const f = self.child.stderr orelse return a.dupe(u8, "");
-        return f.readToEndAlloc(a, 1 << 20);
+        var f_reader = f.readerStreaming(io, &.{});
+        return f_reader.interface.allocRemaining(a, .limited(1 << 20));
     }
 
     fn deinit(self: *Daemon) void {
         if (self.child.id != 0) {
-            posix.kill(self.child.id, posix.SIG.KILL) catch {};
-            _ = self.child.wait() catch {};
-        } else if (self.child.stderr) |f| f.close();
+            posix.kill(self.child.id.?, posix.SIG.KILL) catch {};
+            _ = self.child.wait(io) catch {};
+        } else if (self.child.stderr) |f| f.close(io);
         self.env.deinit();
     }
 };
@@ -219,10 +224,10 @@ fn storageHealthy(h: *harness.Harness) bool {
 }
 
 fn waitStorageHealthy(h: *harness.Harness, timeout_ns: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ns) {
         if (storageHealthy(h)) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -230,7 +235,7 @@ fn waitStorageHealthy(h: *harness.Harness, timeout_ns: u64) !void {
 // Holds: READY=1 fails the case with ReadyBeforeAdmission unless storage was seen healthy first or is healthy when READY arrives.
 fn waitReadyAfterAdmission(h: *harness.Harness, rx: NotifyReceiver) !void {
     var buf: [256]u8 = undefined;
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     var healthy_seen = false;
     while (timer.read() < startup_timeout_ns) {
         if (!healthy_seen and storageHealthy(h)) healthy_seen = true;
@@ -239,7 +244,7 @@ fn waitReadyAfterAdmission(h: *harness.Harness, rx: NotifyReceiver) !void {
             if (!healthy_seen and !storageHealthy(h)) return error.ReadyBeforeAdmission;
             return;
         }
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -254,18 +259,18 @@ fn generation(a: std.mem.Allocator, h: *harness.Harness) ![]u8 {
 }
 
 fn waitFileContains(path: []const u8, needle: []const u8, timeout_ns: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < timeout_ns) {
-        const bytes = std.fs.cwd().readFileAlloc(t.allocator, path, 1 << 20) catch |err| switch (err) {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, t.allocator, .limited(1 << 20)) catch |err| switch (err) {
             error.FileNotFound => {
-                std.time.sleep(50 * std.time.ns_per_ms);
+                shared_module.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             },
             else => return err,
         };
         defer t.allocator.free(bytes);
         if (std.mem.indexOf(u8, bytes, needle) != null) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared_module.clock.sleep(50 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -276,7 +281,7 @@ const Fixture = struct {
     rx: NotifyReceiver,
 
     fn init(a: std.mem.Allocator) !Fixture {
-        std.fs.cwd().access(exe, .{}) catch return error.SkipZigTest;
+        std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
         var h = try harness.Harness.init(a, .{ .spawn_daemon = false });
         errdefer h.deinit();
         var p = try Paths.init(a, &h);
@@ -293,7 +298,7 @@ const Fixture = struct {
 };
 
 fn expectNoSocket(h: *const harness.Harness) !void {
-    try t.expectError(error.FileNotFound, std.fs.cwd().access(h.socket_path, .{}));
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, h.socket_path, .{}));
 }
 
 test "lifecycle: READY only after admission, RELOADING/READY around SIGHUP, STOPPING and exit 0 on SIGTERM" {
@@ -330,7 +335,7 @@ test "lifecycle: READY only after admission, RELOADING/READY around SIGHUP, STOP
 
     try d.signal(posix.SIG.TERM);
     try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
     try expectNoSocket(&fx.h);
 }
 
@@ -348,7 +353,7 @@ test "lifecycle: malformed file records permit READY and retained-state restart"
         try fx.h.waitForSocket(5_000);
         try waitReadyAfterAdmission(&fx.h, fx.rx);
         if (round == 0) try fx.h.writeLine(input);
-        var timer = try std.time.Timer.start();
+        var timer = try shared_module.clock.Timer.start();
         var decided = false;
         while (timer.read() < startup_timeout_ns) {
             const status = try fx.h.queryStatus();
@@ -374,7 +379,7 @@ test "lifecycle: malformed file records permit READY and retained-state restart"
                     break;
                 }
             }
-            std.time.sleep(20 * std.time.ns_per_ms);
+            shared_module.clock.sleep(20 * std.time.ns_per_ms);
         }
         try t.expect(decided);
         const shared = @import("shared");
@@ -383,7 +388,7 @@ test "lifecycle: malformed file records permit READY and retained-state restart"
         try t.expect(std.mem.indexOf(u8, health, "\"ready\":true") != null);
         try daemon.signal(posix.SIG.TERM);
         try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-        try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try daemon.waitBounded(10 * std.time.ns_per_s));
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try daemon.waitBounded(10 * std.time.ns_per_s));
         var store = try @import("engine").native_store_mod.Store.openReadOnly(a, fx.p.state_file);
         defer store.close();
         try t.expect(try store.inspectInteger("SELECT count(*) FROM records WHERE disposition='time-eligible-receipt-encoding-replaced';") <= 2);
@@ -404,7 +409,7 @@ test "lifecycle: SIGINT stops cleanly with STOPPING and exit 0" {
     try waitReadyAfterAdmission(&fx.h, fx.rx);
     try d.signal(posix.SIG.INT);
     try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
     try expectNoSocket(&fx.h);
 }
 
@@ -422,24 +427,24 @@ test "lifecycle: SIGUSR1 after rename reopens the log target and leaves the rota
 
     const rotated = try std.fmt.allocPrint(a, "{s}.1", .{fx.p.log_target});
     defer a.free(rotated);
-    try std.fs.cwd().rename(fx.p.log_target, rotated);
+    try std.Io.Dir.cwd().rename(fx.p.log_target, std.Io.Dir.cwd(), rotated, io);
     try d.signal(posix.SIG.USR1);
-    std.time.sleep(300 * std.time.ns_per_ms);
-    const old_len = (try std.fs.cwd().statFile(rotated)).size;
+    shared_module.clock.sleep(300 * std.time.ns_per_ms);
+    const old_len = (try std.Io.Dir.cwd().statFile(io, rotated, .{})).size;
 
     try d.signal(posix.SIG.HUP);
     try fx.rx.expectSilence(&buf, 500 * std.time.ns_per_ms);
     try waitFileContains(fx.p.log_target, "native reload (SIGHUP): outcome=noop", 5 * std.time.ns_per_s);
-    const fresh = try std.fs.cwd().statFile(fx.p.log_target);
-    try t.expectEqual(@as(u32, 0o640), @as(u32, @intCast(fresh.mode & 0o777)));
-    try t.expectEqual(old_len, (try std.fs.cwd().statFile(rotated)).size);
-    const old = try std.fs.cwd().readFileAlloc(a, rotated, 1 << 20);
+    const fresh = try std.Io.Dir.cwd().statFile(io, fx.p.log_target, .{});
+    try t.expectEqual(@as(u32, 0o640), @as(u32, @intCast(fresh.permissions.toMode() & 0o777)));
+    try t.expectEqual(old_len, (try std.Io.Dir.cwd().statFile(io, rotated, .{})).size);
+    const old = try std.Io.Dir.cwd().readFileAlloc(io, rotated, a, .limited(1 << 20));
     defer a.free(old);
     try t.expect(std.mem.indexOf(u8, old, "outcome=noop") == null);
 
     try d.signal(posix.SIG.TERM);
     try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
 }
 
 fn expectRefusal(a: std.mem.Allocator, fx: *Fixture, stderr_needle: []const u8) !void {
@@ -448,7 +453,7 @@ fn expectRefusal(a: std.mem.Allocator, fx: *Fixture, stderr_needle: []const u8) 
     const stderr = try d.readStderr(a);
     defer a.free(stderr);
     const term = try d.waitBounded(10 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 1 }, term);
+    try t.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
     if (std.mem.indexOf(u8, stderr, stderr_needle) == null) {
         std.debug.print("stderr was:\n{s}\n", .{stderr});
         return error.RefusalReasonMissing;
@@ -466,8 +471,8 @@ test "lifecycle: startup refusal reaches the file log before exit" {
     try writeConfig(&fx.h, &fx.p, .{ .log_target = fx.p.log_target, .state_file = fx.p.state_dir });
     var d = try Daemon.spawn(a, &fx.h, fx.p.notify, false);
     defer d.deinit();
-    try t.expectEqual(std.process.Child.Term{ .Exited = 1 }, try d.waitBounded(startup_timeout_ns));
-    const logged = try std.fs.cwd().readFileAlloc(a, fx.p.log_target, 1 << 20);
+    try t.expectEqual(std.process.Child.Term{ .exited = 1 }, try d.waitBounded(startup_timeout_ns));
+    const logged = try std.Io.Dir.cwd().readFileAlloc(io, fx.p.log_target, a, .limited(1 << 20));
     defer a.free(logged);
     try t.expect(std.mem.indexOf(u8, logged, "native: startup failed:") != null);
     try t.expect(std.mem.indexOf(u8, logged, "refusing to start") != null);
@@ -482,8 +487,8 @@ test "lifecycle: unwritable state directory is a typed refusal with exit 1 and n
     var fx = try Fixture.init(a);
     defer fx.deinit(a);
     try writeConfig(&fx.h, &fx.p, .{});
-    try posix.fchmodat(posix.AT.FDCWD, fx.p.state_dir, 0o500, 0);
-    defer posix.fchmodat(posix.AT.FDCWD, fx.p.state_dir, 0o750, 0) catch {};
+    try sys.fchmodat(posix.AT.FDCWD, fx.p.state_dir, 0o500, 0);
+    defer sys.fchmodat(posix.AT.FDCWD, fx.p.state_dir, 0o750, 0) catch {};
     try expectRefusal(a, &fx, "native: startup failed:");
 }
 
@@ -498,7 +503,7 @@ test "lifecycle: log target with a missing parent is refused before the daemon s
 }
 
 test "lifecycle: journal jail without journalctl is refused naming the transport" {
-    if (std.fs.cwd().access("/usr/bin/journalctl", .{})) |_| return error.SkipZigTest else |_| {}
+    if (std.Io.Dir.cwd().access(io, "/usr/bin/journalctl", .{})) |_| return error.SkipZigTest else |_| {}
     const a = t.allocator;
     var fx = try Fixture.init(a);
     defer fx.deinit(a);
@@ -522,15 +527,15 @@ fn seedOneRecord(a: std.mem.Allocator, fx: *Fixture) !void {
     var buf: [256]u8 = undefined;
     try fx.h.waitForSocket(5_000);
     try waitReadyAfterAdmission(&fx.h, fx.rx);
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < startup_timeout_ns) {
         const count = sshdRecordCount(a, fx.p.state_file) catch 0;
         if (count == 1) break;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     } else return error.TimedOut;
     try d.signal(posix.SIG.TERM);
     try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
     try t.expectEqual(@as(i64, 1), try sshdRecordCount(a, fx.p.state_file));
 }
 
@@ -542,7 +547,7 @@ test "lifecycle: a jail added to the configuration starts on the existing state"
 
     const second_log = try std.fmt.allocPrint(a, "{s}/second.log", .{fx.h.tmp_abs});
     defer a.free(second_log);
-    (try std.fs.cwd().createFile(second_log, .{ .truncate = true })).close();
+    (try std.Io.Dir.cwd().createFile(io, second_log, .{ .truncate = true })).close(io);
     try writeConfig(&fx.h, &fx.p, .{ .second_log = second_log });
 
     var d = try Daemon.spawn(a, &fx.h, fx.p.notify, false);
@@ -558,7 +563,7 @@ test "lifecycle: a jail added to the configuration starts on the existing state"
 
     try d.signal(posix.SIG.TERM);
     try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
     try t.expectEqual(@as(i64, 1), try sshdRecordCount(a, fx.p.state_file));
 }
 
@@ -587,10 +592,10 @@ fn jailDecisions(a: std.mem.Allocator, h: *harness.Harness, name: []const u8) !u
 }
 
 fn waitDecisionsAbove(a: std.mem.Allocator, h: *harness.Harness, name: []const u8, floor: u32) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared_module.clock.Timer.start();
     while (timer.read() < startup_timeout_ns) {
         if (try jailDecisions(a, h, name) > floor) return;
-        std.time.sleep(25 * std.time.ns_per_ms);
+        shared_module.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimedOut;
 }
@@ -612,7 +617,7 @@ test "lifecycle: a restart-policy jail whose log is absent at start does not del
     var buf: [256]u8 = undefined;
 
     try writeConfig(&fx.h, &fx.p, .{ .maxretry = 1, .second_log = second_log });
-    try std.fs.cwd().writeFile(.{ .sub_path = second_log, .data = "" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = second_log, .data = "" });
     {
         var seed = try Daemon.spawn(a, &fx.h, fx.p.notify, false);
         defer seed.deinit();
@@ -620,23 +625,23 @@ test "lifecycle: a restart-policy jail whose log is absent at start does not del
         try waitReadyAfterAdmission(&fx.h, fx.rx);
         try fx.h.writeLine("Failed password for root from 203.0.113.7 port 22 ssh2");
         {
-            var second_file = try std.fs.cwd().openFile(second_log, .{ .mode = .write_only });
-            defer second_file.close();
-            try second_file.writeAll("Failed password for root from 203.0.113.8 port 22 ssh2\n");
+            var second_file = try std.Io.Dir.cwd().openFile(io, second_log, .{ .mode = .write_only });
+            defer second_file.close(io);
+            try second_file.writeStreamingAll(io, "Failed password for root from 203.0.113.8 port 22 ssh2\n");
         }
-        var timer = try std.time.Timer.start();
+        var timer = try shared_module.clock.Timer.start();
         while (timer.read() < startup_timeout_ns) {
             const first = jailDetectionCount(a, fx.p.state_file, "sshd") catch 0;
             const second = jailDetectionCount(a, fx.p.state_file, "sshd2") catch 0;
             if (first == 1 and second == 1) break;
-            std.time.sleep(25 * std.time.ns_per_ms);
+            shared_module.clock.sleep(25 * std.time.ns_per_ms);
         } else return error.TimedOut;
         try seed.signal(posix.SIG.TERM);
         try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-        try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try seed.waitBounded(10 * std.time.ns_per_s));
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try seed.waitBounded(10 * std.time.ns_per_s));
     }
 
-    try std.fs.cwd().deleteFile(second_log);
+    try std.Io.Dir.cwd().deleteFile(io, second_log);
     try writeConfig(&fx.h, &fx.p, .{ .maxretry = 1, .second_log = second_log, .second_extra = "on_truncation = \"restart\"" });
     var d = try Daemon.spawn(a, &fx.h, fx.p.notify, false);
     defer d.deinit();
@@ -659,8 +664,8 @@ test "lifecycle: a restart-policy jail whose log is absent at start does not del
     try waitDecisionsAbove(a, &fx.h, "sshd", first_floor);
 
     const second_floor = try jailDecisions(a, &fx.h, "sshd2");
-    try std.fs.cwd().writeFile(.{ .sub_path = arrival_log, .data = "Failed password for root from 203.0.113.10 port 22 ssh2\n" });
-    try std.fs.cwd().rename(arrival_log, second_log);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = arrival_log, .data = "Failed password for root from 203.0.113.10 port 22 ssh2\n" });
+    try std.Io.Dir.cwd().rename(arrival_log, std.Io.Dir.cwd(), second_log, io);
     try waitDecisionsAbove(a, &fx.h, "sshd2", second_floor);
     try t.expectEqual(@as(i64, 2), try jailDetectionCount(a, fx.p.state_file, "sshd2"));
     {
@@ -675,5 +680,5 @@ test "lifecycle: a restart-policy jail whose log is absent at start does not del
 
     try d.signal(posix.SIG.TERM);
     try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .Exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
 }

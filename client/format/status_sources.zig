@@ -112,7 +112,7 @@ pub const LossReport = union(enum) {
     unavailable: []const u8,
 };
 
-pub fn writeSourcePlain(writer: anytype, source: SourceEntry) !void {
+pub fn writeSourcePlain(writer: *std.Io.Writer, source: SourceEntry) !void {
     try writer.writeAll("source\t");
     try writeEscaped(writer, source.jail orelse "-");
     try writer.writeByte('\t');
@@ -145,11 +145,11 @@ pub fn writeSourcePlain(writer: anytype, source: SourceEntry) !void {
     }
 }
 
-fn writeOptInt(writer: anytype, value: anytype, absent: []const u8) !void {
+fn writeOptInt(writer: *std.Io.Writer, value: anytype, absent: []const u8) !void {
     if (value) |number| try writer.print("{d}", .{number}) else try writer.writeAll(absent);
 }
 
-pub fn writeLossPlain(writer: anytype, report: LossReport) !void {
+pub fn writeLossPlain(writer: *std.Io.Writer, report: LossReport) !void {
     switch (report) {
         .unavailable => |message| {
             try writer.writeAll("loss_events_unavailable\t");
@@ -246,7 +246,7 @@ fn lossValue(buffer: []u8, source: SourceEntry) []const u8 {
     }) catch "loss events";
 }
 
-fn writeWrapped(writer: anytype, text: []const u8, first_indent: []const u8, rest_indent: []const u8, columns: usize) !void {
+fn writeWrapped(writer: *std.Io.Writer, text: []const u8, first_indent: []const u8, rest_indent: []const u8, columns: usize) !void {
     var rest = text;
     var indent = first_indent;
     while (true) {
@@ -262,12 +262,12 @@ fn writeWrapped(writer: anytype, text: []const u8, first_indent: []const u8, res
         if (cut == 0) cut = room;
         try writer.writeAll(rest[0..cut]);
         try writer.writeByte('\n');
-        rest = std.mem.trimLeft(u8, rest[cut..], " ");
+        rest = std.mem.trimStart(u8, rest[cut..], " ");
         indent = rest_indent;
     }
 }
 
-pub fn writeSourcesNarrow(writer: anytype, s: StatusPayload, color: Color, columns: usize) !void {
+pub fn writeSourcesNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color, columns: usize) !void {
     for (s.sources orelse &.{}) |source| {
         if (!isMissing(source)) continue;
         var value_buffer: [512]u8 = undefined;
@@ -310,7 +310,7 @@ pub fn writeSourcesNarrow(writer: anytype, s: StatusPayload, color: Color, colum
     }
 }
 
-pub fn writeSourcesBoxed(writer: anytype, s: StatusPayload, color: Color, width: usize) !void {
+pub fn writeSourcesBoxed(writer: *std.Io.Writer, s: StatusPayload, color: Color, width: usize) !void {
     for (s.sources orelse &.{}) |source| {
         if (!isMissing(source)) continue;
         var value_buffer: [512]u8 = undefined;
@@ -418,7 +418,7 @@ const LossWidths = struct {
     }
 };
 
-pub fn writeLossTable(writer: anytype, report: LossReport, color: Color, columns: usize) !void {
+pub fn writeLossTable(writer: *std.Io.Writer, report: LossReport, color: Color, columns: usize) !void {
     try writer.writeByte('\n');
     switch (report) {
         .unavailable => |message| {
@@ -472,7 +472,7 @@ pub fn writeLossTable(writer: anytype, report: LossReport, color: Color, columns
     }
 }
 
-fn writeLossStacked(writer: anytype, events: []const LossEvent, columns: usize) !void {
+fn writeLossStacked(writer: *std.Io.Writer, events: []const LossEvent, columns: usize) !void {
     for (events, 0..) |event, index| {
         var row: LossRow = .{};
         row.fill(event);

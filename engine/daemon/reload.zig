@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const config = @import("../config/config.zig");
 const retry = @import("../detect/retry.zig");
 const resource = @import("../runtime/resource_budget.zig");
@@ -47,11 +48,16 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.allocator.destroy(arena);
             };
             var diag: config.Diagnostic = .{};
-            const file = std.fs.cwd().openFile(self.config_path, .{}) catch |err| return ReloadOutcome.single(.rejected, "config: open: {s}", .{@errorName(err)});
-            defer file.close();
-            const stat = std.posix.fstat(file.handle) catch |err| return ReloadOutcome.single(.rejected, "config: stat: {s}", .{@errorName(err)});
+            const file = std.Io.Dir.cwd().openFile(shared.runtime.io(), self.config_path, .{}) catch |err| return ReloadOutcome.single(.rejected, "config: open: {s}", .{@errorName(err)});
+            defer file.close(shared.runtime.io());
+            const stat = sys.fstat(file.handle) catch |err| return ReloadOutcome.single(.rejected, "config: stat: {s}", .{@errorName(err)});
             config.Config.checkConfigPerms(stat.mode, stat.gid) catch |err| return ReloadOutcome.single(.rejected, "config: {s}", .{@errorName(err)});
-            const bytes = file.readToEndAlloc(arena.allocator(), 16 * 1024 * 1024) catch |err| return ReloadOutcome.single(.rejected, "config: read: {s}", .{@errorName(err)});
+            var file_reader = file.reader(shared.runtime.io(), &.{});
+            const bytes = file_reader.interface.allocRemaining(arena.allocator(), .limited(16 * 1024 * 1024 + 1)) catch |err| return ReloadOutcome.single(.rejected, "config: read: {s}", .{switch (err) {
+                error.StreamTooLong => "FileTooBig",
+                error.ReadFailed => @errorName(file_reader.err orelse err),
+                else => @errorName(err),
+            }});
             const proposed = arena.allocator().create(config.Config) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
             proposed.* = config.Config.parseDiag(arena.allocator(), bytes, &diag) catch |err| return ReloadOutcome.single(
                 .rejected,
@@ -81,33 +87,33 @@ pub fn Methods(comptime Coordinator: type) type {
             const request = self.allocator.create(ReloadRequest) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
             request.* = .{ .config_digest = digest, .proposed = proposed, .arena = arena };
             keep_arena = true;
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             if (self.reload_request != null) {
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 self.freeRequest(request);
                 return ReloadOutcome.single(.rejected, "reload already in progress", .{});
             }
             self.reload_request = request;
-            var timer = std.time.Timer.start() catch null;
+            var timer = shared.clock.Timer.start() catch null;
             while (!request.done) {
                 const elapsed_ms: u64 = if (timer) |*t| t.read() / std.time.ns_per_ms else wait_ms;
                 if (elapsed_ms >= wait_ms) break;
-                self.reload_wake.timedWait(&self.mutex, (wait_ms - elapsed_ms) * std.time.ns_per_ms) catch {};
+                self.reload_wake.waitTimeout(shared.runtime.io(), &self.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds((wait_ms - elapsed_ms) * std.time.ns_per_ms) } }) catch {};
             }
             if (!request.done) {
                 // Why: A request the worker never took is withdrawn unchanged; once taken, the worker finishes it and frees it.
                 if (self.reload_request == request) {
                     self.reload_request = null;
-                    self.mutex.unlock();
+                    self.mutex.unlock(shared.runtime.io());
                     self.freeRequest(request);
                     return ReloadOutcome.single(.rejected, "worker did not accept the reload within {d} ms; no state was changed", .{wait_ms});
                 }
                 request.abandoned = true;
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
                 return ReloadOutcome.single(.uncertain, "worker is still applying the reload; inspect status generation", .{});
             }
             out = request.outcome.?;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             self.freeRequest(request);
             return out;
         }
@@ -118,12 +124,12 @@ pub fn Methods(comptime Coordinator: type) type {
                 ReloadOutcome.single(.rejected, "state file at capacity (StorageCapacity); new generation not admitted; current generation retained; retry when fail2zig status shows intake open", .{})
             else
                 ReloadOutcome.single(.rejected, "reload failed before publication: {s}; current generation retained", .{@errorName(err)});
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             request.outcome = outcome;
             request.done = true;
             const abandoned = request.abandoned;
-            self.reload_wake.broadcast();
-            self.mutex.unlock();
+            self.reload_wake.broadcast(shared.runtime.io());
+            self.mutex.unlock(shared.runtime.io());
             if (abandoned) self.freeRequest(request);
             std.log.info("native reload: outcome={s}", .{@tagName(outcome.kind)});
         }
@@ -167,7 +173,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     return ReloadOutcome.single(.rejected, "jails.{s}: retirement in progress; retry after completion", .{jail_cfg.name});
             };
             const removed = classification.jails.removedSlice();
-            var reservations: [max_jails]?resource.Token = [_]?resource.Token{null} ** max_jails;
+            var reservations: [max_jails]?resource.Token = @as([max_jails]?resource.Token, @splat(null));
             var reserved: usize = 0;
             defer for (reservations[0..reserved]) |pending| if (pending) |token| self.resources.release(token) catch |failure| {
                 std.log.err("native reload: jail reservation release failed: {s}", .{@errorName(failure)});
@@ -215,7 +221,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 count += 1;
             }
             var outcome = ReloadOutcome{ .kind = .applied, .generation = generation };
-            var custom_policies: [max_jails]?Coordinator.PreparedCustomPolicy = [_]?Coordinator.PreparedCustomPolicy{null} ** max_jails;
+            var custom_policies: [max_jails]?Coordinator.PreparedCustomPolicy = @as([max_jails]?Coordinator.PreparedCustomPolicy, @splat(null));
             defer for (&custom_policies) |*value| if (value.*) |*prepared| prepared.deinit(self);
             var custom_updates: [max_jails]durable.Store.ConfigConsumerUpdate = undefined;
             var custom_count: usize = 0;
@@ -234,9 +240,9 @@ pub fn Methods(comptime Coordinator: type) type {
             var fresh_self = self.readSelfAddresses();
             defer if (fresh_self) |*list| list.deinit(self.allocator);
             const fresh_own: []const shared.IpAddress = if (fresh_self) |list| list.addresses else &.{};
-            var next_lists: [max_jails]?*ignore_set.EffectiveIgnore = [_]?*ignore_set.EffectiveIgnore{null} ** max_jails;
+            var next_lists: [max_jails]?*ignore_set.EffectiveIgnore = @as([max_jails]?*ignore_set.EffectiveIgnore, @splat(null));
             defer for (next_lists) |pending| if (pending) |list| list.deinit(self.allocator);
-            var next_deadlines: [max_jails]?Coordinator.PreparedIgnoreDeadlines = [_]?Coordinator.PreparedIgnoreDeadlines{null} ** max_jails;
+            var next_deadlines: [max_jails]?Coordinator.PreparedIgnoreDeadlines = @as([max_jails]?Coordinator.PreparedIgnoreDeadlines, @splat(null));
             defer for (next_deadlines) |pending| if (pending) |deadlines| deadlines.deinit(self.allocator);
             var ignore_changes: usize = 0;
             for (self.jails, 0..) |*jail, i| {
@@ -328,7 +334,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const committed_revision = self.store.adminRevision();
             if (classification.retention_changed or removed.len != 0 or classification.jails.added_count != 0) self.maintenance_idle = null;
             if (count != 0 or created != 0) self.gate.requestRebuild() catch |err| std.log.warn("native reload: source rebuild not started: {s}; it starts with the next recovery", .{@errorName(err)});
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             for (&custom_policies) |*value| if (value.*) |*prepared| prepared.policy.publish();
             if (committed_revision) |revision| self.published_revision = revision else |_| {}
             for (transitions[0..count]) |change| if (self.findJail(change.jail)) |jail| {
@@ -358,7 +364,7 @@ pub fn Methods(comptime Coordinator: type) type {
             self.published_health = self.gate.snapshot();
             self.published_generation = generation;
             self.published_config_digest = request.config_digest;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             for (classification.decaySlice(), 0..) |name, i| if (self.findJail(name)) |jail| {
                 jail.decay = decays[i];
                 bindDecay(jail);
@@ -391,8 +397,8 @@ pub fn Methods(comptime Coordinator: type) type {
             return false;
         }
         pub fn inspectPublicationLocked(self: *Coordinator, context: anytype, comptime inspect: anytype) @typeInfo(@TypeOf(inspect)).@"fn".return_type.? {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             return inspect(self, context);
         }
         const ReloadClassificationInput = struct { proposed: *const config.Config };
@@ -427,17 +433,21 @@ pub fn Methods(comptime Coordinator: type) type {
             var outcome = self.stageReload(2000);
             auditReload(outcome.kind, peer_uid);
             if (std.mem.allEqual(u8, &outcome.generation, 0)) {
-                self.mutex.lock();
+                self.mutex.lockUncancelable(shared.runtime.io());
                 outcome.generation = self.published_generation;
-                self.mutex.unlock();
+                self.mutex.unlock(shared.runtime.io());
             }
-            const w = out.writer(a);
-            try w.print("{{\"schema_version\":1,\"outcome\":\"{s}\",\"generation\":\"{s}\",\"reasons\":[", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(outcome.generation, .lower) });
-            for (outcome.reasonSlice(), 0..) |reason, i| {
-                if (i > 0) try w.writeByte(',');
-                try std.json.encodeJsonString(reason.slice(), .{}, w);
+            {
+                var aw: std.Io.Writer.Allocating = .fromArrayList(a, out);
+                defer out.* = aw.toArrayList();
+                const w = &aw.writer;
+                try w.print("{{\"schema_version\":1,\"outcome\":\"{s}\",\"generation\":\"{s}\",\"reasons\":[", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(outcome.generation, .lower) });
+                for (outcome.reasonSlice(), 0..) |reason, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try std.json.Stringify.encodeJsonString(reason.slice(), .{}, w);
+                }
+                try w.writeAll("]}");
             }
-            try w.writeAll("]}");
             return switch (outcome.kind) {
                 .applied, .noop => .{ .ok = .{ .payload = try out.toOwnedSlice(a) } },
                 .rejected => .{ .err = .{ .code = 409, .message = try out.toOwnedSlice(a) } },

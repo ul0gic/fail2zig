@@ -15,12 +15,12 @@ pub fn Methods(comptime Store: type) type {
         const effectBlob = Store.effectBlob;
         const effectLease = Store.effectLease;
         const observations_per_intent = Store.observations_per_intent;
-        fn checkedEffectToken(self: *Store, token: effects.Token) Error!effects.Entry {
+        fn checkedEffectToken(self: *Store, token: effects.Token, owners: *[effects.max_page]effects.Owner) Error!Store.EffectWithOwners {
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
             if (!std.mem.eql(u8, &installation.id, &token.installation)) return error.InstallationMismatch;
-            const entry = try self.readEffect(token.scope_key, installation) orelse return error.StaleEffect;
-            if (entry.revision != token.revision or !std.mem.eql(u8, &entry.intent_id, &token.intent_id)) return error.StaleEffect;
-            return entry;
+            const owned = try self.readEffectWithOwners(token.scope_key, installation, owners) orelse return error.StaleEffect;
+            if (owned.entry.revision != token.revision or !std.mem.eql(u8, &owned.entry.intent_id, &token.intent_id)) return error.StaleEffect;
+            return owned;
         }
         fn markDispatchedTx(self: *Store, token: effects.Token, dispatch_us: i64) Error!void {
             var row = try self.statement("UPDATE effect_intents SET status=2,dispatch_us=?2,observed_us=NULL,fingerprint=NULL WHERE intent_id=?1 AND status=1;");
@@ -29,7 +29,7 @@ pub fn Methods(comptime Store: type) type {
             try row.int(2, dispatch_us);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.StaleEffect;
-            try self.markActionTargetsTx(token.scope_key, dispatch_us);
+            try markActionTargetsTx(self, token.scope_key, dispatch_us);
         }
         fn markActionTargetsTx(self: *Store, scope_key: effects.Hash, dispatch_us: i64) Error!void {
             if (self.schema_version < 21) return;
@@ -44,20 +44,22 @@ pub fn Methods(comptime Store: type) type {
             var stamps: [16]u8 = undefined;
             std.mem.writeInt(i64, stamps[0..8], dispatch_us, .little);
             std.mem.writeInt(i64, stamps[8..16], observed_us, .little);
-            var observed_state: [10]u8 = [_]u8{0} ** 10;
-            observed_state[0] = if (state) |lease| @intFromEnum(lease) else 3;
+            var observed_state: [10]u8 = @as([10]u8, @splat(0));
+            observed_state[0] = if (state) |lease| @backingInt(lease) else 3;
             if (state) |lease| if (lease == .finite) {
                 std.mem.writeInt(i64, observed_state[1..9], lease.finite, .little);
             };
-            observed_state[9] = @intFromEnum(status);
+            observed_state[9] = @backingInt(status);
             return effects.hashParts("fail2zig-native-effect-observation-v1", &.{ &intent_id, &stamps, &fingerprint, &observed_state });
         }
         fn settleTx(self: *Store, token: effects.Token, dispatch_us: i64, observation: effects.Observation, clock: effects.Clock) Error!SettledIntent {
-            const entry = try self.checkedEffectToken(token);
+            var owner_rows: [effects.max_page]effects.Owner = undefined;
+            const owned = try checkedEffectToken(self, token, &owner_rows);
+            const entry = owned.entry;
             switch (entry.status) {
                 .pending => {
                     if (dispatch_us < entry.intent_us) return error.InvalidEffect;
-                    try self.markDispatchedTx(token, dispatch_us);
+                    try markDispatchedTx(self, token, dispatch_us);
                     try self.fault(.before_effect_dispatch_commit);
                 },
                 .dispatched, .applied, .absent, .expired => {},
@@ -95,11 +97,11 @@ pub fn Methods(comptime Store: type) type {
                     try receipt.int(3, dispatch_time);
                     try receipt.int(4, observation.observed_us);
                     try receipt.blob(5, &observation.fingerprint);
-                    try receipt.int(6, if (observation.state) |state| @intFromEnum(state) else 3);
+                    try receipt.int(6, if (observation.state) |state| @backingInt(state) else 3);
                     if (observation.state) |state| if (state == .finite) {
                         try receipt.int(7, state.finite);
                     };
-                    try receipt.int(8, @intFromEnum(status));
+                    try receipt.int(8, @backingInt(status));
                     try receipt.done();
                     self.insertedRows(.effect_observations, 1);
                 }
@@ -115,18 +117,16 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("UPDATE effect_intents SET status=?2,observed_us=?3,fingerprint=?4 WHERE intent_id=?1;");
             defer row.deinit();
             try row.blob(1, &token.intent_id);
-            try row.int(2, @intFromEnum(status));
+            try row.int(2, @backingInt(status));
             try row.int(3, observation.observed_us);
             try row.blob(4, &observation.fingerprint);
             try row.done();
-            if (entry.status != .pending) try self.markActionTargetsTx(token.scope_key, dispatch_time);
+            if (entry.status != .pending) try markActionTargetsTx(self, token.scope_key, dispatch_time);
             if (status == .applied and self.schema_version >= store.load_repair_schema) {
-                var owners: [effects.max_page]effects.Owner = undefined;
-                const count = try self.readOwners(token.scope_key, &owners);
                 var subjects: [effects.max_page]detection.Subject = undefined;
                 var subject_count: usize = 0;
-                for (owners[0..count]) |owner| if (owner.lease.live(now)) {
-                    if (try self.confirmOwnerTx(token, owner, observation.observed_us)) |subject| {
+                for (owned.owners) |owner| if (owner.lease.live(now)) {
+                    if (try confirmOwnerTx(self, token, owner, observation.observed_us)) |subject| {
                         var seen = false;
                         for (subjects[0..subject_count]) |previous| if (std.meta.eql(subject, previous)) {
                             seen = true;
@@ -140,9 +140,7 @@ pub fn Methods(comptime Store: type) type {
                 };
                 for (subjects[0..subject_count]) |subject| try self.refreshRetainedSubjectTx(subject);
             } else if (status == .applied) {
-                var owners: [effects.max_page]effects.Owner = undefined;
-                const count = try self.readOwners(token.scope_key, &owners);
-                for (owners[0..count]) |owner| if (owner.lease.live(now)) {
+                for (owned.owners) |owner| if (owner.lease.live(now)) {
                     const event_id = effects.hashParts("fail2zig-native-confirmed-owner-v1", &.{ &token.installation, &token.scope_key, owner.jail.slice(), &owner.decision_id });
                     var existing = try self.statement("SELECT event_id FROM confirmed_effect_events WHERE scope_key=?1 AND jail=?2 AND decision_id=?3;");
                     defer existing.deinit();
@@ -194,9 +192,7 @@ pub fn Methods(comptime Store: type) type {
             }
             if (status == .applied or status == .absent) _ = try self.settleActionTargetsTx(token.scope_key, now);
             if (entry.desired == .absent and status == .pending) if (self.effect_invalidation) |hook| if (hook.retirement_pending) |notify| {
-                var pending_owners: [effects.max_page]effects.Owner = undefined;
-                const owner_count = try self.readOwners(token.scope_key, &pending_owners);
-                notify(hook.context, token.scope_key, pending_owners[0..owner_count], entry.desired);
+                notify(hook.context, token.scope_key, owned.owners, entry.desired);
             };
             return .{ .entry = entry, .status = status, .settlement = if (expired) .expired else if (matches) .verified else .retry_same_intent };
         }
@@ -220,7 +216,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn validateJailRetirementReconciliation(self: *Store, request: Store.JailRetirementReconciliation) Error!bool {
             try self.beginRead();
             errdefer self.rollback();
-            const valid = try self.jailRetirementFenceTx(request);
+            const valid = try jailRetirementFenceTx(self, request);
             try self.commitTransaction();
             return valid;
         }
@@ -233,11 +229,11 @@ pub fn Methods(comptime Store: type) type {
             ) or !std.mem.eql(u8, &observation.scope_key, &token.scope_key)) return error.IncompleteEffectObservation;
             try self.beginWrite();
             errdefer self.rollback();
-            if (!try self.jailRetirementFenceTx(request)) {
+            if (!try jailRetirementFenceTx(self, request)) {
                 try self.commitTransaction();
                 return null;
             }
-            const settled = try self.settleTx(token, dispatch_us, observation, clock);
+            const settled = try settleTx(self, token, dispatch_us, observation, clock);
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
             const final = try self.commitEffectClock(clock);
@@ -253,7 +249,7 @@ pub fn Methods(comptime Store: type) type {
             ) or !std.mem.eql(u8, &observation.scope_key, &token.scope_key)) return error.IncompleteEffectObservation;
             try self.beginWrite();
             errdefer self.rollback();
-            const settled = try self.settleTx(token, dispatch_us, observation, clock);
+            const settled = try settleTx(self, token, dispatch_us, observation, clock);
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
             const final = try self.commitEffectClock(clock);
@@ -274,7 +270,7 @@ pub fn Methods(comptime Store: type) type {
                     .qualification = .complete_owned,
                     .state = .absent,
                 };
-                const settled = try self.settleTx(token, observed_us, observation, clock);
+                const settled = try settleTx(self, token, observed_us, observation, clock);
                 if (settled.entry.desired != .absent or settled.settlement != .verified) return error.InvalidEffect;
             }
             try self.advanceEffectSnapshot();
@@ -298,7 +294,7 @@ pub fn Methods(comptime Store: type) type {
                     .qualification = .complete_owned,
                     .state = item.state,
                 };
-                _ = try self.settleTx(item.token, dispatch_us, observation, clock);
+                _ = try settleTx(self, item.token, dispatch_us, observation, clock);
             }
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
@@ -342,7 +338,7 @@ pub fn Methods(comptime Store: type) type {
                     try event.text(3, jail);
                     try event.blob(4, &owner.decision_id);
                     try event.int(5, observed_us);
-                    if (self.schema_version >= origin_schema) try event.int(6, @intFromEnum(owner.origin));
+                    if (self.schema_version >= origin_schema) try event.int(6, @backingInt(owner.origin));
                     try event.done();
                     if (self.api.changes(self.db) != 1) return error.InvalidEffect;
                     self.insertedRows(.confirmed_effect_events, 1);
@@ -405,7 +401,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
             const now = try self.effectClock(clock);
-            const prepared = try self.prepareExpiryTx(installation, key, expected_revision, now);
+            const prepared = try prepareExpiryTx(self, installation, key, expected_revision, now);
             _ = try self.commitEffectClock(clock);
             try self.commitEffectTransaction(prepared.expired != 0);
             return prepared.entry;
@@ -418,26 +414,26 @@ pub fn Methods(comptime Store: type) type {
             const now = try self.effectClock(clock);
             var expired_scopes: usize = 0;
             for (items) |item| {
-                if ((try self.prepareExpiryTx(installation, item.key, item.revision, now)).expired != 0) expired_scopes += 1;
+                if ((try prepareExpiryTx(self, installation, item.key, item.revision, now)).expired != 0) expired_scopes += 1;
             }
             _ = try self.commitEffectClock(clock);
             try self.commitEffectTransaction(expired_scopes != 0);
             return expired_scopes;
         }
         fn prepareExpiryTx(self: *Store, installation: effects.Installation, key: effects.Hash, expected_revision: u64, now: i64) Error!struct { entry: effects.Entry, expired: u64 } {
-            const prior = try self.readEffect(key, installation) orelse return error.StaleEffect;
+            var owner_rows: [effects.max_page]effects.Owner = undefined;
+            const owned = try self.readEffectWithOwners(key, installation, &owner_rows) orelse return error.StaleEffect;
+            const prior = owned.entry;
             if (prior.revision != expected_revision) return error.StaleEffect;
             if (prior.status == .dispatched) return error.EffectReconciliationRequired;
             self.noteEffectChange(key);
-            var owners: [effects.max_page]effects.Owner = undefined;
-            const count = try self.readOwners(key, &owners);
             var expired: u64 = 0;
             var expiring_count: u64 = 0;
-            for (owners[0..count]) |owner| if (owner.lease == .finite and !owner.lease.live(now)) {
+            for (owned.owners) |owner| if (owner.lease == .finite and !owner.lease.live(now)) {
                 expiring_count += 1;
             };
             if (try self.tableRows(.effect_owner_revisions) > effects.max_owner_revisions - expiring_count) return error.EffectCapacity;
-            for (owners[0..count]) |owner| if (owner.lease == .finite and !owner.lease.live(now)) {
+            for (owned.owners) |owner| if (owner.lease == .finite and !owner.lease.live(now)) {
                 if (owner.revision == std.math.maxInt(i64)) return error.EffectCapacity;
                 try self.retireOwnerDecisionTx(key, owner.jail.slice(), null, now);
                 var row = try self.statement("UPDATE effect_owners SET lease_kind=0,deadline_us=NULL,revision=revision+1 WHERE scope_key=?1 AND jail=?2;");

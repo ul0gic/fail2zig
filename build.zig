@@ -1,34 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds the fail2zig executable with SQLite compiled in, and defines the test, probe, fixture and diagnostic-marker check steps.
-// Holds: -Ddiag=true is refused when -Dstrip, RELEASE_TAG or a tag ref marks a release build, and -Dtracy is refused without -Ddiag.
+// Does:  Builds the fail2zig executable with SQLite compiled in, and defines the check, test, probe, fixture and marker-check steps.
+// Holds: -Ddiag=true is refused when -Dstrip, RELEASE_TAG or a tag ref marks a release build.
 
 const std = @import("std");
 
-const fail2zig_version = "0.4.11";
+const fail2zig_version = "0.4.12";
 
 fn releaseSignal(b: *std.Build, strip: bool) ?[]const u8 {
     if (strip) return "-Dstrip=true";
-    if (b.graph.env_map.get("RELEASE_TAG") != null) return "RELEASE_TAG is set";
-    if (b.graph.env_map.get("GITHUB_REF_TYPE")) |ref_type| if (std.mem.eql(u8, ref_type, "tag")) return "GITHUB_REF_TYPE=tag";
+    if (b.graph.environ_map.get("RELEASE_TAG") != null) return "RELEASE_TAG is set";
+    if (b.graph.environ_map.get("GITHUB_REF_TYPE")) |ref_type| if (std.mem.eql(u8, ref_type, "tag")) return "GITHUB_REF_TYPE=tag";
     return null;
 }
-
-const NoDiagCheck = struct {
-    const markers = [_][]const u8{ "DIAGNOSTIC BUILD", "f2z_diag_", fail2zig_version ++ "+diag" };
-
-    step: std.Build.Step,
-    binary: []const u8,
-
-    fn make(step: *std.Build.Step, options: std.Build.Step.MakeOptions) anyerror!void {
-        _ = options;
-        const self: *NoDiagCheck = @fieldParentPtr("step", step);
-        const b = step.owner;
-        const path = if (std.fs.path.isAbsolute(self.binary)) self.binary else b.pathFromRoot(self.binary);
-        const bytes = std.fs.cwd().readFileAlloc(b.allocator, path, 1 << 30) catch |err| return step.fail("cannot read {s}: {s}", .{ path, @errorName(err) });
-        for (markers) |marker| if (std.mem.indexOf(u8, bytes, marker) != null) return step.fail("{s} is a diagnostic build: contains '{s}'", .{ path, marker });
-    }
-};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -40,13 +24,9 @@ pub fn build(b: *std.Build) void {
         std.debug.print("error: -Ddiag=true is refused for a release build ({s})\n", .{signal});
         std.process.exit(1);
     };
-    const tracy = b.option(bool, "tracy", "Profile the diagnostic build with the Tracy client; requires -Ddiag=true") orelse false;
-    if (tracy and !diag) {
-        std.debug.print("error: -Dtracy=true requires -Ddiag=true\n", .{});
-        std.process.exit(1);
-    }
 
-    const sqlite = b.addStaticLibrary(.{
+    const sqlite = b.addLibrary(.{
+        .linkage = .static,
         .name = "sqlite3",
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
@@ -62,7 +42,6 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", if (diag) fail2zig_version ++ "+diag" else fail2zig_version);
     build_options.addOption(bool, "diag", diag);
-    build_options.addOption(bool, "tracy", tracy);
 
     const shared_mod = b.addModule("shared", .{
         .root_source_file = b.path("shared/root.zig"),
@@ -90,19 +69,6 @@ pub fn build(b: *std.Build) void {
     engine_mod.addImport("build_options", build_options_mod);
     engine_mod.addImport("cli", client_mod);
     engine_mod.linkLibrary(sqlite);
-    if (tracy) if (b.lazyDependency("tracy", .{})) |tracy_dep| {
-        const tracy_client = b.addStaticLibrary(.{
-            .name = "tracy",
-            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true }),
-        });
-        tracy_client.root_module.addCSourceFile(.{
-            .file = tracy_dep.path("public/TracyClient.cpp"),
-            // Why: Zig's C UBSan trap (ud1) fires in Tracy's queue dequeue switch and freezes the daemon.
-            .flags = &.{ "-fno-sanitize=undefined", "-DTRACY_ENABLE", "-DTRACY_TIMER_FALLBACK", "-DTRACY_NO_BROADCAST", "-DTRACY_ONLY_LOCALHOST", "-DTRACY_DELAYED_INIT", "-DTRACY_MANUAL_LIFETIME" },
-        });
-        engine_mod.link_libcpp = true;
-        engine_mod.linkLibrary(tracy_client);
-    };
 
     const engine_exe = b.addExecutable(.{
         .name = "fail2zig",
@@ -110,12 +76,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(engine_exe);
 
+    // Why: A compile step that nothing installs or runs emits no binary, so this reports compile errors without LLVM code generation.
+    const engine_check = b.addExecutable(.{
+        .name = "fail2zig-check",
+        .root_module = engine_mod,
+    });
+    b.step("check", "Report compile errors in the executable without building it").dependOn(&engine_check.step);
+
     const release_lifecycle_mod = b.createModule(.{
         .root_source_file = b.path("tests/e2e/ban_lifecycle.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    release_lifecycle_mod.addImport("shared", shared_mod);
     const release_lifecycle_exe = b.addExecutable(.{
         .name = "fail2zig-release-lifecycle",
         .root_module = release_lifecycle_mod,
@@ -123,16 +97,21 @@ pub fn build(b: *std.Build) void {
     const install_release_lifecycle = b.addInstallArtifact(release_lifecycle_exe, .{});
     b.step("test-release-lifecycle", "Build the test-only privileged release lifecycle helper").dependOn(&install_release_lifecycle.step);
 
-    const no_diag = b.allocator.create(NoDiagCheck) catch @panic("OOM");
-    no_diag.* = .{
-        .step = std.Build.Step.init(.{ .id = .custom, .name = "check-no-diag", .owner = b, .makeFn = NoDiagCheck.make }),
-        .binary = b.option([]const u8, "check-binary", "Executable for check-no-diag (default: the installed fail2zig)") orelse b.getInstallPath(.bin, "fail2zig"),
-    };
+    const no_diag_exe = b.addExecutable(.{
+        .name = "f2z-check-no-diag",
+        .root_module = b.createModule(.{ .root_source_file = b.path("scripts/check_no_diag.zig"), .target = b.graph.host, .optimize = .Debug }),
+    });
+    const no_diag = b.addRunArtifact(no_diag_exe);
+    no_diag.setCwd(b.path("."));
+    if (b.option([]const u8, "check-binary", "Executable for check-no-diag (default: the fail2zig this configuration builds)")) |binary| {
+        no_diag.addArg(binary);
+    } else no_diag.addArtifactArg(engine_exe);
+    no_diag.addArgs(&.{ "DIAGNOSTIC BUILD", "f2z_diag_", fail2zig_version ++ "+diag" });
     b.step("check-no-diag", "Fail if an executable carries diagnostic build markers").dependOn(&no_diag.step);
 
     const run_engine = b.addRunArtifact(engine_exe);
     run_engine.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_engine.addArgs(args);
+    run_engine.addPassthruArgs();
     b.step("run", "Run the fail2zig daemon").dependOn(&run_engine.step);
 
     const test_step = b.step("test", "Run the small delivered-daemon smoke check (alias of test-smoke)");
@@ -167,7 +146,7 @@ pub fn build(b: *std.Build) void {
         const executable = b.addExecutable(.{ .name = b.fmt("f2z-{s}-probe", .{probe.name}), .root_module = module });
         b.step(b.fmt("build-probe-{s}", .{probe.name}), "Build a manual diagnostic probe").dependOn(&executable.step);
         const run = b.addRunArtifact(executable);
-        if (b.args) |args| run.addArgs(args);
+        run.addPassthruArgs();
         b.step(b.fmt("probe-{s}", .{probe.name}), "Run a manual diagnostic probe").dependOn(&run.step);
     }
     const unreferenced = b.addExecutable(.{
@@ -177,7 +156,7 @@ pub fn build(b: *std.Build) void {
     const run_unreferenced = b.addRunArtifact(unreferenced);
     run_unreferenced.setCwd(b.path("."));
     run_unreferenced.addArgs(&.{ "build.zig", "engine", "client", "shared", "tests" });
-    if (b.args) |args| run_unreferenced.addArgs(args);
+    run_unreferenced.addPassthruArgs();
     b.step("unreferenced", "List files nothing imports and declarations nothing refers to").dependOn(&run_unreferenced.step);
 
     const load_fixture_mod = b.createModule(.{
@@ -191,6 +170,17 @@ pub fn build(b: *std.Build) void {
     load_fixture_mod.linkLibrary(sqlite);
     const load_fixture = b.addExecutable(.{ .name = "f2z-load-fixture", .root_module = load_fixture_mod });
     b.step("build-load-fixture", "Build the load reproduction state fixture generator").dependOn(&b.addInstallArtifact(load_fixture, .{}).step);
+
+    const sys_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/harness/sys_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sys_probe_mod.addImport("shared", shared_mod);
+    sys_probe_mod.linkLibrary(sqlite);
+    const sys_probe = b.addExecutable(.{ .name = "f2z-sys-probe", .root_module = sys_probe_mod });
+    b.step("build-sys-probe", "Build the system-call and clock probe").dependOn(&b.addInstallArtifact(sys_probe, .{}).step);
 
     const recovery_fixture_mod = b.createModule(.{
         .root_source_file = b.path("tests/harness/effect_recovery/fixture.zig"),

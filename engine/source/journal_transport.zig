@@ -4,6 +4,8 @@
 // Holds: Output past the caller's buffer, stderr past 4 KiB or a run past timeout_ms fails it; an unreaped child is killed and reaped.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const records = @import("source_record.zig");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
@@ -80,7 +82,7 @@ fn fieldName(value: []const u8) bool {
 pub fn argv(a: std.mem.Allocator, options: Options, query: Query, count: usize) ![]const []const u8 {
     try validate(options);
     if (count == 0 or count > @as(usize, options.batch_records) + 1) return error.InvalidPollBudget;
-    var args = std.ArrayList([]const u8).init(a);
+    var args = std.array_list.Managed([]const u8).init(a);
     // Why: Without --all, json output encodes a field over 4096 bytes as null (journalctl(1)).
     try args.appendSlice(&.{ options.executable, "--output=json", "--all", "--no-pager", "--quiet" });
     switch (options.target) {
@@ -108,30 +110,27 @@ pub fn argv(a: std.mem.Allocator, options: Options, query: Query, count: usize) 
     return args.toOwnedSlice();
 }
 
-pub fn execute(a: std.mem.Allocator, args: []const []const u8, output: []u8, diagnostic: *Diagnostic, timeout_ms: u32, _: ?*anyopaque) ![]const u8 {
+pub fn execute(_: std.mem.Allocator, args: []const []const u8, output: []u8, diagnostic: *Diagnostic, timeout_ms: u32, _: ?*anyopaque) ![]const u8 {
     diagnostic.* = .{};
-    var child = std.process.Child.init(args, a);
-    child.stdin_behavior = .Close;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
+    // Why: The std spawn neither reaps the child nor closes its pipes when exec fails, so an unusable program is refused before forking.
+    if (std.fs.path.isAbsolute(args[0])) sys.access(args[0], std.posix.X_OK) catch |err| return if (err == error.PermissionDenied) error.AccessDenied else err;
+    const child = try std.process.spawn(shared.runtime.io(), .{ .argv = args, .stdin = .close, .stdout = .pipe, .stderr = .pipe });
     if (comptime build_options.diag) diag_mod.count(.spawns, 1);
     var reaped = false;
     defer {
         if (!reaped) {
-            std.posix.kill(child.id, std.posix.SIG.KILL) catch {};
-            _ = std.posix.waitpid(child.id, 0);
+            std.posix.kill(child.id.?, std.posix.SIG.KILL) catch {};
+            _ = sys.waitpid(child.id.?, 0);
         }
-        if (child.stdout) |file| file.close();
-        if (child.stderr) |file| file.close();
-        if (child.err_pipe) |fd| std.posix.close(fd);
+        if (child.stdout) |file| file.close(shared.runtime.io());
+        if (child.stderr) |file| file.close(shared.runtime.io());
     }
-    const pipes = [_]std.fs.File{ child.stdout.?, child.stderr.? };
+    const pipes = [_]std.Io.File{ child.stdout.?, child.stderr.? };
     for (pipes) |file| {
-        const flags = try std.posix.fcntl(file.handle, std.posix.F.GETFL, 0);
-        _ = try std.posix.fcntl(file.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        const flags = try sys.fcntl(file.handle, std.posix.F.GETFL, 0);
+        _ = try sys.fcntl(file.handle, std.posix.F.SETFL, flags | @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
     }
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     var eof = [_]bool{ false, false };
     var used: usize = 0;
     var status: u32 = 0;
@@ -159,7 +158,7 @@ pub fn execute(a: std.mem.Allocator, args: []const []const u8, output: []u8, dia
             }
         }
         if (!reaped) {
-            const result = std.posix.waitpid(child.id, std.posix.W.NOHANG);
+            const result = sys.waitpid(child.id.?, std.posix.W.NOHANG);
             if (result.pid != 0) {
                 status = result.status;
                 reaped = true;
@@ -173,9 +172,8 @@ pub fn execute(a: std.mem.Allocator, args: []const []const u8, output: []u8, dia
         };
         _ = try std.posix.poll(&pollers, 10);
     }
-    try child.waitForSpawn();
     if (std.posix.W.IFEXITED(status)) diagnostic.exit_code = std.posix.W.EXITSTATUS(status) else {
-        if (std.posix.W.IFSIGNALED(status)) diagnostic.signal = std.posix.W.TERMSIG(status);
+        if (std.posix.W.IFSIGNALED(status)) diagnostic.signal = @backingInt(std.posix.W.TERMSIG(status));
         return error.JournalChildFailed;
     }
     if (diagnostic.exit_code.? != 0) return error.JournalChildFailed;

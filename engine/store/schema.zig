@@ -4,6 +4,7 @@
 // Holds: Each step re-reads user_version inside its own write transaction and sets the next version in that same transaction.
 
 const std = @import("std");
+const shared = @import("shared");
 const store = @import("store.zig");
 const Error = store.Error;
 const Limits = store.Limits;
@@ -23,7 +24,7 @@ pub fn Methods(comptime Store: type) type {
             const schema = try self.integer("PRAGMA user_version;");
             if (schema < 0 or schema > latest_schema) return error.UnsupportedSchema;
             if (schema == 0) {
-                try self.createCurrentSchema(options.migration.history_max_matches);
+                try createCurrentSchema(self, options.migration.history_max_matches);
             } else if (schema == 25 or schema == 26 or schema == 27) {
                 if (schema == 27) {
                     const rows = try self.integer("SELECT count(*) FROM load_repair_migration;");
@@ -32,10 +33,10 @@ pub fn Methods(comptime Store: type) type {
                 if (try self.integer("SELECT count(*) FROM pending_receipts;") > options.maximum_pending) return error.ReceiptLimit;
                 _ = try self.readReceiptClock();
                 if (schema == 25) try self.enableParityState(options.migration, null);
-                try self.enableCurrentState(options.migration);
-                try self.enableOwedWork(options.migration);
+                try enableCurrentState(self, options.migration);
+                try enableOwedWork(self, options.migration);
             } else if (schema == 28) {
-                try self.enableOwedWork(options.migration);
+                try enableOwedWork(self, options.migration);
             } else if (schema != latest_schema) {
                 try self.enableLoadRepair(options.migration, options.progress);
                 try self.enableReceipts(options.maximum_pending);
@@ -60,8 +61,8 @@ pub fn Methods(comptime Store: type) type {
                 try self.enableMigrationState();
                 try self.enableLoadRepair(options.migration, options.progress);
                 try self.enableRuntimeState(options.migration, !self.load_repair_migrated);
-                try self.enableCurrentState(options.migration);
-                try self.enableOwedWork(options.migration);
+                try enableCurrentState(self, options.migration);
+                try enableOwedWork(self, options.migration);
             }
             try self.requireCurrentSchemaReady();
             if (schema != 25 and schema != 26 and schema != 27) {
@@ -106,7 +107,7 @@ pub fn Methods(comptime Store: type) type {
             var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const backup = try self.takeSchemaBackup(options, if (entry_schema == 26) .pre27 else .pre28, &path_buffer);
             // Why: reopen_required means a COMMIT or ROLLBACK failed, so the upgrade may have committed and its backup is kept.
-            errdefer if (!self.reopen_required) std.fs.cwd().deleteFileZ(backup.path) catch {};
+            errdefer if (!self.reopen_required) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), backup.path) catch {};
             try self.beginWrite();
             errdefer self.rollback();
             if (try self.integer("PRAGMA user_version;") != entry_schema) return error.UnsupportedSchema;
@@ -125,8 +126,8 @@ pub fn Methods(comptime Store: type) type {
             var partial_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const backup = try self.prepareSchemaBackup(options, .pre29, &path_buffer, &partial_buffer);
             errdefer {
-                std.fs.cwd().deleteFileZ(backup.partial_path) catch {};
-                if (!self.reopen_required) std.fs.cwd().deleteFileZ(backup.path) catch {};
+                std.Io.Dir.cwd().deleteFile(shared.runtime.io(), backup.partial_path) catch {};
+                if (!self.reopen_required) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), backup.path) catch {};
             }
             try self.beginWrite();
             errdefer self.rollback();
@@ -687,7 +688,7 @@ pub fn Methods(comptime Store: type) type {
 
         fn enableRuntimeTables(self: *Store, options: store.load_repair.Options, backup: bool, path_buffer: []u8) Error![]const u8 {
             const taken: ?store.load_repair.SchemaBackup = if (backup) try self.takeSchemaBackup(options, .pre25, path_buffer) else null;
-            errdefer if (taken) |made| if (!self.reopen_required) std.fs.cwd().deleteFileZ(made.path) catch {};
+            errdefer if (taken) |made| if (!self.reopen_required) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), made.path) catch {};
             // Why: A load repair that ran in this start already took a pre-upgrade backup, so its recorded path is reused.
             const backup_path: []const u8 = if (taken) |made| made.path else blk: {
                 var row = try self.statement("SELECT backup_path FROM load_repair_migration WHERE id=1;");
@@ -733,7 +734,7 @@ pub fn Methods(comptime Store: type) type {
                 taken_path = made.path;
                 break :blk made.path;
             };
-            errdefer if (taken_path) |path| if (!self.reopen_required) std.fs.cwd().deleteFileZ(path) catch {};
+            errdefer if (taken_path) |path| if (!self.reopen_required) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), path) catch {};
             try self.beginWrite();
             errdefer self.rollback();
             if (try self.integer("PRAGMA user_version;") != store.load_repair.runtime_schema) return error.UnsupportedSchema;

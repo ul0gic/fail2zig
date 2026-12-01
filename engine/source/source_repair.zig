@@ -76,7 +76,7 @@ pub const Binding = struct {
 
     fn tokenIdentity(self: Binding) [32]u8 {
         const present = [_]u8{@intFromBool(self.pending_digest != null)};
-        const pending = self.pending_digest orelse [_]u8{0} ** 32;
+        const pending = self.pending_digest orelse @as([32]u8, @splat(0));
         var receipt: [8]u8 = undefined;
         std.mem.writeInt(i64, &receipt, self.receipt_us orelse 0, .little);
         return digest(&.{ &self.generation, &self.source_digest, &present, &pending, &receipt });

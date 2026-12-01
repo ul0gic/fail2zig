@@ -4,6 +4,8 @@
 // Holds: A cursor is honoured only for the same process nonce, capture sequence and limit within 60 s of issue; a new capture voids it.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const inspection = @import("../firewall/inspection.zig");
 
 pub const max_entries: usize = 256;
@@ -55,7 +57,7 @@ pub const Metadata = struct {
 };
 
 pub const Cache = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     metadata: Metadata,
     entries: [max_entries]inspection.Entry = undefined,
 
@@ -68,8 +70,8 @@ pub const Cache = struct {
     }
 
     pub fn capture(self: *Cache, snapshot: *const inspection.Snapshot, stamp: Stamp) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
 
         if (!std.mem.eql(u8, &snapshot.installation.id, &self.metadata.installation_id) or
             snapshot.installation.transport != self.metadata.backend)
@@ -114,8 +116,8 @@ pub const Cache = struct {
     }
 
     pub fn fail(self: *Cache, attempt: AttemptFailure) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.recordFailureLocked(attempt);
     }
 
@@ -130,8 +132,8 @@ pub const Cache = struct {
         if (request.limit == 0 or request.limit > max_limit) return error.BadCursor;
         const decoded: ?Cursor = if (request.cursor) |cursor| try decodeCursor(cursor) else null;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
 
         var offset: usize = 0;
         var issued_ms: ?u64 = null;
@@ -247,7 +249,7 @@ fn decodeCursor(text: []const u8) error{BadCursor}!Cursor {
 }
 
 pub fn monotonicMs() ?u64 {
-    const ts = std.posix.clock_gettime(.MONOTONIC) catch return null;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return null;
     if (ts.sec < 0 or ts.nsec < 0 or ts.nsec >= std.time.ns_per_s) return null;
     const seconds = std.math.cast(u64, ts.sec) orelse return null;
     return std.math.add(u64, std.math.mul(u64, seconds, std.time.ms_per_s) catch return null, @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms) catch null;

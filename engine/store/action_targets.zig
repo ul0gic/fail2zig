@@ -27,8 +27,8 @@ pub fn Methods(comptime Store: type) type {
                 const dispatch_us = try row.optionalSigned(7);
                 const settled_us = try row.optionalSigned(8);
                 if (required < 0 or required > 1 or restored < 0 or restored > 1) return error.InvalidActionTarget;
-                const kind = std.meta.intToEnum(action_outcome.Kind, kind_value) catch return error.InvalidActionTarget;
-                const status = std.meta.intToEnum(action_outcome.Status, status_value) catch return error.InvalidActionTarget;
+                const kind = std.enums.fromInt(action_outcome.Kind, kind_value) orelse return error.InvalidActionTarget;
+                const status = std.enums.fromInt(action_outcome.Status, status_value) orelse return error.InvalidActionTarget;
                 const jail = detection.Name.init(try row.boundedBytes(1, 64)) catch return error.InvalidActionTarget;
                 var target = action_outcome.Target{
                     .action_id = action_id,
@@ -58,7 +58,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn prepareActionTargetsTx(self: *Store, intent: action_outcome.Intent, now: i64) Error!void {
             try intent.validate();
             var existing: [action_outcome.max_targets_per_action]action_outcome.Target = undefined;
-            const existing_count = try self.readActionTargetsTx(intent.action_id, &existing);
+            const existing_count = try readActionTargetsTx(self, intent.action_id, &existing);
             if (existing_count != 0) {
                 if (existing_count != action_outcome.max_targets_per_action) return error.InvalidActionTarget;
                 for (existing, 0..) |target, index| {
@@ -74,12 +74,12 @@ pub fn Methods(comptime Store: type) type {
                 var insert = try self.statement("INSERT INTO action_targets VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,?9,?10);");
                 defer insert.deinit();
                 try insert.blob(1, &intent.action_id);
-                try insert.int(2, @intFromEnum(kind));
+                try insert.int(2, @backingInt(kind));
                 try insert.blob(3, &intent.scope_key);
                 try insert.text(4, intent.jail);
                 try insert.int(5, if (kind == .enforcement) 1 else 0);
                 try insert.int(6, @intFromBool(intent.restored));
-                try insert.int(7, @intFromEnum(if (suppressed) action_outcome.Status.suppressed_restored else .pending));
+                try insert.int(7, @backingInt(if (suppressed) action_outcome.Status.suppressed_restored else .pending));
                 try insert.int(8, now);
                 if (suppressed) try insert.int(9, now);
                 if (intent.metadata) |metadata| try insert.text(10, metadata);
@@ -93,7 +93,7 @@ pub fn Methods(comptime Store: type) type {
             if (std.mem.allEqual(u8, &action_id, 0) or self.schema_version < 21) return error.InvalidActionTarget;
             try self.beginRead();
             errdefer self.rollback();
-            const count = try self.readActionTargetsTx(action_id, output);
+            const count = try readActionTargetsTx(self, action_id, output);
             try self.commitTransaction();
             return count;
         }
@@ -106,9 +106,9 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("SELECT status FROM action_targets WHERE action_id=?1 AND kind=?2;");
             defer row.deinit();
             try row.blob(1, &action_id);
-            try row.int(2, @intFromEnum(kind));
+            try row.int(2, @backingInt(kind));
             if (!try row.row()) return error.StaleActionTarget;
-            const status = std.meta.intToEnum(action_outcome.Status, try row.signed(0)) catch return error.InvalidActionTarget;
+            const status = std.enums.fromInt(action_outcome.Status, try row.signed(0)) orelse return error.InvalidActionTarget;
             if (try row.row()) return error.InvalidActionTarget;
             if (status == .dispatched or status == .confirmed) {
                 try self.commitTransaction();
@@ -118,7 +118,7 @@ pub fn Methods(comptime Store: type) type {
             var update = try self.statement("UPDATE action_targets SET status=2,dispatch_us=?3,settled_us=NULL WHERE action_id=?1 AND kind=?2 AND status IN(1,5);");
             defer update.deinit();
             try update.blob(1, &action_id);
-            try update.int(2, @intFromEnum(kind));
+            try update.int(2, @backingInt(kind));
             try update.int(3, now);
             try update.done();
             if (self.api.changes(self.db) != 1) return error.StaleActionTarget;
@@ -153,7 +153,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             if (self.schema_version < 21) return error.ActionTargetStorageRequired;
             var targets: [action_outcome.max_targets_per_action]action_outcome.Target = undefined;
-            const count = try self.readActionTargetsTx(action_id, &targets);
+            const count = try readActionTargetsTx(self, action_id, &targets);
             var selected: ?action_outcome.Target = null;
             for (targets[0..count]) |target| {
                 if (target.kind == kind) selected = target;
@@ -184,8 +184,8 @@ pub fn Methods(comptime Store: type) type {
             var update = try self.statement("UPDATE action_targets SET status=?3,settled_us=?4 WHERE action_id=?1 AND kind=?2 AND status=2;");
             defer update.deinit();
             try update.blob(1, &action_id);
-            try update.int(2, @intFromEnum(kind));
-            try update.int(3, @intFromEnum(wanted));
+            try update.int(2, @backingInt(kind));
+            try update.int(3, @backingInt(wanted));
             try update.int(4, now);
             try update.done();
             if (self.api.changes(self.db) != 1) return error.StaleActionTarget;

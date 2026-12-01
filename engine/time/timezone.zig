@@ -4,6 +4,8 @@
 // Holds: A zone file loads only via non-symlink paths owned by root or the euid, not group- or world-writable, and unchanged while read.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 pub const version: u16 = 1;
 pub const max_file_bytes = 1024 * 1024;
 pub const max_transitions = 32768;
@@ -138,7 +140,7 @@ pub const Zone = struct {
         hash.update(&length);
         hash.update(id);
         hash.update(&digest);
-        hash.update(&.{@intFromEnum(policy)});
+        hash.update(&.{@backingInt(policy)});
         var generation: [32]u8 = undefined;
         hash.final(&generation);
         return .{
@@ -238,40 +240,40 @@ pub const Zone = struct {
     pub fn load(allocator: std.mem.Allocator, trusted_root: []const u8, id: []const u8, policy: Ambiguity) !Zone {
         try validateIdentifier(id);
         if (!std.fs.path.isAbsolute(trusted_root) or trusted_root.len > 4096 or std.mem.indexOfScalar(u8, trusted_root, 0) != null) return error.UnsafeTimezonePath;
-        var directory = std.fs.Dir{ .fd = try std.posix.open("/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) };
-        defer directory.close();
+        var directory = std.Io.Dir{ .handle = try sys.open("/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0) };
+        defer directory.close(shared.runtime.io());
         var roots = std.mem.tokenizeScalar(u8, trusted_root, '/');
         var depth: usize = 0;
         while (roots.next()) |part| {
             if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or depth == 32) return error.UnsafeTimezonePath;
             depth += 1;
             const next = try openDirectory(directory, part);
-            directory.close();
+            directory.close(shared.runtime.io());
             directory = next;
         }
-        try trustedStat(try std.posix.fstat(directory.fd), true);
+        try trustedStat(try sys.fstat(directory.handle), true);
         var parts = std.mem.splitScalar(u8, id, '/');
         var part = parts.next().?;
         while (parts.next()) |next_part| {
             var next = try openDirectory(directory, part);
-            errdefer next.close();
-            try trustedStat(try std.posix.fstat(next.fd), true);
-            directory.close();
+            errdefer next.close(shared.runtime.io());
+            try trustedStat(try sys.fstat(next.handle), true);
+            directory.close(shared.runtime.io());
             directory = next;
             part = next_part;
         }
-        const fd = std.posix.openat(directory.fd, part, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| return pathError(err);
-        const file = std.fs.File{ .handle = fd };
-        defer file.close();
-        const before = try std.posix.fstat(fd);
+        const fd = std.posix.openat(directory.handle, part, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| return pathError(err);
+        const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+        defer file.close(shared.runtime.io());
+        const before = try sys.fstat(fd);
         try trustedStat(before, false);
         if (before.size < 0 or before.size > max_file_bytes) return error.TimezoneLimit;
         const bytes = try allocator.alloc(u8, @intCast(before.size));
         defer allocator.free(bytes);
-        if (try file.readAll(bytes) != bytes.len) return error.TimezoneFileChanged;
+        if (try file.readPositionalAll(shared.runtime.io(), bytes, 0) != bytes.len) return error.TimezoneFileChanged;
         var extra: [1]u8 = undefined;
-        if (try file.read(&extra) != 0) return error.TimezoneFileChanged;
-        const after = try std.posix.fstat(fd);
+        if (try file.readPositional(shared.runtime.io(), &.{&extra}, bytes.len) != 0) return error.TimezoneFileChanged;
+        const after = try sys.fstat(fd);
         if (before.size != after.size or !std.meta.eql(before.mtim, after.mtim) or !std.meta.eql(before.ctim, after.ctim)) return error.TimezoneFileChanged;
         return parse(allocator, id, bytes, policy);
     }
@@ -288,9 +290,9 @@ pub fn validateIdentifier(id: []const u8) !void {
     }
 }
 
-fn openDirectory(parent: std.fs.Dir, part: []const u8) !std.fs.Dir {
-    const fd = std.posix.openat(parent.fd, part, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| return pathError(err);
-    return .{ .fd = fd };
+fn openDirectory(parent: std.Io.Dir, part: []const u8) !std.Io.Dir {
+    const fd = std.posix.openat(parent.handle, part, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| return pathError(err);
+    return .{ .handle = fd };
 }
 fn pathError(err: anyerror) anyerror {
     return switch (err) {
@@ -298,7 +300,7 @@ fn pathError(err: anyerror) anyerror {
         else => err,
     };
 }
-fn trustedStat(stat: std.posix.Stat, directory: bool) !void {
+fn trustedStat(stat: sys.Stat, directory: bool) !void {
     if ((if (directory) !std.posix.S.ISDIR(stat.mode) else !std.posix.S.ISREG(stat.mode)) or
         stat.mode & 0o022 != 0 or (stat.uid != 0 and stat.uid != std.os.linux.geteuid())) return error.UntrustedTimezoneFile;
 }

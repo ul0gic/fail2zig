@@ -4,6 +4,7 @@
 // Holds: Status and metrics values are captured while the coordinator mutex is held and serialized only after it is released.
 
 const std = @import("std");
+const shared = @import("shared");
 const files = @import("../source/durable_file_source.zig");
 const pipeline = @import("../source/record_pipeline.zig");
 const build_options = @import("build_options");
@@ -63,7 +64,7 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             return result;
         }
-        fn renderSources(writer: anytype, sources: []SourceJson) !void {
+        fn renderSources(writer: *std.Io.Writer, sources: []SourceJson) !void {
             std.sort.pdq(SourceJson, sources, {}, struct {
                 fn less(_: void, x: SourceJson, y: SourceJson) bool {
                     return switch (std.mem.order(u8, x.jail, y.jail)) {
@@ -73,7 +74,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                 }
             }.less);
-            try std.json.stringify(sources, .{}, writer);
+            try std.json.Stringify.value(sources, .{}, writer);
         }
         fn rangeConfirmed(self: *const Coordinator, jail: *const Jail, now: i64, known: bool) u32 {
             if (!known or !self.jailEnforces(jail)) return 0;
@@ -92,8 +93,8 @@ pub fn Methods(comptime Coordinator: type) type {
             defer memory.deinit(a);
             var generation_hex: [64]u8 = undefined;
             const captured = blk: {
-                self.mutex.lock();
-                defer self.mutex.unlock();
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
                 const gate = self.published_health;
                 const sampled_wall = self.observationWall();
                 const sampled_ms = observationMs();
@@ -130,7 +131,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         missing_sources += @intFromBool(entry.state == .missing);
                     }
                     decisions +|= jail.summary.decisions;
-                    installed +|= self.rangeConfirmed(&jail, now, self.confirmationKnown(effect_ms));
+                    installed +|= rangeConfirmed(self, &jail, now, self.confirmationKnown(effect_ms));
                 }
                 if (self.published_effects) |effects| healthy = healthy and !(effects.uncertain and !self.published_view.transient_uncertain);
                 if (self.backend_failure != null) healthy = false;
@@ -198,35 +199,35 @@ pub fn Methods(comptime Coordinator: type) type {
                     .intake_waiting = self.published_intake_waiting,
                     .footprint = self.published_footprint,
                     .pool = self.published_pool,
-                    .sources = try self.captureSources(&memory, redact),
+                    .sources = try captureSources(self, &memory, redact),
                 };
             };
             var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = limit };
             const writer = sink.writer();
             const payload_start = out.items.len;
-            try std.json.stringify(captured.payload, .{ .emit_null_optional_fields = false }, writer);
+            std.json.Stringify.value(captured.payload, .{ .emit_null_optional_fields = false }, writer) catch |raw| return sink.failure orelse raw;
             if (out.items.len == payload_start or out.items[out.items.len - 1] != '}') return error.InvalidStatusPayload;
             out.items.len -= 1;
-            try writer.print(",\"paused_sources\":{d}", .{captured.paused});
+            writer.print(",\"paused_sources\":{d}", .{captured.paused}) catch |raw| return sink.failure orelse raw;
             if (captured.footprint) |footprint| {
-                try writer.print(
+                writer.print(
                     ",\"state_file_bytes\":{d},\"state_file_pages\":{d},\"state_file_max_pages\":{d},\"state_file_used_pages\":{d},\"state_file_capacity_pages\":{d},\"state_file_owed_pages\":",
                     .{ footprint.bytes, footprint.pages, footprint.max_pages, footprint.used_pages, footprint.capacity_pages },
-                );
-                try std.json.stringify(footprint.owed_pages, .{}, writer);
+                ) catch |raw| return sink.failure orelse raw;
+                std.json.Stringify.value(footprint.owed_pages, .{}, writer) catch |raw| return sink.failure orelse raw;
             }
-            try writer.print(",\"intake\":\"{s}\",\"intake_cause\":", .{if (captured.intake_waiting) "waiting" else "open"});
-            try std.json.stringify(if (captured.intake_waiting) @as(?[]const u8, "StorageCapacity") else null, .{}, writer);
-            try writer.print(",\"waiting_sources\":{d}", .{captured.waiting_sources});
-            try writer.print(",\"pool_sample_available\":{},\"pool_sample_pending\":{},\"pool_sample_as_of_us\":", .{ captured.pool.sample != null, captured.pool.pending });
-            try std.json.stringify(if (captured.pool.sample) |sample| @as(?i64, sample.as_of_us) else null, .{}, writer);
+            writer.print(",\"intake\":\"{s}\",\"intake_cause\":", .{if (captured.intake_waiting) "waiting" else "open"}) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(if (captured.intake_waiting) @as(?[]const u8, "StorageCapacity") else null, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"waiting_sources\":{d}", .{captured.waiting_sources}) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"pool_sample_available\":{},\"pool_sample_pending\":{},\"pool_sample_as_of_us\":", .{ captured.pool.sample != null, captured.pool.pending }) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(if (captured.pool.sample) |sample| @as(?i64, sample.as_of_us) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
             if (captured.pool.sample) |sample| {
                 const pool = sample.occupancy;
-                try writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit });
+                writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit }) catch |raw| return sink.failure orelse raw;
             }
-            try writer.writeAll(",\"sources\":");
-            try renderSources(writer, captured.sources);
-            try writer.print(",\"schema_version\":{d}}}", .{query_v1.schema_version});
+            writer.writeAll(",\"sources\":") catch |raw| return sink.failure orelse raw;
+            renderSources(writer, captured.sources) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"schema_version\":{d}}}", .{query_v1.schema_version}) catch |raw| return sink.failure orelse raw;
         }
         pub fn knowledgeAgeMs(self: *const Coordinator, now_ms: ?u64) ?u64 {
             const readback = self.published_view.readback_ns orelse return null;
@@ -239,9 +240,9 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         pub fn metrics(ctx: ?*anyopaque, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             const captured = blk: {
-                defer self.mutex.unlock();
+                defer self.mutex.unlock(shared.runtime.io());
                 const observation = self.observedWorker();
                 var snapshot = self.metrics_state.snapshot();
                 snapshot.native = .{
@@ -271,7 +272,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 for (snapshot.perJail()) |series| {
                     const jail = self.findJail(series.name()) orelse continue;
                     var kept = series;
-                    kept.active_bans = self.rangeConfirmed(jail, now, self.confirmationKnown(effect_ms));
+                    kept.active_bans = rangeConfirmed(self, jail, now, self.confirmationKnown(effect_ms));
                     kept.source_state = sourceState(jail);
                     snapshot.jails[live] = kept;
                     live += 1;
@@ -281,11 +282,11 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = http.max_response_bytes };
             const writer = sink.writer();
-            try metrics_mod.renderPrometheus(&captured.snapshot, writer);
-            if (comptime build_options.diag) try diag_mod.writeMetrics(writer);
+            metrics_mod.renderPrometheus(&captured.snapshot, writer) catch |raw| return sink.failure orelse raw;
+            if (comptime build_options.diag) diag_mod.writeMetrics(writer) catch |raw| return sink.failure orelse raw;
             if (comptime build_options.diag) {
                 const sample = captured.clock;
-                try writer.print("f2z_diag_clock_rate {d}\nf2z_diag_clock_wall_us {d}\nf2z_diag_clock_regressions {d}\n", .{ sample.rate, sample.wall_us, sample.regressions });
+                writer.print("f2z_diag_clock_rate {d}\nf2z_diag_clock_wall_us {d}\nf2z_diag_clock_regressions {d}\n", .{ sample.rate, sample.wall_us, sample.regressions }) catch |raw| return sink.failure orelse raw;
             }
         }
         pub fn sourceState(jail: *const Jail) u8 {
@@ -298,20 +299,20 @@ pub fn Methods(comptime Coordinator: type) type {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             const report = self.readinessReport();
             var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = http.max_response_bytes };
-            try readiness.writeJson(report, sink.writer());
+            readiness.writeJson(report, sink.writer()) catch |raw| return sink.failure orelse raw;
         }
         pub const StatusQuery = struct { coordinator: *Coordinator, redact: bool };
-        pub fn statusCallback(ctx: ?*anyopaque, a: std.mem.Allocator, out: *std.ArrayList(u8)) anyerror!void {
+        pub fn statusCallback(ctx: ?*anyopaque, a: std.mem.Allocator, out: *std.array_list.Managed(u8)) anyerror!void {
             const query: *StatusQuery = @ptrCast(@alignCast(ctx.?));
-            var unmanaged: std.ArrayListUnmanaged(u8) = .{};
+            var unmanaged: std.ArrayListUnmanaged(u8) = .empty;
             defer unmanaged.deinit(a);
             try query.coordinator.statusPayload(&unmanaged, a, query.redact);
             if (unmanaged.items.len > query_v1.max_response_bytes) return error.ResponseTooLarge;
             try out.ensureTotalCapacityPrecise(query_v1.max_response_bytes);
             out.appendSliceAssumeCapacity(unmanaged.items);
         }
-        pub fn healthCallback(ctx: ?*anyopaque, a: std.mem.Allocator, out: *std.ArrayList(u8)) anyerror!void {
-            var unmanaged: std.ArrayListUnmanaged(u8) = .{};
+        pub fn healthCallback(ctx: ?*anyopaque, a: std.mem.Allocator, out: *std.array_list.Managed(u8)) anyerror!void {
+            var unmanaged: std.ArrayListUnmanaged(u8) = .empty;
             defer unmanaged.deinit(a);
             try healthView(ctx, &unmanaged, a);
             if (unmanaged.items.len > query_v1.max_response_bytes) return error.ResponseTooLarge;

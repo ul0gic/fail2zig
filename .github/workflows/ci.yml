@@ -93,6 +93,7 @@ jobs:
           F2Z_ZIG: ${{ steps.zig.outputs.executable }}
         run: |
           "$F2Z_ZIG" build test-ci-assembled test-firewall -Dtarget=x86_64-linux-musl -Dcpu=baseline -Doptimize=ReleaseSafe -Dstrip=true -j2 --summary all
+          "$F2Z_ZIG" build check-no-diag -Dcheck-binary=zig-out/bin/fail2zig
           sha256sum zig-out/bin/fail2zig > "$RUNNER_TEMP/tested-binary.sha256"
       - name: Install kernel acceptance prerequisites
         run: |

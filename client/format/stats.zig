@@ -48,15 +48,15 @@ pub const StatsPayload = struct {
     retirement_refused: ?u64 = null,
 };
 
-pub fn formatStats(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatStats(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     try formatStatsWithDetails(allocator, writer, payload_json, fmt, color, terminalColumns(), false);
 }
 
-pub fn formatStatsDetailed(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
+pub fn formatStatsDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
     try formatStatsWithDetails(allocator, writer, payload_json, fmt, color, terminalColumns(), true);
 }
 
-fn formatStatsWithDetails(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
+fn formatStatsWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
     if (fmt == .json) {
         try writer.writeAll(payload_json);
         if (payload_json.len == 0 or payload_json[payload_json.len - 1] != '\n') try writer.writeByte('\n');
@@ -71,7 +71,7 @@ fn formatStatsWithDetails(allocator: std.mem.Allocator, writer: anytype, payload
     return writeStatsTable(writer, parsed.value, color, columns, details);
 }
 
-fn writeStatsPlain(writer: anytype, s: StatsPayload) !void {
+fn writeStatsPlain(writer: *std.Io.Writer, s: StatsPayload) !void {
     var diagnostic: [diagnostic_max_bytes]u8 = undefined;
     try writer.print("schema_version\t{s}\n", .{formatOptU32(s.schema_version)});
     try writer.print("kind\t{s}\n", .{if (s.kind) |v| renderDiagnostic(&diagnostic, v) else "-"});
@@ -104,15 +104,15 @@ fn writeStatsPlain(writer: anytype, s: StatsPayload) !void {
     try writeStatsPlainNumber(writer, "retirement_refused", s.retirement_refused);
 }
 
-fn writeStatsPlainNumber(writer: anytype, name: []const u8, value: ?u64) !void {
+fn writeStatsPlainNumber(writer: *std.Io.Writer, name: []const u8, value: ?u64) !void {
     try writer.print("{s}\t{s}\n", .{ name, formatOptU64(value) });
 }
 
-fn writeStatsPlainBool(writer: anytype, name: []const u8, value: ?bool) !void {
+fn writeStatsPlainBool(writer: *std.Io.Writer, name: []const u8, value: ?bool) !void {
     try writer.print("{s}\t{s}\n", .{ name, if (value) |v| boolValue(v) else "-" });
 }
 
-fn writeStatsTable(writer: anytype, s: StatsPayload, color: Color, columns: usize, details: bool) !void {
+fn writeStatsTable(writer: *std.Io.Writer, s: StatsPayload, color: Color, columns: usize, details: bool) !void {
     try color.on(writer, Color.bold);
     try writer.writeAll("Enforcement stats\n");
     try color.off(writer);
@@ -162,7 +162,7 @@ fn writeStatsTable(writer: anytype, s: StatsPayload, color: Color, columns: usiz
     }
 }
 
-fn writeStatsRow(writer: anytype, label: []const u8, value: []const u8, columns: usize) !void {
+fn writeStatsRow(writer: *std.Io.Writer, label: []const u8, value: []const u8, columns: usize) !void {
     try writer.writeAll(label);
     try writer.writeByte(' ');
     try writeCell(writer, value, @max(@as(usize, 4), columns -| label.len -| 1));

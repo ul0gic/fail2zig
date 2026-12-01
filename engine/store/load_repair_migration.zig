@@ -4,6 +4,8 @@
 // Holds: Each page commits its work with a compare-and-set of the recorded phase and cursor, so a resumed run never repeats or skips one.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = shared.sys;
 const store_mod = @import("store.zig");
 const Error = store_mod.Error;
 const latest_schema = store_mod.latest_schema;
@@ -367,7 +369,7 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("SELECT phase,cursor,completed_us IS NOT NULL FROM load_repair_migration WHERE id=1;");
             defer row.deinit();
             if (!try row.row()) return error.LoadRepairInvalidState;
-            const phase = std.meta.intToEnum(Phase, try row.signed(0)) catch return error.LoadRepairInvalidState;
+            const phase = std.enums.fromInt(Phase, try row.signed(0)) orelse return error.LoadRepairInvalidState;
             const cursor = try row.signed(1);
             if (cursor < 0 or (try row.signed(2) == 1) != (phase == .complete)) return error.LoadRepairInvalidState;
             return .{ .phase = phase, .cursor = cursor };
@@ -378,27 +380,28 @@ pub fn Methods(comptime Store: type) type {
             switch (try self.loadRepairStatus()) {
                 .earlier_schema => return error.UnsupportedSchema,
                 .complete => return error.LoadRepairInvalidState,
-                .ready => return self.startLoadRepair(options),
+                .ready => return startLoadRepair(self, options),
                 .incomplete => {},
             }
-            try self.verifyLoadRepairBackup();
+            try verifyLoadRepairBackup(self);
             const progress = try self.loadRepairProgress();
             return switch (progress.phase) {
-                .live_counter => self.loadRepairPage(progress, "INSERT INTO effect_owner_live(id,live) SELECT 1,count(*) FROM effect_owners WHERE lease_kind<>0;" ++
+                .live_counter => loadRepairPage(self, progress, "INSERT INTO effect_owner_live(id,live) SELECT 1,count(*) FROM effect_owners WHERE lease_kind<>0;" ++
                     "INSERT INTO migration_activations SELECT s.run_id,s.seq,r.updated_us FROM migration_staged_owners s JOIN migration_runs r ON r.run_id=s.run_id WHERE r.state IN(6,7);"),
-                .detail_columns => self.loadRepairPage(progress, detail_columns_ddl),
-                .detail_sequence_index, .detail_age_index, .detail_subject_index, .detail_evidence_index => self.loadRepairPage(
+                .detail_columns => loadRepairPage(self, progress, detail_columns_ddl),
+                .detail_sequence_index, .detail_age_index, .detail_subject_index, .detail_evidence_index => loadRepairPage(
+                    self,
                     progress,
-                    detail_index_ddl[@intFromEnum(progress.phase) - @intFromEnum(Phase.detail_sequence_index)],
+                    detail_index_ddl[@backingInt(progress.phase) - @backingInt(Phase.detail_sequence_index)],
                 ),
-                .targets_swap => self.loadRepairPage(progress, "DROP TABLE action_targets; ALTER TABLE action_targets_v24 RENAME TO action_targets;"),
-                .observations_swap => self.loadRepairPage(progress, "DROP TABLE effect_observations; ALTER TABLE effect_observations_v24 RENAME TO effect_observations;"),
-                .spent_index => self.loadRepairPage(progress, "CREATE INDEX native_effects_spent ON native_effects(scope_key) WHERE lease_kind=0;"),
-                .pending_intent_index => self.loadRepairPage(progress, "CREATE INDEX effect_intents_pending ON effect_intents(scope_key) WHERE status IN(1,2);"),
-                .events_swap => self.swapLoadRepairEvents(progress),
-                .verify => self.verifyLoadRepair(options, progress),
+                .targets_swap => loadRepairPage(self, progress, "DROP TABLE action_targets; ALTER TABLE action_targets_v24 RENAME TO action_targets;"),
+                .observations_swap => loadRepairPage(self, progress, "DROP TABLE effect_observations; ALTER TABLE effect_observations_v24 RENAME TO effect_observations;"),
+                .spent_index => loadRepairPage(self, progress, "CREATE INDEX native_effects_spent ON native_effects(scope_key) WHERE lease_kind=0;"),
+                .pending_intent_index => loadRepairPage(self, progress, "CREATE INDEX effect_intents_pending ON effect_intents(scope_key) WHERE status IN(1,2);"),
+                .events_swap => swapLoadRepairEvents(self, progress),
+                .verify => verifyLoadRepair(self, options, progress),
                 .complete => error.LoadRepairInvalidState,
-                else => self.loadRepairWindow(progress),
+                else => loadRepairWindow(self, progress),
             };
         }
 
@@ -406,7 +409,7 @@ pub fn Methods(comptime Store: type) type {
             var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const backup = try self.takeSchemaBackup(options, .pre24, &path_buffer);
             // Why: The backup is deleted only when the fence certainly did not commit; an unknown commit outcome sets reopen_required.
-            errdefer if (!self.reopen_required) std.fs.cwd().deleteFileZ(backup.path) catch {};
+            errdefer if (!self.reopen_required) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), backup.path) catch {};
 
             try self.beginWrite();
             errdefer self.rollback();
@@ -416,7 +419,7 @@ pub fn Methods(comptime Store: type) type {
             {
                 var row = try self.statement("INSERT INTO load_repair_migration VALUES(1,?1,0,?2,NULL,?3,?4,?5,23,'ok',0);");
                 defer row.deinit();
-                try row.int(1, @intFromEnum(Phase.live_counter));
+                try row.int(1, @backingInt(Phase.live_counter));
                 try row.int(2, options.now_us);
                 try row.text(3, backup.path);
                 try row.blob(4, &backup.sha256);
@@ -430,22 +433,22 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
             }
             try self.exec("PRAGMA user_version=24;");
-            return self.commitLoadRepair(null, .live_counter, budget);
+            return commitLoadRepair(self, null, .live_counter, budget);
         }
 
         pub fn takeSchemaBackup(self: *Store, options: Options, kind: BackupKind, path_buffer: []u8) Error!SchemaBackup {
             var partial_buffer: [std.fs.max_path_bytes]u8 = undefined;
             const prepared = try self.prepareSchemaBackup(options, kind, path_buffer, &partial_buffer);
-            errdefer std.fs.cwd().deleteFileZ(prepared.partial_path) catch {};
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), prepared.partial_path) catch {};
             try publishSchemaBackup(prepared);
             return .{ .path = prepared.path, .sha256 = prepared.sha256, .pages = prepared.pages };
         }
 
         pub fn prepareSchemaBackup(self: *Store, options: Options, kind: BackupKind, path_buffer: []u8, partial_buffer: []u8) Error!PreparedBackup {
-            const final_path = std.fmt.bufPrintZ(path_buffer, "{s}{s}", .{ options.state_path, kind.suffix() }) catch return error.StorageLimit;
-            const partial_path = std.fmt.bufPrintZ(partial_buffer, "{s}{s}.partial", .{ options.state_path, kind.suffix() }) catch return error.StorageLimit;
+            const final_path = std.fmt.bufPrintSentinel(path_buffer, "{s}{s}", .{ options.state_path, kind.suffix() }, 0) catch return error.StorageLimit;
+            const partial_path = std.fmt.bufPrintSentinel(partial_buffer, "{s}{s}.partial", .{ options.state_path, kind.suffix() }, 0) catch return error.StorageLimit;
             // Why: A backup file this run did not record may predate later writes, so its presence refuses the migration.
-            if (std.fs.cwd().access(final_path, .{})) |_| {
+            if (std.Io.Dir.cwd().access(shared.runtime.io(), final_path, .{})) |_| {
                 std.log.warn(
                     "native storage: schema {d} migration refused: backup {s} already exists; keep it if it is the only copy of earlier state, otherwise move it aside and restart",
                     .{ kind.target(), final_path },
@@ -460,38 +463,38 @@ pub fn Methods(comptime Store: type) type {
             if (page_size <= 0 or pages <= 0) return error.DatabaseFailure;
             const database_bytes = std.math.mul(u64, @intCast(page_size), @intCast(pages)) catch return error.StorageLimit;
             try requireFreeSpace(options.state_path, database_bytes *| 2 +| disk_reserve_bytes);
-            try self.copyBackup(partial_path, pages, kind.target() - 1);
-            errdefer std.fs.cwd().deleteFileZ(partial_path) catch {};
+            try copyBackup(self, partial_path, pages, kind.target() - 1);
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial_path) catch {};
             return .{ .path = final_path, .partial_path = partial_path, .sha256 = try fileSha256(partial_path), .pages = pages };
         }
 
         pub fn takeEffectEvidenceBackup(self: *Store, state_path: []const u8, path_buffer: []u8, partial_buffer: []u8) Error!SchemaBackup {
             if (self.schema_version != latest_schema or self.api.get_autocommit(self.db) == 0) return error.UnsupportedSchema;
             var nonce: [16]u8 = undefined;
-            std.crypto.random.bytes(&nonce);
-            const path = std.fmt.bufPrintZ(path_buffer, "{s}.effect-evidence-{s}.backup", .{ state_path, std.fmt.fmtSliceHexLower(&nonce) }) catch return error.StorageLimit;
-            const partial = std.fmt.bufPrintZ(partial_buffer, "{s}.effect-evidence-backup.partial", .{state_path}) catch return error.StorageLimit;
+            shared.runtime.io().random(&nonce);
+            const path = std.fmt.bufPrintSentinel(path_buffer, "{s}.effect-evidence-{x}.backup", .{ state_path, &nonce }, 0) catch return error.StorageLimit;
+            const partial = std.fmt.bufPrintSentinel(partial_buffer, "{s}.effect-evidence-backup.partial", .{state_path}, 0) catch return error.StorageLimit;
             const pages = try self.integer("PRAGMA page_count;");
             const page_size = try self.integer("PRAGMA page_size;");
             if (pages <= 0 or page_size <= 0) return error.DatabaseFailure;
             const bytes = std.math.mul(u64, @intCast(pages), @intCast(page_size)) catch return error.StorageLimit;
-            std.fs.cwd().deleteFileZ(partial) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
+            std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
             try requireFreeSpace(state_path, bytes *| 2 +| disk_reserve_bytes);
-            try self.copyBackup(partial, pages, self.schema_version);
-            errdefer std.fs.cwd().deleteFileZ(partial) catch {};
+            try copyBackup(self, partial, pages, self.schema_version);
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial) catch {};
             const hash = try fileSha256(partial);
-            std.posix.linkZ(partial, path) catch return error.StorageIo;
+            sys.linkZ(partial, path) catch return error.StorageIo;
             try syncPath(std.fs.path.dirname(path) orelse ".", true);
-            std.posix.unlinkZ(partial) catch return error.StorageIo;
+            sys.unlinkZ(partial) catch return error.StorageIo;
             try syncPath(std.fs.path.dirname(path) orelse ".", true);
             return .{ .path = path, .sha256 = hash, .pages = pages };
         }
 
         fn copyBackup(self: *Store, partial_path: [:0]const u8, pages: i64, schema: i64) Error!void {
-            std.fs.cwd().deleteFileZ(partial_path) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
-            const created = std.posix.openZ(partial_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch return error.StorageIo;
-            std.posix.close(created);
-            errdefer std.fs.cwd().deleteFileZ(partial_path) catch {};
+            std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial_path) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
+            const created = sys.openZ(partial_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch return error.StorageIo;
+            sys.close(created);
+            errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial_path) catch {};
             {
                 var handle: ?*anyopaque = null;
                 // Why: SQLITE_OPEN_READWRITE, FULLMUTEX and NOFOLLOW (sqlite3.h); the empty file already exists, so CREATE is left out.
@@ -539,9 +542,9 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const budget = self.work_remaining;
             try self.exec(sql);
-            const next: Phase = @enumFromInt(@intFromEnum(progress.phase) + 1);
-            try self.advanceLoadRepair(progress, next, 0);
-            return self.commitLoadRepair(progress.phase, next, budget);
+            const next: Phase = @fromBackingInt(@intCast(@backingInt(progress.phase) + 1));
+            try advanceLoadRepair(self, progress, next, 0);
+            return commitLoadRepair(self, progress.phase, next, budget);
         }
 
         fn window(phase: Phase) ?Window {
@@ -568,29 +571,29 @@ pub fn Methods(comptime Store: type) type {
             const low = progress.cursor;
             const high = std.math.add(i64, low, shape.rows) catch return error.LoadRepairInvalidState;
             if (low < maximum) switch (progress.phase) {
-                .targets_reclaim => try self.windowExec(sql_targets_reclaim, low, high, null),
+                .targets_reclaim => try windowExec(self, sql_targets_reclaim, low, high, null),
                 .targets_copy => {
-                    const superseded = try self.windowCount(sql_targets_orphans, low, high);
-                    try self.windowCopy(sql_targets_count, sql_targets_copy, low, high);
+                    const superseded = try windowCount(self, sql_targets_orphans, low, high);
+                    try windowCopy(self, sql_targets_count, sql_targets_copy, low, high);
                     var total = try self.statement("UPDATE load_repair_migration SET superseded_targets=superseded_targets+?1 WHERE id=1;");
                     defer total.deinit();
                     try total.int(1, superseded);
                     try total.done();
                 },
                 .observations_copy => {
-                    try self.windowExec(sql_observations_copy, low, high, null);
-                    try self.windowExec(sql_observations_trim, low, high, .{ observations_per_intent, null });
+                    try windowExec(self, sql_observations_copy, low, high, null);
+                    try windowExec(self, sql_observations_trim, low, high, .{ observations_per_intent, null });
                 },
-                .intents_reclaim => try self.windowExec(sql_intents_reclaim, low, high, null),
-                .revisions_reclaim => try self.windowExec(sql_revisions_reclaim, low, high, null),
-                .events_copy => try self.windowCopy(sql_events_count, sql_events_copy, low, high),
-                .markers => try self.windowExec(sql_markers, low, high, null),
+                .intents_reclaim => try windowExec(self, sql_intents_reclaim, low, high, null),
+                .revisions_reclaim => try windowExec(self, sql_revisions_reclaim, low, high, null),
+                .events_copy => try windowCopy(self, sql_events_count, sql_events_copy, low, high),
+                .markers => try windowExec(self, sql_markers, low, high, null),
                 .details => {
-                    try self.windowCopy(sql_details_count, sql_details, low, high);
-                    try self.windowExec(sql_summaries, low, high, null);
+                    try windowCopy(self, sql_details_count, sql_details, low, high);
+                    try windowExec(self, sql_summaries, low, high, null);
                 },
                 // Why: Pages read the limit fixed at the fence, so a config edit between resumed pages cannot mix limits and fail checks.
-                .candidates => try self.windowExec(sql_candidates, low, high, .{ try self.integer("SELECT max_matches FROM retention_policy WHERE id=1;"), 1 }),
+                .candidates => try windowExec(self, sql_candidates, low, high, .{ try self.integer("SELECT max_matches FROM retention_policy WHERE id=1;"), 1 }),
                 .validate => {
                     const fenced_max_matches = try self.integer("SELECT max_matches FROM retention_policy WHERE id=1;");
                     var row = try self.statement(sql_validate);
@@ -604,9 +607,9 @@ pub fn Methods(comptime Store: type) type {
                 else => return error.LoadRepairInvalidState,
             };
             const done = high >= maximum;
-            const next: Phase = if (done) @enumFromInt(@intFromEnum(progress.phase) + 1) else progress.phase;
-            try self.advanceLoadRepair(progress, next, if (done) 0 else high);
-            return self.commitLoadRepair(progress.phase, next, budget);
+            const next: Phase = if (done) @fromBackingInt(@intCast(@backingInt(progress.phase) + 1)) else progress.phase;
+            try advanceLoadRepair(self, progress, next, if (done) 0 else high);
+            return commitLoadRepair(self, progress.phase, next, budget);
         }
 
         fn windowExec(self: *Store, sql: [:0]const u8, low: i64, high: i64, extra: ?struct { i64, ?i64 }) Error!void {
@@ -631,8 +634,8 @@ pub fn Methods(comptime Store: type) type {
         }
 
         fn windowCopy(self: *Store, count_sql: [:0]const u8, sql: [:0]const u8, low: i64, high: i64) Error!void {
-            const expected = try self.windowCount(count_sql, low, high);
-            try self.windowExec(sql, low, high, null);
+            const expected = try windowCount(self, count_sql, low, high);
+            try windowExec(self, sql, low, high, null);
             if (self.api.changes(self.db) != expected) return error.LoadRepairVerificationFailed;
         }
 
@@ -640,11 +643,11 @@ pub fn Methods(comptime Store: type) type {
         fn swapLoadRepairEvents(self: *Store, progress: Progress) Error!Step {
             try self.exec("PRAGMA foreign_keys=OFF;");
             if (try self.integer("PRAGMA foreign_keys;") != 0) {
-                try self.restoreForeignKeys();
+                try restoreForeignKeys(self);
                 return error.DatabaseFailure;
             }
-            const result = self.swapLoadRepairEventsTx(progress);
-            const restored = self.restoreForeignKeys();
+            const result = swapLoadRepairEventsTx(self, progress);
+            const restored = restoreForeignKeys(self);
             const step = result catch |failure| {
                 restored catch {};
                 return failure;
@@ -666,8 +669,8 @@ pub fn Methods(comptime Store: type) type {
                 defer check.deinit();
                 if (try check.row()) return error.LoadRepairVerificationFailed;
             }
-            try self.advanceLoadRepair(progress, .markers, 0);
-            return self.commitLoadRepair(progress.phase, .markers, budget);
+            try advanceLoadRepair(self, progress, .markers, 0);
+            return commitLoadRepair(self, progress.phase, .markers, budget);
         }
 
         fn restoreForeignKeys(self: *Store) Error!void {
@@ -695,7 +698,7 @@ pub fn Methods(comptime Store: type) type {
                 "SELECT count(*)=0 FROM native_effects n WHERE n.intent_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM effect_intents i WHERE i.intent_id=n.intent_id);",
             }) |sql| if (try self.integer(sql) != 1) return error.LoadRepairVerificationFailed;
             const created_index = try self.ensureLoadRepairPrerequisites();
-            try self.verifyLoadRepairObjects();
+            try verifyLoadRepairObjects(self);
             {
                 var check = try self.statement("PRAGMA foreign_key_check;");
                 defer check.deinit();
@@ -712,11 +715,11 @@ pub fn Methods(comptime Store: type) type {
                 var row = try self.statement("UPDATE load_repair_migration SET phase=99,cursor=0,completed_us=?1 WHERE id=1 AND phase=?2 AND completed_us IS NULL;");
                 defer row.deinit();
                 try row.int(1, options.now_us);
-                try row.int(2, @intFromEnum(progress.phase));
+                try row.int(2, @backingInt(progress.phase));
                 try row.done();
                 if (self.api.changes(self.db) != 1) return error.LoadRepairInvalidState;
             }
-            const step = try self.commitLoadRepair(progress.phase, .complete, budget);
+            const step = try commitLoadRepair(self, progress.phase, .complete, budget);
             if (created_index) std.log.info("native storage: schema 23 database lacked index effect_owners_decision (created by v0.4.4); created it before schema 24 verification", .{});
             return step;
         }
@@ -730,7 +733,7 @@ pub fn Methods(comptime Store: type) type {
         fn verifyLoadRepairObjects(self: *Store) Error!void {
             var rows = try self.statement("SELECT type,name,tbl_name FROM sqlite_schema;");
             defer rows.deinit();
-            var seen = [_]bool{false} ** expected_objects.len;
+            var seen = @as([expected_objects.len]bool, @splat(false));
             while (try rows.row()) {
                 const kind = try rows.bytes(0);
                 const name = try rows.bytes(1);
@@ -747,9 +750,9 @@ pub fn Methods(comptime Store: type) type {
         fn advanceLoadRepair(self: *Store, progress: Progress, next: Phase, cursor: i64) Error!void {
             var row = try self.statement("UPDATE load_repair_migration SET phase=?1,cursor=?2 WHERE id=1 AND phase=?3 AND cursor=?4 AND completed_us IS NULL;");
             defer row.deinit();
-            try row.int(1, @intFromEnum(next));
+            try row.int(1, @backingInt(next));
             try row.int(2, cursor);
-            try row.int(3, @intFromEnum(progress.phase));
+            try row.int(3, @backingInt(progress.phase));
             try row.int(4, progress.cursor);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.LoadRepairInvalidState;
@@ -763,32 +766,35 @@ pub fn Methods(comptime Store: type) type {
 }
 
 pub fn publishSchemaBackup(prepared: PreparedBackup) Error!void {
-    std.posix.renameZ(prepared.partial_path, prepared.path) catch return error.StorageIo;
+    sys.renameZ(prepared.partial_path, prepared.path) catch return error.StorageIo;
     try syncPath(std.fs.path.dirname(prepared.path) orelse ".", true);
 }
 
 fn requireFreeSpace(state_path: []const u8, required: u64) Error!void {
-    var directory = std.fs.cwd().openDir(std.fs.path.dirname(state_path) orelse ".", .{}) catch return error.StorageIo;
-    defer directory.close();
+    var directory = std.Io.Dir.cwd().openDir(shared.runtime.io(), std.fs.path.dirname(state_path) orelse ".", .{}) catch return error.StorageIo;
+    defer directory.close(shared.runtime.io());
     var info: Statvfs = undefined;
-    if (fstatvfs(directory.fd, &info) != 0) return error.StorageIo;
+    if (fstatvfs(directory.handle, &info) != 0) return error.StorageIo;
     const available = std.math.mul(u64, info.bavail, @as(u64, info.frsize)) catch std.math.maxInt(u64);
     if (available < required) return error.LoadRepairDiskSpace;
 }
 
 fn syncPath(path: []const u8, directory: bool) Error!void {
-    const fd = std.posix.open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = directory, .CLOEXEC = true, .NOFOLLOW = !directory }, 0) catch return error.StorageIo;
-    defer std.posix.close(fd);
-    std.posix.fsync(fd) catch return error.StorageIo;
+    const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = directory, .CLOEXEC = true, .NOFOLLOW = !directory }, 0) catch return error.StorageIo;
+    defer sys.close(fd);
+    sys.fsync(fd) catch return error.StorageIo;
 }
 
 fn fileSha256(path: []const u8) Error![32]u8 {
-    var file = std.fs.cwd().openFile(path, .{}) catch return error.StorageIo;
-    defer file.close();
+    var file = std.Io.Dir.cwd().openFile(shared.runtime.io(), path, .{}) catch return error.StorageIo;
+    defer file.close(shared.runtime.io());
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     while (true) {
-        const count = file.read(&buffer) catch return error.StorageIo;
+        const count = file.readStreaming(shared.runtime.io(), &.{&buffer}) catch |failure| switch (failure) {
+            error.EndOfStream => break,
+            else => return error.StorageIo,
+        };
         if (count == 0) break;
         hash.update(buffer[0..count]);
     }

@@ -4,6 +4,7 @@
 // Holds: Records are refused until restore loads the committed checkpoint, and a failed frame or a revision mismatch forces it again.
 
 const std = @import("std");
+const shared = @import("shared");
 const records = @import("source_record.zig");
 const durable = @import("../store/store.zig");
 const group_commit = @import("../store/group_commit.zig");
@@ -16,7 +17,7 @@ pub const ReceiptAdmission = struct {
     clock: *const fn (?*anyopaque) anyerror!time.Timestamp = systemClock,
 
     fn systemClock(_: ?*anyopaque) !time.Timestamp {
-        return .{ .us = std.time.microTimestamp() };
+        return .{ .us = shared.clock.microTimestamp() };
     }
 };
 const CandidateReceipt = struct { identity: [32]u8, time: time.Timestamp };
@@ -98,7 +99,7 @@ pub const Pipeline = struct {
             self.failed(cause);
             return cause;
         }
-        std.log.err("native: jail={} record frame rolled back: {s}; recovering as RestoreRequired", .{ std.zig.fmtEscapes(self.jail), @errorName(cause) });
+        std.log.err("native: jail={f} record frame rolled back: {s}; recovering as RestoreRequired", .{ shared.types.fmtEscapes(self.jail), @errorName(cause) });
         self.failed(error.RestoreRequired);
         return error.RestoreRequired;
     }
@@ -116,7 +117,7 @@ pub const Pipeline = struct {
                 if (self.gate) |gate| gate.failed(cause, .{});
                 return;
             };
-            self.receiptClockFailed(if (floor) |value| value.us else std.time.microTimestamp());
+            self.receiptClockFailed(if (floor) |value| value.us else shared.clock.microTimestamp());
             return;
         }
         if (cause == error.ConsumerClockReversed) {

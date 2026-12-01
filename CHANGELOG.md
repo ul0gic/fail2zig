@@ -13,6 +13,67 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.4.12 — 2026-12-01
+
+**A start-up fix for thousands of bans; built with Zig 0.17.1 for x86_64 and aarch64**
+
+A fix and toolchain release. A daemon that had to put thousands of bans back into
+the kernel at start could refuse to start in 0.4.11; it now starts, and it starts
+and restarts faster. fail2zig is now built with Zig 0.17.1 and released for x86_64
+and aarch64 only. The installer can upgrade an existing installation again, and
+`rule-test` and ban tables are faster on large inputs. The state format is
+unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
+
+### Removed {fix}
+
+- `release` **ARM hard float and MIPS are no longer released.** A release ships
+  `x86_64-linux-musl` and `aarch64-linux-musl` and has 10 assets. On any other
+  architecture the installer stops before changing anything. Hosts on
+  `arm-linux-musleabihf`, `mips-linux-musleabi` or `mipsel-linux-musleabi` stay on
+  0.4.11.
+
+### Changed {feat}
+
+- `build` **Built with Zig 0.17.1.** Building from source needs Zig 0.17.1 instead
+  of 0.14.1. Commands, configuration and the state format are unchanged.
+
+### Security {sec}
+
+- `storage` **Updated embedded SQLite from 3.53.4 to 3.54.1** to include
+  upstream security fixes. None of the fixed flaws can be reached from logs,
+  configuration or the administrative socket.
+
+### Fixed {fix}
+
+- `startup` **The daemon starts when it must restore thousands of bans.** At start
+  the daemon recorded the kernel's acknowledgement of each group of up to 1,024
+  restored bans in one storage transaction. With thousands of bans that
+  transaction could exceed its work limit: the daemon stopped with `startup
+  recovery failed: Interrupted; refusing to start`, and systemd restarted it in a
+  loop. Acknowledgements are now recorded in groups of at most 64. On the lab
+  host, a 5,001-ban state on which 0.4.11 failed 34 of 34 attempts starts in
+  16.5 seconds. ([#134](https://github.com/ul0gic/fail2zig/issues/134))
+- `install` **The installer upgrades an existing installation again.** From v0.4.9
+  to v0.4.11, the installer's download path refused every host that already had a
+  configuration, with `configuration does not validate with this release`, even
+  when the configuration was valid: it ran the downloaded executable before making
+  it executable. It now runs the check, and when a configuration is invalid it
+  shows the validator's own message.
+  ([#133](https://github.com/ul0gic/fail2zig/issues/133))
+
+### Performance {perf}
+
+- `startup` **Faster start and restart with many bans.** Start-up no longer pauses
+  between its checks of each log source, and repeats less work while it restores
+  bans. On the lab host, restarting with 5,001 bans takes 3.4 seconds instead of
+  18.7 seconds with 0.4.11.
+- `rule-test` **Large files are much faster.** Testing a rule against a
+  400,000-line sshd log takes 1.7 s instead of about 9 s with 0.4.11. The result
+  is the same.
+- `list` **Ban tables are written in blocks.** `list` and `history` tables went out
+  one cell and one padding space at a time. On the lab host, `list` of 5,001 bans
+  into a terminal takes 0.28 s instead of 0.65 to 0.94 s. The output is unchanged.
+
 ## 0.4.11 — 2026-11-17
 
 **`history` keeps working after retention, and the documentation an operator needs**
@@ -665,7 +726,7 @@ the first external bug report (#45).
 ### Features {feat}
 
 - `firewall` **Explicit observe-only operation when no firewall is available.**
-  `on_no_backend = "fail-closed" | "log-only"` (default `fail-closed`, ADR-007). With
+  `on_no_backend = "fail-closed" | "log-only"` (default `fail-closed`). With
   `log-only`, a host with no usable backend runs `DEGRADED` observe-only instead of
   exiting; the cause (missing `CAP_NET_ADMIN`, no nf_tables, transient) is in `status`,
   `/api/status`, `/metrics` and the event stream. A config whose jails are all log-only
@@ -673,7 +734,7 @@ the first external bug report (#45).
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `recidive` **Repeat offenders escalate without a separate log file.** `recidive` is
   fed in-process from confirmed enforced bans in the other jails via a new `internal`
-  source (ADR-013). No log file, no `logpath`; the shipped default config escalates
+  source. No log file, no `logpath`; the shipped default config escalates
   repeat offenders for the first time.
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `config` **Configuration errors point to the exact location.** Errors carry
@@ -685,14 +746,14 @@ the first external bug report (#45).
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `release` **MIPS binaries join the release targets.** `mips-linux-musleabi` and
   `mipsel-linux-musleabi` static binaries (soft-float MIPS32r2), built and smoke-tested
-  under qemu in CI (ADR-012). No real-hardware report yet; `install.sh` detects both
+  under qemu in CI. No real-hardware report yet; `install.sh` detects both
   byte orders. ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 
 ### Performance {perf}
 
 - `journald` **Journald polling stays off the blocking path.** journald polling no
   longer blocks the event loop: `journalctl` runs as a non-blocking child on the loop,
-  no threads added (ADR-011). IPC p99 under journald load **4 ms** (was 21 ms).
+  no threads added. IPC p99 under journald load **4 ms** (was 21 ms).
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `ipc` **Status requests return faster.** Status round-trip p99 **under 1 ms** (was 3–6
   ms): client and response buffers are pooled at startup instead of mapped per

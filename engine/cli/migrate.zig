@@ -16,7 +16,7 @@ const import_mod = @import("../migration/import.zig");
 pub const ExitClass = shared.ExitClass;
 pub const Output = enum { json, table };
 
-fn usage(stderr: anytype) ExitClass {
+fn usage(stderr: *std.Io.Writer) ExitClass {
     stderr.writeAll(cli.args.help_migrate) catch {};
     return .usage;
 }
@@ -39,7 +39,7 @@ const Parsed = struct {
     runtime_socket: ?[]const u8 = null,
 };
 
-fn parseFlags(args: []const []const u8, stderr: anytype) ?Parsed {
+fn parseFlags(args: []const []const u8, stderr: *std.Io.Writer) ?Parsed {
     var out: Parsed = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -123,7 +123,7 @@ fn parseFlags(args: []const []const u8, stderr: anytype) ?Parsed {
     return out;
 }
 
-pub fn run(allocator: std.mem.Allocator, args: []const []const u8, tool_version: []const u8, configured_socket: ?[]const u8, stdout: anytype, stderr: anytype) ExitClass {
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, tool_version: []const u8, configured_socket: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
         stdout.writeAll(cli.args.help_migrate) catch return .rejected;
         return .success;
@@ -145,7 +145,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, tool_version:
     return usage(stderr);
 }
 
-fn runInspect(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u8, stdout: anytype, stderr: anytype) ExitClass {
+fn runInspect(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     const source_dir = parsed.source_dir orelse {
         stderr.writeAll("error: migrate inspect requires --source-dir <dir>\n") catch {};
         return .usage;
@@ -166,7 +166,7 @@ fn runInspect(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []cons
     };
 }
 
-fn runSnapshot(allocator: std.mem.Allocator, parsed: Parsed, stdout: anytype, stderr: anytype) ExitClass {
+fn runSnapshot(allocator: std.mem.Allocator, parsed: Parsed, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     const source_db = parsed.source_db orelse {
         stderr.writeAll("error: migrate snapshot requires --source-db <file>\n") catch {};
         return .usage;
@@ -185,7 +185,7 @@ fn runSnapshot(allocator: std.mem.Allocator, parsed: Parsed, stdout: anytype, st
     defer captured.deinit(allocator);
     const digest = std.fmt.bytesToHex(captured.destination_sha256, .lower);
     switch (parsed.output) {
-        .json => std.json.stringify(.{
+        .json => std.json.Stringify.value(.{
             .schema_version = @as(u32, 1),
             .source_path = captured.source_path,
             .source_size = captured.source_size,
@@ -209,7 +209,7 @@ fn runSnapshot(allocator: std.mem.Allocator, parsed: Parsed, stdout: anytype, st
     return .success;
 }
 
-fn cutoverOptions(parsed: Parsed, configured_socket: ?[]const u8, stderr: anytype) ?cutover.Options {
+fn cutoverOptions(parsed: Parsed, configured_socket: ?[]const u8, stderr: *std.Io.Writer) ?cutover.Options {
     const plan_path = parsed.plan orelse {
         stderr.writeAll("error: --plan <plan.json> is required\n") catch {};
         return null;
@@ -238,7 +238,7 @@ fn cutoverOptions(parsed: Parsed, configured_socket: ?[]const u8, stderr: anytyp
     };
 }
 
-fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u8, stdout: anytype, stderr: anytype) ExitClass {
+fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     const source_dir = parsed.source_dir orelse {
         stderr.writeAll("error: migrate plan requires --source-dir <dir>\n") catch {};
         return .usage;
@@ -262,7 +262,7 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
             };
         };
     }
-    var built = plan_mod.plan(allocator, .{ .source_dir = source_dir, .source_db = parsed.source_db, .snapshot = if (captured) |*value| value else null, .continuity = parsed.continuity, .replay_window_s = parsed.replay_window_s, .now_us = std.time.microTimestamp(), .host_id = journal.localHostId(), .tool_version = tool_version, .runtime_socket = parsed.runtime_socket }) catch |err| {
+    var built = plan_mod.plan(allocator, .{ .source_dir = source_dir, .source_db = parsed.source_db, .snapshot = if (captured) |*value| value else null, .continuity = parsed.continuity, .replay_window_s = parsed.replay_window_s, .now_us = shared.clock.microTimestamp(), .host_id = journal.localHostId(), .tool_version = tool_version, .runtime_socket = parsed.runtime_socket }) catch |err| {
         stderr.print("migrate plan: {s}: {s}\n", .{ source_dir, @errorName(err) }) catch {};
         return .usage;
     };
@@ -278,7 +278,7 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
     return if (built.doc.blockers.len == 0) .success else .rejected;
 }
 
-fn runValidate(allocator: std.mem.Allocator, parsed: Parsed, stdout: anytype, stderr: anytype) ExitClass {
+fn runValidate(allocator: std.mem.Allocator, parsed: Parsed, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitClass {
     const plan_path = parsed.plan orelse {
         stderr.writeAll("error: migrate validate requires --plan <plan.json>\n") catch {};
         return .usage;
@@ -288,14 +288,14 @@ fn runValidate(allocator: std.mem.Allocator, parsed: Parsed, stdout: anytype, st
         return .usage;
     };
     defer loaded.deinit();
-    var validation = plan_mod.validate(allocator, &loaded, .{ .now_us = std.time.microTimestamp(), .source_dir = parsed.source_dir, .snapshot_path = parsed.snapshot_path }) catch |err| {
+    var validation = plan_mod.validate(allocator, &loaded, .{ .now_us = shared.clock.microTimestamp(), .source_dir = parsed.source_dir, .snapshot_path = parsed.snapshot_path }) catch |err| {
         stderr.print("migrate validate: {s}\n", .{@errorName(err)}) catch {};
         return .usage;
     };
     defer validation.deinit();
     switch (parsed.output) {
         .json => {
-            std.json.stringify(.{ .schema_version = @as(u32, 1), .outcome = @tagName(validation.outcome), .reasons = validation.reasons }, .{}, stdout) catch return .usage;
+            std.json.Stringify.value(.{ .schema_version = @as(u32, 1), .outcome = @tagName(validation.outcome), .reasons = validation.reasons }, .{}, stdout) catch return .usage;
             stdout.writeAll("\n") catch {};
         },
         .table => {

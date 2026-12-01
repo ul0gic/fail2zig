@@ -4,6 +4,7 @@
 // Holds: Only uid 0 or the daemon's own uid is admin; no group membership and nothing a peer sends grants mutation.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -83,14 +84,14 @@ pub const required_socket_mode: u32 = 0o660;
 // Why: sockaddr_un.sun_path holds 108 bytes including the terminating NUL (unix(7)).
 const max_path: usize = 108;
 
-fn lstatPath(path: []const u8) error{ PathTooLong, StatFailed }!linux.Stat {
+fn lstatPath(path: []const u8) error{ PathTooLong, StatFailed }!linux.Statx {
     if (path.len >= max_path) return error.PathTooLong;
     var z: [max_path]u8 = undefined;
     @memcpy(z[0..path.len], path);
     z[path.len] = 0;
-    var st: linux.Stat = undefined;
-    const rc = linux.fstatat(linux.AT.FDCWD, @ptrCast(&z[0]), &st, linux.AT.SYMLINK_NOFOLLOW);
-    switch (linux.E.init(rc)) {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, @ptrCast(&z[0]), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => return st,
         else => return error.StatFailed,
     }
@@ -139,8 +140,8 @@ pub fn inspectBindPath(path: []const u8) BindPathError!BindPathState {
     var z: [max_path]u8 = undefined;
     @memcpy(z[0..path.len], path);
     z[path.len] = 0;
-    var st: linux.Stat = undefined;
-    switch (linux.E.init(linux.fstatat(linux.AT.FDCWD, @ptrCast(&z[0]), &st, linux.AT.SYMLINK_NOFOLLOW))) {
+    var st: linux.Statx = undefined;
+    switch (sys.linuxErrno(linux.statx(linux.AT.FDCWD, @ptrCast(&z[0]), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true }, &st))) {
         .SUCCESS => {},
         .NOENT => return .absent,
         else => return error.StatFailed,
@@ -149,13 +150,13 @@ pub fn inspectBindPath(path: []const u8) BindPathError!BindPathState {
     if (!posix.S.ISSOCK(st.mode)) return error.NotSocket;
 
     const stype: u32 = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-    const fd = posix.socket(posix.AF.UNIX, stype, 0) catch return error.ProbeFailed;
-    defer posix.close(fd);
-    var addr: linux.sockaddr.un = .{ .path = [_]u8{0} ** max_path };
+    const fd = sys.socket(posix.AF.UNIX, stype, 0) catch return error.ProbeFailed;
+    defer sys.close(fd);
+    var addr: linux.sockaddr.un = .{ .path = @as([max_path]u8, @splat(0)) };
     @memcpy(addr.path[0..path.len], path);
     const addr_len: posix.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
     const rc = linux.connect(fd, @ptrCast(&addr), addr_len);
-    return switch (linux.E.init(rc)) {
+    return switch (sys.linuxErrno(rc)) {
         .SUCCESS, .AGAIN, .INPROGRESS => .live_socket,
         .CONNREFUSED => .stale_socket,
         .NOENT => .absent,

@@ -44,7 +44,7 @@ pub fn Methods(comptime Store: type) type {
         }
         pub fn confirmedEffectPageTx(self: *Store, installation: effects.Installation, after: u64, expected_revision: ?u64, output: []effect_history.Event) Error!effect_history.Page {
             if (output.len == 0 or output.len > effect_history.max_page) return error.InvalidHistoryPage;
-            var token = try self.historyHead(installation, after);
+            var token = try historyHead(self, installation, after);
             if (expected_revision) |wanted_revision| if (wanted_revision != token.stream_revision) return error.StaleHistoryPage;
             var row = try self.statement(if (self.schema_version >= store.load_repair_schema)
                 self.originSql(
@@ -88,7 +88,7 @@ pub fn Methods(comptime Store: type) type {
                     .decision_id = try Store.effectBlob(&row, 5, 32),
                     .confirmed_us = try row.signed(6),
                     .native_retry = native_retry,
-                    .origin = std.meta.intToEnum(effects.Origin, try row.signed(7)) catch return error.InvalidHistoryEvent,
+                    .origin = std.enums.fromInt(effects.Origin, try row.signed(7)) orelse return error.InvalidHistoryEvent,
                 };
                 try event.validate();
                 output[count] = event;
@@ -137,7 +137,7 @@ pub fn Methods(comptime Store: type) type {
             for (events, output) |*event, *line| {
                 try event.validate();
                 if (!std.meta.eql(event.installation, installation)) return error.InvalidApplicationHistoryQuery;
-                line.* = try self.retainedEventMatchTx(allocator, installation, event.scope_key, event.scope, event.jail.slice(), event.decision_id, event.confirmed_us);
+                line.* = try retainedEventMatchTx(self, allocator, installation, event.scope_key, event.scope, event.jail.slice(), event.decision_id, event.confirmed_us);
             }
         }
 
@@ -163,7 +163,7 @@ pub fn Methods(comptime Store: type) type {
                 const decision_id = try Store.effectBlob(&current, 0, 32);
                 const lease = try Store.effectLease(&current, 1, 2);
                 if (!std.mem.eql(u8, &decision_id, &owner.decision_id) or !lease.live(now_us) or !std.meta.eql(lease, owner.lease)) continue;
-                line.* = try self.retainedEventMatchTx(allocator, installation, owner.key, owner.scope, owner.jail.slice(), owner.decision_id, null);
+                line.* = try retainedEventMatchTx(self, allocator, installation, owner.key, owner.scope, owner.jail.slice(), owner.decision_id, null);
             }
         }
 
@@ -307,7 +307,7 @@ pub fn Methods(comptime Store: type) type {
         fn validateConfirmedEffectPageTx(self: *Store, token: effect_history.PageToken) Error!void {
             try token.validate();
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
-            const current = try self.historyHead(installation, token.after_sequence);
+            const current = try historyHead(self, installation, token.after_sequence);
             if (!std.mem.eql(u8, &current.installation, &token.installation)) return error.InstallationMismatch;
             if (current.stream_revision != token.stream_revision or current.head_sequence != token.head_sequence or current.retained_from_sequence != token.retained_from_sequence) return error.StaleHistoryPage;
             var events: [effect_history.max_page]effect_history.Event = undefined;
@@ -318,7 +318,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn validateConfirmedEffectPage(self: *Store, token: effect_history.PageToken) Error!void {
             try self.beginRead();
             errdefer self.rollback();
-            try self.validateConfirmedEffectPageTx(token);
+            try validateConfirmedEffectPageTx(self, token);
             try self.commitTransaction();
         }
         pub fn canonicalHistoryManifest(manifest: consumers.Manifest) bool {
@@ -344,7 +344,7 @@ pub fn Methods(comptime Store: type) type {
             if (history_checkpoint.last_sequence != 0 or batch.deltas[0].expected_revision != 0) return error.InvalidHistoryTransition;
             try self.beginAdmissionWrite();
             errdefer self.rollback();
-            _ = try self.historyHead(installation, 0);
+            _ = try historyHead(self, installation, 0);
             try self.admitManifestTx(manifest);
             try self.checkManifestBatch(manifest, batch, true, true);
             try self.writeConsumerBatch(batch);
@@ -364,7 +364,7 @@ pub fn Methods(comptime Store: type) type {
             if (pages.len == 0 or pages.len > max_history_commit_pages) return error.InvalidHistoryTransition;
             try self.beginWrite();
             errdefer self.rollback();
-            self.commitHistoryPagesTx(manifest, pages, internal) catch |failure| {
+            commitHistoryPagesTx(self, manifest, pages, internal) catch |failure| {
                 if (failure != error.Interrupted) return failure;
                 const prior_rollback = self.rollback_error_code;
                 self.rollback_error_code = null;
@@ -384,14 +384,14 @@ pub fn Methods(comptime Store: type) type {
         }
 
         fn commitHistoryPagesTx(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!void {
-            for (pages) |page| try self.commitConfirmedHistoryTx(manifest, page.batch, page.token);
+            for (pages) |page| try commitConfirmedHistoryTx(self, manifest, page.batch, page.token);
             if (internal) |source| try self.releaseHistoryRecords(source);
             try self.commitTransaction();
         }
 
         fn commitConfirmedHistoryTx(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, token: effect_history.PageToken) Error!void {
             const next = try checkHistoryBatch(manifest, batch, token.installation);
-            try self.validateConfirmedEffectPageTx(token);
+            try validateConfirmedEffectPageTx(self, token);
             try self.checkManifestBatch(manifest, batch, false, true);
             if (token.last_sequence == token.after_sequence) return error.HistoryCaughtUp;
             var row = try self.statement("SELECT payload FROM consumer_checkpoints WHERE kind=?1 AND jail=?2 AND source=?3 AND rule=?4 AND generation=?5;");

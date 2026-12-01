@@ -1,3 +1,76 @@
+# fail2zig v0.4.12
+
+Version 0.4.12 fixes a daemon that could refuse to start with thousands of bans
+and an installer that could not upgrade an existing installation. It is built
+with Zig 0.17.1 and released for x86_64 and aarch64 only. The state format is
+unchanged from 0.4.10, and how bans are detected and enforced is unchanged.
+
+## Changes
+
+- Start with thousands of bans to restore. v0.4.11 put restored bans back into
+  the kernel in groups of up to 1,024 and recorded each group in one storage
+  step. With thousands of bans, for example after a power loss, that step could
+  exceed its work limit, and every start ended with `startup recovery failed:
+  Interrupted; refusing to start`. Groups are now recorded at most 64 at a time.
+  ([#134](https://github.com/ul0gic/fail2zig/issues/134))
+- Upgrade an existing installation with the installer. From v0.4.9 to v0.4.11,
+  `install.sh` refused to upgrade any host that had a configuration, with
+  `configuration does not validate with this release`, because it checked the
+  downloaded executable before making it executable. When a configuration is
+  invalid, the installer now shows the validator's own message.
+  ([#133](https://github.com/ul0gic/fail2zig/issues/133))
+- Start and restart faster with many bans. On the lab host, restarting with
+  5,001 bans takes 3.4 seconds instead of 18.7 seconds with v0.4.11.
+- Test rules faster. `rule-test` against a 400,000-line sshd log takes 1.7
+  seconds instead of about 9.
+- Print `list` and `history` tables faster. `list` of 5,001 bans into a terminal
+  takes 0.28 seconds instead of up to 0.94. The output is unchanged.
+- Update the embedded SQLite from 3.53.4 to 3.54.1 for its upstream security
+  fixes. None of the fixed flaws can be reached from logs, configuration or the
+  administrative socket.
+- Build with Zig 0.17.1. Building from source needs Zig 0.17.1 instead of 0.14.1.
+- Release x86_64 and aarch64 only. ARM hard float and MIPS builds are no longer
+  published. On those hosts the installer stops before changing anything, and
+  they stay on 0.4.11.
+
+## Upgrade and compatibility
+
+A v0.4.10 or v0.4.11 state is opened as it is: no upgrade step, no backup and no
+extra time at the first start. Older states take the steps in the
+[upgrade guide](docs/guides/upgrading.md). v0.4.7 remains the minimum supported
+upgrade source.
+
+Upgrade with this release's `install.sh`. The one shipped with v0.4.9 to v0.4.11
+refuses a host that has a configuration.
+
+If v0.4.11 stops at start with `startup recovery failed: Interrupted; refusing to
+start`, install 0.4.12 over it and start the service. It resumes from the same
+state with every ban.
+
+To return to v0.4.11 or v0.4.10, reinstall the older executable. All three
+releases use the same state format, so no backup is needed.
+
+## Known limitations
+
+- The limitations listed for v0.4.11 still apply.
+
+## Verification scope
+
+The full local suite passed, and under QEMU an aarch64 build made a detection
+from a log, answered the client and stopped cleanly. On the Debian 13 lab host:
+
+- An installed v0.4.11 service with sixteen jails and 5,001 bans, in the state a
+  power loss leaves, was upgraded in place. 0.4.12 started in 16.5 seconds with
+  every ban in the kernel, banned a new detection, and stopped and restarted with
+  all 5,001 bans.
+- A start killed partway through restoring bans resumed on the next start with
+  all 5,001 bans.
+- The release lifecycle passed on nftables, ipset and iptables.
+- A 65,521-ban state started with an empty kernel set and restored every ban in
+  under seven minutes, with no service restart.
+
+Not run: a host reboot with 0.4.12 installed.
+
 # fail2zig v0.4.11
 
 Version 0.4.11 is a fix release. `history` works again after retention has

@@ -9,6 +9,7 @@ const posix = std.posix;
 const linux = std.os.linux;
 
 const shared = @import("shared");
+const sys = shared.sys;
 const protocol = shared.protocol;
 const event_loop_mod = @import("../platform/event_loop.zig");
 pub const auth = @import("ipc_auth.zig");
@@ -91,13 +92,13 @@ const ClientReg = struct {
     }
 };
 
-extern "c" fn umask(mask: u32) callconv(.C) u32;
+extern "c" fn umask(mask: u32) callconv(.c) u32;
 
 pub const ClockFn = *const fn () u64;
 
 // Why: A failed clock read returns the far future, so every deadline check closes the client instead of keeping it.
 fn monotonicMs() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch return std.math.maxInt(u64);
+    const ts = sys.clock_gettime(.MONOTONIC) catch return std.math.maxInt(u64);
     const sec: u64 = @intCast(ts.sec);
     const nsec: u64 = @intCast(ts.nsec);
     return sec * std.time.ms_per_s + nsec / std.time.ns_per_ms;
@@ -122,7 +123,7 @@ pub const IpcServer = struct {
         .dispatch = defaultDispatch,
     },
     pool: []u8 = &.{},
-    clients: [max_clients]?*ClientReg = [_]?*ClientReg{null} ** max_clients,
+    clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     slots: [max_clients]ClientReg = undefined,
 
     pub fn init(
@@ -142,11 +143,11 @@ pub const IpcServer = struct {
         try prepareBindPath(socket_path);
 
         const stype: u32 = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-        const fd = posix.socket(posix.AF.UNIX, stype, 0) catch
+        const fd = sys.socket(posix.AF.UNIX, stype, 0) catch
             return error.SocketCreateFailed;
-        errdefer posix.close(fd);
+        errdefer sys.close(fd);
 
-        var addr: linux.sockaddr.un = .{ .path = [_]u8{0} ** 108 };
+        var addr: linux.sockaddr.un = .{ .path = @as([108]u8, @splat(0)) };
         @memcpy(addr.path[0..socket_path.len], socket_path);
         const sun_path_offset = @offsetOf(linux.sockaddr.un, "path");
         const addr_len: posix.socklen_t =
@@ -154,12 +155,12 @@ pub const IpcServer = struct {
 
         // Why: bind(2) creates the socket file as 0777 & ~umask (unix(7)), so 0117 makes it 0660 from its first moment.
         const prev_umask: u32 = umask(0o117);
-        const bind_result = posix.bind(fd, @ptrCast(&addr), addr_len);
+        const bind_result = sys.bind(fd, @ptrCast(&addr), addr_len);
         _ = umask(prev_umask);
         bind_result catch return error.BindFailed;
-        errdefer std.fs.cwd().deleteFile(socket_path) catch {};
+        errdefer std.Io.Dir.cwd().deleteFile(shared.runtime.io(), socket_path) catch {};
 
-        std.posix.fchmodat(std.posix.AT.FDCWD, socket_path, 0o660, 0) catch |err| {
+        sys.fchmodat(std.posix.AT.FDCWD, socket_path, 0o660, 0) catch |err| {
             std.log.warn("ipc: chmod '{s}' failed: {s}", .{ socket_path, @errorName(err) });
             return error.ChmodFailed;
         };
@@ -170,7 +171,7 @@ pub const IpcServer = struct {
             return error.SocketPathInsecure;
         };
 
-        posix.listen(fd, @intCast(max_clients)) catch return error.ListenFailed;
+        sys.listen(fd, @intCast(max_clients)) catch return error.ListenFailed;
 
         const pool = try allocator.alloc(u8, max_clients * client_buffer_size);
 
@@ -198,7 +199,7 @@ pub const IpcServer = struct {
                 std.log.warn("ipc: '{s}' is served by another process", .{socket_path});
                 return error.SocketPathInUse;
             },
-            .stale_socket => std.fs.cwd().deleteFile(socket_path) catch |err| switch (err) {
+            .stale_socket => std.Io.Dir.cwd().deleteFile(shared.runtime.io(), socket_path) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => {
                     std.log.warn("ipc: unlink stale '{s}' failed: {s}", .{ socket_path, @errorName(err) });
@@ -212,7 +213,7 @@ pub const IpcServer = struct {
         for (&self.clients) |*slot| {
             if (slot.*) |cli| {
                 self.loop.removeFd(cli.fd) catch {};
-                posix.close(cli.fd);
+                sys.close(cli.fd);
                 self.dropPending(cli);
                 slot.* = null;
             }
@@ -226,10 +227,10 @@ pub const IpcServer = struct {
             self.started = false;
         }
         if (self.listen_fd != -1) {
-            posix.close(self.listen_fd);
+            sys.close(self.listen_fd);
             self.listen_fd = -1;
         }
-        if (self.socket_path.len != 0) std.fs.cwd().deleteFile(self.socket_path) catch {};
+        if (self.socket_path.len != 0) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), self.socket_path) catch {};
         self.allocator.free(self.pool);
         self.* = undefined;
     }
@@ -297,7 +298,7 @@ pub const IpcServer = struct {
     fn acceptPending(self: *IpcServer, listen_fd: posix.fd_t) void {
         while (true) {
             const accept_flags: u32 = posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-            const client_fd = posix.accept(listen_fd, null, null, accept_flags) catch |err| switch (err) {
+            const client_fd = sys.accept(listen_fd, null, null, accept_flags) catch |err| switch (err) {
                 error.WouldBlock => return,
                 else => {
                     std.log.warn("ipc: accept failed: {s}", .{@errorName(err)});
@@ -306,18 +307,18 @@ pub const IpcServer = struct {
             };
 
             if (!self.verifyServing()) {
-                posix.close(client_fd);
+                sys.close(client_fd);
                 continue;
             }
 
             const cred = readPeerCred(client_fd) catch {
-                posix.close(client_fd);
+                sys.close(client_fd);
                 continue;
             };
 
             self.admitClient(client_fd, cred) catch |err| {
                 std.log.warn("ipc: admit failed (fd={d} uid={d}): {s}", .{ client_fd, cred.uid, @errorName(err) });
-                posix.close(client_fd);
+                sys.close(client_fd);
                 continue;
             };
         }
@@ -507,8 +508,8 @@ pub const IpcServer = struct {
             return self.queueErr(cli, 400, "mutation frame requires request_id");
         };
 
-        var stream = std.io.fixedBufferStream(cli.buf[0..cli.need]);
-        const cmd = protocol.deserializeCommand(stream.reader()) catch |err| {
+        var reader = std.Io.Reader.fixed(cli.buf[0..cli.need]);
+        const cmd = protocol.deserializeCommand(&reader) catch |err| {
             std.log.warn("ipc: bad command from fd={d}: {s}", .{ cli.fd, @errorName(err) });
             return self.queueErr(cli, 400, "bad command");
         };
@@ -543,7 +544,7 @@ pub const IpcServer = struct {
         try self.queueResponse(cli, resp);
     }
 
-    const QueueError = std.mem.Allocator.Error || posix.WriteError || error{ NoSpaceLeft, ShortWrite, EventLoopError };
+    const QueueError = std.mem.Allocator.Error || sys.WriteError || error{ NoSpaceLeft, ShortWrite, EventLoopError };
 
     // Holds: Equals the byte count protocol.serializeResponse writes; queueResponse asserts the two agree.
     fn responseSize(resp: shared.Response) usize {
@@ -563,9 +564,9 @@ pub const IpcServer = struct {
         const buf = serialized: {
             const bytes = try self.allocator.alloc(u8, size);
             errdefer self.allocator.free(bytes);
-            var stream = std.io.fixedBufferStream(bytes);
-            try protocol.serializeResponse(resp, stream.writer());
-            std.debug.assert(stream.getWritten().len == size);
+            var writer = std.Io.Writer.fixed(bytes);
+            protocol.serializeResponse(resp, &writer) catch return error.NoSpaceLeft;
+            std.debug.assert(writer.buffered().len == size);
             break :serialized bytes;
         };
 
@@ -583,7 +584,7 @@ pub const IpcServer = struct {
     fn flushPending(self: *IpcServer, cli: *ClientReg) QueueError!void {
         const buf = cli.pending orelse return;
         while (cli.sent < buf.len) {
-            const n = posix.write(cli.fd, buf[cli.sent..]) catch |err| switch (err) {
+            const n = sys.write(cli.fd, buf[cli.sent..]) catch |err| switch (err) {
                 error.WouldBlock => {
                     try self.setInterest(cli, linux.EPOLL.IN | linux.EPOLL.OUT);
                     return;
@@ -607,7 +608,7 @@ pub const IpcServer = struct {
     // Why: EventLoop has no call to change interest, so the existing epoll registration is modified in place.
     fn setInterest(self: *IpcServer, cli: *ClientReg, events: u32) error{EventLoopError}!void {
         var ev: linux.epoll_event = .{ .events = events, .data = .{ .fd = cli.fd } };
-        posix.epoll_ctl(self.loop.epoll_fd, linux.EPOLL.CTL_MOD, cli.fd, &ev) catch return error.EventLoopError;
+        sys.epoll_ctl(self.loop.epoll_fd, linux.EPOLL.CTL_MOD, cli.fd, &ev) catch return error.EventLoopError;
     }
 
     fn closeClient(self: *IpcServer, cli: *ClientReg) void {
@@ -621,7 +622,7 @@ pub const IpcServer = struct {
         }
         self.dropPending(cli);
         self.loop.removeFd(cli.fd) catch {};
-        posix.close(cli.fd);
+        sys.close(cli.fd);
     }
 };
 
@@ -635,10 +636,10 @@ fn readPeerCred(fd: posix.fd_t) !auth.PeerCred {
         @ptrCast(&cred),
         &len,
     );
-    switch (linux.E.init(rc)) {
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => return cred,
         else => |e| {
-            std.log.warn("ipc: SO_PEERCRED failed: errno={d}", .{@intFromEnum(e)});
+            std.log.warn("ipc: SO_PEERCRED failed: errno={d}", .{@backingInt(e)});
             return error.PeerCredFailed;
         },
     }

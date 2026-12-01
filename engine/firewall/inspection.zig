@@ -194,7 +194,7 @@ pub const ScopedRuleMetadata = struct {
         if (mem.allEqual(u8, &self.effect_id, 0) or self.count != part_count or self.part >= self.count)
             return error.UnsupportedScope;
         if (self.deadline_us) |deadline| if (deadline <= 0) return error.UnsupportedDeadline;
-        var bytes = [_]u8{0} ** scoped_rule_metadata_bytes;
+        var bytes = @as([scoped_rule_metadata_bytes]u8, @splat(0));
         @memcpy(bytes[0..4], "F2ZS");
         bytes[4] = 1;
         bytes[5] = @intFromBool(self.deadline_us != null);
@@ -468,7 +468,7 @@ pub const Inspector = struct {
         var before = try self.inspect();
         if (before.state == .owned) return .{ .installed = .{ .snapshot = before, .created = false } };
         before.deinit();
-        var timer = std.time.Timer.start() catch return error.SystemError;
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
         self.retained_bytes = 0;
         self.live_bytes = 0;
@@ -486,7 +486,7 @@ pub const Inspector = struct {
         self.work_messages = 0;
         self.retained_bytes = 0;
         self.live_bytes = 0;
-        var timer = std.time.Timer.start() catch return error.SystemError;
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
         for (0..2) |_| {
             var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
             defer sock.close();
@@ -534,7 +534,7 @@ pub const Inspector = struct {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         try validateRealizedScope(self.installation.transport, token.scope);
         if (clock.wall_us < 0) return error.UnsupportedDeadline;
-        var elapsed = std.time.Timer.start() catch return error.SystemError;
+        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         var snapshot = try self.inspect();
         errdefer snapshot.deinit();
         if (snapshot.state != .owned) return error.InvalidInstallation;
@@ -547,6 +547,10 @@ pub const Inspector = struct {
     }
 
     pub fn matchesSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!bool {
+        return (try self.compareSnapshot(snapshot, token, wall_start_us, wall_end_us)).matches_desired;
+    }
+
+    pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!struct { present: bool, matches_desired: bool } {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         try validateRealizedScope(self.installation.transport, token.scope);
         if (!mem.eql(
@@ -560,14 +564,15 @@ pub const Inspector = struct {
             snapshot.observed_end_ns > self.limits.timeout_ms * std.time.ns_per_ms) return error.Incomplete;
         if (wall_duration < (snapshot.observed_end_ns - snapshot.observed_start_ns) / std.time.ns_per_us) return error.Incomplete;
         if (snapshot.entries.len > self.limits.max_entries or snapshot.entries.len > self.limits.max_bytes / @sizeOf(Entry)) return error.LimitExceeded;
-        return self.kernelMatches(token.operation, try findEntry(snapshot.entries, token.scope, token.effect_id), wall_start_us, wall_end_us);
+        const entry = try findEntry(snapshot.entries, token.scope, token.effect_id);
+        return .{ .present = entry != null, .matches_desired = self.kernelMatches(token.operation, entry, wall_start_us, wall_end_us) };
     }
 
     pub fn applyExact(self: *Inspector, token: DispatchToken, clock: ClockSample) Error!EffectResult {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         try validateRealizedScope(self.installation.transport, token.scope);
         _ = try self.kernelUnits(token.operation, timingTransport(self.installation.transport, token.scope), clock.wall_us);
-        var elapsed = std.time.Timer.start() catch return error.SystemError;
+        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         var baseline = try self.inspect();
         defer baseline.deinit();
         const held = self.retained_bytes;
@@ -584,7 +589,7 @@ pub const Inspector = struct {
         try validateRealizedScope(transport, token.scope);
         _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
         if (!mem.eql(u8, &baseline.installation.id, &self.installation.id) or baseline.installation.transport != transport or baseline.state != .owned) return error.InvalidInstallation;
-        var elapsed = std.time.Timer.start() catch return error.SystemError;
+        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         const existing = try findEntry(baseline.entries, token.scope, token.effect_id);
         const noop = switch (token.operation) {
             .ensure_absent => existing == null,
@@ -602,7 +607,7 @@ pub const Inspector = struct {
             return .{ .verified = .{ .snapshot = try copySnapshot(self.allocator, baseline), .changed = false, .observed_start_wall_us = clock.wall_us, .observed_wall_us = end } };
         }
         const units = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), try self.clockAt(clock, &elapsed));
-        var phase = std.time.Timer.start() catch return error.SystemError;
+        var phase = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
@@ -633,8 +638,8 @@ pub const Inspector = struct {
             _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
         }
         if (!mem.eql(u8, &baseline.installation.id, &self.installation.id) or baseline.installation.transport != transport or baseline.state != .owned) return error.InvalidInstallation;
-        var elapsed = std.time.Timer.start() catch return error.SystemError;
-        var phase = std.time.Timer.start() catch return error.SystemError;
+        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
+        var phase = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
@@ -651,7 +656,7 @@ pub const Inspector = struct {
         }
         return .{ .verified = .{ .snapshot = after, .changed = progress.requested, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } };
     }
-    fn withdrawEntries(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *std.time.Timer, progress: *MutationProgress) Error!void {
+    fn withdrawEntries(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
         var present: [max_withdraw_messages]DispatchToken = undefined;
         var installed: [max_withdraw_messages]Entry = undefined;
         var present_count: usize = 0;
@@ -678,8 +683,8 @@ pub const Inspector = struct {
             _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
         }
         if (!mem.eql(u8, &baseline.installation.id, &self.installation.id) or baseline.installation.transport != transport or baseline.state != .owned) return error.InvalidInstallation;
-        var elapsed = std.time.Timer.start() catch return error.SystemError;
-        var phase = std.time.Timer.start() catch return error.SystemError;
+        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
+        var phase = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
@@ -725,7 +730,7 @@ pub const Inspector = struct {
         }
     }
 
-    pub fn clockAt(self: *const Inspector, clock: ClockSample, timer: *std.time.Timer) Error!i64 {
+    pub fn clockAt(self: *const Inspector, clock: ClockSample, timer: *shared.clock.Timer) Error!i64 {
         const elapsed = std.math.cast(i64, self.fromKernelUs(timer.read() / std.time.ns_per_us)) orelse return error.UnsupportedDeadline;
         return std.math.add(i64, clock.wall_us, elapsed) catch error.UnsupportedDeadline;
     }
@@ -763,7 +768,7 @@ pub const Inspector = struct {
         defer if (comptime build_options.diag) diag_mod.leave(diag_span);
         const held = self.retained_bytes;
         defer self.retained_bytes = held;
-        var timer = std.time.Timer.start() catch return error.SystemError;
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
         // Why: A netlink dump detects a moved generation itself; tool output has none, so it is read twice and compared.
         if (self.installation.transport == .nftables) return self.readCoherent(&timer);
         self.work_messages = 0;
@@ -782,7 +787,7 @@ pub const Inspector = struct {
         return second.snapshot;
     }
     // Holds: Only DumpInterrupted is retried, at most max_dump_attempts reads in all, each with a fresh work count.
-    fn readCoherent(self: *Inspector, timer: *std.time.Timer) Error!Snapshot {
+    fn readCoherent(self: *Inspector, timer: *shared.clock.Timer) Error!Snapshot {
         var attempt: usize = 1;
         while (true) : (attempt += 1) {
             self.work_messages = 0;
@@ -797,7 +802,7 @@ pub const Inspector = struct {
         }
     }
     const Reading = struct { snapshot: Snapshot, structure: [32]u8 };
-    fn readOnce(self: *Inspector, timer: *std.time.Timer) Error!Reading {
+    fn readOnce(self: *Inspector, timer: *shared.clock.Timer) Error!Reading {
         var limits = self.limits;
         if (self.retained_bytes >= limits.max_bytes) return error.LimitExceeded;
         limits.max_bytes -= self.retained_bytes;
@@ -812,10 +817,10 @@ pub const Inspector = struct {
         const structure = builder.structureDigest();
         return .{ .snapshot = try builder.finish(start, timer.read()), .structure = structure };
     }
-    pub fn checkTime(self: *Inspector, timer: *std.time.Timer) Error!void {
+    pub fn checkTime(self: *Inspector, timer: *shared.clock.Timer) Error!void {
         _ = try self.remainingMs(timer);
     }
-    pub fn remainingMs(self: *Inspector, timer: *std.time.Timer) Error!u64 {
+    pub fn remainingMs(self: *Inspector, timer: *shared.clock.Timer) Error!u64 {
         const elapsed = timer.read() / std.time.ns_per_ms;
         if (elapsed >= self.limits.timeout_ms) return error.Timeout;
         return self.limits.timeout_ms - elapsed;
@@ -824,15 +829,15 @@ pub const Inspector = struct {
         if (count > self.limits.max_messages - self.work_messages) return error.LimitExceeded;
         self.work_messages += count;
     }
-    pub fn run(self: *Inspector, argv: []const []const u8, timer: *std.time.Timer) Error!command.Result {
+    pub fn run(self: *Inspector, argv: []const []const u8, timer: *shared.clock.Timer) Error!command.Result {
         return self.runTracked(argv, timer, null);
     }
-    pub fn runTracked(self: *Inspector, argv: []const []const u8, timer: *std.time.Timer, progress: ?*MutationProgress) Error!command.Result {
+    pub fn runTracked(self: *Inspector, argv: []const []const u8, timer: *shared.clock.Timer, progress: ?*MutationProgress) Error!command.Result {
         return self.runTool(argv, null, timer, progress);
     }
-    pub fn runTool(self: *Inspector, argv: []const []const u8, input: ?[]const u8, timer: *std.time.Timer, progress: ?*MutationProgress) Error!command.Result {
+    pub fn runTool(self: *Inspector, argv: []const []const u8, input: ?[]const u8, timer: *shared.clock.Timer, progress: ?*MutationProgress) Error!command.Result {
         try self.checkTime(timer);
-        std.fs.accessAbsolute(argv[0], .{}) catch return error.ToolUnavailable;
+        std.Io.Dir.accessAbsolute(shared.runtime.io(), argv[0], .{}) catch return error.ToolUnavailable;
         const remaining = try self.remainingMs(timer);
         const reserved = self.retained_bytes + self.live_bytes;
         if (reserved >= self.limits.max_bytes) return error.LimitExceeded;
@@ -853,16 +858,34 @@ pub const Inspector = struct {
         if (result.stdout.len > self.limits.max_bytes - self.retained_bytes) return error.LimitExceeded;
         try self.chargeMessages(mem.count(u8, result.stdout, "\n"));
         if (result.code != 0) {
-            if (std.ascii.indexOfIgnoreCase(result.stderr, "permission denied") != null or
-                std.ascii.indexOfIgnoreCase(result.stderr, "operation not permitted") != null) return error.PermissionDenied;
+            if (std.ascii.findIgnoreCase(result.stderr, "permission denied") != null or
+                std.ascii.findIgnoreCase(result.stderr, "operation not permitted") != null) return error.PermissionDenied;
             return error.UnknownState;
         }
         return result;
     }
 
-    pub usingnamespace @import("inspection_nft_change.zig").Methods(@This());
+    const InspectionNftChangeMethods = @import("inspection_nft_change.zig").Methods(@This());
+    pub const installSocket = InspectionNftChangeMethods.installSocket;
+    pub const drainEvents = InspectionNftChangeMethods.drainEvents;
+    pub const applyEvent = InspectionNftChangeMethods.applyEvent;
+    pub const withdrawNft = InspectionNftChangeMethods.withdrawNft;
+    pub const installNft = InspectionNftChangeMethods.installNft;
+    pub const mutateNft = InspectionNftChangeMethods.mutateNft;
+    pub const mutateLegacyNft = InspectionNftChangeMethods.mutateLegacyNft;
+    pub const mutateScopedNft = InspectionNftChangeMethods.mutateScopedNft;
+    pub const createNft = InspectionNftChangeMethods.createNft;
 
-    pub usingnamespace @import("inspection_tool_change.zig").Methods(@This());
+    const InspectionToolChangeMethods = @import("inspection_tool_change.zig").Methods(@This());
+    pub const installIpset = InspectionToolChangeMethods.installIpset;
+    pub const installIptables = InspectionToolChangeMethods.installIptables;
+    pub const restore = InspectionToolChangeMethods.restore;
+    pub const mutateExact = InspectionToolChangeMethods.mutateExact;
+    pub const mutateFixedScoped = InspectionToolChangeMethods.mutateFixedScoped;
+    pub const runFixedScoped = InspectionToolChangeMethods.runFixedScoped;
+    pub const listFixedScoped = InspectionToolChangeMethods.listFixedScoped;
+    pub const mutateCommand = InspectionToolChangeMethods.mutateCommand;
+    pub const createInstallation = InspectionToolChangeMethods.createInstallation;
 };
 
 pub fn reservedName(name: []const u8) bool {

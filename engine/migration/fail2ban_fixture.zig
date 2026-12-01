@@ -63,7 +63,7 @@ pub fn seededBans(now: i64) [6]BanRow {
 
 pub fn build(path: []const u8, options: Options) Error!void {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&path_buffer, "{s}", .{path}) catch return error.PathTooLong;
+    const path_z = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return error.PathTooLong;
     var conn = try db.Connection.open(path_z, db.open_flags.readwrite | db.open_flags.create);
     defer conn.close();
     switch (options.profile) {
@@ -125,7 +125,7 @@ pub fn insertBan(conn: db.Connection, table: []const u8, row: BanRow) Error!void
 
 pub fn openWriter(path: []const u8) Error!db.Connection {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = std.fmt.bufPrintZ(&path_buffer, "{s}", .{path}) catch return error.PathTooLong;
+    const path_z = std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0) catch return error.PathTooLong;
     var conn = try db.Connection.open(path_z, db.open_flags.readwrite);
     errdefer conn.close();
     try conn.busyTimeoutMs(1000);

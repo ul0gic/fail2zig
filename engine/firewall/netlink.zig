@@ -4,6 +4,8 @@
 // Holds: A dump completes only on NLMSG_DONE for its own sequence; NLM_F_DUMP_INTR or a changed generation fails it as interrupted.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const native_endian = @import("builtin").cpu.arch.endian();
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -45,7 +47,7 @@ pub const StrictMessages = struct {
         if (self.offset == self.bytes.len) return null;
         const tail = self.bytes[self.offset..];
         if (tail.len < NLMSG_HDRLEN) return error.TruncatedMessage;
-        const hdr: linux.nlmsghdr = @bitCast(tail[0..@sizeOf(linux.nlmsghdr)].*);
+        const hdr = mem.bytesToValue(linux.nlmsghdr, tail[0..@sizeOf(linux.nlmsghdr)]);
         const len: usize = hdr.len;
         if (len < NLMSG_HDRLEN or len > tail.len) return error.TruncatedMessage;
         const padded = std.math.add(usize, len, 3) catch return error.TruncatedMessage;
@@ -89,7 +91,7 @@ pub fn recvKernel(sock: *NetlinkSocket, scratch: []u8) Error![]const u8 {
         .flags = 0,
     };
     const rc = linux.recvmsg(sock.fd, &msg, 0);
-    switch (linux.E.init(rc)) {
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => {},
         .AGAIN => return error.Timeout,
         else => return error.RecvFailed,
@@ -111,7 +113,7 @@ pub fn recvEvents(sock: *NetlinkSocket, scratch: []u8) Error!?[]const u8 {
         .flags = 0,
     };
     const rc = linux.recvmsg(sock.fd, &msg, linux.MSG.DONTWAIT);
-    switch (linux.E.init(rc)) {
+    switch (sys.linuxErrno(rc)) {
         .SUCCESS => {},
         .AGAIN => return null,
         .NOBUFS => return error.EventsOverflowed,
@@ -129,14 +131,14 @@ pub fn sendKernel(sock: *NetlinkSocket, bytes: []const u8, timeout_ms: u64) Erro
     const value = posix.timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast((timeout_ms % 1000) * 1000) };
     posix.setsockopt(sock.fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, mem.asBytes(&value)) catch return error.SocketFailed;
     var address = linux.sockaddr.nl{ .pid = 0, .groups = 0 };
-    const sent = posix.sendto(sock.fd, bytes, 0, @ptrCast(&address), @sizeOf(linux.sockaddr.nl)) catch |err| return switch (err) {
+    const sent = sys.sendto(sock.fd, bytes, 0, @ptrCast(&address), @sizeOf(linux.sockaddr.nl)) catch |err| return switch (err) {
         error.WouldBlock => error.Timeout,
         else => error.SendFailed,
     };
     if (sent != bytes.len) return error.SendFailed;
 }
 
-fn validateKernelEnvelope(sender: linux.sockaddr.nl, name_len: usize, flags: i32, received: usize, capacity: usize) Error!void {
+fn validateKernelEnvelope(sender: linux.sockaddr.nl, name_len: usize, flags: u32, received: usize, capacity: usize) Error!void {
     if (name_len != @sizeOf(linux.sockaddr.nl) or sender.family != posix.AF.NETLINK or
         sender.pid != 0 or sender.groups != 0) return error.RecvFailed;
     if ((flags & (linux.MSG.TRUNC | linux.MSG.CTRUNC)) != 0 or received == 0 or received > capacity)
@@ -160,10 +162,10 @@ pub const Dump = struct {
         // Why: 0x10 is NLM_F_DUMP_INTR: the ruleset changed during the dump, so the reply is not one consistent picture.
         if ((item.hdr.flags & 0x10) != 0) return error.DumpInterrupted;
         // Why: Types 2 and 3 are NLMSG_ERROR and NLMSG_DONE, and flag 2 below is NLM_F_MULTI.
-        const kind = @intFromEnum(item.hdr.type);
+        const kind = @backingInt(item.hdr.type);
         if (kind == 2) {
             if (item.payload.len < 4 + NLMSG_HDRLEN) return error.TruncatedMessage;
-            const request: linux.nlmsghdr = @bitCast(item.payload[4..][0..@sizeOf(linux.nlmsghdr)].*);
+            const request = mem.bytesToValue(linux.nlmsghdr, item.payload[4..][0..@sizeOf(linux.nlmsghdr)]);
             if (request.seq != self.sequence) return error.NetlinkError;
             const code = try parseNlmsgerr(item.payload);
             if (code != 0) return safeErrno(code);
@@ -219,9 +221,9 @@ pub const Acknowledgments = struct {
         if (self.count >= 65_536) return error.BufferTooSmall;
         self.count += 1;
         if (mem.indexOfScalar(u32, self.related, item.hdr.seq) == null) return;
-        if ((item.hdr.pid != 0 and item.hdr.pid != self.port_id) or @intFromEnum(item.hdr.type) != 2) return error.NetlinkError;
+        if ((item.hdr.pid != 0 and item.hdr.pid != self.port_id) or @backingInt(item.hdr.type) != 2) return error.NetlinkError;
         if (item.payload.len < 4 + NLMSG_HDRLEN) return error.TruncatedMessage;
-        const request: linux.nlmsghdr = @bitCast(item.payload[4..][0..@sizeOf(linux.nlmsghdr)].*);
+        const request = mem.bytesToValue(linux.nlmsghdr, item.payload[4..][0..@sizeOf(linux.nlmsghdr)]);
         if (request.seq != item.hdr.seq) return error.NetlinkError;
         const code = try parseNlmsgerr(item.payload);
         if (code != 0) return safeErrno(code);
@@ -232,7 +234,7 @@ pub const Acknowledgments = struct {
 pub fn receiveAcknowledgments(sock: *NetlinkSocket, required: []const u32, related: []const u32, timeout_ms: u64) Error!void {
     if (timeout_ms == 0 or timeout_ms > 2000) return error.InvalidArgument;
     var state = try Acknowledgments.init(required, related, sock.port_id);
-    var timer = std.time.Timer.start() catch return error.SocketFailed;
+    var timer = shared.clock.Timer.start() catch return error.SocketFailed;
     var bytes: [8192]u8 = undefined;
     var datagrams: usize = 0;
     while (!state.complete()) {
@@ -272,7 +274,7 @@ pub const NetlinkSocket = struct {
 
     pub fn init(protocol: u32) Error!NetlinkSocket {
         const flags = posix.SOCK.RAW | posix.SOCK.CLOEXEC;
-        const fd = posix.socket(posix.AF.NETLINK, flags, @intCast(protocol)) catch |err| switch (err) {
+        const fd = sys.socket(posix.AF.NETLINK, flags, @intCast(protocol)) catch |err| switch (err) {
             error.ProtocolNotSupported,
             error.AddressFamilyNotSupported,
             error.ProtocolFamilyNotAvailable,
@@ -280,16 +282,16 @@ pub const NetlinkSocket = struct {
             error.PermissionDenied => return error.PermissionDenied,
             else => return error.SocketFailed,
         };
-        errdefer posix.close(fd);
+        errdefer sys.close(fd);
 
         var addr: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
-        posix.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
+        sys.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.nl)) catch {
             return error.SocketFailed;
         };
 
         var sa: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
         var sa_len: posix.socklen_t = @sizeOf(linux.sockaddr.nl);
-        posix.getsockname(fd, @ptrCast(&sa), &sa_len) catch {
+        sys.getsockname(fd, @ptrCast(&sa), &sa_len) catch {
             return error.SocketFailed;
         };
 
@@ -314,7 +316,7 @@ pub const NetlinkSocket = struct {
     }
 
     pub fn close(self: *NetlinkSocket) void {
-        posix.close(self.fd);
+        sys.close(self.fd);
         self.fd = -1;
     }
 
@@ -326,7 +328,7 @@ pub const NetlinkSocket = struct {
 
     pub fn send(self: *NetlinkSocket, msg: []const u8) Error!void {
         var addr: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
-        const n = posix.sendto(
+        const n = sys.sendto(
             self.fd,
             msg,
             0,
@@ -339,7 +341,7 @@ pub const NetlinkSocket = struct {
     }
 
     pub fn recv(self: *NetlinkSocket, buf: []u8) Error![]u8 {
-        const n = posix.recv(self.fd, buf, 0) catch |err| switch (err) {
+        const n = sys.recv(self.fd, buf, 0) catch |err| switch (err) {
             error.WouldBlock => return error.Timeout,
             else => return error.RecvFailed,
         };
@@ -378,7 +380,7 @@ pub const NetlinkSocket = struct {
         if (use_bitset) {
             bits = if (expected_seqs.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(expected_seqs.len)) - 1;
         }
-        var done_flags = [_]bool{false} ** 256;
+        var done_flags = @as([256]bool, @splat(false));
 
         while (true) {
             const anyPending = if (use_bitset) bits != 0 else blk: {
@@ -394,7 +396,7 @@ pub const NetlinkSocket = struct {
             const data = try self.recv(scratch);
             var it = MessageIterator.init(data);
             while (it.next()) |msg| {
-                if (@intFromEnum(msg.hdr.type) != @as(u16, 2)) continue;
+                if (@backingInt(msg.hdr.type) != @as(u16, 2)) continue;
                 const errno = try parseNlmsgerr(msg.payload);
 
                 if (errno != 0) return errnoToError(errno);
@@ -438,10 +440,10 @@ pub const MessageBuilder = struct {
         const aligned = nlmsgAlign(total);
         if (self.offset + aligned > self.buf.len) return error.BufferTooSmall;
 
-        const hdr_ptr: *linux.nlmsghdr = @alignCast(@ptrCast(&self.buf[self.offset]));
+        const hdr_ptr: *linux.nlmsghdr = @ptrCast(@alignCast(&self.buf[self.offset]));
         hdr_ptr.* = .{
             .len = @intCast(total),
-            .type = @enumFromInt(msg_type),
+            .type = @fromBackingInt(@intCast(msg_type)),
             .flags = flags,
             .seq = seq,
             .pid = pid,
@@ -481,7 +483,7 @@ pub const MessageIterator = struct {
 
     pub fn next(self: *MessageIterator) ?View {
         if (self.offset + NLMSG_HDRLEN > self.buf.len) return null;
-        const hdr: *const linux.nlmsghdr = @alignCast(@ptrCast(&self.buf[self.offset]));
+        const hdr: *const linux.nlmsghdr = @ptrCast(@alignCast(&self.buf[self.offset]));
         const len: usize = @intCast(hdr.len);
         if (len < NLMSG_HDRLEN) return null;
         if (self.offset + len > self.buf.len) return null;

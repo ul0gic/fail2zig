@@ -4,6 +4,7 @@
 // Holds: A check runs only with no transaction open and on the current schema; a query that fails counts as skipped, never a mismatch.
 
 const std = @import("std");
+const shared = @import("shared");
 const diag_mod = @import("../diag/diag.zig");
 const effects = @import("../effect/effect.zig");
 const retry = @import("../detect/retry.zig");
@@ -19,7 +20,7 @@ const kernel_deadline_slack_us = std.time.us_per_s;
 const recent_records = 4096;
 
 const Check = enum { kernel_live, live_owner_counter, retired_totals, retired_overlap, receipt_floor, source_sequence_head };
-const check_count = @typeInfo(Check).@"enum".fields.len;
+const check_count = @typeInfo(Check).@"enum".field_names.len;
 
 const TableLimit = struct { which: diag_mod.Limit, sql: [:0]const u8, cap: u64 };
 const table_limits = [_]TableLimit{
@@ -54,20 +55,20 @@ const consistency = [_]struct { check: Check, sql: [:0]const u8 }{
     },
 };
 
-var last_sample: ?std.time.Instant = null;
-var last_check: ?std.time.Instant = null;
-var last_kernel_check: ?std.time.Instant = null;
-var reported: [check_count]?i64 = [_]?i64{null} ** check_count;
+var last_sample: ?shared.clock.Instant = null;
+var last_check: ?shared.clock.Instant = null;
+var last_kernel_check: ?shared.clock.Instant = null;
+var reported: [check_count]?i64 = @as([check_count]?i64, @splat(null));
 
-fn due(last: *?std.time.Instant, interval_ns: u64) bool {
-    const now = std.time.Instant.now() catch return false;
+fn due(last: *?shared.clock.Instant, interval_ns: u64) bool {
+    const now = shared.clock.Instant.now() catch return false;
     if (last.*) |prior| if (now.since(prior) < interval_ns) return false;
     last.* = now;
     return true;
 }
 
 fn report(check: Check, difference: ?i64, detail: []const u8) void {
-    const index = @intFromEnum(check);
+    const index = @backingInt(check);
     const value = difference orelse {
         reported[index] = null;
         return;
@@ -98,7 +99,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         fn diagCount(self: *Store, sql: [:0]const u8, binds: []const i64) ?u64 {
-            return std.math.cast(u64, self.diagInteger(sql, binds) orelse return null);
+            return std.math.cast(u64, diagInteger(self, sql, binds) orelse return null);
         }
 
         pub fn diagMarkChanges(self: *Store) void {
@@ -117,19 +118,34 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn diagSweep(self: *Store, now_us: i64) void {
-            if (self.diagQuiet()) return;
-            if (due(&last_sample, sample_interval_ns)) self.diagSampleLimits(now_us);
-            if (due(&last_check, check_interval_ns)) self.diagCheckConsistency();
+            if (diagQuiet(self)) return;
+            const sample = due(&last_sample, sample_interval_ns);
+            const check = due(&last_check, check_interval_ns);
+            if (!sample and !check) return;
+            const span = diag_mod.enter(.diagnostics);
+            defer diag_mod.leave(span);
+            if (sample) diagSampleLimits(self, now_us);
+            if (check) diagCheckConsistency(self);
         }
 
         fn diagSampleLimits(self: *Store, now_us: i64) void {
-            for (table_limits) |table| if (self.diagCount(table.sql, &.{})) |used| diag_mod.limit(table.which, used, table.cap);
-            if (self.diagCount(
+            for (table_limits) |table| {
+                if (diagCount(self, table.sql, &.{})) |used| {
+                    diag_mod.limit(table.which, used, table.cap);
+                } else diag_mod.limitUnavailable(table.which);
+            }
+            if (diagCount(
+                self,
                 "SELECT count(*) FROM retry_states WHERE lease_kind=2 OR (lease_kind=1 AND deadline_us>?1);",
                 &.{now_us},
-            )) |banned| diag_mod.limit(.banned_subjects, banned, retry.max_pool_subjects);
-            if (self.receipt_limit) |maximum| if (self.diagCount("SELECT count(*) FROM pending_receipts;", &.{})) |pending| diag_mod.limit(.pending_receipts, pending, maximum);
-            if (self.runtime_limits) if (self.diagCount("PRAGMA page_count;", &.{})) |pages| if (self.diagCount("PRAGMA max_page_count;", &.{})) |maximum| diag_mod.limit(.state_pages, pages, maximum);
+            )) |banned| {
+                diag_mod.limit(.banned_subjects, banned, retry.max_pool_subjects);
+            } else diag_mod.limitUnavailable(.banned_subjects);
+            if (self.receipt_limit) |maximum| {
+                if (diagCount(self, "SELECT count(*) FROM pending_receipts;", &.{})) |pending| {
+                    diag_mod.limit(.pending_receipts, pending, maximum);
+                } else diag_mod.limitUnavailable(.pending_receipts);
+            }
             const memory_used = @extern(*const fn () callconv(.c) i64, .{ .name = "sqlite3_memory_used" });
             const hard_heap_limit = @extern(*const fn (i64) callconv(.c) i64, .{ .name = "sqlite3_hard_heap_limit64" });
             diag_mod.limit(.sqlite_heap, std.math.lossyCast(u64, memory_used()), std.math.lossyCast(u64, hard_heap_limit(-1)));
@@ -137,7 +153,7 @@ pub fn Methods(comptime Store: type) type {
 
         fn diagCheckConsistency(self: *Store) void {
             for (consistency) |item| {
-                const difference = self.diagInteger(item.sql, &.{}) orelse {
+                const difference = diagInteger(self, item.sql, &.{}) orelse {
                     diag_mod.count(.consistency_skipped, 1);
                     continue;
                 };
@@ -147,10 +163,12 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn diagKernelCheck(self: *Store, elements: usize, start_us: i64, end_us: i64) void {
-            if (self.diagQuiet() or !due(&last_kernel_check, check_interval_ns)) return;
+            if (diagQuiet(self) or !due(&last_kernel_check, check_interval_ns)) return;
+            const span = diag_mod.enter(.diagnostics);
+            defer diag_mod.leave(span);
             const sql = "SELECT count(*) FROM native_effects WHERE lease_kind=2 OR (lease_kind=1 AND deadline_us>?1);";
-            const fewest = self.diagCount(sql, &.{end_us +| kernel_deadline_slack_us});
-            const most = self.diagCount(sql, &.{start_us -| kernel_deadline_slack_us});
+            const fewest = diagCount(self, sql, &.{end_us +| kernel_deadline_slack_us});
+            const most = diagCount(self, sql, &.{start_us -| kernel_deadline_slack_us});
             if (fewest == null or most == null) {
                 diag_mod.count(.consistency_skipped, 1);
                 return;

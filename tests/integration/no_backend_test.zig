@@ -4,6 +4,9 @@
 // Holds: No case changes the host firewall: each runs unprivileged, with an empty or stub PATH, or inside `unshare -Urn`.
 
 const std = @import("std");
+const io = std.testing.io;
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const engine = @import("engine");
 const posix = std.posix;
@@ -37,7 +40,7 @@ const Run = struct {
 
     fn exitCode(self: *const Run) ?u8 {
         return switch (self.term) {
-            .Exited => |code| code,
+            .exited => |code| code,
             else => null,
         };
     }
@@ -47,36 +50,46 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool)) void {
     var waited: u64 = 0;
     while (waited < watchdog_timeout_ms) : (waited += 50) {
         if (done.load(.acquire)) return;
-        std.time.sleep(50 * std.time.ns_per_ms);
+        shared.clock.sleep(50 * std.time.ns_per_ms);
     }
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
 
-fn runToExit(a: std.mem.Allocator, argv: []const []const u8, env: ?*const std.process.EnvMap) !Run {
-    var child = std.process.Child.init(argv, a);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    child.env_map = env;
-    try child.spawn();
+fn runToExit(a: std.mem.Allocator, argv: []const []const u8, env: ?*const std.process.Environ.Map) !Run {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .environ_map = env,
+    });
 
     var done = std.atomic.Value(bool).init(false);
-    const guard = try std.Thread.spawn(.{}, watchdog, .{ child.id, &done });
+    const guard = try std.Thread.spawn(.{}, watchdog, .{ child.id.?, &done });
 
-    var out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer out.deinit(a);
-    var err_out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer err_out.deinit(a);
-    try child.collectOutput(a, &out, &err_out, max_output_bytes);
-    const term = try child.wait();
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(a, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+    while (multi_reader.fill(64, .none)) |_| {
+        if (multi_reader.reader(0).buffered().len > max_output_bytes) return error.StdoutStreamTooLong;
+        if (multi_reader.reader(1).buffered().len > max_output_bytes) return error.StderrStreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
+    const term = try child.wait(io);
 
     done.store(true, .release);
     guard.join();
 
+    const out = try multi_reader.toOwnedSlice(0);
+    errdefer a.free(out);
     return .{
         .term = term,
-        .stdout = try out.toOwnedSlice(a),
-        .stderr = try err_out.toOwnedSlice(a),
+        .stdout = out,
+        .stderr = try multi_reader.toOwnedSlice(1),
     };
 }
 
@@ -108,7 +121,7 @@ fn expectNotContains(haystack: []const u8, needle: []const u8) !void {
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 fn lineContaining(text: []const u8, needle: []const u8) ?[]const u8 {
@@ -154,17 +167,17 @@ fn jsonStringField(json: []const u8, field: []const u8) ?[]const u8 {
 }
 
 const StderrSink = struct {
-    mutex: std.Thread.Mutex = .{},
-    buf: std.ArrayListUnmanaged(u8) = .{},
+    mutex: std.Io.Mutex = .init,
+    buf: std.ArrayListUnmanaged(u8) = .empty,
     a: std.mem.Allocator,
 
-    fn pump(self: *StderrSink, file: std.fs.File) void {
+    fn pump(self: *StderrSink, file: std.Io.File) void {
         var chunk: [4096]u8 = undefined;
         while (true) {
-            const n = file.read(&chunk) catch return;
+            const n = file.readStreaming(io, &.{&chunk}) catch return;
             if (n == 0) return;
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             if (self.buf.items.len + n <= max_output_bytes) {
                 self.buf.appendSlice(self.a, chunk[0..n]) catch return;
             }
@@ -172,14 +185,14 @@ const StderrSink = struct {
     }
 
     fn contains(self: *StderrSink, needle: []const u8) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         return std.mem.indexOf(u8, self.buf.items, needle) != null;
     }
 
     fn snapshot(self: *StderrSink, a: std.mem.Allocator) ![]u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         return a.dupe(u8, self.buf.items);
     }
 
@@ -194,21 +207,22 @@ const LiveDaemon = struct {
     pump_thread: ?std.Thread = null,
     stopped: bool = false,
 
-    fn start(a: std.mem.Allocator, config_path: []const u8, env: ?*const std.process.EnvMap) !*LiveDaemon {
+    fn start(a: std.mem.Allocator, config_path: []const u8, env: ?*const std.process.Environ.Map) !*LiveDaemon {
         const self = try a.create(LiveDaemon);
         errdefer a.destroy(self);
         const argv = [_][]const u8{ daemon_path, "--foreground", "--config", config_path };
         self.* = .{
-            .child = std.process.Child.init(&argv, a),
+            .child = try std.process.spawn(io, .{
+                .argv = &argv,
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .pipe,
+                .environ_map = env,
+            }),
             .sink = .{ .a = a },
         };
-        self.child.stdin_behavior = .Ignore;
-        self.child.stdout_behavior = .Ignore;
-        self.child.stderr_behavior = .Pipe;
-        self.child.env_map = env;
-        try self.child.spawn();
         errdefer {
-            _ = self.child.kill() catch {};
+            self.child.kill(io);
         }
         self.pump_thread = try std.Thread.spawn(.{}, StderrSink.pump, .{ &self.sink, self.child.stderr.? });
         return self;
@@ -216,8 +230,8 @@ const LiveDaemon = struct {
 
     fn isAlive(self: *LiveDaemon) bool {
         if (self.stopped) return false;
-        var status: u32 = 0;
-        const rc = linux.waitpid(self.child.id, &status, linux.W.NOHANG);
+        var status: i32 = 0;
+        const rc = linux.waitpid(self.child.id.?, &status, linux.W.NOHANG);
         return rc == 0;
     }
 
@@ -226,7 +240,7 @@ const LiveDaemon = struct {
         while (waited < timeout_ms) : (waited += 25) {
             if (self.sink.contains(needle)) return true;
             if (!self.isAlive()) return self.sink.contains(needle);
-            std.time.sleep(25 * std.time.ns_per_ms);
+            shared.clock.sleep(25 * std.time.ns_per_ms);
         }
         return self.sink.contains(needle);
     }
@@ -235,27 +249,27 @@ const LiveDaemon = struct {
         var waited: u64 = 0;
         while (waited < timeout_ms) : (waited += 10) {
             if (!self.isAlive()) {
-                const diagnostic = try self.sink.snapshot(self.child.allocator);
-                defer self.child.allocator.free(diagnostic);
+                const diagnostic = try self.sink.snapshot(self.sink.a);
+                defer self.sink.a.free(diagnostic);
                 std.debug.print("daemon exited before socket publication:\n{s}\n", .{diagnostic});
                 return error.DaemonExited;
             }
             if (dialOnce(socket_path)) |fd| {
-                posix.close(fd);
+                sys.close(fd);
                 return;
             } else |_| {}
-            std.time.sleep(10 * std.time.ns_per_ms);
+            shared.clock.sleep(10 * std.time.ns_per_ms);
         }
         return error.SocketNeverAppeared;
     }
 
     fn stop(self: *LiveDaemon) !std.process.Child.Term {
-        if (self.stopped) return .{ .Exited = 0 };
+        if (self.stopped) return .{ .exited = 0 };
         self.stopped = true;
-        posix.kill(self.child.id, posix.SIG.TERM) catch {};
+        posix.kill(self.child.id.?, posix.SIG.TERM) catch {};
         var done = std.atomic.Value(bool).init(false);
-        const guard = try std.Thread.spawn(.{}, watchdog, .{ self.child.id, &done });
-        const term = try self.child.wait();
+        const guard = try std.Thread.spawn(.{}, watchdog, .{ self.child.id.?, &done });
+        const term = try self.child.wait(io);
         done.store(true, .release);
         guard.join();
         if (self.pump_thread) |t| t.join();
@@ -265,7 +279,7 @@ const LiveDaemon = struct {
 
     fn destroy(self: *LiveDaemon, a: std.mem.Allocator) void {
         if (!self.stopped) {
-            _ = self.child.kill() catch {};
+            self.child.kill(io);
             self.stopped = true;
             if (self.pump_thread) |t| t.join();
         }
@@ -275,14 +289,14 @@ const LiveDaemon = struct {
 };
 
 fn dialOnce(path: []const u8) !posix.fd_t {
-    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-    errdefer posix.close(fd);
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
     addr.path[path.len] = 0;
     const addr_len: posix.socklen_t = @intCast(@sizeOf(@TypeOf(addr.family)) + path.len + 1);
-    try posix.connect(fd, @ptrCast(&addr), addr_len);
+    try sys.connect(fd, @ptrCast(&addr), addr_len);
     return fd;
 }
 
@@ -304,13 +318,13 @@ const Scenario = struct {
 
     fn initAnyUid(a: std.mem.Allocator) !Scenario {
         if (builtin.os.tag != .linux) return error.SkipZigTest;
-        std.fs.cwd().access(daemon_path, .{}) catch return error.SkipZigTest;
+        std.Io.Dir.cwd().access(io, daemon_path, .{}) catch return error.SkipZigTest;
 
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
 
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const abs = try tmp.dir.realpath(".", &abs_buf);
+        const abs = abs_buf[0..try tmp.dir.realPath(io, &abs_buf)];
         const root = try a.dupe(u8, abs);
         errdefer a.free(root);
         const config_path = try std.fmt.allocPrint(a, "{s}/config.toml", .{root});
@@ -322,8 +336,8 @@ const Scenario = struct {
         // Why: sockaddr_un.sun_path holds 108 bytes including the terminating NUL (unix(7)), so a longer socket path cannot bind.
         if (socket_path.len >= 108) return error.SkipZigTest;
 
-        var f = try std.fs.cwd().createFile(log_path, .{});
-        f.close();
+        var f = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        f.close(io);
 
         const h = std.hash.Wyhash.hash(0, root);
         const port: u16 = @intCast(49152 + (h % 16384));
@@ -376,49 +390,49 @@ const Scenario = struct {
         , .{ self.socket_path, self.root, linux.getpid(), self.metrics_port, global_extra, enforce, self.log_path });
         defer self.a.free(text);
 
-        var f = try std.fs.cwd().createFile(self.config_path, .{ .truncate = true, .mode = 0o640 });
-        defer f.close();
-        try f.writeAll(text);
-        try f.chmod(0o640);
+        var f = try std.Io.Dir.cwd().createFile(io, self.config_path, .{ .truncate = true, .permissions = .fromMode(0o640) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, text);
+        try f.setPermissions(io, .fromMode(0o640));
     }
 
     fn statePath(self: *Scenario) ![]u8 {
         return std.fmt.allocPrint(self.a, "{s}/state.bin", .{self.root});
     }
 
-    fn runDaemonToExit(self: *Scenario, env: ?*const std.process.EnvMap) !Run {
+    fn runDaemonToExit(self: *Scenario, env: ?*const std.process.Environ.Map) !Run {
         const argv = [_][]const u8{ daemon_path, "--foreground", "--config", self.config_path };
         return runToExit(self.a, &argv, env);
     }
 
-    fn emptyPathEnv(self: *Scenario) !std.process.EnvMap {
-        var env = try std.process.getEnvMap(self.a);
+    fn emptyPathEnv(self: *Scenario) !std.process.Environ.Map {
+        var env = try std.testing.environ.createMap(self.a);
         errdefer env.deinit();
         try env.put("PATH", "");
         return env;
     }
 
-    fn presentCommandEnv(self: *Scenario) !std.process.EnvMap {
+    fn presentCommandEnv(self: *Scenario) !std.process.Environ.Map {
         const bin = try std.fmt.allocPrint(self.a, "{s}/probe-bin", .{self.root});
         defer self.a.free(bin);
-        try std.fs.cwd().makeDir(bin);
+        try std.Io.Dir.cwd().createDir(io, bin, .fromMode(0o755));
         for ([_][]const u8{ "iptables", "ip6tables" }) |name| {
             const path = try std.fs.path.join(self.a, &.{ bin, name });
             defer self.a.free(path);
-            var file = try std.fs.cwd().createFile(path, .{ .mode = 0o700 });
-            defer file.close();
-            try file.writeAll("#!/bin/sh\nexit 0\n");
+            var file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .fromMode(0o700) });
+            defer file.close(io);
+            try file.writeStreamingAll(io, "#!/bin/sh\nexit 0\n");
         }
-        var env = try std.process.getEnvMap(self.a);
+        var env = try std.testing.environ.createMap(self.a);
         errdefer env.deinit();
         try env.put("PATH", bin);
         return env;
     }
 
     fn expectMetricsPortRefused(self: *Scenario) !void {
-        const addr = try std.net.Address.parseIp4("127.0.0.1", self.metrics_port);
-        if (std.net.tcpConnectToAddress(addr)) |stream| {
-            stream.close();
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", self.metrics_port);
+        if (addr.connect(io, .{ .mode = .stream })) |stream| {
+            stream.close(io);
             std.debug.print("something accepted on 127.0.0.1:{d}; expected connection refused\n", .{self.metrics_port});
             return error.TestHttpListening;
         } else |err| switch (err) {
@@ -428,15 +442,16 @@ const Scenario = struct {
     }
 
     fn appendLogLine(self: *Scenario, line: []const u8) !void {
-        var f = try std.fs.cwd().openFile(self.log_path, .{ .mode = .write_only });
-        defer f.close();
-        try f.seekFromEnd(0);
-        try f.writeAll(line);
-        try f.writeAll("\n");
+        var f = try std.Io.Dir.cwd().openFile(io, self.log_path, .{ .mode = .write_only });
+        defer f.close(io);
+        var f_writer = f.writer(io, &.{});
+        try f_writer.seekTo(try f.length(io));
+        try f_writer.interface.writeAll(line);
+        try f_writer.interface.writeAll("\n");
     }
 
     fn clientStatus(self: *Scenario, d: *LiveDaemon) ![]u8 {
-        std.fs.cwd().access(client_path, .{}) catch return error.TestClientBinaryMissing;
+        std.Io.Dir.cwd().access(io, client_path, .{}) catch return error.TestClientBinaryMissing;
         const argv = [_][]const u8{ client_path, "--socket", self.socket_path, "status" };
         var r = try runToExit(self.a, &argv, null);
         defer r.deinit(self.a);
@@ -449,25 +464,27 @@ const Scenario = struct {
     }
 
     fn httpStatus(self: *Scenario) ![]u8 {
-        const addr = try std.net.Address.parseIp4("127.0.0.1", self.metrics_port);
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", self.metrics_port);
         var waited: u64 = 0;
         const stream = while (true) {
-            if (std.net.tcpConnectToAddress(addr)) |st| break st else |err| switch (err) {
+            if (addr.connect(io, .{ .mode = .stream })) |st| break st else |err| switch (err) {
                 error.ConnectionRefused => {
                     if (waited >= startup_timeout_ms) return error.TestHttpNeverListened;
-                    std.time.sleep(10 * std.time.ns_per_ms);
+                    shared.clock.sleep(10 * std.time.ns_per_ms);
                     waited += 10;
                 },
                 else => return err,
             }
         };
-        defer stream.close();
-        try stream.writer().writeAll("GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        var raw: std.ArrayListUnmanaged(u8) = .{};
+        defer stream.close(io);
+        var stream_writer = stream.writer(io, &.{});
+        try stream_writer.interface.writeAll("GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        var raw: std.ArrayListUnmanaged(u8) = .empty;
         defer raw.deinit(self.a);
         var chunk: [4096]u8 = undefined;
+        var chunk_buffers = [_][]u8{&chunk};
         while (true) {
-            const n = try stream.read(&chunk);
+            const n = try stream.read(io, &chunk_buffers);
             if (n == 0) break;
             try raw.appendSlice(self.a, chunk[0..n]);
             if (raw.items.len > max_output_bytes) return error.TestResponseTooLarge;
@@ -553,7 +570,7 @@ test "integration: no backend (b) on_no_backend = \"log-only\" stays up DEGRADED
     try expectLabeledValue(table, "Protection:", "DEGRADED (PermissionDenied)");
     try expectLabeledValue(table, "Backend:", "none");
 
-    std.time.sleep(settle_ms * std.time.ns_per_ms);
+    shared.clock.sleep(settle_ms * std.time.ns_per_ms);
     for (attacker_lines) |ln| try s.appendLogLine(ln);
 
     try testing.expect(d.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
@@ -563,7 +580,7 @@ test "integration: no backend (b) on_no_backend = \"log-only\" stays up DEGRADED
     const text = try d.sink.snapshot(a);
     defer a.free(text);
 
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     try expectContains(text, "backend=none");
     try expectNotContains(text, "info: ban: jail=");
     try expectNotContains(text, "backend: ban failed");
@@ -603,7 +620,7 @@ test "integration: no backend (c) all-log-only config runs non-root with Protect
     try expectLabeledValue(table, "Backend:", "none");
     try expectNotContains(table, "DEGRADED");
 
-    std.time.sleep(settle_ms * std.time.ns_per_ms);
+    shared.clock.sleep(settle_ms * std.time.ns_per_ms);
     for (attacker_lines) |ln| try s.appendLogLine(ln);
     try testing.expect(d.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
     try testing.expect(d.isAlive());
@@ -612,7 +629,7 @@ test "integration: no backend (c) all-log-only config runs non-root with Protect
     const text = try d.sink.snapshot(a);
     defer a.free(text);
 
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     try expectNotContains(text, "no usable backend");
     try expectNotContains(text, "nftables selected");
     try expectNotContains(text, "refusing to run unprotected");
@@ -674,8 +691,8 @@ test "integration: present but unusable command backend refuses before state or 
     try expectSummaryLine(r.stderr, "refusing to run unprotected");
     const state_path = try s.statePath();
     defer a.free(state_path);
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(state_path, .{}));
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(s.socket_path, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state_path, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, s.socket_path, .{}));
     try s.expectMetricsPortRefused();
     try testing.expect(!hasErrorReturnTrace(r.stderr));
 }
@@ -697,8 +714,8 @@ test "integration: forced backend (d') firewall = \"nftables\" unprivileged + de
     try expectNotContains(r.stderr, "selected");
     const state_path = try s.statePath();
     defer a.free(state_path);
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(state_path, .{}));
-    try testing.expectError(error.FileNotFound, std.fs.cwd().access(s.socket_path, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state_path, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, s.socket_path, .{}));
     try s.expectMetricsPortRefused();
     try testing.expect(!hasErrorReturnTrace(r.stderr));
 }
@@ -717,10 +734,10 @@ test "integration: log-only backend fallback preserves retry generation across s
         defer first.destroy(a);
         try first.waitForSocket(s.socket_path, startup_timeout_ms);
         try testing.expect(first.waitForStderr("native: ready", log_wait_ms));
-        std.time.sleep(settle_ms * std.time.ns_per_ms);
+        shared.clock.sleep(settle_ms * std.time.ns_per_ms);
         for (attacker_lines) |line| try s.appendLogLine(line);
         try testing.expect(first.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
-        try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, try first.stop());
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try first.stop());
     }
 
     const second = try LiveDaemon.start(a, s.config_path, &env);
@@ -731,7 +748,7 @@ test "integration: log-only backend fallback preserves retry generation across s
     defer a.free(text);
     try expectNotContains(text, "RetryGenerationMismatch");
     try expectNotContains(text, "SourceGenerationMismatch");
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, try second.stop());
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try second.stop());
 }
 
 test "integration: auto selection remains bound to persisted installation transport" {
@@ -746,12 +763,12 @@ test "integration: auto selection remains bound to persisted installation transp
         const seed = try LiveDaemon.start(a, s.config_path, &env);
         defer seed.destroy(a);
         try seed.waitForSocket(s.socket_path, startup_timeout_ms);
-        try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, try seed.stop());
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try seed.stop());
     }
 
     const state_path = try s.statePath();
     defer a.free(state_path);
-    const id = [_]u8{0x37} ** 16;
+    const id = @as([16]u8, @splat(0x37));
     const selector = try std.fmt.allocPrint(a, "/proc/{d}/ns/net", .{linux.getpid()});
     defer a.free(selector);
     const installation = try engine.native_effect_mod.Installation.init(id, .iptables, selector);
@@ -770,7 +787,7 @@ test "integration: auto selection remains bound to persisted installation transp
     defer a.free(status);
     try expectContains(status, "\"protection_cause\":\"IptablesUnavailable\"");
     try expectNotContains(status, "PermissionDenied");
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, try daemon.stop());
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try daemon.stop());
 }
 
 test "integration: forced backend (e) firewall = \"ipset\" off PATH + on_no_backend = \"log-only\" runs DEGRADED (IpsetUnavailable) on IPC and /api/status" {
@@ -816,7 +833,7 @@ test "integration: forced backend (e) firewall = \"ipset\" off PATH + on_no_back
     try expectLabeledValue(table, "Protection:", "DEGRADED (IpsetUnavailable)");
     try expectLabeledValue(table, "Backend:", "none");
 
-    std.time.sleep(settle_ms * std.time.ns_per_ms);
+    shared.clock.sleep(settle_ms * std.time.ns_per_ms);
     for (attacker_lines) |ln| try s.appendLogLine(ln);
     try testing.expect(d.waitForStderr("would-ban: jail='sshd' ip=192.0.2.42", log_wait_ms));
     try testing.expect(d.isAlive());
@@ -824,7 +841,7 @@ test "integration: forced backend (e) firewall = \"ipset\" off PATH + on_no_back
     const term = try d.stop();
     const text = try d.sink.snapshot(a);
     defer a.free(text);
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     try expectContains(text, "backend=none");
     try expectNotContains(text, "info: ban: jail=");
     try expectNotContains(text, "refusing to run unprotected");
@@ -863,7 +880,7 @@ test "integration: forced backend (f) firewall = \"nftables\" in an owned netns 
     const a = testing.allocator;
     var s = try Scenario.initAnyUid(a);
     defer s.deinit();
-    std.fs.cwd().access(client_path, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, client_path, .{}) catch return error.SkipZigTest;
     if (!unprivilegedNetnsAvailable(a)) return error.SkipZigTest;
 
     try s.writeConfig("firewall = \"nftables\"", true);
@@ -932,7 +949,7 @@ test "integration: metrics_enabled = false (g) binds no HTTP listener, logs http
     const term = try d.stop();
     const text = try d.sink.snapshot(a);
     defer a.free(text);
-    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, term);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     try expectNotContains(text, "error:");
     try testing.expect(!hasErrorReturnTrace(text));
 }

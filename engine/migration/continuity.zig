@@ -4,6 +4,8 @@
 // Holds: A file resumes at its recorded offset only if its first-line digest matches and the offset is in range; lossless blocks all else.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = shared.sys;
 const plan_mod = @import("plan.zig");
 const db = @import("fail2ban_db.zig");
 const file_source = @import("../source/durable_file_source.zig");
@@ -80,7 +82,7 @@ pub fn readLogs(allocator: std.mem.Allocator, snapshot_path: []const u8) Error![
     defer reader.close();
     var it = try reader.logs();
     defer it.deinit();
-    var rows = std.ArrayListUnmanaged(LogRow){};
+    var rows = std.ArrayListUnmanaged(LogRow).empty;
     while (try it.next()) |row| {
         try rows.append(a, .{
             .jail = row.jail,
@@ -132,8 +134,8 @@ pub fn evaluate(allocator: std.mem.Allocator, options: Options) Error!Boundary {
     else
         null;
 
-    var files = std.ArrayListUnmanaged(FileBoundary){};
-    var journals = std.ArrayListUnmanaged(JournalBoundary){};
+    var files = std.ArrayListUnmanaged(FileBoundary).empty;
+    var journals = std.ArrayListUnmanaged(JournalBoundary).empty;
     const groups = manifestGroups(doc) orelse return error.PlanInvalid;
     for (doc.selection) |name| {
         const group = findGroup(groups, name) orelse return error.PlanInvalid;
@@ -194,11 +196,12 @@ fn fileBoundary(group: []const u8, path: []const u8, logs: []const LogRow, reque
         .checkpoint = null,
     };
     const row = findRow(logs, group, path);
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+    const io = shared.runtime.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         return fallback(result, requested, replay, if (err == error.FileNotFound) "file-missing" else "file-unreadable");
     };
-    defer file.close();
-    const stat = std.posix.fstat(file.handle) catch return fallback(result, requested, replay, "file-unreadable");
+    defer file.close(io);
+    const stat = sys.fstat(file.handle) catch return fallback(result, requested, replay, "file-unreadable");
     if (!std.posix.S.ISREG(stat.mode) or stat.size < 0) return fallback(result, requested, replay, "not-a-regular-file");
     const size: u64 = @intCast(stat.size);
     result.observed.dev = @intCast(stat.dev);
@@ -238,9 +241,9 @@ fn fallback(base: FileBoundary, requested: plan_mod.Continuity, replay: ?Replay,
     return result;
 }
 
-fn firstLineDigest(file: std.fs.File, recorded_len: usize) !?[40]u8 {
+fn firstLineDigest(file: std.Io.File, recorded_len: usize) !?[40]u8 {
     var buffer: [first_line_max_bytes]u8 = undefined;
-    const got = try file.preadAll(&buffer, 0);
+    const got = try file.readPositionalAll(shared.runtime.io(), &buffer, 0);
     // Why: fail2ban hashes the first line, newline included, only once it ends in one.
     const end = std.mem.indexOfScalar(u8, buffer[0..got], '\n') orelse return null;
     const line = buffer[0 .. end + 1];
@@ -251,12 +254,12 @@ fn firstLineDigest(file: std.fs.File, recorded_len: usize) !?[40]u8 {
         32 => {
             var digest: [16]u8 = undefined;
             std.crypto.hash.Md5.hash(line, &digest, .{});
-            _ = std.fmt.bufPrint(&out, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
+            _ = std.fmt.bufPrint(&out, "{x}", .{&digest}) catch unreachable;
         },
         40 => {
             var digest: [20]u8 = undefined;
             std.crypto.hash.Sha1.hash(line, &digest, .{});
-            _ = std.fmt.bufPrint(&out, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
+            _ = std.fmt.bufPrint(&out, "{x}", .{&digest}) catch unreachable;
         },
         else => return error.UnrecognisedDigest,
     }
@@ -269,11 +272,11 @@ fn digestRecognised(recorded: []const u8) bool {
     return true;
 }
 
-fn buildResume(file: std.fs.File, size: u64, offset: u64) !file_source.Resume {
-    const stat = try std.posix.fstat(file.handle);
+fn buildResume(file: std.Io.File, size: u64, offset: u64) !file_source.Resume {
+    const stat = try sys.fstat(file.handle);
     const n: u8 = @intCast(@min(size, prefix_max_bytes));
     var bytes: [prefix_max_bytes]u8 = undefined;
-    const got = try file.preadAll(bytes[0..n], 0);
+    const got = try file.readPositionalAll(shared.runtime.io(), bytes[0..n], 0);
     if (got != n) return error.Incomplete;
     var prefix_hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes[0..n], &prefix_hash, .{});
@@ -338,19 +341,19 @@ fn journalLessThan(_: void, x: JournalBoundary, y: JournalBoundary) bool {
     return std.mem.order(u8, x.group, y.group) == .lt;
 }
 
-fn jsonString(writer: anytype, s: []const u8) !void {
-    try std.json.stringify(s, .{}, writer);
+fn jsonString(writer: *std.Io.Writer, s: []const u8) !void {
+    try std.json.Stringify.value(s, .{}, writer);
 }
 
-fn jsonOptU64(writer: anytype, v: ?u64) !void {
+fn jsonOptU64(writer: *std.Io.Writer, v: ?u64) !void {
     if (v) |x| try writer.print("{d}", .{x}) else try writer.writeAll("null");
 }
 
-fn jsonOptBool(writer: anytype, v: ?bool) !void {
+fn jsonOptBool(writer: *std.Io.Writer, v: ?bool) !void {
     if (v) |x| try writer.print("{}", .{x}) else try writer.writeAll("null");
 }
 
-pub fn writeBoundaryJson(boundary: *const Boundary, writer: anytype) !void {
+pub fn writeBoundaryJson(boundary: *const Boundary, writer: *std.Io.Writer) !void {
     try writer.writeAll("{\"schema_version\":1,\"requested\":");
     try jsonString(writer, @tagName(boundary.requested));
     try writer.writeAll(",\"outcome\":");
@@ -381,8 +384,8 @@ pub fn writeBoundaryJson(boundary: *const Boundary, writer: anytype) !void {
         try writer.writeAll(",\"checkpoint\":");
         if (f.checkpoint) |r| {
             try writer.print(
-                "{{\"device\":{d},\"inode\":{d},\"offset\":{d},\"prefix_len\":{d},\"prefix_hash\":\"{s}\",\"incarnation\":\"{s}\"}}",
-                .{ r.device, r.inode, r.offset, r.prefix_len, std.fmt.fmtSliceHexLower(&r.prefix_hash), std.fmt.fmtSliceHexLower(&r.incarnation) },
+                "{{\"device\":{d},\"inode\":{d},\"offset\":{d},\"prefix_len\":{d},\"prefix_hash\":\"{x}\",\"incarnation\":\"{x}\"}}",
+                .{ r.device, r.inode, r.offset, r.prefix_len, &r.prefix_hash, &r.incarnation },
             );
         } else try writer.writeAll("null");
         try writer.writeByte('}');

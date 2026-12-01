@@ -115,7 +115,7 @@ pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytyp
     if (!try durable.Store.retryPoliciesEqual(prior.policy, jail.policy)) return error.CustomLegacyIdentityMismatch;
     var old_parent: [32]u8 = if (existing) |value| value.parent else undefined;
     var evidence: ?durable.Store.CustomEvidenceCursor = null;
-    var evidence_hash = [_]u8{0} ** 32;
+    var evidence_hash = @as([32]u8, @splat(0));
     var found = false;
     if (existing) |value| {
         var options = assets.ignore_options;
@@ -166,7 +166,7 @@ pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytyp
         .expected_consumer_revision = try store.consumerRevision(),
         .expected_checkpoint_revision = try store.revision(jail.name),
         .old_ignore_revision = if (existing) |value| value.value.revision else 0,
-        .old_ignore_sha256 = if (existing) |value| digest(value.value.payload.?) else [_]u8{0} ** 32,
+        .old_ignore_sha256 = if (existing) |value| digest(value.value.payload.?) else @as([32]u8, @splat(0)),
         .evidence = evidence,
         .evidence_sha256 = evidence_hash,
         .source_count = 0,
@@ -330,9 +330,9 @@ pub const Source = struct {
         part(hash, self.update.old_manifest.source);
         part(hash, &try self.update.old_manifest.digest());
         part(hash, &try self.update.new_manifest.digest());
-        number(hash, @intFromEnum(self.update.status));
+        number(hash, @backingInt(self.update.status));
         for (self.update.old_manifest.required, self.saved.?.states[0..self.saved.?.count]) |requirement, value| {
-            number(hash, @intFromEnum(requirement.key.kind));
+            number(hash, @backingInt(requirement.key.kind));
             part(hash, requirement.key.jail);
             part(hash, requirement.key.source);
             part(hash, requirement.key.rule);

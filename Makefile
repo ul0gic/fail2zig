@@ -2,7 +2,7 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 
 RELEASE_TARGET ?= native
-RELEASE_TARGETS := x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mips-linux-musleabi mipsel-linux-musleabi
+RELEASE_TARGETS := x86_64-linux-musl aarch64-linux-musl
 RELEASE_OPT := ReleaseSafe
 ZIG_JOBS ?= 2
 
@@ -24,7 +24,7 @@ help:
 		install 'Install the native release executable into $$(PREFIX)/bin (root)' \
 		lint 'Static analysis: zig fmt --check, shellcheck, yamllint' \
 		release 'Build a stripped ReleaseSafe executable (RELEASE_TARGET)' \
-		release-all 'Build all five release architectures into separate prefixes' \
+		release-all 'Build both release architectures into separate prefixes' \
 		test 'Run one delivered daemon/client smoke check' \
 		test-full 'Run the firewall parser suites and the assembled daemon suites'
 
@@ -45,12 +45,11 @@ fmt-check:
 	zig fmt --check build.zig build.zig.zon engine/ client/ shared/ tests/
 
 release:
-	zig build -Dtarget=$(RELEASE_TARGET) -Doptimize=$(RELEASE_OPT) -Dstrip=true $(if $(filter mips%,$(RELEASE_TARGET)),-Dcpu=mips32r2)
+	zig build -Dtarget=$(RELEASE_TARGET) -Doptimize=$(RELEASE_OPT) -Dstrip=true
 
 release-all:
 	@for target in $(RELEASE_TARGETS); do \
-		cpu=(); case "$$target" in mips*) cpu=(-Dcpu=mips32r2);; esac; \
-		zig build -Dtarget="$$target" "$${cpu[@]}" -Doptimize=$(RELEASE_OPT) -Dstrip=true --cache-dir ".zig-cache/release/$$target" --prefix "zig-out/release/$$target"; \
+		zig build -Dtarget="$$target" -Doptimize=$(RELEASE_OPT) -Dstrip=true --cache-dir ".zig-cache/release/$$target" --prefix "zig-out/release/$$target"; \
 	done
 
 install: release

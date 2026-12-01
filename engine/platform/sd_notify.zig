@@ -4,6 +4,8 @@
 // Holds: No message exceeds 512 bytes and no STATUS value carries a newline, so caller text cannot add another assignment.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -26,11 +28,11 @@ const sun_path_len: usize = 108;
 
 pub const Notifier = struct {
     fd: posix.fd_t = -1,
-    addr: linux.sockaddr.un = .{ .path = [_]u8{0} ** sun_path_len },
+    addr: linux.sockaddr.un = .{ .path = @as([sun_path_len]u8, @splat(0)) },
     addr_len: posix.socklen_t = 0,
 
     pub fn fromEnvironment() InitError!Notifier {
-        const path = posix.getenv("NOTIFY_SOCKET") orelse return .{};
+        const path = sys.getenv("NOTIFY_SOCKET") orelse return .{};
         if (path.len == 0) return .{};
         return initWithPath(path);
     }
@@ -43,7 +45,7 @@ pub const Notifier = struct {
         if (path[0] == '@') self.addr.path[0] = 0;
         self.addr_len = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + @as(usize, if (path[0] == '@') 0 else 1));
         const stype: u32 = posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
-        self.fd = posix.socket(posix.AF.UNIX, stype, 0) catch return error.SocketCreateFailed;
+        self.fd = sys.socket(posix.AF.UNIX, stype, 0) catch return error.SocketCreateFailed;
         return self;
     }
 
@@ -52,7 +54,7 @@ pub const Notifier = struct {
     }
 
     pub fn deinit(self: *Notifier) void {
-        if (self.fd != -1) posix.close(self.fd);
+        if (self.fd != -1) sys.close(self.fd);
         self.* = .{};
     }
 
@@ -96,7 +98,7 @@ pub const Notifier = struct {
         if (self.fd == -1) return .disabled;
         if (message.len > max_message_bytes) return error.MessageTooLong;
         const rc = linux.sendto(self.fd, message.ptr, message.len, linux.MSG.NOSIGNAL, @ptrCast(&self.addr), self.addr_len);
-        switch (linux.E.init(rc)) {
+        switch (sys.linuxErrno(rc)) {
             .SUCCESS => {
                 if (rc != message.len) return error.SendFailed;
                 return .sent;
@@ -118,7 +120,7 @@ pub const Progress = struct {
     timing: ProgressTiming = .{},
     clock_context: ?*anyopaque = null,
     clock: *const fn (?*anyopaque) ?u64 = monotonicClock,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     phase: ?Phase = null,
     high_water: u64 = 0,
     last_sent_usec: ?u64 = null,
@@ -131,12 +133,12 @@ pub const Progress = struct {
 
     // Holds: Startup is extended only after progress advances, and never past extension_usec from the moment that advance was seen.
     pub fn report(self: *Progress, phase: Phase, label: []const u8, done: u64, total: u64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (self.finished or self.notifier == null) return;
         const now = self.clock(self.clock_context) orelse return;
         const advanced = if (self.phase) |current|
-            @intFromEnum(phase) > @intFromEnum(current) or (phase == current and done > self.high_water)
+            @backingInt(phase) > @backingInt(current) or (phase == current and done > self.high_water)
         else
             true;
         if (advanced) {
@@ -158,8 +160,8 @@ pub const Progress = struct {
     }
 
     pub fn finish(self: *Progress) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         self.finished = true;
     }
 
@@ -178,7 +180,7 @@ pub const Progress = struct {
             std.fmt.bufPrint(&self.status_buf, "{s} {d}", .{ safe, done })
         else
             std.fmt.bufPrint(&self.status_buf, "{s} {d}/{d}", .{ safe, done, total });
-        self.status_len = (text catch self.status_buf[0..0]).len;
+        self.status_len = if (text) |written| written.len else |_| 0;
     }
 
     fn send(self: *Progress, extension_usec: u64) void {
@@ -201,14 +203,14 @@ pub const Hook = struct {
 };
 
 fn monotonicClock(_: ?*anyopaque) ?u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch return null;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return null;
     const sec: u64 = @intCast(ts.sec);
     const nsec: u64 = @intCast(ts.nsec);
     return sec * std.time.us_per_s + nsec / std.time.ns_per_us;
 }
 
 fn monotonicUsec() u64 {
-    const ts = posix.clock_gettime(.MONOTONIC) catch return 0;
+    const ts = sys.clock_gettime(.MONOTONIC) catch return 0;
     const sec: u64 = @intCast(ts.sec);
     const nsec: u64 = @intCast(ts.nsec);
     return sec * std.time.us_per_s + nsec / std.time.ns_per_us;

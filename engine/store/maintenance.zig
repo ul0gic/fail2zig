@@ -70,7 +70,7 @@ pub fn Methods(comptime Store: type) type {
         };
         pub const ShedCounts = struct { spent_pages: u64 = 0, detail_rows: u64 = 0, consumed_events: u64 = 0, memory_rows: u64 = 0 };
         pub fn maintenanceStep(self: *Store, request: MaintenanceRequest) Error!health.MaintenanceOutcome {
-            const outcome = try self.maintenanceStepInner(request);
+            const outcome = try maintenanceStepInner(self, request);
             self.maintenance_operation = null;
             return outcome;
         }
@@ -140,7 +140,7 @@ pub fn Methods(comptime Store: type) type {
             } else self.retry_detail_rest = 63;
             const serviced = self.reclaim_turn;
             self.reclaim_turn = false;
-            if (serviced) if (try self.reclaimStep()) |outcome| return outcome;
+            if (serviced) if (try reclaimStep(self)) |outcome| return outcome;
             self.maintenance_operation = .spent_scopes;
             if (request.spent_scopes) switch (try self.pruneSpentEffects(self.prune_batch)) {
                 .idle => {},
@@ -154,7 +154,7 @@ pub fn Methods(comptime Store: type) type {
                     return .{ .progress = .spent_scopes };
                 },
             };
-            if (!serviced) if (try self.reclaimStep()) |outcome| return outcome;
+            if (!serviced) if (try reclaimStep(self)) |outcome| return outcome;
             return if (history_pending) .{ .wait = .history_details } else .idle;
         }
         fn reclaimStep(self: *Store) Error!?health.MaintenanceOutcome {

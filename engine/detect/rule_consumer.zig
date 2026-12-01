@@ -7,7 +7,7 @@ const std = @import("std");
 const rules = @import("rules.zig");
 const correlation = @import("correlation.zig");
 pub const version: u16 = 1;
-pub const counter_count = @typeInfo(rules.Kind).@"enum".fields.len;
+pub const counter_count = @typeInfo(rules.Kind).@"enum".field_names.len;
 const header_bytes = 40 + counter_count * 8;
 pub const checkpoint_bytes = header_bytes + correlation.checkpoint_bytes;
 pub const Counters = [counter_count]u64;
@@ -31,8 +31,8 @@ pub const Consumer = struct {
     program: *const rules.Program,
     binding: [32]u8,
     scratch: rules.Scratch = .{},
-    counters: Counters = [_]u64{0} ** counter_count,
-    staged: Counters = [_]u64{0} ** counter_count,
+    counters: Counters = @as([counter_count]u64, @splat(0)),
+    staged: Counters = @as([counter_count]u64, @splat(0)),
     bytes: [checkpoint_bytes]u8 = undefined,
     contexts: ?correlation.Session,
     correlation_stage: ?correlation.Prepared = null,
@@ -75,7 +75,7 @@ pub const Consumer = struct {
             self.correlation_stage = null;
         }
         var next = self.counters;
-        const index = @intFromEnum(outcome.kind);
+        const index = @backingInt(outcome.kind);
         if (next[index] >= std.math.maxInt(i64)) return error.ConsumerCounterOverflow;
         next[index] += 1;
         self.encode(next);

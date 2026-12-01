@@ -4,6 +4,7 @@
 // Holds: A source over 1 MiB or not UTF-8 is refused before parsing, and a repeated option or non-DEFAULT section fails its file.
 
 const std = @import("std");
+const shared = @import("shared");
 
 pub const Error = error{
     FileNotFound,
@@ -80,10 +81,10 @@ pub const Section = struct {
 };
 
 pub const ParsedIni = struct {
-    assignments: std.ArrayListUnmanaged(Assignment) = .{},
-    sources: std.ArrayListUnmanaged(SourceOccurrence) = .{},
+    assignments: std.ArrayListUnmanaged(Assignment) = .empty,
+    sources: std.ArrayListUnmanaged(SourceOccurrence) = .empty,
     sections: std.StringArrayHashMapUnmanaged(Section) = .{},
-    warnings: std.ArrayListUnmanaged(Warning) = .{},
+    warnings: std.ArrayListUnmanaged(Warning) = .empty,
 
     pub fn section(self: *const ParsedIni, name: []const u8) ?*const Section {
         return self.sections.getPtr(name);
@@ -114,7 +115,7 @@ const RawLine = struct {
 };
 
 fn tokenizeLines(arena: std.mem.Allocator, src: []const u8) Error![]RawLine {
-    var list = std.ArrayListUnmanaged(RawLine){};
+    var list = std.ArrayListUnmanaged(RawLine).empty;
     errdefer list.deinit(arena);
 
     var i: usize = 0;
@@ -154,7 +155,7 @@ pub fn parseIniSource(
     var pending_key: ?[]const u8 = null;
     var pending_line: u32 = 0;
     var pending_indent: usize = 0;
-    var pending_value = std.ArrayListUnmanaged(u8){};
+    var pending_value = std.ArrayListUnmanaged(u8).empty;
     errdefer pending_value.deinit(arena);
 
     for (lines) |ln| {
@@ -182,7 +183,7 @@ pub fn parseIniSource(
         if (pending_key) |key| {
             try commitKey(arena, current, key, try pending_value.toOwnedSlice(arena), source_label, pending_line);
             try result.assignments.append(arena, .{ .section = current.?.name, .key = key, .origin = current.?.origins.get(key).? });
-            pending_value = std.ArrayListUnmanaged(u8){};
+            pending_value = std.ArrayListUnmanaged(u8).empty;
             pending_key = null;
         }
 
@@ -226,7 +227,7 @@ pub fn parseIniSource(
         pending_key = key;
         pending_line = ln.line_no;
         pending_indent = indent;
-        pending_value = std.ArrayListUnmanaged(u8){};
+        pending_value = std.ArrayListUnmanaged(u8).empty;
         try pending_value.appendSlice(arena, value);
     }
 
@@ -251,7 +252,7 @@ fn commitKey(
     if (sec.keys.count() >= max_keys_per_section and sec.keys.get(key) == null) {
         return error.TooManyKeysInSection;
     }
-    const normalized = std.mem.trimRight(u8, value, " \t\r\n");
+    const normalized = std.mem.trimEnd(u8, value, " \t\r\n");
     try sec.keys.put(arena, key, normalized);
     try sec.origins.put(arena, key, .{ .source = source, .line = line, .raw = normalized });
 }
@@ -324,7 +325,7 @@ pub fn interpolate(arena: std.mem.Allocator, ini: *ParsedIni) Error!void {
 fn expandValue(arena: std.mem.Allocator, ini: *const ParsedIni, section_name: []const u8, src: []const u8, depth: usize, self_key: []const u8) Error![]const u8 {
     // Why: A reference chain deeper than max_interp_depth is reported as a cycle, which keeps this recursion bounded.
     if (depth >= max_interp_depth) return error.InterpolationCycle;
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     _ = self_key;
     const local = ini.section(section_name).?;
     const defaults = ini.section("DEFAULT");
@@ -374,7 +375,7 @@ fn expandValue(arena: std.mem.Allocator, ini: *const ParsedIni, section_name: []
 
 fn stripInlineComment(value: []const u8) []const u8 {
     for (value, 0..) |c, i| {
-        if (c == ';' and (i == 0 or std.ascii.isWhitespace(value[i - 1]))) return std.mem.trimRight(u8, value[0..i], " \t");
+        if (c == ';' and (i == 0 or std.ascii.isWhitespace(value[i - 1]))) return std.mem.trimEnd(u8, value[0..i], " \t");
     }
     return value;
 }
@@ -424,18 +425,18 @@ pub fn loadJailConfig(arena: std.mem.Allocator, source_dir: []const u8) Error!Pa
 
 pub fn loadConfig(arena: std.mem.Allocator, source_dir: []const u8, stem: []const u8) Error!ParsedIni {
     var result = ParsedIni{};
-    var files = std.ArrayListUnmanaged([]const u8){};
+    var files = std.ArrayListUnmanaged([]const u8).empty;
     const drop_dir = try std.fmt.allocPrint(arena, "{s}.d", .{stem});
     for ([_][]const u8{ ".conf", ".local" }) |extension| {
         try files.append(arena, try std.fmt.allocPrint(arena, "{s}{s}", .{ stem, extension }));
         const full_dir = try std.fs.path.join(arena, &.{ source_dir, drop_dir });
         if (try openOptionalDir(full_dir)) |handle| {
             var dir = handle;
-            defer dir.close();
+            defer dir.close(shared.runtime.io());
             for (try collectConfigFiles(arena, &dir, extension)) |name| try files.append(arena, try std.fs.path.join(arena, &.{ drop_dir, name }));
         }
     }
-    var stack = std.ArrayListUnmanaged([]const u8){};
+    var stack = std.ArrayListUnmanaged([]const u8).empty;
     for (files.items) |path| try loadOccurrence(arena, &result, source_dir, path, files.items, &stack, .layer);
     try interpolate(arena, &result);
     return result;
@@ -452,7 +453,7 @@ fn loadOccurrence(arena: std.mem.Allocator, result: *ParsedIni, root: []const u8
         try loadAdjacentLocal(arena, result, root, full, top, stack);
         return;
     };
-    const target = std.fs.cwd().realpathAlloc(arena, full) catch |err| switch (err) {
+    const target = std.Io.Dir.cwd().realPathFileAlloc(shared.runtime.io(), full, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AccessDenied => return error.AccessDenied,
         else => return error.ReadFailed,
@@ -513,23 +514,25 @@ fn readOptionalFile(
     rel_path: []const u8,
 ) Error!?[]const u8 {
     const full = std.fs.path.join(arena, &[_][]const u8{ source_dir, rel_path }) catch return error.OutOfMemory;
-    const file = std.fs.cwd().openFile(full, .{}) catch |err| switch (err) {
+    const io = shared.runtime.io();
+    const file = std.Io.Dir.cwd().openFile(io, full, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.AccessDenied => return error.AccessDenied,
         else => return error.ReadFailed,
     };
-    defer file.close();
+    defer file.close(io);
 
-    const bytes = file.readToEndAlloc(arena, max_file_bytes) catch |err| switch (err) {
+    var reader = file.reader(io, &.{});
+    const bytes = reader.interface.allocRemaining(arena, .limited(max_file_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FileTooBig => return error.FileTooLarge,
+        error.StreamTooLong => return error.FileTooLarge,
         else => return error.ReadFailed,
     };
     return bytes;
 }
 
-fn openOptionalDir(path: []const u8) Error!?std.fs.Dir {
-    const dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch |err| switch (err) {
+fn openOptionalDir(path: []const u8) Error!?std.Io.Dir {
+    const dir = std.Io.Dir.cwd().openDir(shared.runtime.io(), path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.AccessDenied => return error.AccessDenied,
         error.NotDir => return null,
@@ -538,12 +541,12 @@ fn openOptionalDir(path: []const u8) Error!?std.fs.Dir {
     return dir;
 }
 
-fn collectConfigFiles(arena: std.mem.Allocator, dir: *std.fs.Dir, extension: []const u8) Error![]const []const u8 {
-    var list = std.ArrayListUnmanaged([]const u8){};
+fn collectConfigFiles(arena: std.mem.Allocator, dir: *std.Io.Dir, extension: []const u8) Error![]const []const u8 {
+    var list = std.ArrayListUnmanaged([]const u8).empty;
     errdefer list.deinit(arena);
 
     var it = dir.iterate();
-    while (it.next() catch return error.ReadFailed) |entry| {
+    while (it.next(shared.runtime.io()) catch return error.ReadFailed) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.name, extension)) continue;
         if (list.items.len >= max_files_per_dir) return error.TooManyFiles;
@@ -639,7 +642,7 @@ pub fn parseSelector(arena: std.mem.Allocator, input: []const u8) Error!Selector
 }
 
 pub fn splitSelectors(arena: std.mem.Allocator, input: []const u8) Error![]const []const u8 {
-    var result = std.ArrayListUnmanaged([]const u8){};
+    var result = std.ArrayListUnmanaged([]const u8).empty;
     var start: usize = 0;
     var depth: usize = 0;
     var quote: u8 = 0;
@@ -755,7 +758,7 @@ pub fn combineAsset(arena: std.mem.Allocator, asset: *const ParameterizedAsset, 
 
 fn expandTags(arena: std.mem.Allocator, values: *const std.StringArrayHashMapUnmanaged([]const u8), raw: []const u8, condition: []const u8, depth: usize) Error![]const u8 {
     if (depth >= 64) return error.InterpolationCycle;
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     var i: usize = 0;
     while (i < raw.len) {
         if (raw[i] == '<') {
@@ -848,7 +851,7 @@ pub fn canonicalInteger(arena: std.mem.Allocator, raw: []const u8) Error!?[]cons
     const negative = text[0] == '-';
     if (negative or text[0] == '+') i += 1;
     if (i == text.len) return null;
-    var digits = std.ArrayListUnmanaged(u8){};
+    var digits = std.ArrayListUnmanaged(u8).empty;
     while (i < text.len) : (i += 1) {
         const c = text[i];
         if (c == '_') {
@@ -883,7 +886,7 @@ pub fn prepareConfigDocument(arena: std.mem.Allocator, root: []const u8, stem: [
         std.mem.writeInt(u64, &size, @intCast(occurrence.resolved_target.len), .little);
         hash.update(&size);
         hash.update(occurrence.resolved_target);
-        hash.update(&.{@intFromEnum(occurrence.edge)});
+        hash.update(&.{@backingInt(occurrence.edge)});
         hash.update(&occurrence.sha256);
     }
     var digest: [32]u8 = undefined;
@@ -965,7 +968,7 @@ fn normalizeInteger(arena: std.mem.Allocator, raw: []const u8) Error!?[]const u8
     };
     const view = std.unicode.Utf8View.init(raw) catch return null;
     var iter = view.iterator();
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     while (iter.nextCodepoint()) |cp| {
         if (cp < 128) {
             try out.append(arena, @intCast(cp));

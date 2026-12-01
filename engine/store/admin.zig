@@ -112,16 +112,16 @@ pub fn Methods(comptime Store: type) type {
             self.rekeyed_owners = false;
             const now = try self.effectClock(clock);
             for (custom) |update| try self.applyConsumerInputTx(update.manifest, update.batch, false);
-            for (transitions) |change| try self.transitionJailGenerationTx(change, now);
+            for (transitions) |change| try transitionJailGenerationTx(self, change, now);
             for (ignores) |change| try self.applyConfigDeadlines(.ignoreip, change.jail, change.entries, record.committed_us, change.deadlines);
             if (self.rekeyed_owners) _ = try self.commitEffectClock(clock);
-            try self.bumpAdminRevisionTx();
+            try bumpAdminRevisionTx(self);
             const mutation_revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             var pinned = record;
             pinned.mutation_revision = @intCast(mutation_revision);
             pinned.published = true;
             try self.exec("UPDATE config_generations SET published=0 WHERE published=1;");
-            try self.recordConfigGenerationTx(pinned, jails);
+            try recordConfigGenerationTx(self, pinned, jails);
             _ = try self.applyRetentionPolicyTx(retention);
             try self.fault(.before_config_generation_commit);
             try self.commitEffectTransaction(self.rekeyed_owners);
@@ -129,15 +129,15 @@ pub fn Methods(comptime Store: type) type {
         }
 
         fn cursorBindingFragment(buffer: []u8, binding: [32]u8) Error![]const u8 {
-            var stream = std.io.fixedBufferStream(buffer);
-            const w = stream.writer();
+            var stream: std.Io.Writer = .fixed(buffer);
+            const w = &stream;
             w.writeAll("\"codec_configuration_hash\":[") catch return error.InvalidAdminRequest;
             for (binding, 0..) |byte, i| {
                 if (i != 0) w.writeByte(',') catch return error.InvalidAdminRequest;
                 w.print("{d}", .{byte}) catch return error.InvalidAdminRequest;
             }
             w.writeByte(']') catch return error.InvalidAdminRequest;
-            return stream.getWritten();
+            return stream.buffered();
         }
         fn bumpAdminRevisionTx(self: *Store) Error!void {
             const current = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
@@ -167,7 +167,7 @@ pub fn Methods(comptime Store: type) type {
             try self.beginAdmissionWrite();
             errdefer self.rollback();
             if (self.schema_version < 22) return error.AdminStorageRequired;
-            try self.recordConfigGenerationTx(record, jails);
+            try recordConfigGenerationTx(self, record, jails);
             _ = try self.applyRetentionPolicyTx(retention);
             try self.fault(.before_config_generation_commit);
             try self.commitTransaction();
@@ -273,8 +273,8 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             try row.blob(1, &request_id);
             if (try row.row()) {
-                const kind = std.meta.intToEnum(AdminKind, try row.signed(0)) catch return error.DatabaseFailure;
-                const outcome = std.meta.intToEnum(AdminOutcome, try row.signed(1)) catch return error.DatabaseFailure;
+                const kind = std.enums.fromInt(AdminKind, try row.signed(0)) orelse return error.DatabaseFailure;
+                const outcome = std.enums.fromInt(AdminOutcome, try row.signed(1)) orelse return error.DatabaseFailure;
                 const recorded_revision = try row.signed(2);
                 try self.commitTransaction();
                 return .{ .replayed = .{ .kind = kind, .outcome = outcome, .mutation_revision = @intCast(recorded_revision) } };
@@ -291,9 +291,9 @@ pub fn Methods(comptime Store: type) type {
             try self.beginWrite();
             errdefer self.rollback();
             if (self.schema_version < 22) return error.AdminStorageRequired;
-            if (@intFromEnum(record.kind) >= @intFromEnum(AdminKind.ignore_add) and self.schema_version < @import("store.zig").latest_schema) return error.AdminStorageRequired;
+            if (@backingInt(record.kind) >= @backingInt(AdminKind.ignore_add) and self.schema_version < @import("store.zig").latest_schema) return error.AdminStorageRequired;
             if (record.admission_revision) |value| if (value > std.math.maxInt(i64)) return error.InvalidAdminRequest;
-            if (record.outcome != .rejected) try self.bumpAdminRevisionTx();
+            if (record.outcome != .rejected) try bumpAdminRevisionTx(self);
             const mutation_revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (mutation_revision < 0) return error.DatabaseFailure;
             {
@@ -303,9 +303,9 @@ pub fn Methods(comptime Store: type) type {
                     "INSERT INTO admin_requests(request_id,kind,subject,outcome,generation,mutation_revision,committed_us,detail) VALUES(?1,?2,?3,?4,?5,?6,?7,?8);");
                 defer insert.deinit();
                 try insert.blob(1, &record.request_id);
-                try insert.int(2, @intFromEnum(record.kind));
+                try insert.int(2, @backingInt(record.kind));
                 try insert.blob(3, record.subject);
-                try insert.int(4, @intFromEnum(record.outcome));
+                try insert.int(4, @backingInt(record.outcome));
                 try insert.blob(5, &record.generation);
                 try insert.int(6, mutation_revision);
                 try insert.int(7, record.committed_us);
@@ -357,23 +357,23 @@ pub fn Methods(comptime Store: type) type {
                 defer row.deinit();
                 try row.text(1, jail);
                 try row.blob(2, &request_id);
-                if (!try row.row() or try row.signed(0) != @intFromEnum(expected)) {
+                if (!try row.row() or try row.signed(0) != @backingInt(expected)) {
                     try self.commitTransaction();
                     return null;
                 }
             }
-            try self.bumpAdminRevisionTx();
+            try bumpAdminRevisionTx(self);
             const revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (revision < 0) return error.DatabaseFailure;
             var update = try self.statement("UPDATE admin_requests SET outcome=?3,mutation_revision=?4,committed_us=?5,detail=?6 WHERE request_id=?1 AND kind=2 AND subject=CAST(?2 AS BLOB) AND outcome=?7;");
             defer update.deinit();
             try update.blob(1, &request_id);
             try update.text(2, jail);
-            try update.int(3, @intFromEnum(next));
+            try update.int(3, @backingInt(next));
             try update.int(4, revision);
             try update.int(5, committed_us);
             try update.blob(6, detail);
-            try update.int(7, @intFromEnum(expected));
+            try update.int(7, @backingInt(expected));
             try update.done();
             if (self.api.changes(self.db) != 1) return error.StaleAdminRevision;
             try self.fault(.after_admin_request);

@@ -4,6 +4,7 @@
 // Holds: Each event's callback is looked up at dispatch, so none runs after its fd or timer is removed, even later in the same batch.
 
 const std = @import("std");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
@@ -66,14 +67,14 @@ pub const EventLoop = struct {
     pub fn init(allocator: Allocator) Error!EventLoop {
         if (builtin.os.tag != .linux) return error.NotLinux;
 
-        const epfd = posix.epoll_create1(linux.EPOLL.CLOEXEC) catch
+        const epfd = sys.epoll_create1(linux.EPOLL.CLOEXEC) catch
             return error.EpollCreateFailed;
-        errdefer posix.close(epfd);
+        errdefer sys.close(epfd);
 
         const wake_flags = linux.EFD.CLOEXEC | linux.EFD.NONBLOCK;
-        const wfd = posix.eventfd(0, wake_flags) catch
+        const wfd = sys.eventfd(0, wake_flags) catch
             return error.EventfdCreateFailed;
-        errdefer posix.close(wfd);
+        errdefer sys.close(wfd);
 
         var map = std.AutoHashMap(posix.fd_t, Registration).init(allocator);
         errdefer map.deinit();
@@ -91,7 +92,7 @@ pub const EventLoop = struct {
             .events = linux.EPOLL.IN,
             .data = .{ .fd = wfd },
         };
-        posix.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, wfd, &ev) catch
+        sys.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, wfd, &ev) catch
             return error.EpollCtlFailed;
 
         try loop.registrations.put(wfd, .{ .kind = .wakeup });
@@ -103,14 +104,14 @@ pub const EventLoop = struct {
         var it = self.registrations.iterator();
         while (it.next()) |entry| {
             switch (entry.value_ptr.kind) {
-                .signal, .timer => posix.close(entry.key_ptr.*),
+                .signal, .timer => sys.close(entry.key_ptr.*),
                 .user_fd, .wakeup => {},
             }
         }
 
         self.registrations.deinit();
-        posix.close(self.wakeup_fd);
-        posix.close(self.epoll_fd);
+        sys.close(self.wakeup_fd);
+        sys.close(self.epoll_fd);
         self.* = undefined;
     }
 
@@ -127,9 +128,9 @@ pub const EventLoop = struct {
             .events = events,
             .data = .{ .fd = fd },
         };
-        posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, fd, &ev) catch
+        sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, fd, &ev) catch
             return error.EpollCtlFailed;
-        errdefer posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null) catch {};
+        errdefer sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null) catch {};
 
         try self.registrations.put(fd, .{
             .kind = .user_fd,
@@ -142,33 +143,33 @@ pub const EventLoop = struct {
         const entry = self.registrations.fetchRemove(fd) orelse
             return error.UnknownFd;
         _ = entry;
-        posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null) catch
+        sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null) catch
             return error.EpollCtlFailed;
     }
 
     pub fn addSignalHandler(
         self: *EventLoop,
-        signo: u6,
+        signo: linux.SIG,
         callback: SignalCallback,
         userdata: ?*anyopaque,
     ) Error!void {
-        var mask = linux.empty_sigset;
-        sigaddset(&mask, @as(u32, signo));
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, signo);
         // Why: An unblocked signal is handled by its default disposition instead of being read from the signalfd (signalfd(2)).
         posix.sigprocmask(linux.SIG.BLOCK, &mask, null);
 
         const sflags: u32 = linux.SFD.CLOEXEC | linux.SFD.NONBLOCK;
         const sfd = posix.signalfd(-1, &mask, sflags) catch
             return error.SignalfdCreateFailed;
-        errdefer posix.close(sfd);
+        errdefer sys.close(sfd);
 
         var ev: linux.epoll_event = .{
             .events = linux.EPOLL.IN,
             .data = .{ .fd = sfd },
         };
-        posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, sfd, &ev) catch
+        sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, sfd, &ev) catch
             return error.EpollCtlFailed;
-        errdefer posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, sfd, null) catch {};
+        errdefer sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, sfd, null) catch {};
 
         try self.registrations.put(sfd, .{
             .kind = .signal,
@@ -185,9 +186,9 @@ pub const EventLoop = struct {
         one_shot: bool,
     ) Error!TimerHandle {
         const tflags: linux.TFD = .{ .CLOEXEC = true, .NONBLOCK = true };
-        const tfd = posix.timerfd_create(.MONOTONIC, tflags) catch
+        const tfd = sys.timerfd_create(.MONOTONIC, tflags) catch
             return error.TimerfdCreateFailed;
-        errdefer posix.close(tfd);
+        errdefer sys.close(tfd);
 
         const secs: isize = @intCast(interval_ms / 1000);
         const nsecs: isize = @intCast((interval_ms % 1000) * std.time.ns_per_ms);
@@ -198,16 +199,16 @@ pub const EventLoop = struct {
             else
                 .{ .sec = secs, .nsec = nsecs },
         };
-        posix.timerfd_settime(tfd, .{ .ABSTIME = false }, &spec, null) catch
+        sys.timerfd_settime(tfd, .{ .ABSTIME = false }, &spec, null) catch
             return error.TimerfdSetFailed;
 
         var ev: linux.epoll_event = .{
             .events = linux.EPOLL.IN,
             .data = .{ .fd = tfd },
         };
-        posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, tfd, &ev) catch
+        sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, tfd, &ev) catch
             return error.EpollCtlFailed;
-        errdefer posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, tfd, null) catch {};
+        errdefer sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, tfd, null) catch {};
 
         try self.registrations.put(tfd, .{
             .kind = .timer,
@@ -216,22 +217,22 @@ pub const EventLoop = struct {
         });
 
         self.next_timer_id += 1;
-        const handle: TimerHandle = @enumFromInt(@as(u64, @intCast(tfd)));
+        const handle: TimerHandle = @fromBackingInt(@intCast(@as(u64, @intCast(tfd))));
         return handle;
     }
 
     pub fn cancelTimer(self: *EventLoop, handle: TimerHandle) Error!void {
-        const raw: u64 = @intFromEnum(handle);
+        const raw: u64 = @backingInt(handle);
         if (raw == 0) return error.UnknownFd;
         const tfd: posix.fd_t = @intCast(raw);
 
         const entry = self.registrations.get(tfd) orelse return error.UnknownFd;
         if (entry.kind != .timer) return error.UnknownFd;
 
-        posix.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, tfd, null) catch
+        sys.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, tfd, null) catch
             return error.EpollCtlFailed;
         _ = self.registrations.remove(tfd);
-        posix.close(tfd);
+        sys.close(tfd);
     }
 
     pub fn run(self: *EventLoop) Error!void {
@@ -239,7 +240,7 @@ pub const EventLoop = struct {
 
         var events: [64]linux.epoll_event = undefined;
         while (self.running.load(.acquire)) {
-            const n = posix.epoll_wait(self.epoll_fd, &events, -1);
+            const n = sys.epoll_wait(self.epoll_fd, &events, -1);
             var i: usize = 0;
             while (i < n) : (i += 1) {
                 const ev = events[i];
@@ -263,7 +264,7 @@ pub const EventLoop = struct {
         // Why: epoll_wait in run has no timeout, so this eventfd write is what wakes it to see running cleared.
         const one: u64 = 1;
         const bytes = std.mem.asBytes(&one);
-        _ = posix.write(self.wakeup_fd, bytes) catch {};
+        _ = sys.write(self.wakeup_fd, bytes) catch {};
     }
 };
 
@@ -303,11 +304,4 @@ fn dispatchTimer(
     };
     if (n != buf.len) return;
     cb(expirations, userdata);
-}
-
-fn sigaddset(set: *linux.sigset_t, signo: u32) void {
-    const s = signo - 1;
-    const word = s / 32;
-    const bit = @as(u32, 1) << @intCast(s & 31);
-    set[word] |= bit;
 }

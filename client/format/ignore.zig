@@ -79,12 +79,12 @@ const ignore_listed_bans_max: usize = 10;
 const ignore_ban_column_gap: usize = 4;
 const ignore_list_gap: usize = 2;
 
-fn writeJsonDocument(writer: anytype, payload_json: []const u8) !void {
+fn writeJsonDocument(writer: *std.Io.Writer, payload_json: []const u8) !void {
     try writer.writeAll(payload_json);
     if (payload_json.len == 0 or payload_json[payload_json.len - 1] != '\n') try writer.writeAll("\n");
 }
 
-fn printEscaped(writer: anytype, comptime template: []const u8, values: anytype) !void {
+fn printEscaped(writer: *std.Io.Writer, comptime template: []const u8, values: anytype) !void {
     comptime var rest: []const u8 = template;
     inline for (values) |value| {
         const split = comptime std.mem.indexOf(u8, rest, "{}") orelse @compileError("template has fewer placeholders than values");
@@ -99,7 +99,7 @@ fn isShellBare(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "._:/@%+=,-", byte) != null;
 }
 
-fn writeShellArg(writer: anytype, text: []const u8) !void {
+fn writeShellArg(writer: *std.Io.Writer, text: []const u8) !void {
     var bare = text.len != 0;
     for (text) |byte| bare = bare and isShellBare(byte);
     if (bare) return writer.writeAll(text);
@@ -116,7 +116,7 @@ fn writeShellArg(writer: anytype, text: []const u8) !void {
     try writer.writeByte('\'');
 }
 
-fn writeJoined(writer: anytype, values: []const []const u8) !void {
+fn writeJoined(writer: *std.Io.Writer, values: []const []const u8) !void {
     for (values, 0..) |value, index| {
         if (index != 0) try writer.writeAll(", ");
         try writeEscaped(writer, value);
@@ -127,7 +127,7 @@ fn networkBase(scope: []const u8) []const u8 {
     return scope[0 .. std.mem.indexOfScalar(u8, scope, '/') orelse scope.len];
 }
 
-pub fn formatIgnoreOutcome(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat) !void {
+pub fn formatIgnoreOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat) !void {
     switch (fmt) {
         .json => try writeJsonDocument(writer, payload_json),
         .plain, .table => {
@@ -138,7 +138,7 @@ pub fn formatIgnoreOutcome(allocator: std.mem.Allocator, writer: anytype, payloa
     }
 }
 
-fn writeIgnoreOutcomePlain(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreOutcomePlain(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     try writer.print("kind\t{s}\noutcome\t{s}\nenforced\t{}\ngeneration\t{s}\nmutation_revision\t{d}\n", .{ o.kind, o.outcome, o.enforced, o.generation, o.mutation_revision });
     try printEscaped(writer, "jail\t{}\naddress\t{}\nentry\t{}\n", .{ o.jail, o.address, o.entry });
     if (std.mem.eql(u8, o.kind, "ignore_remove")) {
@@ -162,7 +162,7 @@ fn writeIgnoreOutcomePlain(writer: anytype, o: IgnoreOutcome) !void {
     for (o.reasons) |reason| try printEscaped(writer, "reason\t{}\n", .{reason});
 }
 
-fn writeIgnoreOutcomeTable(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreOutcomeTable(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     if (std.mem.eql(u8, o.kind, "ignore_remove")) return writeIgnoreRemoveTable(writer, o);
     return writeIgnoreAddTable(writer, o);
 }
@@ -171,7 +171,7 @@ fn isStaleReason(reason: []const u8) bool {
     return std.mem.startsWith(u8, reason, "stale generation") or std.mem.eql(u8, reason, "StaleAdminRevision");
 }
 
-fn writeIgnoreReasons(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreReasons(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     const refused = std.mem.eql(u8, o.outcome, "rejected") or std.mem.eql(u8, o.outcome, "absent");
     var stale = false;
     for (o.reasons) |reason| {
@@ -185,7 +185,7 @@ fn writeIgnoreReasons(writer: anytype, o: IgnoreOutcome) !void {
     if (stale) try writer.writeAll("Retry the command.\n");
 }
 
-fn writeIgnoreRemoveTable(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreRemoveTable(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     if (!std.mem.eql(u8, o.entry, "removed")) {
         try writeIgnoreReasons(writer, o);
         if (std.mem.eql(u8, o.entry, "absent") and o.still_ignored_by.len != 0) {
@@ -212,13 +212,13 @@ fn writeIgnoreRemoveTable(writer: anytype, o: IgnoreOutcome) !void {
     try writer.writeAll(".\n");
 }
 
-fn writeBanDeadline(writer: anytype, ban: IgnoreBan, comptime timed_tail: []const u8) !void {
+fn writeBanDeadline(writer: *std.Io.Writer, ban: IgnoreBan, comptime timed_tail: []const u8) !void {
     if (ban.permanent) return writer.writeAll(" permanently. The ban stays until it is lifted.\n");
     var buffer: [32]u8 = undefined;
     try writer.print(" until {s} UTC" ++ timed_tail, .{formatUtc(&buffer, ban.deadline_us)});
 }
 
-fn writeLiftHint(writer: anytype, o: IgnoreOutcome, comptime pronoun: []const u8) !void {
+fn writeLiftHint(writer: *std.Io.Writer, o: IgnoreOutcome, comptime pronoun: []const u8) !void {
     try writer.writeAll("To lift " ++ pronoun ++ " now: fail2zig ignore add ");
     try writeShellArg(writer, o.address);
     try writer.writeAll(" --jail ");
@@ -226,7 +226,7 @@ fn writeLiftHint(writer: anytype, o: IgnoreOutcome, comptime pronoun: []const u8
     try writer.writeAll(" --unban\n");
 }
 
-fn writeWiderBanLift(writer: anytype, o: IgnoreOutcome, ban: IgnoreBan) !void {
+fn writeWiderBanLift(writer: *std.Io.Writer, o: IgnoreOutcome, ban: IgnoreBan) !void {
     try writer.writeAll("fail2zig unban ");
     try writeShellArg(writer, networkBase(ban.scope));
     try writer.writeAll(" --jail ");
@@ -250,7 +250,7 @@ fn liftResult(ban: IgnoreBan) LiftResult {
     return std.meta.stringToEnum(LiftResult, ban.lift) orelse .unknown;
 }
 
-fn writeIgnoreAddTable(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreAddTable(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     const added = std.mem.eql(u8, o.entry, "added");
     if (!added and !std.mem.eql(u8, o.entry, "present")) return writeIgnoreReasons(writer, o);
 
@@ -284,7 +284,7 @@ fn writeIgnoreAddTable(writer: anytype, o: IgnoreOutcome) !void {
     }
 }
 
-fn writeIgnoreKeptBans(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreKeptBans(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     var inside_kept: usize = 0;
     var inside_total: usize = 0;
     for (o.bans) |ban| {
@@ -350,7 +350,7 @@ fn writeIgnoreKeptBans(writer: anytype, o: IgnoreOutcome) !void {
     }
 }
 
-fn writeIgnoreLifts(writer: anytype, o: IgnoreOutcome) !void {
+fn writeIgnoreLifts(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     if (o.bans_total == 0) {
         try printEscaped(writer, "No ban in {} falls inside {}; nothing to lift.\n", .{ o.jail, o.address });
         return;
@@ -418,11 +418,11 @@ fn writeIgnoreLifts(writer: anytype, o: IgnoreOutcome) !void {
     try writer.writeAll(".\n");
 }
 
-pub fn formatIgnoreList(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, jail_filter: ?[]const u8) !void {
+pub fn formatIgnoreList(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, jail_filter: ?[]const u8) !void {
     return formatIgnoreListForWidth(allocator, writer, payload_json, fmt, color, jail_filter, terminalColumns());
 }
 
-fn formatIgnoreListForWidth(allocator: std.mem.Allocator, writer: anytype, payload_json: []const u8, fmt: OutputFormat, color: Color, jail_filter: ?[]const u8, columns: usize) !void {
+fn formatIgnoreListForWidth(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, jail_filter: ?[]const u8, columns: usize) !void {
     switch (fmt) {
         .json => try writeJsonDocument(writer, payload_json),
         .plain, .table => {
@@ -433,13 +433,13 @@ fn formatIgnoreListForWidth(allocator: std.mem.Allocator, writer: anytype, paylo
     }
 }
 
-fn writeIgnoreListPlain(writer: anytype, p: IgnoreListPayload) !void {
+fn writeIgnoreListPlain(writer: *std.Io.Writer, p: IgnoreListPayload) !void {
     for (p.jails) |jail| {
         for (jail.entries) |entry| try printEscaped(writer, "{}\t{}\t{}\n", .{ jail.jail, entry.address, entry.source });
     }
 }
 
-fn writeIgnoreCell(writer: anytype, text: []const u8, width: usize, gap: usize) !void {
+fn writeIgnoreCell(writer: *std.Io.Writer, text: []const u8, width: usize, gap: usize) !void {
     var buffer: [diagnostic_max_bytes]u8 = undefined;
     const shown = renderDiagnostic(&buffer, text);
     const clipped = @min(shown.len, width);
@@ -455,7 +455,7 @@ fn ignoreExpiresText(buffer: *[32]u8, entry: IgnoreListEntry) []const u8 {
     return std.fmt.bufPrint(buffer, "in {s}", .{formatRemaining(seconds)}) catch "-";
 }
 
-fn writeIgnoreListTable(writer: anytype, p: IgnoreListPayload, color: Color, jail_filter: ?[]const u8, columns: usize) !void {
+fn writeIgnoreListTable(writer: *std.Io.Writer, p: IgnoreListPayload, color: Color, jail_filter: ?[]const u8, columns: usize) !void {
     var rows: usize = 0;
     var jail_width: usize = "JAIL".len;
     var address_width: usize = "ADDRESS".len;

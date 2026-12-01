@@ -79,8 +79,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .v6 => .{ .ipv6 = std.mem.readInt(u128, &subject.address, .big) },
             };
             return switch (subject.kind) {
-                .host => std.fmt.bufPrint(buffer, "{}", .{address}),
-                .network => std.fmt.bufPrint(buffer, "{}/{d}", .{ address, subject.prefix }),
+                .host => std.fmt.bufPrint(buffer, "{f}", .{address}),
+                .network => std.fmt.bufPrint(buffer, "{f}/{d}", .{ address, subject.prefix }),
             };
         }
 
@@ -92,13 +92,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 .monitor => .monitor,
             });
             if (cmd == .status) {
-                var output: std.ArrayListUnmanaged(u8) = .{};
+                var output: std.ArrayListUnmanaged(u8) = .empty;
                 defer output.deinit(a);
                 try self.statusPayload(&output, a, peer.class == .monitor);
                 return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
             }
             if (cmd == .admin_v1 or cmd == .reload_v1) {
-                var output: std.ArrayListUnmanaged(u8) = .{};
+                var output: std.ArrayListUnmanaged(u8) = .empty;
                 defer output.deinit(a);
                 return switch (cmd) {
                     .admin_v1 => |request| self.adminResponse(&output, a, request, peer.uid),
@@ -129,9 +129,9 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn readinessReport(self: *Coordinator) readiness.Report {
             var jails: [max_jails]readiness.Jail = undefined;
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            return readiness.derive(self.readinessInputs(&jails));
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
+            return readiness.derive(readinessInputs(self, &jails));
         }
 
         pub fn initializeObservationCache(self: *Coordinator, admitted: bool, installation: effect.Installation) void {
@@ -144,7 +144,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 return;
             };
             var nonce: [16]u8 = undefined;
-            std.crypto.random.bytes(&nonce);
+            shared.runtime.io().random(&nonce);
             cache.* = firewall_observation.Cache.init(effect_runtime.transportInstallation(installation), nonce);
             self.firewall_observation_cache = cache;
             self.firewall_observation_unavailable = .not_observed;
@@ -158,8 +158,8 @@ pub fn Methods(comptime Coordinator: type) type {
         fn writeJails(self: *Coordinator, output: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
             var rows: [max_jails]JailListRow = undefined;
             const count = capture: {
-                self.mutex.lock();
-                defer self.mutex.unlock();
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
                 const wall = self.observationWall();
                 const observation = self.worker_observation.read(observationMs(), wall);
                 const effect_ms = monotonic(self);
@@ -178,7 +178,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     },
                     .action = if (self.jailEnforces(&jail)) self.published_backend else "log-only",
                     .enforce_configured = jail.policy.enforce,
-                    .enforcing = self.jailEnforces(&jail) and self.enforcementActive(observation, effect_ms),
+                    .enforcing = self.jailEnforces(&jail) and enforcementActive(self, observation, effect_ms),
                     .source = std.meta.activeTag(jail.plan),
                     .source_healthy = jail.healthy,
                     .source_paused = jailPaused(&jail),
@@ -192,10 +192,13 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             var sink = query_v1.ByteSink{ .out = output, .allocator = a, .limit = shared.protocol.max_payload_size - 16 };
             const w = sink.writer();
-            w.writeByte('[') catch |failure| return if (failure == error.ResponseTooLarge) error.SnapshotLimit else failure;
+            w.writeByte('[') catch |raw| {
+                const failure = sink.failure orelse raw;
+                return if (failure == error.ResponseTooLarge) error.SnapshotLimit else failure;
+            };
             for (rows[0..count], 0..) |row, i| {
-                if (i != 0) try w.writeByte(',');
-                std.json.stringify(
+                if (i != 0) w.writeByte(',') catch |raw| return sink.failure orelse raw;
+                std.json.Stringify.value(
                     .{
                         .name = row.name.slice(),
                         .healthy = row.healthy,
@@ -224,25 +227,32 @@ pub fn Methods(comptime Coordinator: type) type {
                     },
                     .{},
                     w,
-                ) catch |failure| return if (failure == error.ResponseTooLarge) error.SnapshotLimit else failure;
+                ) catch |raw| {
+                    const failure = sink.failure orelse raw;
+                    return if (failure == error.ResponseTooLarge) error.SnapshotLimit else failure;
+                };
             }
-            try w.writeByte(']');
+            w.writeByte(']') catch |raw| return sink.failure orelse raw;
         }
 
         pub fn command(ctx: ?*anyopaque, cmd: shared.Command, a: std.mem.Allocator) !shared.Response {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            var output: std.ArrayListUnmanaged(u8) = .{};
+            var output: std.ArrayListUnmanaged(u8) = .empty;
             defer output.deinit(a);
             switch (cmd) {
                 .status => try self.statusPayload(&output, a, true),
-                .version => try std.json.stringify(.{ .daemon_version = version }, .{}, output.writer(a)),
+                .version => {
+                    var aw: std.Io.Writer.Allocating = .fromArrayList(a, &output);
+                    defer output = aw.toArrayList();
+                    std.json.Stringify.value(.{ .daemon_version = version }, .{}, &aw.writer) catch return error.OutOfMemory;
+                },
                 .list => |selected| try self.writeBans(&output, a, selected.jail),
-                .list_jails => try self.writeJails(&output, a),
+                .list_jails => try writeJails(self, &output, a),
                 .ban, .unban => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy ban/unban are retired; use admin_v1") } },
                 .reload => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy reload is retired; use reload_v1") } },
                 .reload_v1, .admin_v1 => return error.MutationHandlerNotInstalled,
                 .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
-                .diag_v1 => |body| if (comptime build_options.diag) return self.diagResponse(a, body.slice()) else return .{ .err = .{
+                .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{
                     .code = 400,
                     .message = try a.dupe(u8, "diag commands need a diag build"),
                 } },
@@ -251,12 +261,12 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn diagResponse(self: *Coordinator, a: std.mem.Allocator, body: []const u8) !shared.Response {
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             const effects_live = self.effects != null;
             const installed_live = self.published_view.installed_live;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             const response = try diag_command.handle(&self.clock, effects_live, installed_live, body, a);
-            if (response == .ok) self.wake.signal();
+            if (response == .ok) self.wake.signal(shared.runtime.io());
             return response;
         }
     };

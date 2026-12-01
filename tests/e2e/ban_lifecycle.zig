@@ -4,6 +4,8 @@
 // Holds: A wait helper succeeds only by passing the same strict check a direct call makes, and falling through on timeout fails it.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const posix = std.posix;
 
@@ -26,7 +28,7 @@ const Run = struct {
 
     fn exitCode(self: *const Run) ?u8 {
         return switch (self.term) {
-            .Exited => |code| code,
+            .exited => |code| code,
             else => null,
         };
     }
@@ -47,40 +49,49 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64) vo
     var waited: u64 = 0;
     while (waited < timeout_ms) : (waited += 25) {
         if (done.load(.acquire)) return;
-        std.Thread.sleep(25 * std.time.ns_per_ms);
+        shared.clock.sleep(25 * std.time.ns_per_ms);
     }
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
 
 fn runBounded(a: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) !Run {
-    var child = std.process.Child.init(argv, a);
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-    try child.spawn();
+    var child = try std.process.spawn(shared.runtime.io(), .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
     errdefer {
-        _ = child.kill() catch {};
-        _ = child.wait() catch {};
+        child.kill(shared.runtime.io());
     }
 
     var done = std.atomic.Value(bool).init(false);
-    const guard = try std.Thread.spawn(.{}, watchdog, .{ child.id, &done, timeout_ms });
+    const guard = try std.Thread.spawn(.{}, watchdog, .{ child.id.?, &done, timeout_ms });
     defer {
         done.store(true, .release);
         guard.join();
     }
 
-    var out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer out.deinit(a);
-    var err_out: std.ArrayListUnmanaged(u8) = .{};
-    errdefer err_out.deinit(a);
-    try child.collectOutput(a, &out, &err_out, max_output_bytes);
-    const term = try child.wait();
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(a, shared.runtime.io(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+    while (multi_reader.fill(64, .none)) |_| {
+        if (multi_reader.reader(0).buffered().len > max_output_bytes) return error.StdoutStreamTooLong;
+        if (multi_reader.reader(1).buffered().len > max_output_bytes) return error.StderrStreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
+    const term = try child.wait(shared.runtime.io());
 
+    const out = try multi_reader.toOwnedSlice(0);
+    errdefer a.free(out);
     return .{
         .term = term,
-        .stdout = try out.toOwnedSlice(a),
-        .stderr = try err_out.toOwnedSlice(a),
+        .stdout = out,
+        .stderr = try multi_reader.toOwnedSlice(1),
     };
 }
 
@@ -112,7 +123,7 @@ const Client = struct {
     socket_path: []const u8,
 
     fn callWithReport(self: Client, args: []const []const u8, report: bool) !Response {
-        var argv = std.ArrayList([]const u8).init(self.a);
+        var argv = std.array_list.Managed([]const u8).init(self.a);
         defer argv.deinit();
         try argv.appendSlice(&.{ self.executable, "--socket", self.socket_path, "--timeout", "5000", "--output", "json" });
         try argv.appendSlice(args);
@@ -157,17 +168,17 @@ const Client = struct {
     }
 
     fn waitListCount(self: Client, args: []const []const u8, expected: usize) !void {
-        var timer = try std.time.Timer.start();
+        var timer = try shared.clock.Timer.start();
         while (timer.read() < confirmation_timeout_ms * std.time.ns_per_ms) {
             var response = self.callWithReport(args, false) catch {
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+                shared.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             };
             defer response.deinit(self.a);
             if (response.parsed.value == .array and response.parsed.value.array.items.len == expected) {
                 return self.expectListCount(args, expected);
             }
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            shared.clock.sleep(50 * std.time.ns_per_ms);
         }
         return self.expectListCount(args, expected);
     }
@@ -191,10 +202,10 @@ const Client = struct {
     }
 
     fn waitInteger(self: Client, args: []const []const u8, field: []const u8, expected: i64) !void {
-        var timer = try std.time.Timer.start();
+        var timer = try shared.clock.Timer.start();
         while (timer.read() < confirmation_timeout_ms * std.time.ns_per_ms) {
             var response = self.callWithReport(args, false) catch {
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+                shared.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             };
             defer response.deinit(self.a);
@@ -205,7 +216,7 @@ const Client = struct {
             if (value) |candidate| if (candidate == .integer and candidate.integer == expected) {
                 return self.expectInteger(args, field, expected);
             };
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            shared.clock.sleep(50 * std.time.ns_per_ms);
         }
         return self.expectInteger(args, field, expected);
     }
@@ -223,10 +234,10 @@ const Client = struct {
     }
 
     fn waitString(self: Client, args: []const []const u8, field: []const u8, expected: []const u8) !void {
-        var timer = try std.time.Timer.start();
+        var timer = try shared.clock.Timer.start();
         while (timer.read() < confirmation_timeout_ms * std.time.ns_per_ms) {
             var response = self.callWithReport(args, false) catch {
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+                shared.clock.sleep(50 * std.time.ns_per_ms);
                 continue;
             };
             defer response.deinit(self.a);
@@ -237,7 +248,7 @@ const Client = struct {
             if (value) |candidate| if (candidate == .string and std.mem.eql(u8, candidate.string, expected)) {
                 return self.expectString(args, field, expected);
             };
-            std.Thread.sleep(50 * std.time.ns_per_ms);
+            shared.clock.sleep(50 * std.time.ns_per_ms);
         }
         return self.expectString(args, field, expected);
     }
@@ -251,41 +262,42 @@ const Daemon = struct {
 
     fn start(self: *Daemon) !void {
         if (self.child != null) return error.DaemonAlreadyRunning;
-        var child = std.process.Child.init(&.{ self.executable, "--foreground", "--config", self.config_path }, self.a);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Inherit;
-        child.stderr_behavior = .Inherit;
-        try child.spawn();
+        const child = try std.process.spawn(shared.runtime.io(), .{
+            .argv = &.{ self.executable, "--foreground", "--config", self.config_path },
+            .stdin = .ignore,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
         self.child = child;
     }
 
     fn stop(self: *Daemon) !void {
         const child = if (self.child) |*value| value else return;
-        posix.kill(child.id, posix.SIG.TERM) catch |err| switch (err) {
+        posix.kill(child.id.?, posix.SIG.TERM) catch |err| switch (err) {
             error.ProcessNotFound => {},
             else => return err,
         };
         var done = std.atomic.Value(bool).init(false);
-        const guard = try std.Thread.spawn(.{}, watchdog, .{ child.id, &done, 5_000 });
+        const guard = try std.Thread.spawn(.{}, watchdog, .{ child.id.?, &done, 5_000 });
         defer {
             done.store(true, .release);
             guard.join();
         }
-        _ = try child.wait();
+        _ = try child.wait(shared.runtime.io());
         self.child = null;
     }
 
     fn deinit(self: *Daemon) void {
         if (self.child) |*child| {
-            posix.kill(child.id, posix.SIG.TERM) catch {};
+            posix.kill(child.id.?, posix.SIG.TERM) catch {};
             var done = std.atomic.Value(bool).init(false);
-            const guard = std.Thread.spawn(.{}, watchdog, .{ child.id, &done, 5_000 }) catch {
-                posix.kill(child.id, posix.SIG.KILL) catch {};
-                _ = child.wait() catch {};
+            const guard = std.Thread.spawn(.{}, watchdog, .{ child.id.?, &done, 5_000 }) catch {
+                posix.kill(child.id.?, posix.SIG.KILL) catch {};
+                _ = child.wait(shared.runtime.io()) catch {};
                 self.child = null;
                 return;
             };
-            _ = child.wait() catch {};
+            _ = child.wait(shared.runtime.io()) catch {};
             done.store(true, .release);
             guard.join();
             self.child = null;
@@ -300,11 +312,23 @@ const Listener = struct {
     thread: ?std.Thread = null,
 
     fn init(ip: []const u8) !Listener {
-        const address = try std.net.Address.parseIp(ip, test_port);
-        const fd = try posix.socket(address.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
-        errdefer posix.close(fd);
-        try posix.bind(fd, &address.any, address.getOsSockLen());
-        try posix.listen(fd, 16);
+        const address = try std.Io.net.IpAddress.parse(ip, test_port);
+        var address_in: posix.sockaddr.in = undefined;
+        var address_in6: posix.sockaddr.in6 = undefined;
+        const address_any: *const posix.sockaddr, const address_len: posix.socklen_t = switch (address) {
+            .ip4 => |ip4| .{ blk: {
+                address_in = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @bitCast(ip4.bytes) };
+                break :blk @ptrCast(&address_in);
+            }, @sizeOf(posix.sockaddr.in) },
+            .ip6 => |ip6| .{ blk: {
+                address_in6 = .{ .port = std.mem.nativeToBig(u16, ip6.port), .flowinfo = 0, .addr = ip6.bytes, .scope_id = 0 };
+                break :blk @ptrCast(&address_in6);
+            }, @sizeOf(posix.sockaddr.in6) },
+        };
+        const fd = try sys.socket(address_any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+        errdefer sys.close(fd);
+        try sys.bind(fd, address_any, address_len);
+        try sys.listen(fd, 16);
         return .{ .fd = fd };
     }
 
@@ -315,9 +339,9 @@ const Listener = struct {
 
     fn serve(self: *Listener) void {
         while (!self.stop_requested.load(.acquire)) {
-            const peer = posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |err| switch (err) {
+            const peer = sys.accept(self.fd, null, null, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |err| switch (err) {
                 error.WouldBlock => {
-                    std.Thread.sleep(10 * std.time.ns_per_ms);
+                    shared.clock.sleep(10 * std.time.ns_per_ms);
                     continue;
                 },
                 error.ConnectionAborted, error.ConnectionResetByPeer => continue,
@@ -326,14 +350,14 @@ const Listener = struct {
                     return;
                 },
             };
-            posix.close(peer);
+            sys.close(peer);
         }
     }
 
     fn deinit(self: *Listener) void {
         self.stop_requested.store(true, .release);
         if (self.thread) |thread| thread.join();
-        posix.close(self.fd);
+        sys.close(self.fd);
         self.* = undefined;
     }
 };
@@ -352,22 +376,46 @@ fn expectedBlockedError(err: anyerror) bool {
 }
 
 fn tcpConnects(source_ip: ?[]const u8, target_ip: []const u8, port: u16) !bool {
-    const target = try std.net.Address.parseIp(target_ip, port);
-    const fd = try posix.socket(target.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
-    defer posix.close(fd);
+    const target = try std.Io.net.IpAddress.parse(target_ip, port);
+    var target_in: posix.sockaddr.in = undefined;
+    var target_in6: posix.sockaddr.in6 = undefined;
+    const target_any: *const posix.sockaddr, const target_len: posix.socklen_t = switch (target) {
+        .ip4 => |ip4| .{ blk: {
+            target_in = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @bitCast(ip4.bytes) };
+            break :blk @ptrCast(&target_in);
+        }, @sizeOf(posix.sockaddr.in) },
+        .ip6 => |ip6| .{ blk: {
+            target_in6 = .{ .port = std.mem.nativeToBig(u16, ip6.port), .flowinfo = 0, .addr = ip6.bytes, .scope_id = 0 };
+            break :blk @ptrCast(&target_in6);
+        }, @sizeOf(posix.sockaddr.in6) },
+    };
+    const fd = try sys.socket(target_any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    defer sys.close(fd);
     if (source_ip) |source_text| {
-        const source = try std.net.Address.parseIp(source_text, 0);
-        try posix.bind(fd, &source.any, source.getOsSockLen());
+        const source = try std.Io.net.IpAddress.parse(source_text, 0);
+        var source_in: posix.sockaddr.in = undefined;
+        var source_in6: posix.sockaddr.in6 = undefined;
+        const source_any: *const posix.sockaddr, const source_len: posix.socklen_t = switch (source) {
+            .ip4 => |ip4| .{ blk: {
+                source_in = .{ .port = std.mem.nativeToBig(u16, ip4.port), .addr = @bitCast(ip4.bytes) };
+                break :blk @ptrCast(&source_in);
+            }, @sizeOf(posix.sockaddr.in) },
+            .ip6 => |ip6| .{ blk: {
+                source_in6 = .{ .port = std.mem.nativeToBig(u16, ip6.port), .flowinfo = 0, .addr = ip6.bytes, .scope_id = 0 };
+                break :blk @ptrCast(&source_in6);
+            }, @sizeOf(posix.sockaddr.in6) },
+        };
+        try sys.bind(fd, source_any, source_len);
     }
 
-    posix.connect(fd, &target.any, target.getOsSockLen()) catch |err| switch (err) {
+    sys.connect(fd, target_any, target_len) catch |err| switch (err) {
         error.WouldBlock, error.ConnectionPending => {},
         else => if (expectedBlockedError(err)) return false else return err,
     };
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
     // Why: A dropped SYN gets no reply, so a connect still pending after tcp_probe_timeout_ms counts as blocked.
     if (try posix.poll(&fds, tcp_probe_timeout_ms) == 0) return false;
-    posix.getsockoptError(fd) catch |err| {
+    sys.getsockoptError(fd) catch |err| {
         if (expectedBlockedError(err)) return false;
         return err;
     };
@@ -375,34 +423,34 @@ fn tcpConnects(source_ip: ?[]const u8, target_ip: []const u8, port: u16) !bool {
 }
 
 fn dialUnix(path: []const u8) !posix.socket_t {
-    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
-    errdefer posix.close(fd);
+    const fd = try sys.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
     var address: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
     if (path.len >= address.path.len) return error.NameTooLong;
     @memcpy(address.path[0..path.len], path);
     address.path[path.len] = 0;
     const length: posix.socklen_t = @intCast(@sizeOf(@TypeOf(address.family)) + path.len + 1);
-    try posix.connect(fd, @ptrCast(&address), length);
+    try sys.connect(fd, @ptrCast(&address), length);
     return fd;
 }
 
 fn waitDaemonReady(socket_path: []const u8, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if (dialUnix(socket_path)) |fd| {
-            posix.close(fd);
+            sys.close(fd);
             return;
         } else |_| {}
-        std.Thread.sleep(25 * std.time.ns_per_ms);
+        shared.clock.sleep(25 * std.time.ns_per_ms);
     }
     return error.DaemonDidNotBecomeReady;
 }
 
 fn waitConnectivity(source_ip: []const u8, target_ip: []const u8, expected: bool, timeout_ms: u64) !void {
-    var timer = try std.time.Timer.start();
+    var timer = try shared.clock.Timer.start();
     while (timer.read() < timeout_ms * std.time.ns_per_ms) {
         if ((try tcpConnects(source_ip, target_ip, test_port)) == expected) return;
-        std.Thread.sleep(100 * std.time.ns_per_ms);
+        shared.clock.sleep(100 * std.time.ns_per_ms);
     }
     return error.ConnectivityDidNotSettle;
 }
@@ -421,33 +469,34 @@ fn createWorkDir(a: std.mem.Allocator) ![]u8 {
     var attempt: u8 = 0;
     while (attempt < 16) : (attempt += 1) {
         var random: [8]u8 = undefined;
-        std.crypto.random.bytes(&random);
-        const path = try std.fmt.allocPrint(a, "/tmp/f2z-acceptance-{s}", .{std.fmt.fmtSliceHexLower(&random)});
-        std.fs.makeDirAbsolute(path) catch |err| switch (err) {
+        shared.runtime.io().random(&random);
+        const path = try std.fmt.allocPrint(a, "/tmp/f2z-acceptance-{s}", .{&std.fmt.bytesToHex(random, .lower)});
+        std.Io.Dir.createDirAbsolute(shared.runtime.io(), path, .fromMode(0o755)) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 a.free(path);
                 continue;
             },
             else => return err,
         };
-        var dir = try std.fs.openDirAbsolute(path, .{ .iterate = true });
-        defer dir.close();
-        try dir.chmod(0o700);
+        var dir = try std.Io.Dir.openDirAbsolute(shared.runtime.io(), path, .{ .iterate = true });
+        defer dir.close(shared.runtime.io());
+        try dir.setPermissions(shared.runtime.io(), .fromMode(0o700));
         return path;
     }
     return error.TemporaryDirectoryCollision;
 }
 
 fn touch(path: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = false, .mode = 0o600 });
-    file.close();
+    var file = try std.Io.Dir.cwd().createFile(shared.runtime.io(), path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+    file.close(shared.runtime.io());
 }
 
 fn appendFailures(path: []const u8) !void {
-    var file = try std.fs.cwd().openFile(path, .{ .mode = .write_only });
-    defer file.close();
-    try file.seekFromEnd(0);
-    const writer = file.writer();
+    var file = try std.Io.Dir.cwd().openFile(shared.runtime.io(), path, .{ .mode = .write_only });
+    defer file.close(shared.runtime.io());
+    var file_writer = file.writer(shared.runtime.io(), &.{});
+    try file_writer.seekTo(try file.length(shared.runtime.io()));
+    const writer = &file_writer.interface;
     // Why: Three failures from one address reach the maxretry = 3 written by writeConfig.
     for ([_]u16{ 40001, 40002, 40003 }) |port| {
         try writer.print("Failed password for fixture-user from 192.0.2.42 port {d} ssh2\n", .{port});
@@ -456,9 +505,10 @@ fn appendFailures(path: []const u8) !void {
 
 // Why: firewall_namespace names this process's network namespace, where the fixture addresses and listeners live.
 fn writeConfig(path: []const u8, work: []const u8, auth_log: []const u8, daemon_log: []const u8, backend: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true, .mode = 0o600 });
-    defer file.close();
-    try file.writer().print(
+    var file = try std.Io.Dir.cwd().createFile(shared.runtime.io(), path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer file.close(shared.runtime.io());
+    var file_writer = file.writerStreaming(shared.runtime.io(), &.{});
+    try file_writer.interface.print(
         \\[global]
         \\native_ingestion = true
         \\log_level = "info"
@@ -493,7 +543,7 @@ fn writeConfig(path: []const u8, work: []const u8, auth_log: []const u8, daemon_
 }
 
 fn dumpDaemonLog(a: std.mem.Allocator, path: []const u8) void {
-    const bytes = std.fs.cwd().readFileAlloc(a, path, max_output_bytes) catch |err| {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, a, .limited(max_output_bytes)) catch |err| {
         std.debug.print("daemon_log_unavailable={s}\n", .{@errorName(err)});
         return;
     };
@@ -510,7 +560,7 @@ fn runOverlapLifecycle(client: Client, daemon: *Daemon) !void {
     try client.waitListCount(&.{"list"}, 2);
     try client.waitInteger(&.{"status"}, "active_bans", 1);
     // Why: The 20 s sshd ban expires while the 40 s other-jail ban is still active, so the address must stay blocked.
-    std.Thread.sleep(21 * std.time.ns_per_s);
+    shared.clock.sleep(21 * std.time.ns_per_s);
     try require(!(try tcpConnects("192.0.2.42", "127.0.0.1", test_port)), "short expiry preserves longer overlapping ownership");
     try client.waitListCount(&.{"list"}, 1);
     try daemon.stop();
@@ -606,7 +656,7 @@ fn runLifecycle(a: std.mem.Allocator, executable: []const u8, backend: []const u
     try client.waitListCount(&.{"list"}, 0);
     try client.waitString(&.{"status"}, "protection", "active");
 
-    const default_ban_started_us = std.time.microTimestamp();
+    const default_ban_started_us = shared.clock.microTimestamp();
     try client.discard(&.{ "ban", "192.0.2.42", "--jail", "sshd", "--force" });
     try client.waitListCount(&.{ "list", "--jail", "sshd" }, 1);
     {
@@ -653,12 +703,13 @@ fn usage() void {
     std.debug.print("usage: fail2zig-release-lifecycle ABSOLUTE_FAIL2ZIG_PATH (nftables|iptables|ipset) [representative|overlap]\n", .{});
 }
 
-fn program(a: std.mem.Allocator) !void {
+fn program(a: std.mem.Allocator, process_args: std.process.Args) !void {
     if (builtin.os.tag != .linux) return error.LinuxRequired;
     if (std.os.linux.geteuid() != 0) return error.RootRequired;
 
-    const args = try std.process.argsAlloc(a);
-    defer std.process.argsFree(a, args);
+    var args_arena = std.heap.ArenaAllocator.init(a);
+    defer args_arena.deinit();
+    const args = try process_args.toSlice(args_arena.allocator());
     if (args.len != 3 and args.len != 4) {
         usage();
         return error.InvalidArguments;
@@ -669,7 +720,7 @@ fn program(a: std.mem.Allocator) !void {
         usage();
         return error.AbsoluteExecutablePathRequired;
     }
-    try posix.access(executable, posix.X_OK);
+    try sys.access(executable, posix.X_OK);
     if (!std.mem.eql(u8, backend, "nftables") and
         !std.mem.eql(u8, backend, "iptables") and
         !std.mem.eql(u8, backend, "ipset"))
@@ -690,10 +741,11 @@ fn program(a: std.mem.Allocator) !void {
     try runLifecycle(a, executable, backend, profile);
 }
 
-pub fn main() void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) void {
+    shared.runtime.set(init.io);
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
-    program(gpa.allocator()) catch |err| {
+    program(gpa.allocator(), init.minimal.args) catch |err| {
         std.debug.print("FAIL release lifecycle: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };

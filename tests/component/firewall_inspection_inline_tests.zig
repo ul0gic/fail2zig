@@ -59,12 +59,12 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
         .protocols = try canonical_scope.Protocols.one(.udp),
         .ports = try canonical_scope.Ports.list(&.{ canonical_scope.PortRange.one(35271), .{ .first = 35280, .last = 35282 } }),
     };
-    var output = std.ArrayList(u8).init(std.testing.allocator);
+    var output = std.array_list.Managed(u8).init(std.testing.allocator);
     defer output.deinit();
     try output.appendSlice(policies ++ test_chain);
     for (0..2) |part| {
         const metadata = ScopedRuleMetadata{
-            .effect_id = [_]u8{0x6e} ** 32,
+            .effect_id = @as([32]u8, @splat(0x6e)),
             .part = @intCast(part),
             .count = 2,
             .deadline_us = 9_000_000,
@@ -81,7 +81,7 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
         try std.testing.expectEqualStrings("-I", command_argv[3]);
         try std.testing.expectEqualStrings("198.51.100.0/24", command_argv[7]);
         try std.testing.expectEqualStrings(if (part == 0) "35271" else "35280:35282", command_argv[13]);
-        try output.writer().print("-A {s} -s 198.51.100.0/24 -p udp -m udp --dport {s} -m comment --comment \"{s}\" -j DROP\n", .{ test_name, if (part == 0) "35271" else "35280:35282", &comment });
+        try output.print("-A {s} -s 198.51.100.0/24 -p udp -m udp --dport {s} -m comment --comment \"{s}\" -j DROP\n", .{ test_name, if (part == 0) "35271" else "35280:35282", &comment });
     }
     try output.appendSlice(test_end);
     var builder = access.builderInit(std.testing.allocator, test_id, .{});
@@ -90,19 +90,74 @@ test "native firewall: fixed scoped argv comment and readback are canonical" {
     try std.testing.expectEqual(@as(usize, 1), builder.entries.items.len);
     try std.testing.expectEqualDeep(scope, builder.entries.items[0].scope.?);
     try std.testing.expectEqual(@as(?i64, 9_000_000), builder.entries.items[0].deadline_us);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x6e} ** 32), &builder.entries.items[0].effect_id.?);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0x6e))), &builder.entries.items[0].effect_id.?);
 
-    var malformed = try (ScopedRuleMetadata{ .effect_id = [_]u8{0x6e} ** 32, .part = 0, .count = 2, .deadline_us = 9_000_000, .scope = scope }).encodeComment();
+    var malformed = try (ScopedRuleMetadata{ .effect_id = @as([32]u8, @splat(0x6e)), .part = 0, .count = 2, .deadline_us = 9_000_000, .scope = scope }).encodeComment();
     malformed[malformed.len - 1] = if (malformed[malformed.len - 1] == 'A') 'B' else 'A';
     try std.testing.expectError(error.UnknownState, ScopedRuleMetadata.decodeComment(&malformed));
 }
 
-const test_id = Installation{ .id = [_]u8{0x31} ** 16, .transport = .iptables };
+const test_id = Installation{ .id = @as([16]u8, @splat(0x31)), .transport = .iptables };
 const test_name = "f2z_313131313131313131313131";
 const test_marker = "fail2zig:v1:31313131313131313131313131313131";
 const policies = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n";
 const test_chain = "-N " ++ test_name ++ "\n-A INPUT -m comment --comment \"" ++ test_marker ++ "\" -j " ++ test_name ++ "\n";
 const test_end = "-A " ++ test_name ++ " -m comment --comment \"" ++ test_marker ++ "\" -j RETURN\n";
+
+fn appendScopedPart(output: *std.array_list.Managed(u8), rule: ScopedRuleMetadata) !void {
+    const comment = try rule.encodeComment();
+    try output.print("-A {s} -s {f}/32 -p udp -m udp --dport {d} -m comment --comment \"{s}\" -j DROP\n", .{
+        test_name, source.subjectAddress(rule.scope.subject), rule.scope.ports.ranges[rule.part].first, &comment,
+    });
+}
+
+test "native firewall: interleaved scoped rule parts stay with their original effects" {
+    var output = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer output.deinit();
+    try output.appendSlice(policies ++ test_chain);
+    var rules: [47]ScopedRuleMetadata = undefined;
+    for (&rules, 0..) |*rule, i| {
+        var id: [32]u8 = @splat(0x41);
+        id[31] = @intCast(rules.len - i);
+        rule.* = .{
+            .effect_id = id,
+            .part = 1,
+            .count = 2,
+            .deadline_us = 9_000_000 + @as(i64, @intCast(i)),
+            .scope = .{
+                .subject = canonical_scope.Subject.host(.{ .ipv4 = 0xc0000201 + @as(u32, @intCast(i)) }),
+                .protocols = try canonical_scope.Protocols.one(.udp),
+                .ports = try canonical_scope.Ports.list(&.{ canonical_scope.PortRange.one(53), canonical_scope.PortRange.one(443) }),
+            },
+        };
+        try appendScopedPart(&output, rule.*);
+    }
+    const missing = 35;
+    const duplicate = 41;
+    const changed_deadline = 45;
+    for (rules, 0..) |original, i| {
+        if (i == missing) continue;
+        var rule = original;
+        rule.part = 0;
+        if (i == changed_deadline) rule.deadline_us = 1;
+        try appendScopedPart(&output, rule);
+        if (i == duplicate) try appendScopedPart(&output, rule);
+    }
+    try output.appendSlice(test_end);
+    var builder = access.builderInit(std.testing.allocator, test_id, .{});
+    defer access.builderDeinit(&builder);
+    builder.present = try parseIptables(&builder, output.items, false);
+    try std.testing.expect(builder.present);
+    var snapshot = try access.builderFinish(&builder, 0, 1);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(rules.len, snapshot.entries.len);
+    for (rules, 0..) |original, i| {
+        const entry = snapshot.entries[try snapshot.find(original.scope) orelse return error.MissingScope];
+        try std.testing.expectEqualDeep(original.effect_id, entry.effect_id.?);
+        try std.testing.expectEqual(original.deadline_us, entry.deadline_us);
+        try std.testing.expectEqual(i == missing or i == duplicate or i == changed_deadline, entry.partial);
+    }
+}
 
 test "native firewall: complete iptables read distinguishes owned empty and absent" {
     var b = access.builderInit(std.testing.allocator, test_id, .{});

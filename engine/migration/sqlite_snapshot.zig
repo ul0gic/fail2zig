@@ -4,6 +4,8 @@
 // Holds: The source is opened only read-only, and a copy is kept only if the source path names the same device and inode after the copy.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const db = @import("fail2ban_db.zig");
 
 pub const Error = db.Error || error{
@@ -75,7 +77,7 @@ const SourceIdentity = struct { dev: u64, ino: u64, size: u64, mtime_us: i64 };
 pub const StagingDirError = error{ NotFound, AccessDenied, SymlinkRefused, NotDirectory, ForeignOwner, PermissiveMode, StorageIo };
 
 pub fn verifyStagingDir(path: []const u8) StagingDirError!void {
-    const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
+    const stat = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
         error.FileNotFound => error.NotFound,
         error.AccessDenied => error.AccessDenied,
         else => error.StorageIo,
@@ -97,7 +99,7 @@ pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_di
     };
     const identity = try statSource(source_path);
     if (identity.size > Limits.max_source_bytes) return error.SourceTooLarge;
-    std.posix.access(source_path, std.posix.R_OK) catch |err| return switch (err) {
+    sys.access(source_path, std.posix.R_OK) catch |err| return switch (err) {
         error.PermissionDenied => error.AccessDenied,
         error.FileNotFound => error.OpenFailed,
         else => error.StorageIo,
@@ -131,15 +133,15 @@ pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_di
     try db.validateSchema(source);
     _ = try db.readVersion(source);
 
-    const captured_us = std.time.microTimestamp();
-    var staging = std.fs.cwd().openDir(staging_dir, .{}) catch return error.StagingUnavailable;
-    defer staging.close();
+    const captured_us = shared.clock.microTimestamp();
+    var staging = std.Io.Dir.cwd().openDir(shared.runtime.io(), staging_dir, .{}) catch return error.StagingUnavailable;
+    defer staging.close(shared.runtime.io());
     const destination_path = try createDestination(allocator, staging, staging_dir, captured_us);
     errdefer allocator.free(destination_path);
     var keep_destination = false;
-    defer if (!keep_destination) std.fs.cwd().deleteFile(destination_path) catch {};
+    defer if (!keep_destination) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), destination_path) catch {};
 
-    const destination_z = allocator.dupeZ(u8, destination_path) catch return error.OutOfMemory;
+    const destination_z = allocator.dupeSentinel(u8, destination_path, 0) catch return error.OutOfMemory;
     defer allocator.free(destination_z);
 
     var progress = try runBackup(source, destination_z, pages_per_step, options);
@@ -184,15 +186,19 @@ fn sourceHasMoved(source: db.Connection) Error!bool {
 }
 
 pub fn sha256File(path: []const u8) Error![32]u8 {
-    var file = std.fs.cwd().openFile(path, .{}) catch |err| return switch (err) {
+    const io = shared.runtime.io();
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return switch (err) {
         error.AccessDenied => error.AccessDenied,
         else => error.StorageIo,
     };
-    defer file.close();
+    defer file.close(io);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = file.read(&buffer) catch return error.StorageIo;
+        const n = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return error.StorageIo,
+        };
         if (n == 0) break;
         hasher.update(buffer[0..n]);
     }
@@ -200,7 +206,7 @@ pub fn sha256File(path: []const u8) Error![32]u8 {
 }
 
 fn statSource(path: []const u8) Error!SourceIdentity {
-    const stat = std.posix.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
+    const stat = sys.fstatat(std.posix.AT.FDCWD, path, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| return switch (err) {
         error.AccessDenied => error.AccessDenied,
         error.FileNotFound => error.OpenFailed,
         error.NameTooLong => error.PathTooLong,
@@ -220,13 +226,13 @@ fn statSource(path: []const u8) Error!SourceIdentity {
 
 fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (std.fs.path.isAbsolute(path)) return allocator.dupe(u8, path);
-    const cwd = try std.process.getCwdAlloc(allocator);
+    const cwd = try std.process.currentPathAlloc(shared.runtime.io(), allocator);
     defer allocator.free(cwd);
     return std.fs.path.resolve(allocator, &.{ cwd, path });
 }
 
 fn buildUri(allocator: std.mem.Allocator, absolute: []const u8) Error![:0]u8 {
-    var out = std.ArrayList(u8).init(allocator);
+    var out = std.array_list.Managed(u8).init(allocator);
     defer out.deinit();
     out.appendSlice("file:") catch return error.OutOfMemory;
     for (absolute) |byte| {
@@ -243,12 +249,13 @@ fn buildUri(allocator: std.mem.Allocator, absolute: []const u8) Error![:0]u8 {
     return out.toOwnedSliceSentinel(0) catch return error.OutOfMemory;
 }
 
-fn createDestination(allocator: std.mem.Allocator, staging: std.fs.Dir, staging_dir: []const u8, captured_us: i64) Error![]u8 {
+fn createDestination(allocator: std.mem.Allocator, staging: std.Io.Dir, staging_dir: []const u8, captured_us: i64) Error![]u8 {
+    const io = shared.runtime.io();
     var name_buffer: [96]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buffer, "fail2ban-snapshot-{d}-{d}.sqlite3", .{ captured_us, std.os.linux.getpid() }) catch return error.StagingUnavailable;
-    const file = staging.createFile(name, .{ .exclusive = true, .mode = 0o600 }) catch return error.StagingUnavailable;
-    file.close();
-    errdefer staging.deleteFile(name) catch {};
+    const file = staging.createFile(io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return error.StagingUnavailable;
+    file.close(io);
+    errdefer staging.deleteFile(io, name) catch {};
     const staging_abs = absolutePath(allocator, staging_dir) catch return error.StagingUnavailable;
     defer allocator.free(staging_abs);
     return std.fs.path.join(allocator, &.{ staging_abs, name }) catch return error.OutOfMemory;
@@ -277,7 +284,7 @@ fn runBackup(source: db.Connection, destination_z: [*:0]const u8, pages_per_step
             db.rc.busy, db.rc.locked => {
                 busy_retries += 1;
                 if (busy_retries > Limits.max_busy_retries) return error.Busy;
-                std.time.sleep(10 * std.time.ns_per_ms);
+                shared.clock.sleep(10 * std.time.ns_per_ms);
                 continue;
             },
             else => return db.sqliteError(code),

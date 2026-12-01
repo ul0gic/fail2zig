@@ -220,7 +220,7 @@ refuse env GITHUB_REF=refs/heads/main PUBLICATION_ENABLED=false bash "$helper" p
 mkdir "$scratch/approved" "$scratch/downloaded"
 for name in LICENSE SQLITE-NOTICE.md fail2zig.1 fail2zig.service \
     fail2zig.toml.5 fail2zig.toml.example install.sh; do printf 'fixture %s\n' "$name" > "$scratch/approved/$name"; done
-for target in x86_64-linux-musl aarch64-linux-musl arm-linux-musleabihf mips-linux-musleabi mipsel-linux-musleabi; do
+for target in x86_64-linux-musl aarch64-linux-musl; do
     printf 'fixture %s\n' "$target" > "$scratch/approved/fail2zig-$RELEASE_TAG-$target"
 done
 (cd "$scratch/approved" && sha256sum ./* | sed 's#  ./#  #' > "$scratch/sums")

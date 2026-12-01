@@ -7,14 +7,15 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const shared = @import("shared");
+const sys = shared.sys;
 const build_options = @import("build_options");
 const cli = @import("cli");
 
 const log_level = @import("platform/log_level.zig");
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = configuredLog };
-pub const panic = if (build_options.diag) std.debug.FullPanic(@import("diag/diag_events.zig").panic) else std.debug.FullPanic(std.debug.defaultPanic);
+pub const panic = std.debug.FullPanic(std.debug.defaultPanic);
 
-fn configuredLog(comptime level: std.log.Level, comptime scope: @Type(.enum_literal), comptime format: []const u8, args: anytype) void {
+fn configuredLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     if (!log_level.enabled(level)) return;
     @import("platform/log_target.zig").logFn(level, scope, format, args);
 }
@@ -79,7 +80,7 @@ pub fn classifyEntry(args: []const []const u8) EntryMode {
 }
 
 // Does:  Reads the socket path from the default configuration file; null when --socket is given or that file cannot be loaded.
-fn configuredSocket(arena: std.mem.Allocator, args: []const []const u8, stderr: anytype) ?[]const u8 {
+fn configuredSocket(arena: std.mem.Allocator, args: []const []const u8, stderr: *std.Io.Writer) ?[]const u8 {
     for (args) |a| if (std.mem.eql(u8, a, "--socket")) return null;
     const path = (CliOptions{}).config_path;
     log_level.set(.err);
@@ -150,7 +151,7 @@ pub fn parseArgs(args: []const []const u8) CliError!CliOptions {
     return out;
 }
 
-fn printHelp(w: anytype) !void {
+fn printHelp(w: *std.Io.Writer) !void {
     try w.print(
         \\fail2zig {s} — modern intrusion prevention
         \\
@@ -209,7 +210,7 @@ pub fn runImport(
     heap: std.mem.Allocator,
     source: []const u8,
     output: []const u8,
-    stderr: anytype,
+    stderr: *std.Io.Writer,
 ) u8 {
     var arena = std.heap.ArenaAllocator.init(heap);
     defer arena.deinit();
@@ -223,19 +224,21 @@ pub fn runImport(
     return 0;
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const heap = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    shared.runtime.set(init.io);
+    const heap = init.gpa;
 
-    const argv = try std.process.argsAlloc(heap);
-    defer std.process.argsFree(heap, argv);
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &.{});
+    const stdout = &stdout_writer.interface;
+    const stderr = &stderr_writer.interface;
 
     const rest: []const []const u8 = if (argv.len > 0) argv[1..] else argv;
     switch (classifyEntry(rest)) {
         .operator => {
             var arena = std.heap.ArenaAllocator.init(heap);
-            const code = cli.run(heap, rest, configuredSocket(arena.allocator(), rest, std.io.getStdErr().writer()), std.io.getStdOut().writer(), std.io.getStdErr().writer());
+            const code = cli.run(heap, rest, configuredSocket(arena.allocator(), rest, stderr), stdout, stderr);
             std.process.exit(exitClassForClient(code).code());
         },
         .migrate => {
@@ -244,20 +247,19 @@ pub fn main() !void {
                 heap,
                 rest[1..],
                 version,
-                configuredSocket(arena.allocator(), rest, std.io.getStdErr().writer()),
-                std.io.getStdOut().writer(),
-                std.io.getStdErr().writer(),
+                configuredSocket(arena.allocator(), rest, stderr),
+                stdout,
+                stderr,
             ).code());
         },
-        .rule_test => std.process.exit(@import("cli/rule_test.zig").run(heap, rest[1..], std.io.getStdOut().writer(), std.io.getStdErr().writer()).code()),
-        .repair_source => std.process.exit(@import("cli/repair_source.zig").run(heap, rest[1..], std.io.getStdOut().writer(), std.io.getStdErr().writer()).code()),
-        .repair_effect_evidence => std.process.exit(@import("cli/repair_effect_evidence.zig").run(heap, rest[1..], std.io.getStdOut().writer(), std.io.getStdErr().writer()).code()),
-        .support_bundle => std.process.exit(@import("cli/support_bundle.zig").run(heap, rest[1..], version, std.io.getStdOut().writer(), std.io.getStdErr().writer()).code()),
+        .rule_test => std.process.exit(@import("cli/rule_test.zig").run(heap, rest[1..], stdout, stderr).code()),
+        .repair_source => std.process.exit(@import("cli/repair_source.zig").run(heap, rest[1..], stdout, stderr).code()),
+        .repair_effect_evidence => std.process.exit(@import("cli/repair_effect_evidence.zig").run(heap, rest[1..], stdout, stderr).code()),
+        .support_bundle => std.process.exit(@import("cli/support_bundle.zig").run(heap, rest[1..], version, stdout, stderr).code()),
         .daemon => {},
     }
 
     const opts = parseArgs(argv) catch |err| {
-        const stderr = std.io.getStdErr().writer();
         switch (err) {
             error.MissingValue => try stderr.print("error: missing value for flag\n", .{}),
             error.UnknownFlag => try stderr.print("error: unknown flag or command (use --help)\n", .{}),
@@ -266,7 +268,6 @@ pub fn main() !void {
         std.process.exit(shared.ExitClass.usage.code());
     };
 
-    const stdout = std.io.getStdOut().writer();
     switch (opts.action) {
         .print_version => {
             try stdout.print("fail2zig {s}\n", .{version});
@@ -277,7 +278,6 @@ pub fn main() !void {
             return;
         },
         .import_config => {
-            const stderr = std.io.getStdErr().writer();
             const source = opts.import_path orelse "/etc/fail2ban";
             const rc = runImport(heap, source, opts.import_output, stderr);
             std.process.exit(rc);
@@ -289,7 +289,7 @@ pub fn main() !void {
     defer cfg_arena.deinit();
     var cfg_diag: config_mod.Diagnostic = .{};
     var cfg = config_mod.Config.loadFileDiag(cfg_arena.allocator(), opts.config_path, &cfg_diag) catch |err| {
-        try printConfigLoadError(std.io.getStdErr().writer(), opts.config_path, err, &cfg_diag);
+        try printConfigLoadError(stderr, opts.config_path, err, &cfg_diag);
         std.process.exit(shared.ExitClass.usage.code());
     };
     cfg.retained_capacity = cfg_arena.queryCapacity();
@@ -299,14 +299,12 @@ pub fn main() !void {
     const is_validate_only = opts.action == .test_config or opts.action == .validate_config;
     var validation_diag: config_mod.ValidationDiagnostic = .{};
     config_mod.validateDiag(&cfg, &validation_diag) catch |err| {
-        const stderr = std.io.getStdErr().writer();
         var detail: [160]u8 = undefined;
         try stderr.print("config: validation failed: {s}; {s}\n", .{ @errorName(err), validation_diag.render(&detail) });
         std.process.exit(shared.ExitClass.usage.code());
     };
     if (!is_validate_only) {
         ensureSocketDir(cfg.global.socket_path) catch |err| {
-            const stderr = std.io.getStdErr().writer();
             try stderr.print("config: cannot prepare socket directory: {s}\n", .{@errorName(err)});
             @import("daemon/daemon.zig").logSandboxHint(err, cfg.global.socket_path, .socket);
             std.process.exit(shared.ExitClass.rejected.code());
@@ -323,7 +321,7 @@ pub fn main() !void {
 }
 
 fn printConfigLoadError(
-    w: anytype,
+    w: *std.Io.Writer,
     path: []const u8,
     err: config_mod.Error,
     diag: *const config_mod.Diagnostic,
@@ -363,7 +361,7 @@ fn printConfigLoadError(
     try w.writeAll("\n");
 }
 
-fn printValidateSummary(w: anytype, cfg: *const config_mod.Config) !void {
+fn printValidateSummary(w: *std.Io.Writer, cfg: *const config_mod.Config) !void {
     if (cfg.global.firewall != .auto) try w.print("config: firewall={s}\n", .{@tagName(cfg.global.firewall)});
     try w.print("config: on_no_backend={s}\n", .{@tagName(cfg.global.on_no_backend)});
     try w.print("config: state_file={s}\n", .{cfg.global.state_file});
@@ -431,7 +429,7 @@ fn fsMagicOfDir(dir: []const u8) ?i64 {
     path_buf[dir.len] = 0;
     var statfs_buf: [256]u8 align(8) = undefined;
     const rc = linux.syscall2(.statfs, @intFromPtr(&path_buf), @intFromPtr(&statfs_buf));
-    if (linux.E.init(rc) != .SUCCESS) return null;
+    if (sys.linuxErrno(rc) != .SUCCESS) return null;
     // Why: f_type is the first field of struct statfs and is a kernel long (asm-generic/statfs.h).
     return @as(i64, std.mem.bytesToValue(c_long, statfs_buf[0..@sizeOf(c_long)]));
 }
@@ -447,7 +445,7 @@ fn warnIfVolatileStateDir(state_file: []const u8) void {
 
 fn ensureSocketDir(socket_path: []const u8) !void {
     const dir = std.fs.path.dirname(socket_path) orelse return;
-    std.fs.cwd().makeDir(dir) catch |err| switch (err) {
+    std.Io.Dir.cwd().createDir(shared.runtime.io(), dir, .fromMode(0o755)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => {
             std.log.err(
@@ -458,7 +456,7 @@ fn ensureSocketDir(socket_path: []const u8) !void {
         },
     };
 
-    std.posix.fchmodat(std.posix.AT.FDCWD, dir, 0o750, 0) catch |err| {
+    sys.fchmodat(std.posix.AT.FDCWD, dir, 0o750, 0) catch |err| {
         std.log.warn(
             "ipc: chmod of socket parent dir '{s}' failed: {s}",
             .{ dir, @errorName(err) },

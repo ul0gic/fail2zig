@@ -40,22 +40,22 @@ pub fn entryScope(entry: Entry) CanonicalScope {
 }
 // Holds: Equals bytes 0..32 of Scope.encode in scope.zig, so scopeOrder sorts scopes exactly as their encoded bytes compare.
 fn scopeHeader(scope: CanonicalScope) [32]u8 {
-    var bytes = [_]u8{0} ** 32;
+    var bytes = @as([32]u8, @splat(0));
     bytes[0] = canonical_scope.encoded_version;
-    bytes[1] = @intFromEnum(scope.subject.family);
-    bytes[2] = @intFromEnum(scope.subject.kind);
+    bytes[1] = @backingInt(scope.subject.family);
+    bytes[2] = @backingInt(scope.subject.kind);
     bytes[3] = scope.subject.prefix;
     bytes[4] = scope.protocols.mask;
     bytes[5] = scope.ports.len;
     bytes[6] = scope.ports.endpoint_units;
-    bytes[7] = @intFromEnum(scope.topology.match);
-    bytes[8] = @intFromEnum(scope.topology.hook);
-    bytes[9] = @intFromEnum(scope.topology.plane);
-    bytes[10] = @intFromEnum(scope.topology.path);
-    bytes[11] = @intFromEnum(scope.topology.interface);
-    bytes[12] = @intFromEnum(scope.topology.attachment);
-    bytes[13] = @intFromEnum(scope.verdict);
-    bytes[14] = @intFromEnum(scope.target);
+    bytes[7] = @backingInt(scope.topology.match);
+    bytes[8] = @backingInt(scope.topology.hook);
+    bytes[9] = @backingInt(scope.topology.plane);
+    bytes[10] = @backingInt(scope.topology.path);
+    bytes[11] = @backingInt(scope.topology.interface);
+    bytes[12] = @backingInt(scope.topology.attachment);
+    bytes[13] = @backingInt(scope.verdict);
+    bytes[14] = @backingInt(scope.target);
     @memcpy(bytes[16..32], &scope.subject.address);
     return bytes;
 }

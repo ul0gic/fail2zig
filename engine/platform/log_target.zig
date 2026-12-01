@@ -4,6 +4,8 @@
 // Holds: push never waits on the destination: a line over 4096 bytes is cut with a marker, and a full 256-line ring drops it.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const posix = std.posix;
 const LogFormat = @import("../config/config.zig").LogFormat;
 const logger = @import("logger.zig");
@@ -42,10 +44,10 @@ pub const Sink = struct {
     fd: posix.fd_t,
     owns_fd: bool,
     // Holds: Lock order is write_mutex then mutex; push and take take only mutex, so a stalled write never blocks a producer.
-    write_mutex: std.Thread.Mutex = .{},
-    mutex: std.Thread.Mutex = .{},
+    write_mutex: std.Io.Mutex = .init,
+    mutex: std.Io.Mutex = .init,
     ring: []u8,
-    lens: [ring_capacity]u16 = [_]u16{0} ** ring_capacity,
+    lens: [ring_capacity]u16 = @as([ring_capacity]u16, @splat(0)),
     head: usize = 0,
     count: usize = 0,
     dropped_total: u64 = 0,
@@ -71,9 +73,9 @@ pub const Sink = struct {
     }
 
     pub fn deinit(self: *Sink) void {
-        self.write_mutex.lock();
-        if (self.owns_fd and self.fd != -1) posix.close(self.fd);
-        self.write_mutex.unlock();
+        self.write_mutex.lockUncancelable(shared.runtime.io());
+        if (self.owns_fd and self.fd != -1) sys.close(self.fd);
+        self.write_mutex.unlock(shared.runtime.io());
         self.allocator.free(self.ring);
         self.* = undefined;
     }
@@ -85,16 +87,16 @@ pub const Sink = struct {
             .file => |p| p,
         };
         const fresh = try openLogFile(path);
-        self.write_mutex.lock();
-        defer self.write_mutex.unlock();
-        if (self.owns_fd and self.fd != -1) posix.close(self.fd);
+        self.write_mutex.lockUncancelable(shared.runtime.io());
+        defer self.write_mutex.unlock(shared.runtime.io());
+        if (self.owns_fd and self.fd != -1) sys.close(self.fd);
         self.fd = fresh;
         self.owns_fd = true;
     }
 
     pub fn push(self: *Sink, line: []const u8) PushResult {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (self.count == ring_capacity) {
             self.dropped_total += 1;
             return .dropped;
@@ -124,8 +126,8 @@ pub const Sink = struct {
     }
 
     fn take(self: *Sink, out: *[max_line_bytes]u8) ?[]const u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (self.count == 0) return null;
         const n: usize = self.lens[self.head];
         @memcpy(out[0..n], self.ring[self.head * max_line_bytes ..][0..n]);
@@ -135,11 +137,11 @@ pub const Sink = struct {
     }
 
     fn writeLine(self: *Sink, line: []const u8) void {
-        self.write_mutex.lock();
-        defer self.write_mutex.unlock();
+        self.write_mutex.lockUncancelable(shared.runtime.io());
+        defer self.write_mutex.unlock(shared.runtime.io());
         var written: usize = 0;
         while (written < line.len) {
-            const n = posix.write(self.fd, line[written..]) catch |err| {
+            const n = sys.write(self.fd, line[written..]) catch |err| {
                 self.noteFailure(err);
                 return;
             };
@@ -149,8 +151,8 @@ pub const Sink = struct {
             }
             written += n;
         }
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (self.degraded) {
             self.degraded = false;
             self.fallback_noticed = false;
@@ -160,8 +162,8 @@ pub const Sink = struct {
     // Holds: Runs with write_mutex held, so the descriptor check and the stderr notice cannot interleave with reopen.
     fn noteFailure(self: *Sink, err: anyerror) void {
         const notice_due = blk: {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             self.failed_total += 1;
             self.degraded = true;
             if (self.fallback_noticed) break :blk false;
@@ -172,12 +174,12 @@ pub const Sink = struct {
         if (self.fd == posix.STDERR_FILENO) return;
         var buf: [256]u8 = undefined;
         const notice = std.fmt.bufPrint(&buf, "fail2zig: log destination unavailable ({s}); lines are being dropped\n", .{@errorName(err)}) catch return;
-        _ = posix.write(posix.STDERR_FILENO, notice) catch {};
+        _ = sys.write(posix.STDERR_FILENO, notice) catch {};
     }
 
     pub fn stats(self: *Sink) Stats {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return .{
             .queued = self.count,
             .dropped_total = self.dropped_total,
@@ -195,7 +197,7 @@ pub fn install(sink: ?*Sink) void {
 
 pub fn logFn(
     comptime level: std.log.Level,
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     args: anytype,
 ) void {
@@ -213,8 +215,8 @@ pub fn logFn(
 
 fn carriesFields(comptime Args: type) bool {
     const info = @typeInfo(Args);
-    if (info != .@"struct" or !info.@"struct".is_tuple or info.@"struct".fields.len != 1) return false;
-    const Arg = info.@"struct".fields[0].type;
+    if (info != .@"struct" or !info.@"struct".is_tuple or info.@"struct".field_names.len != 1) return false;
+    const Arg = info.@"struct".field_types[0];
     return @typeInfo(Arg) == .@"struct" and @hasDecl(Arg, "logFields");
 }
 
@@ -322,15 +324,15 @@ const JsonLine = struct {
 
 fn jsonLine(buf: *[max_line_bytes]u8, comptime level: []const u8, comptime scope: []const u8, comptime format: []const u8, args: anytype) []const u8 {
     var msg_buf: [max_line_bytes]u8 = undefined;
-    var msg_stream = std.io.fixedBufferStream(&msg_buf);
-    const msg_cut = if (msg_stream.writer().print(format, args)) false else |_| true;
+    var msg_stream = std.Io.Writer.fixed(&msg_buf);
+    const msg_cut = if (msg_stream.print(format, args)) false else |_| true;
 
     var line = JsonLine{ .buf = buf };
     var ts_buf: [32]u8 = undefined;
     _ = line.raw("{\"ts\":\"");
-    _ = line.raw(rfc3339Millis(&ts_buf, std.time.milliTimestamp()));
+    _ = line.raw(rfc3339Millis(&ts_buf, shared.clock.milliTimestamp()));
     _ = line.raw("\",\"level\":\"" ++ level ++ "\",\"scope\":\"" ++ scope ++ "\",\"msg\":\"");
-    line.stringBody(msg_stream.getWritten());
+    line.stringBody(msg_stream.buffered());
     line.reserved("\"");
     if (comptime carriesFields(@TypeOf(args))) {
         for (args[0].logFields()) |f| line.field(f);
@@ -358,13 +360,13 @@ fn rfc3339Millis(buf: *[32]u8, epoch_ms: i64) []const u8 {
 }
 
 fn formatLine(buf: *[max_line_bytes]u8, comptime format: []const u8, args: anytype) []const u8 {
-    var stream = std.io.fixedBufferStream(buf);
-    stream.writer().print(format, args) catch {
+    var stream = std.Io.Writer.fixed(buf);
+    stream.print(format, args) catch {
         const keep = max_line_bytes - truncation_marker.len;
         @memcpy(buf[keep..], truncation_marker);
         return buf[0..];
     };
-    return stream.getWritten();
+    return stream.buffered();
 }
 
 pub fn openLogFile(path: []const u8) OpenError!posix.fd_t {
@@ -386,8 +388,8 @@ pub fn openLogFile(path: []const u8) OpenError!posix.fd_t {
         error.NoDevice => error.NotRegularFile,
         else => error.OpenFailed,
     };
-    errdefer posix.close(fd);
-    const st = posix.fstat(fd) catch return error.OpenFailed;
+    errdefer sys.close(fd);
+    const st = sys.fstat(fd) catch return error.OpenFailed;
     if (!posix.S.ISREG(st.mode)) return error.NotRegularFile;
     return fd;
 }

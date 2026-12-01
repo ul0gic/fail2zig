@@ -82,14 +82,14 @@ pub const FdContext = struct {
         if (configured == 0) return error.InvalidResourceLimit;
         const limits = try std.posix.getrlimit(.NOFILE);
         const soft = std.math.cast(usize, limits.cur) orelse std.math.maxInt(usize);
-        var directory = try std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true });
-        defer directory.close();
+        var directory = try std.Io.Dir.openDirAbsolute(shared.runtime.io(), "/proc/self/fd", .{ .iterate = true });
+        defer directory.close(shared.runtime.io());
         var iterator = directory.iterate();
         var count: usize = 0;
-        while (try iterator.next()) |entry| {
+        while (try iterator.next(shared.runtime.io())) |entry| {
             const fd = std.fmt.parseInt(std.posix.fd_t, entry.name, 10) catch return error.NativeFdAdmission;
             // Why: Iterating /proc/self/fd lists the descriptor opened to read it, which is not part of the count.
-            if (fd == directory.fd) continue;
+            if (fd == directory.handle) continue;
             count = try add(count, 1);
             if (count >= configured or count >= 65536) return error.NativeFdAdmission;
         }
@@ -137,7 +137,7 @@ pub fn currentEnvironment() Error!Environment {
 pub const Plan = struct {
     live: Cost = .{ .bytes = @sizeOf(Ledger), .allocations = 1 },
     restore_overlap: Cost = .{},
-    workspaces: [6]Cost = [_]Cost{.{}} ** 6,
+    workspaces: [6]Cost = @splat(.{}),
     detached: Cost = .{},
     helper_os_allowance_bytes: usize = 0,
     pub fn include(self: *Plan, component: Component) Error!void {
@@ -145,7 +145,7 @@ pub const Plan = struct {
         const overlap = try self.restore_overlap.plus(component.restore_overlap);
         self.live = live;
         self.restore_overlap = overlap;
-        const index = @intFromEnum(component.workspace_kind);
+        const index = @backingInt(component.workspace_kind);
         self.workspaces[index] = self.workspaces[index].maximum(component.workspace);
     }
     pub fn includeDetached(self: *Plan, cost: Cost) Error!void {
@@ -294,8 +294,8 @@ pub const Category = enum { configuration, source, consumer, effect, control, de
 pub const Token = struct { owner: *const Ledger, slot: u16, serial: u64 };
 const Slot = struct { serial: u64 = 0, active: bool = false, category: Category = .other, cost: Cost = .{} };
 pub const Ledger = struct {
-    mutex: std.Thread.Mutex = .{},
-    slots: [max_reservations]Slot = [_]Slot{.{}} ** max_reservations,
+    mutex: std.Io.Mutex = .init,
+    slots: [max_reservations]Slot = @splat(.{}),
     limit_bytes: usize,
     limit_fds: usize,
     used_bytes: usize = 0,
@@ -306,8 +306,8 @@ pub const Ledger = struct {
         return .{ .limit_bytes = requirements.zig_bytes, .limit_fds = requirements.cost.fds };
     }
     pub fn reserve(self: *Ledger, category: Category, cost: Cost) Error!Token {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         const bytes = try cost.chargedBytes();
         const next_bytes = try add(self.used_bytes, bytes);
         const next_fds = try add(self.used_fds, cost.fds);
@@ -326,8 +326,8 @@ pub const Ledger = struct {
         return error.ResourceReservationLimit;
     }
     pub fn release(self: *Ledger, token: Token) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         if (token.owner != self or token.slot >= self.slots.len) return error.StaleReservation;
         const slot = &self.slots[token.slot];
         if (!slot.active or slot.serial != token.serial) return error.StaleReservation;
@@ -338,8 +338,8 @@ pub const Ledger = struct {
         slot.active = false;
     }
     pub fn snapshot(self: *Ledger) Snapshot {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
         return .{ .used_bytes = self.used_bytes, .used_fds = self.used_fds, .peak_bytes = self.peak_bytes, .peak_fds = self.peak_fds };
     }
 };

@@ -6,6 +6,7 @@
 const std = @import("std");
 const mem = std.mem;
 const shared = @import("shared");
+const sys = shared.sys;
 const backend = @import("backend.zig");
 const iptables = @import("iptables.zig");
 
@@ -68,7 +69,7 @@ pub fn parseListOutput(
     allocator: std.mem.Allocator,
     stdout: []const u8,
 ) std.mem.Allocator.Error![]shared.IpAddress {
-    var list = std.ArrayList(shared.IpAddress).init(allocator);
+    var list = std.array_list.Managed(shared.IpAddress).init(allocator);
     errdefer list.deinit();
 
     var line_it = mem.splitScalar(u8, stdout, '\n');
@@ -116,7 +117,7 @@ pub fn probeAvailable() bool {
 }
 
 fn binaryExists(name: []const u8) bool {
-    const path_env = std.posix.getenv("PATH") orelse return false;
+    const path_env = sys.getenv("PATH") orelse return false;
     var it = mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
@@ -126,7 +127,7 @@ fn binaryExists(name: []const u8) bool {
         @memcpy(stack_buf[0..dir.len], dir);
         stack_buf[dir.len] = '/';
         @memcpy(stack_buf[dir.len + 1 .. total_len], name);
-        std.posix.access(stack_buf[0..total_len], std.posix.X_OK) catch continue;
+        sys.access(stack_buf[0..total_len], std.posix.X_OK) catch continue;
         return true;
     }
     return false;
@@ -186,7 +187,7 @@ fn banImpl(
     const builder: CommandBuilder = .{ .set_name = set };
 
     var ip_buf: [48]u8 = undefined;
-    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch {
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch {
         return error.SystemError;
     };
     var argv_storage: [7][]const u8 = undefined;
@@ -218,7 +219,7 @@ fn unbanImpl(
     const builder: CommandBuilder = .{ .set_name = set };
 
     var ip_buf: [48]u8 = undefined;
-    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch {
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch {
         return error.SystemError;
     };
     var argv_storage: [5][]const u8 = undefined;
@@ -236,7 +237,7 @@ fn listBansImpl(ctx: *anyopaque, _: shared.JailId, allocator: std.mem.Allocator)
     const self = castSelf(ctx);
     if (!self.initialized) return error.NotAvailable;
     const cfg = self.config orelse return error.NotAvailable;
-    var list = std.ArrayList(shared.IpAddress).init(allocator);
+    var list = std.array_list.Managed(shared.IpAddress).init(allocator);
     errdefer list.deinit();
     for ([_][]const u8{ "ipv4", "ipv6" }) |suffix| {
         var buf: [128]u8 = undefined;

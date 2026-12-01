@@ -34,7 +34,7 @@ pub fn expression(text: []const u8) Error!f64 {
     if (text.len > 4096) return error.TooComplex;
     // Why: A unit word becomes at most "*31557600 " and needs a digit or space before it, so 4096 input bytes stay under 32768.
     var normalized: [32768]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&normalized);
+    var stream: std.Io.Writer = .fixed(&normalized);
     var i: usize = 0;
     while (i < text.len) {
         if (std.ascii.isAlphabetic(text[i])) {
@@ -42,13 +42,13 @@ pub fn expression(text: []const u8) Error!f64 {
             while (i < text.len and std.ascii.isAlphabetic(text[i])) : (i += 1) {}
             if (start == 0 or (!std.ascii.isDigit(text[start - 1]) and !std.ascii.isWhitespace(text[start - 1]))) return error.InvalidDuration;
             const multiplier = unit(text[start..i]) orelse return error.InvalidDuration;
-            stream.writer().print("*{d} ", .{@as(u64, @intFromFloat(multiplier))}) catch return error.TooComplex;
+            stream.print("*{d} ", .{@as(u64, @intFromFloat(multiplier))}) catch return error.TooComplex;
         } else {
-            stream.writer().writeByte(text[i]) catch return error.TooComplex;
+            stream.writeByte(text[i]) catch return error.TooComplex;
             i += 1;
         }
     }
-    var parser: Parser = .{ .text = stream.getWritten() };
+    var parser: Parser = .{ .text = stream.buffered() };
     const value = try parser.sum(0);
     parser.space();
     if (parser.pos != parser.text.len) return error.InvalidDuration;

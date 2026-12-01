@@ -4,6 +4,8 @@
 // Holds: The state path must still name, without following a symlink, the regular file whose lock is held; anything else refuses.
 
 const std = @import("std");
+const shared = @import("shared");
+const sys = @import("shared").sys;
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const consumer_runtime = @import("../runtime/consumer_runtime.zig");
@@ -46,7 +48,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return .{
                 .store = &self.store,
                 .gate = &self.gate,
-                .clock = .{ .generation = [_]u8{0} ** 32, .clock_context = &self.clock, .clock = clock_mod.wallTimestamp },
+                .clock = .{ .generation = @as([32]u8, @splat(0)), .clock_context = &self.clock, .clock = clock_mod.wallTimestamp },
                 .hooks = .{ .context = self, .storage = recoverStorage, .state = recoverState, .ownership = recoverOwnership, .sources = recoverSources, .turn = recoverTurn },
             };
         }
@@ -86,9 +88,9 @@ pub fn Methods(comptime Coordinator: type) type {
                         try self.store.finishMaintenanceValidation(&self.maintenance_validation);
                         self.ownership_fenced = true;
                     }
-                    try self.ensureEffects();
+                    try ensureEffects(self);
                     if (self.effects) |manager| if (!try self.effectSlice(manager)) return false;
-                    if (self.history_consumer == null) try self.restoreHistory();
+                    if (self.history_consumer == null) try restoreHistory(self);
                     const step = self.consumeHistory() catch |failure| {
                         if (failure == error.RetryEligibilityPending) {
                             self.retryPublicationPending(null);
@@ -104,7 +106,11 @@ pub fn Methods(comptime Coordinator: type) type {
                         if (failure == error.SourceRepairPending) return false;
                         return failure;
                     };
-                    return self.validation_phase == .done;
+                    if (self.validation_phase != .done) {
+                        // Why: A successful partial turn advanced validation, so the next worker turn resumes it without the idle wait.
+                        self.effect_backlog = true;
+                        return false;
+                    }
                 },
             }
             return true;
@@ -115,27 +121,31 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn verifyNamespace(self: *Coordinator) !void {
-            const selected = try std.fs.openFileAbsolute(self.cfg.global.firewall_namespace, .{});
-            defer selected.close();
-            const current = try std.fs.openFileAbsolute("/proc/self/ns/net", .{});
-            defer current.close();
-            const a = try std.posix.fstat(selected.handle);
-            const b = try std.posix.fstat(current.handle);
+            const selected = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), self.cfg.global.firewall_namespace, .{});
+            defer selected.close(shared.runtime.io());
+            const current = try std.Io.Dir.openFileAbsolute(shared.runtime.io(), "/proc/self/ns/net", .{});
+            defer current.close(shared.runtime.io());
+            const a = try sys.fstat(selected.handle);
+            const b = try sys.fstat(current.handle);
             if (a.dev != b.dev or a.ino != b.ino) return error.FirewallNamespaceMismatch;
-            const held = try std.posix.fstat((self.namespace_lock orelse return error.NativeNamespaceLockRequired).handle);
+            const held = try sys.fstat((self.namespace_lock orelse return error.NativeNamespaceLockRequired).handle);
             if (a.dev != held.dev or a.ino != held.ino) return error.FirewallNamespaceMismatch;
         }
 
         // Holds: The state path must still name, without following a symlink, the regular file whose lock is held; anything else refuses.
         pub fn verifyStateIdentity(self: *Coordinator) !void {
-            errdefer |failure| {
+            return verifyStateIdentityUnguarded(self) catch |failure| {
                 if (!std.meta.eql(self.last_identity_failure, @as(?anyerror, failure))) {
                     logStateOpenFailure("authority identity check", self.cfg.global.state_file, failure, .{});
                     self.last_identity_failure = failure;
                 }
-            }
-            const held = try std.posix.fstat((self.authority_lock orelse return error.NativeAuthorityLockRequired).handle);
-            const selected = try std.posix.fstatat(std.posix.AT.FDCWD, self.cfg.global.state_file, std.posix.AT.SYMLINK_NOFOLLOW);
+                return failure;
+            };
+        }
+
+        fn verifyStateIdentityUnguarded(self: *Coordinator) !void {
+            const held = try sys.fstat((self.authority_lock orelse return error.NativeAuthorityLockRequired).handle);
+            const selected = try sys.fstatat(std.posix.AT.FDCWD, self.cfg.global.state_file, std.posix.AT.SYMLINK_NOFOLLOW);
             if (held.dev != selected.dev or held.ino != selected.ino or !std.posix.S.ISREG(selected.mode)) return error.NativeStateReplaced;
             self.last_identity_failure = null;
         }
@@ -143,13 +153,13 @@ pub fn Methods(comptime Coordinator: type) type {
         // Holds: A saved installation must equal the startup one; a new one is recorded only when none was persisted before the probe.
         fn ensureEffects(self: *Coordinator) !void {
             if (self.effects != null) {
-                try self.verifyNamespace();
+                try verifyNamespace(self);
                 return;
             }
             var enforcing = false;
             for (self.jails) |*jail| enforcing = enforcing or self.jailEnforces(jail);
             if (!enforcing) return;
-            try self.verifyNamespace();
+            try verifyNamespace(self);
             var installation = try self.store.readInstallation();
             const selected = self.startup_installation orelse return error.NoFirewallBackend;
             if (installation) |saved| {
@@ -158,7 +168,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 try self.store.admitInstallation(selected, .{ .selector = selected.selector(), .disposition = .verified_absent });
                 installation = selected;
             }
-            try self.constructEffects(installation.?);
+            try constructEffects(self, installation.?);
         }
 
         fn constructEffects(self: *Coordinator, installation: effect.Installation) !void {
@@ -189,7 +199,7 @@ pub fn Methods(comptime Coordinator: type) type {
             self.retirement_effect_reservation = null;
             self.retirement_manager_only = false;
             if (self.retirement_namespace_only) {
-                if (self.namespace_lock) |file| file.close();
+                if (self.namespace_lock) |file| file.close(shared.runtime.io());
                 self.namespace_lock = null;
                 self.retirement_namespace_only = false;
             }
@@ -197,12 +207,12 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn ensureRetirementEffects(self: *Coordinator) !void {
             if (self.effects != null) {
-                try self.verifyNamespace();
+                try verifyNamespace(self);
                 return;
             }
             var enforcing = false;
             for (self.jails) |*jail| enforcing = enforcing or self.jailEnforces(jail);
-            if (enforcing) return self.ensureEffects();
+            if (enforcing) return ensureEffects(self);
             const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
             if (!std.meta.eql(@as(?effect.Installation, saved), self.preflight_installation)) return error.InstallationMismatch;
             switch (preflightBackend(self.allocator, self.live_cfg, true, saved)) {
@@ -229,8 +239,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.namespace_lock = try lockFirewallNamespace(self.live_cfg);
                 self.retirement_namespace_only = true;
             }
-            try self.verifyNamespace();
-            try self.constructEffects(saved);
+            try verifyNamespace(self);
+            try constructEffects(self, saved);
         }
 
         fn recoverStorage(ctx: ?*anyopaque) !void {
@@ -289,7 +299,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn validateMaintenancePages(self: *Coordinator) !bool {
-            var timer = std.time.Timer.start() catch return self.store.validateMaintenanceTurn(&self.maintenance_validation);
+            var timer = shared.clock.Timer.start() catch return self.store.validateMaintenanceTurn(&self.maintenance_validation);
             while (!try self.store.validateMaintenanceTurn(&self.maintenance_validation)) {
                 if (timer.read() >= recovery_validation_budget_ns) return false;
             }
@@ -301,7 +311,7 @@ pub fn Methods(comptime Coordinator: type) type {
             switch (self.rebuild_phase) {
                 .maintenance => {
                     if (!self.maintenance_validated) {
-                        if (!try self.validateMaintenancePages()) return;
+                        if (!try validateMaintenancePages(self)) return;
                         try self.store.finishMaintenanceValidation(&self.maintenance_validation);
                         self.maintenance_validated = true;
                     }
@@ -449,7 +459,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                 },
                 .history => {
-                    try self.restoreHistory();
+                    try restoreHistory(self);
                     self.validation_phase = .begin;
                     self.validation_jail = 0;
                     self.rebuild_phase = .validation;
@@ -481,8 +491,8 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn clearRetryPublication(self: *Coordinator) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
             self.published_pool = .{};
             self.owner_publication_pending = true;
             self.published_owners_mark = null;
@@ -559,7 +569,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 const now = self.clock.wallUs();
                 var stage = try next.prepare(page, events[0..page.count], now);
                 defer stage.release();
-                if (self.recidiveJail()) |jail| {
+                if (recidiveJail(self)) |jail| {
                     const processed = for (events[0..page.count], 0..) |event, index| {
                         _ = recurrence.consume(&self.store, .{ .jail = jail.name, .generation = jail.session.?.generation(), .policy = jail.policy, .suppress_enforcement = self.suppress_enforcement, .decay = jail.decay }, event, now, .{ .prepared_us = now, .context = self, .read = processingClock }) catch |failure| {
                             if (!historyWaits(failure)) return failure;
@@ -590,7 +600,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.history_page = null;
                 return .waiting;
             }
-            const internal: ?durable.Store.InternalSource = if (self.recidiveJail()) |jail| .{ .jail = jail.name, .generation = jail.session.?.generation() } else null;
+            const internal: ?durable.Store.InternalSource = if (recidiveJail(self)) |jail| .{ .jail = jail.name, .generation = jail.session.?.generation() } else null;
             if (!try self.store.commitConfirmedHistoryGroup(owner.manifest(), commits[0..count], internal)) {
                 self.history_commit_pages = @intCast(@max(@as(usize, 1), count / 2));
                 self.history_page = null;
@@ -613,12 +623,12 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn recoverOwnership(ctx: ?*anyopaque) !void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            self.mutex.lock();
+            self.mutex.lockUncancelable(shared.runtime.io());
             self.owner_read_epoch = null;
             self.owner_publication_pending = true;
             self.owner_rebuild = null;
             for (self.jails) |*jail| jail.retry_revision = null;
-            self.mutex.unlock();
+            self.mutex.unlock(shared.runtime.io());
             for (self.jails) |*jail| {
                 try self.publishJail(jail);
             }
@@ -646,9 +656,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (jail.session.? == .journal) {
                         try self.publishSource(jail);
                     } else {
-                        self.mutex.lock();
+                        self.mutex.lockUncancelable(shared.runtime.io());
                         jail.source_error = null;
-                        self.mutex.unlock();
+                        self.mutex.unlock(shared.runtime.io());
                     }
                     self.verify_jail += 1;
                 },
@@ -672,7 +682,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
                 .final => {
                     if (!self.maintenance_validated) {
-                        if (!try self.validateMaintenancePages()) return;
+                        if (!try validateMaintenancePages(self)) return;
                         self.maintenance_validated = true;
                     }
                     var names: [max_jails][]const u8 = undefined;
