@@ -6,6 +6,8 @@
 const std = @import("std");
 const shared = @import("shared");
 const sys = @import("shared").sys;
+const build_options = @import("build_options");
+const diag_mod = @import("../diag/diag.zig");
 // Why: F_DUPFD_CLOEXEC is F_LINUX_SPECIFIC_BASE + 6 = 1030 in include/uapi/linux/fcntl.h.
 const linux_dupfd_cloexec = 1030;
 const processing = @import("source_processor.zig");
@@ -911,6 +913,9 @@ pub const Session = struct {
         fn run(batch: []const records.Record, acknowledged: *usize, context: ?*anyopaque) !void {
             const self: *Acknowledgment = @ptrCast(@alignCast(context.?));
             acknowledged.* = 0;
+            defer if (comptime build_options.diag) {
+                for (batch[0..acknowledged.*]) |item| if (item.kind == .data) diag_mod.count(.file_records, 1);
+            };
             const record = batch[0];
             if (self.pending) |expected| {
                 if (record.kind != .data or !expected.sameRecord(.{

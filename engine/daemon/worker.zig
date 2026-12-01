@@ -38,7 +38,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn work(self: *Coordinator) void {
             if (comptime build_options.diag) diag_mod.attach();
-            if (comptime build_options.diag) diag_mod.limit(.memory_plan, self.resources.limit_bytes, @as(u64, self.cfg.global.native_memory_ceiling_mb) * resource.mib);
+            defer if (comptime build_options.diag) diag_mod.detach();
             while (true) {
                 if (comptime build_options.diag) diag_mod.count(.wakes, 1);
                 self.stop_mutex.lockUncancelable(shared.runtime.io());
@@ -80,6 +80,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         std.log.err("native: startup recovery failed: {s}; refusing to start", .{@errorName(failure)});
                         // Why: process.exit skips the event loop's periodic drain, so a file log target would lose the refusal cause.
                         if (daemon.log_sink) |sink| sink.drain();
+                        if (comptime build_options.diag) diag_mod.detach();
                         std.process.exit(1);
                     }
                     if (comptime build_options.diag) diag_mod.event(.storage_failed, .{ .cause = @errorName(failure) });
@@ -94,7 +95,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     );
                 };
                 self.publishHealth();
-                if (comptime build_options.diag) diag_mod.emitIfDue();
+                if (comptime build_options.diag) diag_mod.emitIfDue(&self.resources);
                 self.mutex.lockUncancelable(shared.runtime.io());
                 self.worker_observation.complete(observationMs(), self.observationWall());
                 self.mutex.unlock(shared.runtime.io());

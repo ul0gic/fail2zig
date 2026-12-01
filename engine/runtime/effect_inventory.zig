@@ -105,6 +105,7 @@ pub fn Methods(comptime Manager: type) type {
             self.counters.dump_interrupted = self.inspector.dump_interruptions;
             self.last_readback_ns = held.start_ns;
             self.last_readback_wall_us = held.end_us;
+            if (comptime build_options.diag) diag_mod.readbackSucceeded();
             self.events_healthy = self.events_subscribed;
             self.last_generation = null;
             if (self.status.diagnostic) |diagnostic| if (transientReadback(diagnostic.cause) or diagnostic.cause == error.UnownedInstalledEffect) {
@@ -119,7 +120,7 @@ pub fn Methods(comptime Manager: type) type {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.readback) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             const start_ns = self.monotonic(self.monotonic_context);
-            if (comptime build_options.diag) diag_mod.readback(start_ns, self.last_verified_ns, self.verify_interval_ns, self.wake_interval_ns);
+            if (comptime build_options.diag) diag_mod.readback(start_ns, self.last_verified_ns, self.verify_interval_ns, self.wake_interval_ns, self.inspector.clock_rate);
             self.discardEvents();
             var snapshot = self.inspector.inspect() catch |failure| {
                 self.recordFirewallDirect(.readback, failure);

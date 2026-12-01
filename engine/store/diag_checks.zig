@@ -119,19 +119,33 @@ pub fn Methods(comptime Store: type) type {
 
         pub fn diagSweep(self: *Store, now_us: i64) void {
             if (diagQuiet(self)) return;
-            if (due(&last_sample, sample_interval_ns)) diagSampleLimits(self, now_us);
-            if (due(&last_check, check_interval_ns)) diagCheckConsistency(self);
+            const sample = due(&last_sample, sample_interval_ns);
+            const check = due(&last_check, check_interval_ns);
+            if (!sample and !check) return;
+            const span = diag_mod.enter(.diagnostics);
+            defer diag_mod.leave(span);
+            if (sample) diagSampleLimits(self, now_us);
+            if (check) diagCheckConsistency(self);
         }
 
         fn diagSampleLimits(self: *Store, now_us: i64) void {
-            for (table_limits) |table| if (diagCount(self, table.sql, &.{})) |used| diag_mod.limit(table.which, used, table.cap);
+            for (table_limits) |table| {
+                if (diagCount(self, table.sql, &.{})) |used| {
+                    diag_mod.limit(table.which, used, table.cap);
+                } else diag_mod.limitUnavailable(table.which);
+            }
             if (diagCount(
                 self,
                 "SELECT count(*) FROM retry_states WHERE lease_kind=2 OR (lease_kind=1 AND deadline_us>?1);",
                 &.{now_us},
-            )) |banned| diag_mod.limit(.banned_subjects, banned, retry.max_pool_subjects);
-            if (self.receipt_limit) |maximum| if (diagCount(self, "SELECT count(*) FROM pending_receipts;", &.{})) |pending| diag_mod.limit(.pending_receipts, pending, maximum);
-            if (self.runtime_limits) if (diagCount(self, "PRAGMA page_count;", &.{})) |pages| if (diagCount(self, "PRAGMA max_page_count;", &.{})) |maximum| diag_mod.limit(.state_pages, pages, maximum);
+            )) |banned| {
+                diag_mod.limit(.banned_subjects, banned, retry.max_pool_subjects);
+            } else diag_mod.limitUnavailable(.banned_subjects);
+            if (self.receipt_limit) |maximum| {
+                if (diagCount(self, "SELECT count(*) FROM pending_receipts;", &.{})) |pending| {
+                    diag_mod.limit(.pending_receipts, pending, maximum);
+                } else diag_mod.limitUnavailable(.pending_receipts);
+            }
             const memory_used = @extern(*const fn () callconv(.c) i64, .{ .name = "sqlite3_memory_used" });
             const hard_heap_limit = @extern(*const fn (i64) callconv(.c) i64, .{ .name = "sqlite3_hard_heap_limit64" });
             diag_mod.limit(.sqlite_heap, std.math.lossyCast(u64, memory_used()), std.math.lossyCast(u64, hard_heap_limit(-1)));
@@ -150,6 +164,8 @@ pub fn Methods(comptime Store: type) type {
 
         pub fn diagKernelCheck(self: *Store, elements: usize, start_us: i64, end_us: i64) void {
             if (diagQuiet(self) or !due(&last_kernel_check, check_interval_ns)) return;
+            const span = diag_mod.enter(.diagnostics);
+            defer diag_mod.leave(span);
             const sql = "SELECT count(*) FROM native_effects WHERE lease_kind=2 OR (lease_kind=1 AND deadline_us>?1);";
             const fewest = diagCount(self, sql, &.{end_us +| kernel_deadline_slack_us});
             const most = diagCount(self, sql, &.{start_us -| kernel_deadline_slack_us});

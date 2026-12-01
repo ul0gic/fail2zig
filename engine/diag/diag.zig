@@ -33,6 +33,7 @@ pub const Section = enum {
     obsolete_reclaim,
     capacity_count,
     tally_check,
+    diagnostics,
 };
 pub const Counter = enum {
     wakes,
@@ -40,6 +41,9 @@ pub const Counter = enum {
     dump_messages,
     dump_elements,
     readbacks,
+    readback_attempts,
+    verifications,
+    limit_samples_failed,
     journal_records,
     file_records,
     ingest_full_bursts,
@@ -77,6 +81,11 @@ pub const Counter = enum {
 };
 pub const Gauge = enum {
     readback_late_ms,
+    readback_interval_ms,
+    readback_real_interval_ms,
+    memory_reserved_peak_bytes,
+    state_allocated_pages,
+    state_max_pages,
     wal_bytes,
     rss_bytes,
     startup_ready_ms,
@@ -88,7 +97,6 @@ pub const Gauge = enum {
     expiry_settle_ready,
     expiry_readback_blocked,
     live_pending,
-    withdraw_wait_reason,
     retry_projection_pending_state,
 };
 pub const Limit = enum {
@@ -107,7 +115,7 @@ pub const Limit = enum {
     state_pages,
     sqlite_heap,
     kernel_elements,
-    memory_plan,
+    memory_reservations,
     fds,
 };
 pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, consistency_mismatch, events_overflowed };
@@ -152,6 +160,10 @@ const Totals = struct {
 };
 
 const Snapshot = struct {
+    published_at: ?shared.clock.Instant = null,
+    readback_at: ?shared.clock.Instant = null,
+    verified_at: ?shared.clock.Instant = null,
+    journal_enabled: bool = false,
     sections: [section_count]Totals = @splat(.{}),
     max_ns: [section_count]u64 = @as([section_count]u64, @splat(0)),
     counters: [counter_count]u64 = @as([counter_count]u64, @splat(0)),
@@ -159,6 +171,8 @@ const Snapshot = struct {
     limit_used: [limit_count]u64 = @as([limit_count]u64, @splat(0)),
     limit_max: [limit_count]u64 = @as([limit_count]u64, @splat(0)),
     limit_peak: [limit_count]u64 = @as([limit_count]u64, @splat(0)),
+    limit_available: [limit_count]bool = @as([limit_count]bool, @splat(false)),
+    limit_sampled_at: [limit_count]?shared.clock.Instant = @as([limit_count]?shared.clock.Instant, @splat(null)),
     events: [event_count]u64 = @as([event_count]u64, @splat(0)),
     events_suppressed: u64 = 0,
     clock_failures: u64 = 0,
@@ -243,17 +257,45 @@ pub fn attach() void {
     publish();
 }
 
+pub fn detach() void {
+    if (!attached) return;
+    publish();
+    summarize(state.timer.read());
+    if (state.journal) |fd| {
+        writeLine("{\"type\":\"stop\"}\n");
+        sys.close(fd);
+        state.journal = null;
+    }
+    attached = false;
+}
+
 fn openJournal() void {
     const dir = sys.getenv("FAIL2ZIG_DIAG_DIR") orelse return;
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/" ++ journal_name, .{dir}, 0) catch {
         std.log.err("diag: FAIL2ZIG_DIAG_DIR is too long; no event journal", .{});
+        writeFailed();
         return;
     };
-    state.journal = sys.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch |err| {
+    const fd = sys.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600) catch |err| {
         std.log.err("diag: cannot open {s}: {s}; no event journal", .{ path, @errorName(err) });
+        writeFailed();
         return;
     };
+    const stat = sys.fstat(fd) catch {
+        sys.close(fd);
+        return writeFailed();
+    };
+    if (!posix.S.ISREG(stat.mode)) {
+        sys.close(fd);
+        std.log.err("diag: event journal must be a regular file", .{});
+        return writeFailed();
+    }
+    sys.fchmod(fd, 0o600) catch {
+        sys.close(fd);
+        return writeFailed();
+    };
+    state.journal = fd;
     std.log.info("diag: event journal {s}", .{path});
     var line: [512]u8 = undefined;
     var stream: std.Io.Writer = .fixed(&line);
@@ -269,14 +311,28 @@ pub fn gauge(which: Gauge, value: u64) void {
     if (attached) state.total.gauges[@backingInt(which)] = value;
 }
 
-pub fn readback(start_ns: ?u64, last_verified_ns: ?u64, verify_interval_ns: u64, wake_interval_ns: u64) void {
+pub fn readback(start_ns: ?u64, last_verified_ns: ?u64, verify_interval_ns: u64, wake_interval_ns: u64, clock_rate: u32) void {
     if (!attached) return;
-    count(.readbacks, 1);
+    count(.readback_attempts, 1);
+    gauge(.readback_interval_ms, verify_interval_ns / std.time.ns_per_ms);
+    gauge(.readback_real_interval_ms, verify_interval_ns / @max(clock_rate, 1) / std.time.ns_per_ms);
     const start = start_ns orelse return;
     const last = last_verified_ns orelse return;
     const late_ns = start -| (last +| verify_interval_ns);
     gauge(.readback_late_ms, late_ns / std.time.ns_per_ms);
     if (late_ns > wake_interval_ns) event(.readback_stale, .{ .value = late_ns / std.time.ns_per_ms });
+}
+
+pub fn readbackSucceeded() void {
+    if (!attached) return;
+    count(.readbacks, 1);
+    state.total.readback_at = shared.clock.Instant.now() catch null;
+}
+
+pub fn verified() void {
+    if (!attached) return;
+    count(.verifications, 1);
+    state.total.verified_at = shared.clock.Instant.now() catch null;
 }
 
 pub fn limit(which: Limit, used: u64, max: u64) void {
@@ -285,12 +341,20 @@ pub fn limit(which: Limit, used: u64, max: u64) void {
     state.total.limit_used[index] = used;
     state.total.limit_max[index] = max;
     state.total.limit_peak[index] = @max(state.total.limit_peak[index], used);
+    state.total.limit_available[index] = true;
+    state.total.limit_sampled_at[index] = shared.clock.Instant.now() catch null;
     if (max == 0) return;
     if (used *| 100 >= max *| headroom_alert_percent) {
         if (state.headroom_alerted[index]) return;
         state.headroom_alerted[index] = true;
         event(.headroom_low, .{ .cause = @tagName(which), .value = used });
     } else if (used *| 100 < max *| headroom_rearm_percent) state.headroom_alerted[index] = false;
+}
+
+pub fn limitUnavailable(which: Limit) void {
+    if (!attached) return;
+    state.total.limit_available[@backingInt(which)] = false;
+    count(.limit_samples_failed, 1);
 }
 
 pub fn startupReady() void {
@@ -390,12 +454,12 @@ pub fn event(kind: Event, detail: EventDetail) void {
     if (!attached) return;
     const index = @backingInt(kind);
     state.total.events[index] += 1;
-    if (state.journal == null) return;
     if (state.window_event_lines[index] >= event_lines_per_window) {
         state.total.events_suppressed += 1;
         return;
     }
     state.window_event_lines[index] += 1;
+    if (state.journal == null) return;
     var line: [1024]u8 = undefined;
     var stream: std.Io.Writer = .fixed(&line);
     const w = &stream;
@@ -433,11 +497,14 @@ fn writeLine(bytes: []const u8) void {
     }
 }
 
-pub fn emitIfDue() void {
+pub fn emitIfDue(resources: anytype) void {
     if (!attached) return;
     const now_ns = state.timer.read();
     if (now_ns -| state.last_publish_ns >= publish_interval_ns) {
         state.last_publish_ns = now_ns;
+        const memory = resources.snapshot();
+        limit(.memory_reservations, memory.used_bytes, resources.limit_bytes);
+        gauge(.memory_reserved_peak_bytes, memory.peak_bytes);
         publish();
     }
     if (now_ns -| state.last_summary_ns < summary_interval_ns) return;
@@ -445,10 +512,14 @@ pub fn emitIfDue() void {
 }
 
 fn publish() void {
+    const span = enter(.diagnostics);
     state.total.process_cpu_ns = clockNs(.PROCESS_CPUTIME_ID);
     state.total.worker_cpu_ns = clockNs(.THREAD_CPUTIME_ID);
     if (residentBytes()) |bytes| state.total.gauges[@backingInt(Gauge.rss_bytes)] = bytes;
     sampleDescriptors();
+    leave(span);
+    state.total.published_at = shared.clock.Instant.now() catch null;
+    state.total.journal_enabled = state.journal != null;
     published_mutex.lockUncancelable(shared.runtime.io());
     defer published_mutex.unlock(shared.runtime.io());
     published = state.total;
@@ -571,7 +642,7 @@ fn writeSummary(w: *std.Io.Writer, now_ns: u64, proc_ns: u64, coord_ns: u64, att
     try w.writeAll("},\"limits\":{");
     var first_limit = true;
     for (total.limit_used, total.limit_max, 0..) |used, max, i| {
-        if (max == 0) continue;
+        if (max == 0 or !total.limit_available[i]) continue;
         try w.print("{s}\"{s}\":[{d},{d}]", .{ if (first_limit) "" else ",", @tagName(@as(Limit, @fromBackingInt(@intCast(i)))), used, max });
         first_limit = false;
     }
@@ -587,6 +658,11 @@ pub fn writeMetrics(w: *std.Io.Writer) !void {
         break :snap published orelse return;
     };
     try w.print("f2z_diag_build_info{{version=\"{s}\"}} 1\n", .{build_options.version});
+    const now = shared.clock.Instant.now() catch null;
+    try writeAge(w, "snapshot", now, snapshot.published_at);
+    try writeAge(w, "readback", now, snapshot.readback_at);
+    try writeAge(w, "verification", now, snapshot.verified_at);
+    try w.print("f2z_diag_journal_enabled {d}\n", .{@intFromBool(snapshot.journal_enabled)});
     try w.writeAll("# TYPE f2z_diag_section_seconds histogram\n");
     for (snapshot.sections, 0..) |totals, i| {
         const name = @tagName(@as(Section, @fromBackingInt(@intCast(i))));
@@ -611,8 +687,12 @@ pub fn writeMetrics(w: *std.Io.Writer) !void {
     for (snapshot.counters, 0..) |value, i| try w.print("f2z_diag_{s}_total {d}\n", .{ @tagName(@as(Counter, @fromBackingInt(@intCast(i)))), value });
     for (snapshot.gauges, 0..) |value, i| try w.print("f2z_diag_{s} {d}\n", .{ @tagName(@as(Gauge, @fromBackingInt(@intCast(i)))), value });
     for (snapshot.limit_used, snapshot.limit_max, snapshot.limit_peak, 0..) |used, max, peak, i| {
-        if (max == 0) continue;
         const name = @tagName(@as(Limit, @fromBackingInt(@intCast(i))));
+        try w.print("f2z_diag_limit_available{{limit=\"{s}\"}} {d}\n", .{ name, @intFromBool(snapshot.limit_available[i]) });
+        if (now) |current| if (snapshot.limit_sampled_at[i]) |sampled| {
+            try w.print("f2z_diag_limit_age_seconds{{limit=\"{s}\"}} {d}\n", .{ name, seconds(current.since(sampled)) });
+        };
+        if (max == 0 or !snapshot.limit_available[i]) continue;
         try w.print("f2z_diag_limit_used{{limit=\"{s}\"}} {d}\nf2z_diag_limit_max{{limit=\"{s}\"}} {d}\nf2z_diag_limit_peak{{limit=\"{s}\"}} {d}\n", .{ name, used, name, max, name, peak });
     }
     for (snapshot.events, 0..) |value, i| try w.print("f2z_diag_events_total{{kind=\"{s}\"}} {d}\n", .{ @tagName(@as(Event, @fromBackingInt(@intCast(i)))), value });
@@ -620,6 +700,13 @@ pub fn writeMetrics(w: *std.Io.Writer) !void {
         "f2z_diag_events_suppressed_total {d}\nf2z_diag_clock_failures_total {d}\nf2z_diag_journal_write_failures_total {d}\nf2z_diag_process_cpu_seconds_total {d}\nf2z_diag_worker_cpu_seconds_total {d}\n",
         .{ snapshot.events_suppressed, snapshot.clock_failures, snapshot.write_failures, seconds(snapshot.process_cpu_ns), seconds(snapshot.worker_cpu_ns) },
     );
+}
+
+fn writeAge(w: *std.Io.Writer, comptime name: []const u8, now: ?shared.clock.Instant, sampled: ?shared.clock.Instant) !void {
+    try w.print("f2z_diag_" ++ name ++ "_available {d}\n", .{@intFromBool(sampled != null and now != null)});
+    if (now) |current| if (sampled) |previous| {
+        try w.print("f2z_diag_" ++ name ++ "_age_seconds {d}\n", .{seconds(current.since(previous))});
+    };
 }
 
 fn seconds(ns: u64) f64 {

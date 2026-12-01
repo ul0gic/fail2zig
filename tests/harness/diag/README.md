@@ -18,9 +18,9 @@ diag-run --scenario NAME --binary PATH --sha256 HEX --check NAME [--minutes N] [
 | `--mode` | Target only. `candidate` (default): side by side with the installed service, in network namespace `f2z-diag` with a copy of its state, its own socket and unit `f2z-diag`, metrics on `172.16.150.253:9108`. `upgrade`: replaces `/usr/local/bin/fail2zig` and restarts `fail2zig` |
 | `--rig` | Run in a rootless user and network namespace on the dev host instead of the target |
 | `--nlmon` | Checks that support it also capture the namespace's netlink traffic (small CPU cost, so leave it off for CPU references) |
-| `--label`, `--out` | Suffix for the run folder name; or an explicit run folder |
+| `--label`, `--out` | Suffix for the run folder name; or an explicit, new run folder. Existing output directories are refused |
 
-Evidence goes to `.project/diag-runs/<UTC time>-[rig-]<scenario>-<check>[-label]/`, with `summary.md` first: its `Result:` line is the check's verdict (`pass`, `fail`, or `info` for a measurement).
+Evidence goes to `.project/diag-runs/<UTC time>-[rig-]<scenario>-<check>[-label]/`, with `summary.md` first. `Outcome:` is `pass`, `info`, `fail` or `incomplete`; `Check result:` preserves the check's own verdict. Exit zero requires `pass` or `info`, successful execution/cleanup and valid required evidence. `info` reports measurements without declaring a performance budget passed. `outcome.json` records problems and artifact hashes.
 
 ### What a target run does
 
@@ -28,14 +28,14 @@ Evidence goes to `.project/diag-runs/<UTC time>-[rig-]<scenario>-<check>[-label]
 2. `pve.py rollback <scenario>`, then `start` if the snapshot is disk-only; waits for SSH (key and option rule from `tech-stack.md`), restarts `systemd-timesyncd` and refuses to go on unless the target clock is within 1 s of the dev host (a memory snapshot resumes up to an hour behind). Both offsets go in `summary.md`.
 3. Takes the target lock, stages the binary and this folder under `/var/tmp/f2z-diag/<run>/`, and runs `lib/target.sh prepare`.
 4. For a `+diag` binary sets `FAIL2ZIG_DIAG_DIR`, where the build writes its JSON-lines event journal.
-5. Runs the check for the window, then collects `status.json`, `jails.json`, the diag JSONL, the unit's journal as `daemon.log`, `support-bundle.json` (a binary without the command records the failure in `support-bundle.err`) and `unit-status.txt`.
-6. Always, even after a failure or Ctrl-C: `pve.py rollback baseline`, `start`, the same clock step, and confirms `fail2zig` is active before writing `summary.md`.
+5. Runs the check for the window, then collects before/after status and diagnostic clock, `jails.json`, raw `metrics.txt`, configuration, host identity, the diag JSONL, the unit's journal as `daemon.log`, `support-bundle.json` (a binary without the command records the failure in `support-bundle.err`) and `unit-status.txt`.
+6. Always, even after a failure or Ctrl-C: `pve.py rollback baseline`, `start`, the same clock step, and requires an active daemon with healthy storage and worker before writing `summary.md`. A failed restore forces a nonzero exit.
 
 A target run takes the window plus 3 to 7 minutes: two rollbacks, and the candidate's start (0.4.7 needed 229 s to install 2,040 bans into the empty `f2z-diag` namespace on `v047-idle-2k-ram`). Nobody else uses the target meanwhile (`tech-stack.md`).
 
 ### What a rig run does
 
-Starts the binary in `unshare --user --map-root-user --net` with two file jails (`portsentry` with maxretry 1, idle `sshd`), state under `.zig-cache/diag-rig/<run>/` (not tmpfs, kept afterwards), socket under `$XDG_RUNTIME_DIR/f2zd/`, metrics on `127.0.0.1:9108` inside the namespace (saved as `metrics.txt`). There is no Grafana data for a rig.
+Starts the binary in private user, network, PID and mount namespaces with two file jails (`portsentry` with maxretry 1, idle `sshd`), state under `.zig-cache/diag-rig/<run>/` (not tmpfs, kept afterwards), socket under `$XDG_RUNTIME_DIR/f2zd.*/`, metrics on `127.0.0.1:9108` inside the namespace (saved as `metrics.txt`). Readiness requires active state and healthy storage/worker within 30 seconds. Target readiness has a 300-second deadline. Rig shutdown allows 30 seconds, then forces termination and fails the run; exiting the PID namespace also removes its remaining children.
 
 ### Examples
 
@@ -58,7 +58,7 @@ Runs N rig runs at once (at most 32), each with its own namespace, state directo
 
 ## Checks
 
-A check is an executable in `checks/`. It runs as root in the daemon's environment, reads these variables, writes its files into `$F2Z_OUT`, and writes one line to `$F2Z_OUT/result.txt` beginning `pass:`, `fail:` or `info:`.
+A check is an executable in `checks/`. It runs as root in the daemon's environment, reads these variables, writes its files into `$F2Z_OUT`, and writes one line to `$F2Z_OUT/result.txt` beginning `pass:`, `fail:`, `incomplete:` or `info:`. A failed or incomplete check also exits nonzero; the outer runner independently verifies its outcome and required artifacts.
 
 | Variable | Meaning |
 |---|---|
@@ -67,12 +67,12 @@ A check is an executable in `checks/`. It runs as root in the daemon's environme
 | `F2Z_BIN`, `F2Z_SOCK`, `F2Z_CONFIG`, `F2Z_UNIT`, `F2Z_PID` | The daemon under test (`F2Z_UNIT` is empty in a rig) |
 | `F2Z_NS_EXEC` | Prefix that runs a command in the daemon's network namespace (`ip netns exec f2z-diag` in candidate mode, empty otherwise) |
 | `F2Z_PORTSENTRY_LOG` | The portsentry jail's log file |
-| `F2Z_STARTED_AT`, `F2Z_READY_AT` | Epoch seconds of the daemon start and of its first status answer |
+| `F2Z_STARTED_AT`, `F2Z_READY_AT` | Epoch seconds of the daemon start and of its first active, healthy status answer |
 | `F2Z_DIAG_DIR`, `F2Z_HARNESS`, `F2Z_OUT` | Diag journal directory; this folder (for `gen/` and `kernel/`); output folder |
 
 | Check | What it does |
 |---|---|
-| `idle` | Drives nothing. Samples daemon CPU and `status` each second, counts readbacks (changes of `confirmed_at_us`), records kernel element counts at both ends and every element add or delete. `info`, or `fail` if the daemon died or storage left `healthy`. Figures in `figures.json` |
+| `idle` | Drives nothing. Samples daemon CPU and `status` each second, counts readbacks (changes of `confirmed_at_us`), records kernel element counts at both ends and every element add or delete. `info` with complete observations; `fail` if the daemon died, left active state, stalled its worker or storage left `healthy`, and `incomplete` for failed status polls or failed kernel collection. Figures in `figures.json` |
 | `upgrade` | Needs `--mode upgrade` on `v047-wall-2040`. Passes when the upgraded daemon reports at least 2,040 active bans and kernel elements, then bans 50 new sources (`198.18.8.41` onward) within the window |
 
 ## Generators (`gen/`)
@@ -91,3 +91,37 @@ Run as root inside the daemon's namespace (prefix `$F2Z_NS_EXEC`).
 - `kernel/nft-count` prints `table set elements` for every set of every `f2z_*` table (`nft -j list ruleset`).
 - `kernel/nft-watch SECONDS` streams `nft monitor elements` with an epoch timestamp per line. The daemon's adds show as `create element`.
 - `kernel/nlmon-capture SECONDS OUT.pcap` creates an `nlmon` interface, runs `tcpdump -s 256` on it and prints the packet count. It works on f2z-target and in the rootless rig on the dev host; it exits 3 when the `nlmon` module cannot be loaded.
+
+## Reading the diagnostic evidence
+
+Build with `-Ddiag=true`. Normal builds compile out these measurement hooks. Release signals reject diagnostics; CI and the release workflow independently run `check-no-diag` on the produced binaries. Existing ordinary status and monitoring interfaces remain available.
+
+| Signal | Meaning and limits |
+|---|---|
+| `file_records_total` | Acknowledged data records, excluding source checkpoints. Includes an acknowledged prefix when the rest of a batch fails. The polling progress return stays 0/1 |
+| `readback_attempts_total` / `readbacks_total` | Started direct audits / all accepted inventories after validation and recount, including effect-operation readbacks. An accepted inventory can still reveal missing effects that need repair |
+| `verifications_total` | Completed effect-view verification. Use ordinary status and independent kernel/packet observations for protection claims |
+| `snapshot_age_seconds` | Real monotonic age computed when scraped; continues increasing if HTTP serves a frozen worker snapshot. Availability is explicit |
+| `readback_age_seconds` / `readback_real_interval_ms` | Real age of the last accepted audit / selected interval adjusted for the diagnostic clock rate. Event mode usually selects 60 processing-clock seconds; fallback polling selects five |
+| `verification_age_seconds` | Real age of completed effect verification; it is not a promise that no mutation has happened since |
+| `limit_used{limit="memory_reservations"}` | Current modeled ledger charges against the configured limit. `memory_reserved_peak_bytes` preserves the ledger peak; `rss_bytes` measures residency separately |
+| `limit_used{limit="state_pages"}` | Used plus owed pages against the existing intake capacity line. `state_allocated_pages` / `state_max_pages` describe physical allocation and its hard maximum separately. Next-operation demand and reopen hysteresis also affect admission; ordinary status is authoritative |
+| `limit_available` / `limit_age_seconds` | Whether the latest sample succeeded / real time since its last success. Failed values are omitted, not presented as fresh zeroes |
+| `limit_samples_failed_total` | Sampling failures. Consistency queries retain their separate checks/skips counters and existing SQL budgets |
+| `section="diagnostics"` | Existing publication and diagnostic SQL work. This is partial observer attribution, not total instrumentation overhead |
+| `events_suppressed_total` | Detail reports suppressed by the shared per-kind cap of eight per ten-second window; event totals still count every observed event |
+| `journal_enabled` / `journal_write_failures_total` | Local journal availability and failures, including open/type/permission failures. Journals require regular files and mode 0600; writes remain synchronous |
+
+Names above omit the `f2z_diag_` prefix. All age fields use real time, even with an accelerated policy clock. Before/after clock files record mode, rate and regressions. A final summary and stop record are written when the collector detaches, including orderly short runs; a crash or forced kill can still lose that tail. Pre-worker startup phases and event-loop CPU remain outside section attribution.
+
+`run.json` records binary SHA-256, runner revision, harness hashes, scenario, window and observer choices; `source.patch` preserves tracked runner-tree changes. A binary hash does not establish its source revision: `candidate_source_commit` is unknown unless supplied by separate build provenance. Keep the build command, source patch and candidate hash together. Configuration and candidate-state hashes are private evidence and may contain sensitive deployment information; run directories use mode 0700. The candidate namespace copies state with the baseline frozen; upgrade mode keeps the named scenario and baseline status as the starting-state identity.
+
+The runner requires diagnostic snapshots within five real seconds, matching the existing worker-stall diagnostic threshold, valid clock JSON, and a usable local journal. A deliberately degraded investigation may finish `fail` or `incomplete`; its artifacts remain useful. An idle run produces `info`, never a universal timing or CPU pass. Hosted diagnostic-runtime coverage and target restore behavior need their own observed evidence; a marker scan alone does not prove them.
+
+## Choosing the smallest useful instrument
+
+Start with one bounded run at clock rate 1, its local evidence bundle, and ordinary status. Netdata supplies host CPU, I/O and pressure context; its executable-name group can include the baseline, candidate and CLI processes, so attribute candidate cost by PID/thread or cgroup.
+
+Use a short symbolized `perf` capture on the candidate when CPU is unexplained; retain the unstripped binary and its hash. Add each observer separately when comparing costs.
+
+For enforcement latency, reuse `tests/harness/acceptance/enforcement/` and its independent kernel/packet observations. Section percentiles cannot be added into an end-to-end percentile. Validate ordinary builds too: diagnostic clocks and observer work can change scheduling and hide races. No cost budget or ceiling-overhead claim follows from an empty local rig.

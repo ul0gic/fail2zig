@@ -113,7 +113,7 @@ pub const Source = union(enum) {
                 .internal => return 0,
             };
             if (delivered == 0) break;
-            if (comptime build_options.diag) diag_mod.count(if (self == .file) .file_records else .journal_records, delivered);
+            if (comptime build_options.diag) if (self == .journal) diag_mod.count(.journal_records, delivered);
             admitted += delivered;
         }
         if (comptime build_options.diag) if (turns == ingest_burst) diag_mod.count(.ingest_full_bursts, 1);

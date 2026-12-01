@@ -53,6 +53,13 @@ pub fn Methods(comptime Coordinator: type) type {
             var waiting_sources: u32 = 0;
             for (self.jails) |*jail| waiting_sources += @intFromBool(capacityWaiting(jail));
             self.metrics_state.setCapacity(footprint.capacity_pages, footprint.owed_pages, self.store.intake_closed, waiting_sources);
+            if (comptime build_options.diag) {
+                diag_mod.gauge(.state_allocated_pages, footprint.pages);
+                diag_mod.gauge(.state_max_pages, footprint.max_pages);
+                if (footprint.owed_pages) |owed| {
+                    diag_mod.limit(.state_pages, footprint.used_pages +| owed, footprint.capacity_pages);
+                } else diag_mod.limitUnavailable(.state_pages);
+            }
             self.mutex.lockUncancelable(shared.runtime.io());
             if (sample) |value| self.published_pool.sample = value;
             self.published_pool.pending = sample == null;
