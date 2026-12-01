@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Verifies effect recovery on an existing state file and the kernel firewall: owner refusals, stale evidence, drift and rollback.
+// Does:  Verifies effect recovery on an existing state file and kernel firewall, including restoration of a previously confirmed batch.
 // Holds: It refuses to run unless F2Z_NATIVE_PARENT_NETNS names a namespace other than the current network namespace.
 
 const std = @import("std");
@@ -18,14 +18,19 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 3) return error.InvalidArguments;
     const legacy = std.mem.eql(u8, args[1], "legacy");
     const drift = std.mem.eql(u8, args[1], "drift");
+    const batch = std.mem.eql(u8, args[1], "batch");
     const rollback = std.mem.eql(u8, args[1], "rollback");
-    if (!legacy and !drift and !rollback and !std.mem.eql(u8, args[1], "reject")) return error.InvalidArguments;
+    if (!legacy and !drift and !batch and !rollback and !std.mem.eql(u8, args[1], "reject")) return error.InvalidArguments;
     var ns: [std.fs.max_path_bytes]u8 = undefined;
     const parent_ns = sys.getenv("F2Z_NATIVE_PARENT_NETNS") orelse return error.NamespaceRequired;
     if (std.mem.eql(u8, ns[0..try std.Io.Dir.readLinkAbsolute(init.io, "/proc/self/ns/net", &ns)], parent_ns)) return error.NamespaceRequired;
     var store = try Store.openExisting(allocator, args[2]);
     defer store.close();
-    if (drift) return verifyDrift(&store);
+    if (batch) {
+        store.runtime_path = args[2];
+        try store.configureRuntimeLimits();
+    }
+    if (drift or batch) return verifyRuntime(&store, batch);
     if (rollback) return verifyRepairRollback(&store);
     const installation = try store.readInstallation() orelse return error.MissingInstallation;
     var entries: [effects.max_page]effects.Entry = undefined;
@@ -100,7 +105,7 @@ const HeldClock = struct {
     }
 };
 
-fn verifyDrift(store: *Store) !void {
+fn verifyRuntime(store: *Store, batch: bool) !void {
     if (comptime @hasDecl(engine, "native_effect_runtime")) {
         const runtime = engine.native_effect_runtime;
         const Name = engine.core.native_detection_record.Name;
@@ -123,7 +128,8 @@ fn verifyDrift(store: *Store) !void {
         try manager.inspector.subscribe();
         manager.events_subscribed = manager.inspector.subscribed();
         manager.verify_interval_ns = 60 * std.time.ns_per_s;
-        try advance(manager, bindings[0..count]);
+        if (batch) return verifyBatch(store, manager, bindings[0..count]);
+        try advance(manager, bindings[0..count], 10);
         if (!manager.events_subscribed or !manager.events_healthy) return error.EventSubscriptionRequired;
         const held = manager.inventory orelse return error.MissingInventory;
         const entry = for (manager.live[0..manager.count]) |candidate| {
@@ -143,7 +149,7 @@ fn verifyDrift(store: *Store) !void {
         defer removed.deinit();
         if (removed != .verified or !removed.verified.changed) return error.ExpectedExternalRemoval;
         shared.clock.sleep(2 * std.time.ns_per_ms);
-        try advance(manager, bindings[0..count]);
+        try advance(manager, bindings[0..count], 10);
         if (!manager.appliedKey(entry.scope_key, shared.clock.microTimestamp())) return error.ProtectionNotRestored;
         var restored = try inspector.inspect();
         defer restored.deinit();
@@ -158,12 +164,73 @@ fn verifyDrift(store: *Store) !void {
     } else return error.RuntimeApiUnavailable;
 }
 
+fn verifyBatch(store: *Store, manager: anytype, bindings: anytype) !void {
+    const expected = try store.integer("SELECT count(*) FROM native_effects WHERE lease_kind<>0;");
+    const confirmed = try store.integer(
+        "SELECT count(*) FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id " ++
+            "WHERE e.lease_kind<>0 AND i.status=3 AND EXISTS " ++
+            "(SELECT 1 FROM confirmation_markers m JOIN effect_owners o USING(scope_key,jail,decision_id) WHERE m.scope_key=e.scope_key AND o.lease_kind<>0);",
+    );
+    if (expected - 1 <= Store.attribution_batch or confirmed != expected) return error.ExpectedPreviouslyConfirmedBatch;
+    try manager.admit();
+    {
+        var empty = try manager.inspector.inspect();
+        defer empty.deinit();
+        if (empty.state != .owned or empty.entries.len != 0) return error.ExpectedEmptyOwnedFirewall;
+    }
+    // Why: Keeping one interior host in the kernel makes the acknowledged indices skip a live entry.
+    const kept_key = blk: {
+        var row = try store.statement("SELECT scope_key FROM native_effects WHERE lease_kind<>0 ORDER BY scope_key LIMIT 1 OFFSET 32;");
+        defer row.deinit();
+        if (!try row.row()) return error.MissingEffect;
+        break :blk try Store.effectBlob(&row, 0, 32);
+    };
+    {
+        const kept = try store.readEffect(kept_key, manager.installation) orelse return error.MissingEffect;
+        var result = try manager.inspector.applyExact(manager.token(kept, kept.desired), .{ .wall_us = shared.clock.microTimestamp() });
+        defer result.deinit();
+        if (result != .verified or !result.verified.changed) return error.ExpectedOneInstalledHost;
+    }
+    const started = shared.clock.microTimestamp();
+    const revision = try store.integer("SELECT revision FROM effect_clock WHERE singleton=1;");
+    try advance(manager, bindings, 180);
+    if (manager.counters.acknowledged_batches == 0) return error.ExpectedAcknowledgedBatch;
+    const revisions = try store.integer("SELECT revision FROM effect_clock WHERE singleton=1;") - revision;
+    var kernel = try manager.inspector.inspect();
+    defer kernel.deinit();
+    if (kernel.state != .owned or kernel.entries.len != @as(usize, @intCast(expected))) return error.KernelBatchIncomplete;
+    const now = shared.clock.microTimestamp();
+    for (manager.live[0..manager.count]) |entry| {
+        if (entry.desired == .absent) continue;
+        if (!entry.desired.live(now) or entry.status != .applied or try kernel.find(entry.scope.canonical) == null) return error.KernelBatchIncomplete;
+    }
+    var receipts = try store.statement(
+        "SELECT count(*) FROM native_effects e JOIN effect_intents i ON i.intent_id=e.intent_id WHERE e.lease_kind<>0 AND e.scope_key<>?2 " ++
+            "AND i.status=3 AND i.observed_us>=?1 AND EXISTS (SELECT 1 FROM effect_observations o WHERE o.intent_id=i.intent_id " ++
+            "AND o.observed_us=i.observed_us AND o.dispatch_us=i.dispatch_us AND o.fingerprint=i.fingerprint " ++
+            "AND o.outcome=i.status AND o.state_kind=e.lease_kind AND o.deadline_us IS e.deadline_us);",
+    );
+    defer receipts.deinit();
+    try receipts.int(1, started);
+    try receipts.blob(2, &kept_key);
+    if (!try receipts.row() or try receipts.signed(0) != expected - 1) return error.MissingRecoveryReceipt;
+    var stdout = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
+    try stdout.interface.print("ready=true kernel_entries={d} fresh_receipts={d} effect_revisions={d} acknowledged_batches={d}\n", .{ expected, expected - 1, revisions, manager.counters.acknowledged_batches });
+}
+
 fn verifyOwnerRefusals(store: *Store, entry: effects.Entry) !void {
     var owners: [effects.max_page]effects.Owner = undefined;
     const count = try store.effectOwners(entry.scope_key, entry.revision, &owners);
     const owner = for (owners[0..count]) |candidate| {
         if (candidate.lease != .absent) break candidate;
     } else return error.MissingLiveOwner;
+    var empty: [0]effects.Owner = .{};
+    if (store.effectOwners(entry.scope_key, entry.revision - 1, &empty)) |_| return error.StaleOwnerRevisionAccepted else |failure| {
+        if (failure != error.StaleEffect) return failure;
+    }
+    if (store.effectOwners(entry.scope_key, entry.revision, &empty)) |_| return error.OwnerOutputTruncated else |failure| {
+        if (failure != error.EffectCapacity) return failure;
+    }
     const revision = try store.integer("SELECT revision FROM effect_clock;");
     var generation = owner.generation;
     generation[0] ^= 1;
@@ -206,9 +273,9 @@ fn verifyRepairRollback(store: *Store) !void {
     } else return error.RepairApiUnavailable;
 }
 
-fn advance(manager: anytype, bindings: anytype) !void {
+fn advance(manager: anytype, bindings: anytype, timeout_s: u64) !void {
     var timer = try shared.clock.Timer.start();
-    while (timer.read() < 10 * std.time.ns_per_s) {
+    while (timer.read() < timeout_s * std.time.ns_per_s) {
         const slice = manager.runSlice(bindings, .{ .max_steps = 32 }, null);
         switch (slice.outcome) {
             .fatal => |failure| return failure,

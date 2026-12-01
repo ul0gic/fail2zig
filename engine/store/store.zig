@@ -972,6 +972,8 @@ pub const Store = struct {
     pub const reconcileLiveOwners = EffectsMethods.reconcileLiveOwners;
     pub const decodeEffect = EffectsMethods.decodeEffect;
     pub const readEffect = EffectsMethods.readEffect;
+    pub const EffectWithOwners = EffectsMethods.EffectWithOwners;
+    pub const readEffectWithOwners = EffectsMethods.readEffectWithOwners;
     pub const effectPage = EffectsMethods.effectPage;
     pub const readOwners = EffectsMethods.readOwners;
     pub const effectOwners = EffectsMethods.effectOwners;
@@ -1203,6 +1205,10 @@ pub const Store = struct {
     }
     pub fn usable(self: *Store) Error!void {
         if (self.reopen_required) return error.ReopenRequired;
+    }
+    pub fn canRetryInterrupted(self: *const Store, failure: anyerror) bool {
+        // Why: A failed rollback or an uncertain COMMIT requires reopening the handle before any retry.
+        return failure == error.Interrupted and !self.reopen_required and self.api.get_autocommit(self.db) != 0;
     }
     pub fn rollback(self: *Store) void {
         self.work_remaining = 1000;
