@@ -709,7 +709,7 @@ the first external bug report (#45).
 ### Features {feat}
 
 - `firewall` **Explicit observe-only operation when no firewall is available.**
-  `on_no_backend = "fail-closed" | "log-only"` (default `fail-closed`, ADR-007). With
+  `on_no_backend = "fail-closed" | "log-only"` (default `fail-closed`). With
   `log-only`, a host with no usable backend runs `DEGRADED` observe-only instead of
   exiting; the cause (missing `CAP_NET_ADMIN`, no nf_tables, transient) is in `status`,
   `/api/status`, `/metrics` and the event stream. A config whose jails are all log-only
@@ -717,7 +717,7 @@ the first external bug report (#45).
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `recidive` **Repeat offenders escalate without a separate log file.** `recidive` is
   fed in-process from confirmed enforced bans in the other jails via a new `internal`
-  source (ADR-013). No log file, no `logpath`; the shipped default config escalates
+  source. No log file, no `logpath`; the shipped default config escalates
   repeat offenders for the first time.
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `config` **Configuration errors point to the exact location.** Errors carry
@@ -729,14 +729,14 @@ the first external bug report (#45).
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `release` **MIPS binaries join the release targets.** `mips-linux-musleabi` and
   `mipsel-linux-musleabi` static binaries (soft-float MIPS32r2), built and smoke-tested
-  under qemu in CI (ADR-012). No real-hardware report yet; `install.sh` detects both
+  under qemu in CI. No real-hardware report yet; `install.sh` detects both
   byte orders. ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 
 ### Performance {perf}
 
 - `journald` **Journald polling stays off the blocking path.** journald polling no
   longer blocks the event loop: `journalctl` runs as a non-blocking child on the loop,
-  no threads added (ADR-011). IPC p99 under journald load **4 ms** (was 21 ms).
+  no threads added. IPC p99 under journald load **4 ms** (was 21 ms).
   ([d45a91d](https://github.com/ul0gic/fail2zig/commit/d45a91d))
 - `ipc` **Status requests return faster.** Status round-trip p99 **under 1 ms** (was 3–6
   ms): client and response buffers are pooled at startup instead of mapped per
