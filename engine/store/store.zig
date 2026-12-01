@@ -1316,9 +1316,8 @@ pub const Stmt = struct {
             return;
         };
         const resetStatement = @extern(*const fn (*Statement) callconv(.c) c_int, .{ .name = "sqlite3_reset" });
-        const clearBindings = @extern(*const fn (*Statement) callconv(.c) c_int, .{ .name = "sqlite3_clear_bindings" });
         _ = resetStatement(self.ptr);
-        _ = clearBindings(self.ptr);
+        _ = self.clearBindings();
         slot.in_use = false;
     }
     // Why: A null destructor is SQLITE_STATIC (sqlite3.h): SQLite keeps the pointer, so bound bytes must outlive every step.
@@ -1367,9 +1366,18 @@ pub const Stmt = struct {
     }
     pub fn reset(self: *Stmt) Error!void {
         const resetStatement = @extern(*const fn (*Statement) callconv(.c) c_int, .{ .name = "sqlite3_reset" });
-        const clearBindings = @extern(*const fn (*Statement) callconv(.c) c_int, .{ .name = "sqlite3_clear_bindings" });
         try self.store.check(resetStatement(self.ptr));
-        try self.store.check(clearBindings(self.ptr));
+        try self.store.check(self.clearBindings());
+    }
+    fn clearBindings(self: *Stmt) c_int {
+        const parameterCount = @extern(*const fn (*Statement) callconv(.c) c_int, .{ .name = "sqlite3_bind_parameter_count" });
+        const clearAll = @extern(*const fn (*Statement) callconv(.c) c_int, .{ .name = "sqlite3_clear_bindings" });
+        // Why: sqlite3_clear_bindings expires every value-sensitive plan, but a NULL bind replans only when that value matters (sqlite3.c).
+        var index = parameterCount(self.ptr);
+        while (index > 0) : (index -= 1) {
+            if (self.store.api.bind_null(self.ptr, index) != 0) return clearAll(self.ptr);
+        }
+        return 0;
     }
     pub fn boundedBytes(self: *Stmt, column: c_int, maximum: usize) Error![]const u8 {
         const value = try self.bytes(column);

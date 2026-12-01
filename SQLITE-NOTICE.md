@@ -1,16 +1,16 @@
 # Embedded SQLite notice
 
-fail2zig statically embeds the unmodified upstream SQLite 3.53.4 amalgamation.
-It was downloaded on 2026-09-11 from the
-[official SQLite archive](https://sqlite.org/2026/sqlite-amalgamation-3530400.zip).
+fail2zig statically embeds the unmodified upstream SQLite 3.54.1 amalgamation.
+It was downloaded on 2026-12-01 from the
+[official SQLite archive](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip).
 The archive SHA3-256 published by SQLite is:
 
-`628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e`
+`92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30`
 
 Retained upstream files and SHA-256 identities:
 
-- `sqlite3.c`: `b1dd5d74ec7f29055a6684fa06fb3c2f6821c87dd38f9a458dfd2e8a1db28189`
-- `sqlite3.h`: `919e7f2e8ed1d8f56ac17b412b8971c76aa5d1a879752cc6058f75e7d5910e1d`
+- `sqlite3.c`: `0c657666d819f261cc4007526ad57e1669de9949df7a8ea847aa284a2bf0ee52`
+- `sqlite3.h`: `d6c84557261893439b341d2e6c35187ae3ea24fbfd843ad94616f72d89242b8c`
 
 SQLite is dedicated to the public domain. Its upstream notice is available at
 [sqlite.org/copyright.html](https://sqlite.org/copyright.html). The embedded
