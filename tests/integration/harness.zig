@@ -15,6 +15,13 @@ const protocol = shared.protocol;
 
 pub const default_daemon_path = "zig-out/bin/fail2zig";
 
+pub fn privateStateTmpDir() !std.testing.TmpDir {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    errdefer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    return tmp;
+}
+
 pub const HarnessError = error{
     DaemonBinaryMissing,
     ClientBinaryMissing,
@@ -71,7 +78,7 @@ pub const Harness = struct {
         }
         if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = try privateStateTmpDir();
         errdefer tmp.cleanup();
 
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;

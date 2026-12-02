@@ -20,7 +20,8 @@ pub const hysteresis_pages: u64 = 1_024;
 pub const owed_work_schema: i64 = 29;
 
 // Why: SQLITE_DEFAULT_PAGE_SIZE is 4096 (vendor/sqlite/sqlite3.c:14904) and the store never sets page_size.
-const page_bytes: u64 = 4096;
+pub const page_bytes: u64 = 4096;
+pub const cache_kib = 32 * 1024;
 // Why: A table leaf keeps at most the usable size less 35 bytes of payload before spilling to overflow pages (sqlite3.c:76668).
 const max_local_bytes: u64 = page_bytes - 35;
 // Why: Each overflow page carries the usable size less its 4-byte next-page pointer (sqlite3.c:74664).

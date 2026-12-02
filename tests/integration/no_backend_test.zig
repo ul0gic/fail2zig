@@ -4,6 +4,7 @@
 // Holds: No case changes the host firewall: each runs unprivileged, with an empty or stub PATH, or inside `unshare -Urn`.
 
 const std = @import("std");
+const harness = @import("harness.zig");
 const io = std.testing.io;
 const shared = @import("shared");
 const sys = @import("shared").sys;
@@ -320,7 +321,7 @@ const Scenario = struct {
         if (builtin.os.tag != .linux) return error.SkipZigTest;
         std.Io.Dir.cwd().access(io, daemon_path, .{}) catch return error.SkipZigTest;
 
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = try harness.privateStateTmpDir();
         errdefer tmp.cleanup();
 
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;

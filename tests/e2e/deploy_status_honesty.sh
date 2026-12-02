@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves the installed daemon reports the journal source for a journald jail and keeps its lifetime ban total across a restart.
+# Does:  Proves the installed daemon reports a jail's journal source and its retained ban confirmations across a restart.
 # Holds: The shipped unit must be byte-identical to the installed one and an already active unit is never clobbered without --force.
 
 set -euo pipefail
@@ -87,7 +87,20 @@ cleanup() {
 trap cleanup EXIT
 
 
-status_field() { "$CLIENT" status --output plain 2>/dev/null | awk -F'\t' -v k="$1" '$1==k{print $2; exit}'; }
+status_field() { "$CLIENT" "${@:2}" status --output plain 2>/dev/null | awk -F'\t' -v k="$1" '$1==k{print $2; exit}'; }
+
+wait_for_retained_total() {
+  local minimum="$1" deadline=$((SECONDS + 10)) remaining total
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    if total="$(status_field total_bans --timeout "$((remaining * 1000))")" &&
+        [ "$total" -ge "$minimum" ] 2>/dev/null; then
+      printf '%s\n' "$total"
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
 
 jail_source() { "$CLIENT" jails --output plain 2>/dev/null | awk -F'\t' -v j="$1" '$1==j{print $9; exit}'; }
 
@@ -149,30 +162,22 @@ log "applying a typed manual ban on ${JAIL}"
 wait_for_ban "$JAIL" || fail "manual ban did not become active on ${JAIL}"
 pass "drove a typed ban on ${JAIL}"
 
-TOTAL_PRE="$(status_field total_bans)"
+TOTAL_PRE="$(wait_for_retained_total 1)" || fail "retained total_bans did not reach 1 after the manual ban"
 ACTIVE_PRE="$(status_field active_bans)"
 JAILS_PRE="$(status_field jails_active)"
-[ -n "$TOTAL_PRE" ]  || fail "status 'total_bans' missing/empty (rollup not populated)"
 [ -n "$JAILS_PRE" ]  || fail "status 'jails_active' missing/empty (rollup not populated)"
 [ "$JAILS_PRE" -ge 1 ] 2>/dev/null || fail "jails_active=${JAILS_PRE} (expected >=1)"
-[ "$TOTAL_PRE" -ge 1 ] 2>/dev/null || fail "total_bans=${TOTAL_PRE} after a ban (expected >=1)"
 pass "rollups populated: total_bans=${TOTAL_PRE} active_bans=${ACTIVE_PRE} jails_active=${JAILS_PRE}"
 
-log "restarting $UNIT (Total must persist and stay >= Active)"
+log "restarting $UNIT to check retained confirmations and active bans"
 systemctl restart "$UNIT" || fail "systemctl restart failed"
 settle_ready || fail "service did not become ready after restart"
 sleep 1
 
-TOTAL_POST="$(status_field total_bans)"
 ACTIVE_POST="$(status_field active_bans)"
-[ -n "$TOTAL_POST" ]  || fail "status 'total_bans' missing after restart"
 [ -n "$ACTIVE_POST" ] || fail "status 'active_bans' missing after restart"
 [ "$ACTIVE_POST" -ge 1 ] 2>/dev/null || fail "active_bans=${ACTIVE_POST} after restart (ban not restored?)"
-if [ "$TOTAL_POST" -lt "$ACTIVE_POST" ] 2>/dev/null; then
-  fail "total_bans=${TOTAL_POST} < active_bans=${ACTIVE_POST} after restart"
-fi
-[ "$TOTAL_POST" -ge 1 ] 2>/dev/null || fail "total_bans reset to ${TOTAL_POST} on restart"
-pass "after restart: total_bans=${TOTAL_POST} >= active_bans=${ACTIVE_POST}, lifetime persisted"
+TOTAL_POST="$(wait_for_retained_total "$ACTIVE_POST")" || fail "retained total_bans did not reach active_bans=${ACTIVE_POST} after restart"
+pass "after restart: retained total_bans=${TOTAL_POST} >= active_bans=${ACTIVE_POST}"
 
 log "ALL STATUS-HONESTY ASSERTIONS PASSED"
-exit 0

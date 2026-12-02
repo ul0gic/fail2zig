@@ -317,6 +317,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    @import("store/sqlite_page_allocator.zig").install() catch |err|
+        std.log.warn("SQLite page allocator unavailable, using the default allocator: {s}", .{@errorName(err)});
     try runDaemon(heap, &cfg, opts.config_path);
 }
 

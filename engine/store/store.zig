@@ -447,7 +447,7 @@ pub const Store = struct {
     }
     pub fn configureRuntimeLimits(self: *Store) Error!void {
         configureHeapLimit();
-        try self.exec("PRAGMA cache_size=-32768; PRAGMA wal_autocheckpoint=0;");
+        try self.exec(std.fmt.comptimePrint("PRAGMA cache_size=-{d}; PRAGMA wal_autocheckpoint=0;", .{budget.cache_kib}));
         try self.configurePageLimit();
         if (self.statement_cache == null) {
             const cache = try self.allocator.create([statement_cache_slots]CachedStatement);

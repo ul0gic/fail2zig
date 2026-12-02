@@ -37,9 +37,20 @@ bans that expire can take it above 65,536 for a while
 | `native_memory_ceiling_mb` | 512     | Native admission budget; the 65,536-ban plan is about 337 MiB with two enforcing jails. |
 | `native_fd_ceiling`        | 8192    | Descriptor admission budget; at start the soft open-file limit is raised toward it, never past the hard limit. |
 
-SQLite has its own bounded heap of 64 MiB, counted in the admission figure, with
-a 32 MiB page cache inside it. Stored retry rows are bounded at the tracking limit
-plus 65,536, which is 131,072 by default.
+SQLite has a 64 MiB hard limit on its live allocations and a 32 MiB page-cache
+target within that limit. Both ordinary allocations and page buffers count
+toward the same heap total.
+
+On Linux with 4 KiB system pages, the daemon can pack fifteen 4,368-byte
+buffers into sixteen pages. It reserves 32 MiB of virtual address space and
+touches pages as slots are used. When the last slot using a page is freed, the
+daemon asks the kernel to discard that page. SQLite uses its original allocator
+for other sizes, when all slots are occupied, or when the platform cannot
+support this layout. A failed discard also sends new allocations to the original
+allocator. OS page rounding and allocator bookkeeping contribute to process RSS.
+
+Stored retry rows are bounded at the tracking limit plus 65,536, which is
+131,072 by default.
 
 Adding sources or native rules can change the admitted plan. A syntactically valid
 configuration can still fail runtime admission; inspect the reported cause rather

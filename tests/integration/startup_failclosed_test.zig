@@ -4,6 +4,7 @@
 // Holds: Each refusal case asserts a literal exit class and cause text, and the cases that retain state compare its bytes before and after.
 
 const std = @import("std");
+const harness = @import("harness.zig");
 const io = std.testing.io;
 const shared = @import("shared");
 const sys = @import("shared").sys;
@@ -273,7 +274,7 @@ const Scenario = struct {
         if (builtin.os.tag != .linux) return error.SkipZigTest;
         std.Io.Dir.cwd().access(io, daemon_path, .{}) catch return error.SkipZigTest;
 
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = try harness.privateStateTmpDir();
         errdefer tmp.cleanup();
 
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
