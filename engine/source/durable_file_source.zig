@@ -15,6 +15,7 @@ const group_commit = @import("../store/group_commit.zig");
 const cursor_bytes = @import("../store/store.zig").Limits.cursor_bytes;
 const ReceiptIdentity = @import("../store/store.zig").ReceiptIdentity;
 const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const matchComponent = @import("file_discovery.zig").matchComponent;
 pub const expandGlob = @import("file_discovery.zig").expandGlob;
 pub const FileSet = @import("file_set.zig").FileSet;
@@ -94,6 +95,19 @@ pub const Resume = struct {
     prefix_len: u8,
     prefix_hash: [32]u8,
     observed_size: ?u64 = null,
+    oversized_rejections: u64 = 0,
+
+    pub fn jsonStringify(self: Resume, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Resume).@"struct".field_names) |name| {
+            // Why: Existing pending receipts compare the serialized cursor byte for byte, including its null fields.
+            if (!std.mem.eql(u8, name, "oversized_rejections") or self.oversized_rejections != 0) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const LossReason = enum(u8) { truncated = 1, rotated_unread_removed = 2, replaced = 3 };
@@ -151,6 +165,7 @@ pub fn prefixDigest(file: std.Io.File, length: u8) ![32]u8 {
 pub fn restartedIncarnation(file: std.Io.File, committed: Resume) !Resume {
     var next = try FileSource.newResume(file, 0, committed.framing, committed.start);
     next.codec_configuration_hash = committed.codec_configuration_hash;
+    next.oversized_rejections = committed.oversized_rejections;
     return next;
 }
 
@@ -211,6 +226,39 @@ pub const FileSource = struct {
         iterator: std.Io.Dir.Iterator,
         visited: usize = 0,
     };
+    const FileObservation = struct {
+        size: u64,
+        mtime: std.Io.Timestamp,
+
+        fn from(stat: std.Io.File.Stat) FileObservation {
+            return .{ .size = stat.size, .mtime = stat.mtime };
+        }
+
+        fn rewritten(self: FileObservation, stat: std.Io.File.Stat) bool {
+            return stat.size < self.size or (stat.size == self.size and stat.mtime.nanoseconds != self.mtime.nanoseconds);
+        }
+    };
+    pub const TailSearch = struct {
+        initial_eof: u64,
+        before: u64,
+        observed: FileObservation,
+    };
+    const Oversized = struct {
+        observed: FileObservation,
+        bytes: u64 = 0,
+        hash: Sha256 = Sha256.init(.{}),
+        prefix: [64]u8 = undefined,
+
+        fn consume(self: *Oversized, bytes: []const u8) void {
+            if (self.bytes < self.prefix.len) {
+                const start: usize = @intCast(self.bytes);
+                const len = @min(self.prefix.len - start, bytes.len);
+                @memcpy(self.prefix[start..][0..len], bytes[0..len]);
+            }
+            self.hash.update(bytes);
+            self.bytes += bytes.len;
+        }
+    };
     allocator: Allocator,
     path: []const u8,
     source_id: []const u8,
@@ -221,6 +269,9 @@ pub const FileSource = struct {
     baseline_committed: bool = false,
     in_operation: bool = false,
     pending_eof_check: bool = false,
+    tail_search: ?TailSearch = null,
+    oversized: ?Oversized = null,
+    last_oversized_notice_ms: ?u64 = null,
     framing: Framing = .bytes,
     max_record_bytes: usize = 1024 * 1024,
     frame_callback: ?records.FrameCallback = null,
@@ -401,9 +452,15 @@ pub const FileSource = struct {
         }
         self.committed = next;
         self.baseline_committed = false;
+        self.oversized = null;
+        self.tail_search = null;
     }
 
     fn lostOrRestarted(self: *FileSource, file: std.Io.File, r: Resume, observed: Observed) !void {
+        if (self.tail_search != null and observed.device == r.device and observed.inode == r.inode) {
+            _ = try self.rebaseInitialTail(file, try file.stat(shared.runtime.io()));
+            return;
+        }
         const kind = classify(r, observed);
         if (self.policy == .restart) if (restartReason(kind)) |reason| return self.restartOn(file, observed, reason);
         return self.continuityLost(kind, observed);
@@ -546,13 +603,17 @@ pub const FileSource = struct {
             if (fingerprint == null or r.device != stat.dev or r.inode != stat.ino or stat.size < 0 or @as(u64, @intCast(stat.size)) < r.offset or !std.mem.eql(u8, &fingerprint.?, &r.prefix_hash))
                 try self.lostOrRestarted(f, r, observed);
         } else {
-            const offset: u64 = if (self.start == .tail) @intCast(stat.size) else 0;
-            if (self.native_encoding) |encoding| if (offset % encoding.width() != 0) {
-                self.health = .malformed_record;
-                return error.MisalignedOffset;
-            };
-            self.committed = try newResume(f, offset, self.framing, self.start);
+            if (self.start == .tail and self.frame_callback != null and stat.size > 0) return error.UnsupportedFramingBoundary;
+            self.committed = try newResume(f, 0, self.framing, self.start);
             self.committed.?.codec_configuration_hash = self.codec_configuration_hash;
+            if (self.start == .tail and stat.size > 0) {
+                const end: u64 = @intCast(stat.size);
+                self.tail_search = .{
+                    .initial_eof = end,
+                    .before = end - end % self.framing.width(),
+                    .observed = .{ .size = end, .mtime = .{ .nanoseconds = @as(i96, stat.mtim.sec) * std.time.ns_per_s + stat.mtim.nsec } },
+                };
+            }
         }
         self.file = f;
         self.awaiting_path = false;
@@ -722,15 +783,17 @@ pub const FileSource = struct {
         };
     }
 
-    const Mark = struct { committed: ?Resume, baseline_committed: bool, in_operation: bool, pending_eof_check: bool };
+    const Mark = struct { committed: ?Resume, baseline_committed: bool, in_operation: bool, pending_eof_check: bool, tail_search: ?TailSearch };
     fn mark(self: *const FileSource) Mark {
-        return .{ .committed = self.committed, .baseline_committed = self.baseline_committed, .in_operation = self.in_operation, .pending_eof_check = self.pending_eof_check };
+        return .{ .committed = self.committed, .baseline_committed = self.baseline_committed, .in_operation = self.in_operation, .pending_eof_check = self.pending_eof_check, .tail_search = self.tail_search };
     }
     fn rewind(self: *FileSource, to: Mark) void {
         self.committed = to.committed;
         self.baseline_committed = to.baseline_committed;
         self.in_operation = to.in_operation;
         self.pending_eof_check = to.pending_eof_check;
+        self.tail_search = to.tail_search;
+        self.oversized = null;
     }
     const BatchCollector = struct {
         source: *FileSource,
@@ -766,6 +829,7 @@ pub const FileSource = struct {
             if (record.kind == .checkpoint) {
                 self.marks[self.count] = self.source.mark();
                 self.marks[self.count].baseline_committed = true;
+                self.marks[self.count].tail_search = null;
             }
             self.count += 1;
         }
@@ -812,14 +876,20 @@ pub const FileSource = struct {
         const f = self.file.?;
         var r = self.committed.?;
         const stat = try f.stat(shared.runtime.io());
+        if (self.tail_search != null) {
+            if (!try self.seekTailTurn(f, stat)) return false;
+            r = self.committed.?;
+        }
         const observed = Observed{ .size = stat.size, .device = r.device, .inode = r.inode };
         const shrunk = stat.size < r.offset or stat.size < r.prefix_len;
         const fingerprint = if (shrunk) r.prefix_hash else self.read_prefix(f, r.prefix_len) catch |err| {
+            if (err == error.ResumeLost and self.tail_search != null) return self.rebaseInitialTail(f, try f.stat(shared.runtime.io()));
             if (err == error.ResumeLost) return self.continuityLost(classify(r, observed), observed);
             self.health = .read_failed;
             return err;
         };
         if (shrunk or !std.mem.eql(u8, &fingerprint, &r.prefix_hash)) {
+            if (self.tail_search != null) return self.rebaseInitialTail(f, try f.stat(shared.runtime.io()));
             const restart = if (self.policy == .restart) restartReason(classify(r, observed)) else null;
             if (restart) |reason| {
                 try self.restartOn(f, observed, reason);
@@ -827,10 +897,11 @@ pub const FileSource = struct {
                 return false;
             }
             if (preserve_checkpoint) return self.continuityLost(classify(r, observed), observed);
-            r = try newResume(f, 0, self.framing, self.start);
-            r.codec_configuration_hash = self.codec_configuration_hash;
+            r = try restartedIncarnation(f, r);
             self.committed = r;
             self.baseline_committed = false;
+            self.oversized = null;
+            self.tail_search = null;
         }
         if (!self.baseline_committed) {
             const cursor = try std.json.Stringify.valueAlloc(self.allocator, r, .{});
@@ -842,6 +913,14 @@ pub const FileSource = struct {
                 return err;
             };
             self.baseline_committed = true;
+            self.tail_search = null;
+        }
+        if (self.oversized) |*scan| {
+            if (stat.size >= r.offset + scan.bytes and !scan.observed.rewritten(stat)) {
+                scan.observed = .from(stat);
+                return self.scanOversized(f, r, callback, userdata);
+            }
+            self.oversized = null;
         }
         var line = std.array_list.Managed(u8).init(self.allocator);
         defer line.deinit();
@@ -901,8 +980,16 @@ pub const FileSource = struct {
                 break;
             }
             if (line.items.len >= self.max_record_bytes) {
-                self.health = .record_too_long;
-                return error.RecordTooLong;
+                if (self.frame_callback != null) {
+                    self.health = .record_too_long;
+                    return error.RecordTooLong;
+                }
+                self.oversized = .{ .observed = .from(stat) };
+                const partial_unit: usize = @intCast((r.offset + line.items.len) % self.framing.width());
+                self.oversized.?.consume(line.items[0..line.items.len -| partial_unit]);
+                if (r.offset + line.items.len >= stat.size) self.in_operation = true;
+                self.health = .healthy;
+                return false;
             }
             if (count == 0) {
                 self.in_operation = true;
@@ -913,9 +1000,110 @@ pub const FileSource = struct {
             _ = frame_arena.reset(.retain_capacity);
         }
 
+        var hash: [32]u8 = undefined;
+        Sha256.hash(line.items, &hash, .{});
+        if (predecoded) |decoded| if (!std.mem.eql(u8, &decoded.raw_hash, &hash)) return error.InvalidFramingResult;
+        const message = if (native_payload_len) |length| line.items[0..length] else if (predecoded != null) line.items else stripTerminator(self.framing, line.items);
+        return self.acknowledgeLine(f, r, .{ .end = offset, .prefix = line.items, .hash = hash, .message = message, .predecoded = predecoded }, callback, userdata);
+    }
+
+    fn rebaseInitialTail(self: *FileSource, file: std.Io.File, stat: std.Io.File.Stat) !bool {
+        var next = self.committed.?;
+        next.offset = 0;
+        next.prefix_len = @intCast(@min(stat.size, 64));
+        next.prefix_hash = self.read_prefix(file, next.prefix_len) catch |err| return if (err == error.ResumeLost) error.SourceChanged else err;
+        next.observed_size = stat.size;
+        const end = @min(self.tail_search.?.initial_eof, stat.size);
+        self.tail_search = .{ .initial_eof = end, .before = end - end % self.framing.width(), .observed = .from(stat) };
+        self.committed = next;
+        self.health = .healthy;
+        return false;
+    }
+
+    fn tailPrefixMatches(self: *FileSource, file: std.Io.File) !bool {
+        const saved = self.committed.?;
+        const digest = self.read_prefix(file, saved.prefix_len) catch |err| {
+            if (err == error.ResumeLost) return false;
+            return err;
+        };
+        return std.mem.eql(u8, &digest, &saved.prefix_hash);
+    }
+
+    fn seekTailTurn(self: *FileSource, file: std.Io.File, stat: std.Io.File.Stat) !bool {
+        const search = &self.tail_search.?;
+        const width = self.framing.width();
+        const aligned_eof = search.initial_eof - search.initial_eof % width;
+        if (stat.size < search.initial_eof or !try self.tailPrefixMatches(file)) return self.rebaseInitialTail(file, stat);
+        if (search.observed.rewritten(stat)) search.before = aligned_eof;
+        search.observed = .from(stat);
+        var chunk: [4096]u8 = undefined;
+        const start = search.before -| chunk.len;
+        const length: usize = @intCast(search.before - start);
+        if (try file.readPositionalAll(shared.runtime.io(), chunk[0..length], start) != length) return self.rebaseInitialTail(file, try file.stat(shared.runtime.io()));
+        var end = length;
+        while (end >= width) : (end -= width) {
+            if (self.framing.isCharacter(chunk[end - width .. end], '\n')) break;
+        }
+        if (end == 0 and start != 0) {
+            search.before = start;
+            return false;
+        }
+        const after = try file.stat(shared.runtime.io());
+        if (after.size < search.initial_eof or !try self.tailPrefixMatches(file)) return self.rebaseInitialTail(file, after);
+        if (search.observed.rewritten(after)) {
+            search.before = aligned_eof;
+            search.observed = .from(after);
+            return false;
+        }
+        self.committed.?.offset = start + end;
+        self.committed.?.observed_size = after.size;
+        return true;
+    }
+
+    fn scanOversized(self: *FileSource, file: std.Io.File, r: Resume, callback: records.AckCallback, userdata: ?*anyopaque) !bool {
+        const scan = &self.oversized.?;
+        const offset = r.offset + scan.bytes;
+        var chunk: [4096]u8 = undefined;
+        const count = file.readPositionalAll(shared.runtime.io(), &chunk, offset) catch |err| {
+            self.health = .read_failed;
+            return err;
+        };
+        const end = recordEnd(self.framing, chunk[0..count], offset);
+        // Why: Re-read an incomplete code unit on the next turn so a split UTF-16 or UTF-32 newline stays visible.
+        const partial_unit: usize = @intCast((offset + count) % self.framing.width());
+        scan.consume(chunk[0 .. end orelse count -| partial_unit]);
+        if (end == null) {
+            if (count < chunk.len) self.in_operation = true;
+            self.health = .healthy;
+            return false;
+        }
+        var hash: [32]u8 = undefined;
+        scan.hash.final(&hash);
+        defer self.oversized = null;
+        return self.acknowledgeLine(file, r, .{
+            .end = r.offset + scan.bytes,
+            .prefix = &scan.prefix,
+            .hash = hash,
+            .message = "",
+            .oversized_bytes = scan.bytes,
+        }, callback, userdata);
+    }
+
+    const CompleteLine = struct {
+        end: u64,
+        prefix: []const u8,
+        hash: [32]u8,
+        message: []const u8,
+        predecoded: ?records.Predecoded = null,
+        oversized_bytes: ?u64 = null,
+    };
+
+    fn acknowledgeLine(self: *FileSource, f: std.Io.File, r: Resume, line: CompleteLine, callback: records.AckCallback, userdata: ?*anyopaque) !bool {
+        const offset = line.end;
         const after_read = try f.stat(shared.runtime.io());
         var next = r;
         next.offset = offset;
+        if (line.oversized_bytes != null) next.oversized_rejections +|= 1;
         next.observed_size = after_read.size;
         next.prefix_len = @max(r.prefix_len, @as(u8, @intCast(@min(offset, 64))));
         var captured_prefix: [64]u8 = undefined;
@@ -930,25 +1118,36 @@ pub const FileSource = struct {
             self.health = .resume_lost;
             return error.SourceChanged;
         }
+        if (self.oversized) |*scan| if (scan.observed.rewritten(after_read)) {
+            self.health = .healthy;
+            return false;
+        };
         // Why: Record bytes inside the first 64 are compared with a second read, so a file rewritten during the read is refused.
         if (r.offset < captured) {
             const first: usize = @intCast(r.offset);
             const end: usize = @intCast(@min(offset, captured));
-            if (!std.mem.eql(u8, captured_prefix[first..end], line.items[0 .. end - first])) {
+            if (!std.mem.eql(u8, captured_prefix[first..end], line.prefix[0 .. end - first])) {
                 self.health = .resume_lost;
                 return error.SourceChanged;
             }
         }
         std.crypto.hash.sha2.Sha256.hash(captured_prefix[0..next.prefix_len], &next.prefix_hash, .{});
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(line.items, &hash, .{});
         var identity_buf: [256]u8 = undefined;
-        const identity = try std.fmt.bufPrint(&identity_buf, "file:v1:{x}:{d}:{d}:{x}", .{ &r.incarnation, r.offset, offset, &hash });
+        const identity = try std.fmt.bufPrint(&identity_buf, "file:v1:{x}:{d}:{d}:{x}", .{ &r.incarnation, r.offset, offset, &line.hash });
         const cursor = try std.json.Stringify.valueAlloc(self.allocator, next, .{});
         defer self.allocator.free(cursor);
-        if (predecoded) |decoded| if (!std.mem.eql(u8, &decoded.raw_hash, &hash)) return error.InvalidFramingResult;
-        const message = if (native_payload_len) |length| line.items[0..length] else if (predecoded != null) line.items else stripTerminator(self.framing, line.items);
-        callback(.{ .source = self.source_id, .source_path = self.path, .occurrence = identity, .cursor = cursor, .message = message, .raw_hash = hash, .predecoded = predecoded, .byte_start = r.offset, .byte_end = offset }, userdata) catch |err| {
+        callback(.{
+            .source = self.source_id,
+            .source_path = self.path,
+            .occurrence = identity,
+            .cursor = cursor,
+            .message = line.message,
+            .raw_hash = line.hash,
+            .predecoded = line.predecoded,
+            .byte_start = r.offset,
+            .byte_end = offset,
+            .oversized_bytes = line.oversized_bytes,
+        }, userdata) catch |err| {
             self.health = .commit_failed;
             return err;
         };

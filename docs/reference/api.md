@@ -225,6 +225,41 @@ The command's exit status follows the
 without full confirmation exits 4, one whose outcome is unknown exits 5, and every
 other refusal exits 1.
 
+### Mutation and reload outcomes
+
+`ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls, `history reset`,
+the online `repair-source`, `firewall withdraw`, the migration steps and `reload`
+print one outcome object with `schema_version` 1. A ban looks like this:
+
+```json
+{"schema_version":1,"kind":"ban","outcome":"applied","request_id":"5a7e915a52680c0d8277b795c673dd4267605d7ba1d441984066c0dc501652c3","generation":"c7494c561ce8305611a9f8400696e77ab4cfe21b853525039676cf992dcb0ae1","mutation_revision":42,"enforced":true,"reasons":[]}
+```
+
+A reload carries `schema_version`, `outcome`, `request_id`, `generation` and
+`reasons`. `request_id` is 64 hex characters: the id the client sent with the
+request. The daemon writes the same id as `request=` on the request's audit line.
+`generation` is the generation the daemon is running when it replies.
+
+| `outcome` | Code | Exit | Meaning |
+| --- | --- | --- | --- |
+| `applied` | ok | 0 | Committed and, for a ban or unban, confirmed in the kernel. When the command changes bans, `list` already shows the change. |
+| `noop` | ok | 0 | Reload only: nothing changed. |
+| `rejected` | 409 | 1 | Nothing was committed; the store rolled back and the running generation is kept. The reason names the cause. |
+| `absent` | 404 | 1 | The jail or owner does not exist. |
+| `restart_required` | 412 | 1 | Reload only: a changed key applies only at start. |
+| `partial` | 507 | 4 | The change committed and a later step failed: kernel confirmation within the deadline, the update of the ban list that `list` reads, or the revision read-back after a reload. |
+| `uncertain` | 508 | 5 | A commit or rollback failed, or the kernel outcome is unknown. Storage reopens before the next change. |
+| `pending` | 508 | 5 | The reply deadline passed while the daemon is still running the request. Its final outcome goes to the audit line with the same `request_id`. |
+
+The reply deadlines are 3 s for most commands, 4 s for `ignore add --unban`, 10 s
+for `firewall withdraw` and the migration steps, and 2 s for `reload`. A request
+the daemon has not started by then is `rejected` with `worker did not accept the
+request within <n> ms; no state was changed`. Only one administrative command and
+one reload run at a time; a second is `rejected` with `administration already in
+progress` or `reload already in progress`. The
+[troubleshooting guide](../guides/troubleshooting.md#a-command-answers-pending-uncertain-or-partial)
+says what to do after `pending`, `uncertain` and `partial`.
+
 ### `stats`
 
 `fail2zig stats --output json` reads the worker's published snapshot. Its

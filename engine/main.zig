@@ -463,8 +463,9 @@ fn warnIfVolatileStateDir(state_file: []const u8) void {
 
 fn ensureSocketDir(socket_path: []const u8) !void {
     const dir = std.fs.path.dirname(socket_path) orelse return;
-    std.Io.Dir.cwd().createDir(shared.runtime.io(), dir, .fromMode(0o755)) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
+    std.Io.Dir.cwd().createDir(shared.runtime.io(), dir, .fromMode(0o710)) catch |err| switch (err) {
+        // Why: An existing directory belongs to whoever made it (the unit's RuntimeDirectoryMode or the operator), so its mode is kept.
+        error.PathAlreadyExists => return,
         else => {
             std.log.err(
                 "ipc: failed to create socket parent dir '{s}': {s}",
@@ -473,11 +474,9 @@ fn ensureSocketDir(socket_path: []const u8) !void {
             return err;
         },
     };
-
-    sys.fchmodat(std.posix.AT.FDCWD, dir, 0o750, 0) catch |err| {
-        std.log.warn(
-            "ipc: chmod of socket parent dir '{s}' failed: {s}",
-            .{ dir, @errorName(err) },
-        );
+    // Why: The unit's UMask=0077 strips the group search bit from mkdir, and members of the socket group need it to reach the socket.
+    sys.fchmodat(std.posix.AT.FDCWD, dir, 0o710, 0) catch |err| {
+        std.log.err("ipc: chmod of socket parent dir '{s}' failed: {s}", .{ dir, @errorName(err) });
+        return err;
     };
 }

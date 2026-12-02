@@ -13,7 +13,8 @@ const records = @import("source_record.zig");
 const time = @import("../time/time.zig");
 const health = @import("../platform/storage_health.zig");
 const repair = @import("source_repair.zig");
-pub const checkpoint_bytes = 560;
+const legacy_checkpoint_bytes = 560;
+pub const checkpoint_bytes = legacy_checkpoint_bytes + 8;
 // Why: A poll that found nothing holds off the next journalctl run for one second instead of spawning it on every turn.
 const empty_poll_floor_ms: u64 = 1000;
 const Position = struct {
@@ -21,6 +22,8 @@ const Position = struct {
     start_us: i64,
     length: u16 = 0,
     cursor_bytes: [transport.max_cursor_bytes]u8 = @as([transport.max_cursor_bytes]u8, @splat(0)),
+    oversized_rejections: u64 = 0,
+    extended: bool = false,
     fn cursor(self: *const Position) []const u8 {
         return self.cursor_bytes[0..self.length];
     }
@@ -32,26 +35,50 @@ const Position = struct {
         next.length = @intCast(value.len);
         return next;
     }
-    // Why: Layout is "F2JC", u16 version 1, 32-byte generation, i64 start, u16 cursor length, then the cursor zero-padded to 512 bytes.
+    fn afterEntry(self: Position, entry: transport.Entry) !Position {
+        var next = try self.withCursor(entry.cursor);
+        if (entry.oversized_bytes != null) {
+            next.oversized_rejections +|= 1;
+            next.extended = true;
+        }
+        return next;
+    }
+    fn encodedLength(self: *const Position) usize {
+        return if (self.extended) checkpoint_bytes else legacy_checkpoint_bytes;
+    }
+    // Why: Version 2 appends the rejection count; unchanged version 1 cursors must still match pending receipts byte for byte.
     fn encode(self: *const Position) [checkpoint_bytes]u8 {
-        var result: [checkpoint_bytes]u8 = undefined;
+        var result: [checkpoint_bytes]u8 = @splat(0);
         @memcpy(result[0..4], "F2JC");
-        std.mem.writeInt(u16, result[4..6], 1, .little);
+        std.mem.writeInt(u16, result[4..6], if (self.extended) 2 else 1, .little);
         @memcpy(result[6..38], &self.generation);
         std.mem.writeInt(i64, result[38..46], self.start_us, .little);
         std.mem.writeInt(u16, result[46..48], self.length, .little);
-        @memcpy(result[48..], &self.cursor_bytes);
+        @memcpy(result[48..legacy_checkpoint_bytes], &self.cursor_bytes);
+        if (self.extended) std.mem.writeInt(u64, result[legacy_checkpoint_bytes..], self.oversized_rejections, .little);
         return result;
     }
     fn decode(value: []const u8, generation: [32]u8) !Position {
-        if (value.len != checkpoint_bytes or !std.mem.eql(u8, value[0..4], "F2JC")) return error.ForeignJournalCheckpoint;
-        if (std.mem.readInt(u16, value[4..6], .little) != 1) return error.UnsupportedJournalCheckpoint;
+        if ((value.len != legacy_checkpoint_bytes and value.len != checkpoint_bytes) or !std.mem.eql(u8, value[0..4], "F2JC")) return error.ForeignJournalCheckpoint;
+        const extended = switch (std.mem.readInt(u16, value[4..6], .little)) {
+            1 => false,
+            2 => true,
+            else => return error.UnsupportedJournalCheckpoint,
+        };
+        if (value.len != (if (extended) @as(usize, checkpoint_bytes) else legacy_checkpoint_bytes)) return error.InvalidJournalCursor;
         if (!std.mem.eql(u8, value[6..38], &generation)) return error.SourceGenerationMismatch;
         const start = std.mem.readInt(i64, value[38..46], .little);
         const length = std.mem.readInt(u16, value[46..48], .little);
         if (start < 0 or length > transport.max_cursor_bytes) return error.InvalidJournalCursor;
-        var result = Position{ .generation = generation, .start_us = start, .length = length };
-        @memcpy(&result.cursor_bytes, value[48..]);
+        var result = Position{
+            .generation = generation,
+            .start_us = start,
+            .length = length,
+            .extended = extended,
+            .oversized_rejections = if (extended) std.mem.readInt(u64, value[legacy_checkpoint_bytes..][0..8], .little) else 0,
+        };
+        if (result.oversized_rejections > 0 and length == 0) return error.InvalidJournalCursor;
+        @memcpy(&result.cursor_bytes, value[48..legacy_checkpoint_bytes]);
         if (std.mem.indexOfScalar(u8, result.cursor(), 0) != null or !std.mem.allEqual(u8, result.cursor_bytes[length..], 0)) return error.InvalidJournalCursor;
         return result;
     }
@@ -59,6 +86,7 @@ const Position = struct {
 pub fn rebindCheckpoint(saved: []const u8, old_generation: [32]u8, new_generation: [32]u8) ![checkpoint_bytes]u8 {
     var position = try Position.decode(saved, old_generation);
     position.generation = new_generation;
+    position.extended = true;
     return position.encode();
 }
 pub const Options = struct {
@@ -94,6 +122,7 @@ pub const RecoverySnapshot = struct {
     last_error: ?anyerror,
     failure_diagnostic: ?FailureDiagnostic,
     notices: shared.clock.Timer,
+    last_oversized_notice_ms: ?u64,
     expected_durable: bool,
     initial_proposal: ?Position,
     initial_tail_attempted: bool,
@@ -128,12 +157,18 @@ pub const Session = struct {
     decode_scratch: []u8,
     parse_scratch: []u8,
     output: []u8,
+    batch: transport.Batch,
+    child: ?transport.Child,
+    child_key: [32]u8,
+    synchronous_query: bool,
+
     diagnostic: transport.Diagnostic = .{},
     query_failure: ?FailureDiagnostic = null,
     failure_diagnostic: ?FailureDiagnostic = null,
     source_health: records.Health = .waiting,
     last_error: ?anyerror = null,
     notices: shared.clock.Timer,
+    last_oversized_notice_ms: ?u64 = null,
     source_repair: repair.Repair,
     admission_phase: enum { positions, anchor, pending, ready } = .positions,
     restore_after: ?[]const u8 = null,
@@ -189,8 +224,13 @@ pub const Session = struct {
         if (now.us < 0) return error.InvalidJournalStart;
         const self = try a.create(Session);
         errdefer a.destroy(self);
+        self.child = null;
+        self.synchronous_query = !deferred;
+        defer self.synchronous_query = false;
+        errdefer self.closeChild();
         self.allocator = a;
         self.options = options;
+        self.last_oversized_notice_ms = null;
         self.decode_scratch = try a.alloc(u8, options.processing.max_decoded_bytes);
         errdefer a.free(self.decode_scratch);
         self.parse_scratch = try a.alloc(u8, transport.parse_bytes);
@@ -226,28 +266,12 @@ pub const Session = struct {
         self.empty_poll_at_ms = null;
         if (options.consumer_sources) |binding| try binding.admit(options.source_id, self.processor.generation, binding.context);
         try self.pipe.restore(a);
-        if (deferred) return self;
-        try store.visitSources(self.pipe.jail, restoreSource, self);
-        try self.checkStartClock();
-        if (self.pipe.revision != 0 and !self.baseline_committed) return error.MissingJournalCheckpoint;
-        if (self.baseline_committed) {
-            _ = try self.fetch(1);
-        } else {
-            self.initial_tail_attempted = true;
-            var lines = try self.query(.tail, 1);
-            if (try lines.next()) |line| {
-                const entry = try transport.decode(self.parse_scratch, line, options.processing.max_record_bytes);
-                self.position = try self.position.withCursor(entry.cursor);
-            }
-            if (try lines.next() != null) return error.JournalRecordLimit;
-        }
-        try store.visitPendingReceipts(restorePending, self);
-        if (try store.revision(self.pipe.jail) != self.pipe.revision) return error.StaleCheckpoint;
-        self.admission_phase = .ready;
+        if (!deferred) while (!try self.admissionTurn()) {};
         return self;
     }
     pub fn destroy(self: *Session) void {
         std.debug.assert(!self.processor.in_flight);
+        self.closeChild();
         if (self.pending_proof) |saved| saved.deinit(self.allocator);
         self.allocator.free(self.output);
         self.allocator.free(self.parse_scratch);
@@ -278,6 +302,7 @@ pub const Session = struct {
             .last_error = self.last_error,
             .failure_diagnostic = self.failure_diagnostic,
             .notices = self.notices,
+            .last_oversized_notice_ms = self.last_oversized_notice_ms,
             .expected_durable = expected_durable,
             .initial_proposal = self.recoveryProposal(),
             .initial_tail_attempted = self.initial_tail_attempted,
@@ -302,6 +327,7 @@ pub const Session = struct {
         self.last_error = snapshot.last_error;
         self.failure_diagnostic = snapshot.failure_diagnostic;
         self.notices = snapshot.notices;
+        self.last_oversized_notice_ms = snapshot.last_oversized_notice_ms;
         self.expected_durable = snapshot.expected_durable;
         self.initial_proposal = snapshot.initial_proposal;
         self.initial_tail_attempted = snapshot.initial_tail_attempted;
@@ -314,24 +340,13 @@ pub const Session = struct {
         }
     }
     pub fn verifyRecoverySources(self: *Session) !void {
-        self.query_failure = null;
-        self.verifyRecoverySourcesInner() catch |failure| {
-            self.captureFailure(failure, failure);
-            return failure;
-        };
-        self.query_failure = null;
-        if (self.source_repair.state.phase == .healthy) self.failure_diagnostic = null;
-    }
-    fn verifyRecoverySourcesInner(self: *Session) !void {
+        self.synchronous_query = true;
+        defer self.synchronous_query = false;
         if (self.pipe.gate) |gate| {
             const status = gate.snapshot();
             if (status.phase != .recovering or status.recovery_step != .sources) return error.RecoveryOutOfOrder;
         }
-        if (!self.pipe.ready) return error.RestoreRequired;
-        try self.checkStartClock();
-        if (self.baseline_committed) _ = try self.fetch(1);
-        try self.pipe.store.visitPendingReceipts(restorePending, self);
-        if (try self.pipe.store.revision(self.pipe.jail) != self.pipe.revision) return error.StaleCheckpoint;
+        while (!try self.verifyRecoverySourcesTurn()) {}
     }
     fn nowMs(self: *Session) u64 {
         if (self.options.monotonic_clock) |clock| return clock.read(clock.context);
@@ -460,14 +475,15 @@ pub const Session = struct {
         const binding = self.bindPending(pending) catch |err| return if (self.last_failure_domain == .storage) err else self.sourceFailure(err);
         if (token != null) token = try self.source_repair.begin(self.nowMs(), true);
         var lines = self.fetch(1) catch |err| return switch (err) {
+            error.JournalQueryInProgress => err,
             error.FileNotFound, error.AccessDenied => self.journalExecutableUnavailable(err),
             else => self.sourceFailure(err),
         };
         if (pending) |saved| {
             if (!self.baseline_committed) return self.sourceFailure(error.MissingJournalCheckpoint);
             const line = (try lines.next()) orelse return self.sourceFailure(error.PendingRecordUnavailable);
-            const entry = transport.decode(self.parse_scratch, line, self.options.processing.max_record_bytes) catch |err| return self.sourceFailure(err);
-            const next = try self.position.withCursor(entry.cursor);
+            const entry = line.entry(self.parse_scratch, self.options.processing.max_record_bytes) catch |err| return self.sourceFailure(err);
+            const next = try self.position.afterEntry(entry);
             var cursor: [checkpoint_bytes]u8 = undefined;
             var occurrence: [518]u8 = undefined;
             checkCandidate(self.record(entry, &next, &cursor, &occurrence), saved.identity) catch |err| return self.sourceFailure(err);
@@ -475,6 +491,11 @@ pub const Session = struct {
         if (token) |value| if (self.source_repair.state.phase == .verifying) try self.source_repair.continuityVerified(value, binding);
     }
     pub fn admissionTurn(self: *Session) !bool {
+        errdefer self.closeChild();
+        return self.admissionStep() catch |err| if (err == error.JournalQueryInProgress) false else err;
+    }
+
+    fn admissionStep(self: *Session) !bool {
         try self.sourceIoAdmission();
         self.last_failure_domain = null;
         switch (self.admission_phase) {
@@ -493,11 +514,11 @@ pub const Session = struct {
                 }
             },
             .anchor => {
-                if (!self.baseline_committed and !self.initial_tail_attempted) {
+                if (!self.baseline_committed and (!self.initial_tail_attempted or self.child != null)) {
                     self.initial_tail_attempted = true;
-                    var lines = self.query(.tail, 1) catch |err| return self.sourceFailure(err);
+                    var lines = self.query(.tail, 1) catch |err| return if (err == error.JournalQueryInProgress) err else self.sourceFailure(err);
                     if (try lines.next()) |line| {
-                        const entry = transport.decode(self.parse_scratch, line, self.options.processing.max_record_bytes) catch |err| return self.sourceFailure(err);
+                        const entry = line.entry(self.parse_scratch, self.options.processing.max_record_bytes) catch |err| return self.sourceFailure(err);
                         self.position = try self.position.withCursor(entry.cursor);
                     }
                 } else try self.verifyTurn();
@@ -523,8 +544,9 @@ pub const Session = struct {
         return self.admission_phase == .ready;
     }
     pub fn verifyRecoverySourcesTurn(self: *Session) !bool {
+        errdefer self.closeChild();
         if (self.admission_phase != .ready) return self.admissionTurn();
-        try self.verifyTurn();
+        self.verifyTurn() catch |err| return if (err == error.JournalQueryInProgress) false else err;
         if (try self.pipe.store.revision(self.pipe.jail) != self.pipe.revision) return self.storageFailure(error.StaleCheckpoint);
         return true;
     }
@@ -539,6 +561,7 @@ pub const Session = struct {
         return self.pollTurn(1);
     }
     pub fn pollTurn(self: *Session, budget: usize) !usize {
+        errdefer self.closeChild();
         defer self.reportNotices();
         if (budget == 0 or budget > self.options.journal.batch_records) return error.InvalidPollBudget;
         try self.pipe.admit();
@@ -550,7 +573,7 @@ pub const Session = struct {
         switch (self.source_repair.state.phase) {
             .intervention => return error.SourceInterventionRequired,
             .waiting, .verifying => {
-                try self.verifyTurn();
+                self.verifyTurn() catch |err| return if (err == error.JournalQueryInProgress) 0 else err;
                 return 0;
             },
             .healthy, .polling => if (self.empty_poll_at_ms) |at| {
@@ -567,6 +590,7 @@ pub const Session = struct {
         const had_baseline = self.baseline_committed;
         self.empty_poll_at_ms = null;
         const count = self.pollAdmitted(budget, &committing) catch |err| {
+            if (err == error.JournalQueryInProgress) return 0;
             if (committing) {
                 if (pipeline.Pipeline.sourceLocalIntervention(err)) return self.sourceFailure(err);
                 self.last_failure_domain = if (repair.classify(err) == .pending) .pending else .storage;
@@ -590,45 +614,69 @@ pub const Session = struct {
         self.position = try Position.decode(cursor, self.processor.generation);
         self.baseline_committed = true;
     }
-    const Lines = struct {
-        bytes: []const u8,
-        remaining: usize,
-        fn next(self: *Lines) !?[]const u8 {
-            if (self.bytes.len == 0) return null;
-            if (self.remaining == 0) return error.JournalRecordLimit;
-            const end = std.mem.indexOfScalar(u8, self.bytes, '\n') orelse return error.IncompleteJournalRecord;
-            if (end == 0 or end > transport.max_line_bytes) return error.JournalRecordLimit;
-            const line = self.bytes[0..end];
-            self.bytes = self.bytes[end + 1 ..];
-            self.remaining -= 1;
-            return line;
-        }
-    };
-    fn query(self: *Session, q: transport.Query, count: usize) !Lines {
-        // Why: Both are cleared before argv can fail, so query_failure only ever describes an executor error from this run.
-        self.diagnostic = .{};
-        self.query_failure = null;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const args = try transport.argv(arena.allocator(), self.options.journal, q, count);
-        const result = self.options.executor.run(self.allocator, args, self.output, &self.diagnostic, self.options.journal.timeout_ms, self.options.executor.context) catch |failure| {
-            self.query_failure = .{ .cause = failure, .exit_code = self.diagnostic.exit_code, .signal = self.diagnostic.signal, .stderr_present = self.diagnostic.stderr_len != 0 };
-            return failure;
-        };
-        if (result.len > self.output.len) return error.JournalOutputLimit;
-        if (result.len > 0 and result[result.len - 1] != '\n') return error.IncompleteJournalRecord;
-        // Why: Every line is framed once before any is used, so a bad or surplus line fails the query before anything commits.
-        var framed = Lines{ .bytes = result, .remaining = count };
-        while (try framed.next()) |_| {}
-        return .{ .bytes = result, .remaining = count };
+    fn closeChild(self: *Session) void {
+        if (self.child) |*child| child.close();
+        self.child = null;
     }
-    fn fetch(self: *Session, budget: usize) !Lines {
+
+    fn queryKey(q: transport.Query, count: usize) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(@tagName(q));
+        hash.update(std.mem.asBytes(&count));
+        switch (q) {
+            .tail => {},
+            .cursor => |cursor| hash.update(cursor),
+            .since_us => |timestamp| hash.update(std.mem.asBytes(&timestamp)),
+        }
+        return hash.finalResult();
+    }
+
+    fn query(self: *Session, q: transport.Query, count: usize) !transport.Lines {
+        const key = queryKey(q, count);
+        if (self.child != null and !std.mem.eql(u8, &self.child_key, &key)) {
+            self.closeChild();
+            return error.JournalQueryInProgress;
+        }
+        if (self.child == null) {
+            self.diagnostic = .{};
+            self.query_failure = null;
+            self.batch = .{ .output = self.output, .requested = count };
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const args = try transport.argv(arena.allocator(), self.options.journal, q, count);
+            if (self.options.executor.run != &transport.execute) {
+                const result = self.options.executor.run(self.allocator, args, self.output, &self.diagnostic, self.options.journal.timeout_ms, self.options.executor.context) catch |failure| return self.queryFailed(failure);
+                if (result.len > self.output.len) return error.JournalOutputLimit;
+                try self.batch.feed(result);
+                return self.batch.lines();
+            }
+            self.child = transport.Child.start(args) catch |failure| return self.queryFailed(failure);
+            self.child_key = key;
+        }
+        const byte_budget = @min(self.output.len, count * (transport.max_line_bytes + 1));
+        while (true) {
+            const complete = self.child.?.turn(&self.batch, byte_budget, &self.diagnostic, self.options.journal.timeout_ms) catch |failure| {
+                self.closeChild();
+                return self.queryFailed(failure);
+            };
+            if (complete) break;
+            if (!self.synchronous_query) return error.JournalQueryInProgress;
+        }
+        self.closeChild();
+        return self.batch.lines();
+    }
+
+    fn queryFailed(self: *Session, failure: anyerror) anyerror {
+        self.query_failure = .{ .cause = failure, .exit_code = self.diagnostic.exit_code, .signal = self.diagnostic.signal, .stderr_present = self.diagnostic.stderr_len != 0 };
+        return failure;
+    }
+    fn fetch(self: *Session, budget: usize) !transport.Lines {
         const anchored = self.position.length > 0;
         // Why: --cursor output starts at the saved entry itself (journalctl(1)), so one extra line is read and checked as the anchor.
         var lines = try self.query(if (anchored) .{ .cursor = self.position.cursor() } else .{ .since_us = self.position.start_us }, budget + @as(usize, if (anchored) 1 else 0));
         if (anchored) {
             const line = (try lines.next()) orelse return error.ResumeLost;
-            const anchor = try transport.decode(self.parse_scratch, line, self.options.processing.max_record_bytes);
+            const anchor = try line.entry(self.parse_scratch, self.options.processing.max_record_bytes);
             if (!std.mem.eql(u8, anchor.cursor, self.position.cursor())) return error.ResumeLost;
         }
         return lines;
@@ -640,40 +688,34 @@ pub const Session = struct {
         return .{
             .source = self.options.source_id,
             .occurrence = occurrence[0 .. 6 + entry.cursor.len],
-            .cursor = cursor,
+            .cursor = cursor[0..proposed.encodedLength()],
             .message = entry.message,
+            .oversized_bytes = entry.oversized_bytes,
             .raw_hash = entry.raw_hash,
             .timestamp_us = entry.realtime_us,
             .journal_monotonic_us = entry.monotonic_us,
             .journal_fields = entry.fields,
         };
     }
-    fn restorePending(identity: durable.ReceiptIdentity, _: time.Timestamp, context: ?*anyopaque) !void {
-        const self: *Session = @ptrCast(@alignCast(context.?));
-        if (!std.mem.eql(u8, identity.jail, self.pipe.jail)) return;
-        if (!self.baseline_committed) return error.MissingJournalCheckpoint;
-        if (!std.mem.eql(u8, identity.source, self.options.source_id) or !std.mem.eql(u8, &identity.generation, &self.processor.generation)) return error.ForeignJournalSource;
-        var lines = try self.fetch(1);
-        const line = (try lines.next()) orelse return error.PendingRecordUnavailable;
-        const entry = try transport.decode(self.parse_scratch, line, self.options.processing.max_record_bytes);
-        const next = try self.position.withCursor(entry.cursor);
-        var cursor: [checkpoint_bytes]u8 = undefined;
-        var occurrence: [518]u8 = undefined;
-        const candidate = self.record(entry, &next, &cursor, &occurrence);
-        try checkCandidate(candidate, identity);
-    }
     pub fn poll(self: *Session, budget: usize) !usize {
+        self.synchronous_query = true;
+        defer self.synchronous_query = false;
+        if (self.admission_phase != .ready) {
+            _ = try self.admissionTurn();
+            return 0;
+        }
         defer self.reportNotices();
         self.query_failure = null;
         var committing = false;
         const count = self.pollAdmitted(budget, &committing) catch |err| {
+            if (err == error.JournalQueryInProgress) return 0;
             self.captureFailure(err, err);
             self.last_error = err;
             self.source_health = switch (err) {
                 error.ResumeLost, error.PendingRecordMismatch, error.PendingRecordUnavailable => .resume_lost,
                 error.AccessDenied => .permission_denied,
                 error.FileNotFound => .missing,
-                error.JournalRecordLimit, error.JournalMessageLimit, error.JournalOutputLimit, error.JournalParseLimit => .record_too_long,
+                error.JournalRecordLimit, error.JournalOutputLimit, error.JournalParseLimit => .record_too_long,
                 error.JournalChildFailed, error.JournalTimeout, error.JournalDiagnostic, error.JournalDiagnosticLimit => .child_failed,
                 error.MalformedJournalRecord, error.IncompleteJournalRecord, error.MissingJournalCursor, error.MissingJournalMessage, error.UnsupportedJournalField, error.RepeatedJournalCursor, error.InvalidJournalArgument => .malformed_record,
                 error.StoragePaused, error.RestoreRequired => .commit_failed,
@@ -692,6 +734,9 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(context.?));
         return self.nowMs();
     }
+    pub fn oversizedRejections(self: *const Session) u64 {
+        return self.position.oversized_rejections;
+    }
     fn reportNotices(self: *Session) void {
         if (self.processor.timeNotice(self.nowMs())) |notice| std.log.scoped(.source_time).warn(
             "jail {s}: rejected journal timestamps: missing={d}, malformed={d}, future={d}",
@@ -705,31 +750,36 @@ pub const Session = struct {
         // Why: The first poll only commits the starting position as a baseline, so entries before it are never read.
         if (!self.baseline_committed) {
             if (self.pending_expected != null) return error.MissingJournalCheckpoint;
-            const cursor = self.position.encode();
+            const encoded = self.position.encode();
+            const cursor = encoded[0..self.position.encodedLength()];
             var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(&cursor, &digest, .{});
+            std.crypto.hash.sha2.Sha256.hash(cursor, &digest, .{});
             committing.* = true;
-            try pipeline.Pipeline.acknowledge(.{ .kind = .checkpoint, .source = self.options.source_id, .occurrence = "baseline", .cursor = &cursor, .message = "", .raw_hash = digest }, &self.pipe);
+            try pipeline.Pipeline.acknowledge(.{ .kind = .checkpoint, .source = self.options.source_id, .occurrence = "baseline", .cursor = cursor, .message = "", .raw_hash = digest }, &self.pipe);
             self.baseline_committed = true;
             return 0;
         }
         var lines = try self.fetch(budget);
         var delivered: usize = 0;
         while (try lines.next()) |line| {
-            const entry = try transport.decode(self.parse_scratch, line, self.options.processing.max_record_bytes);
+            const entry = try line.entry(self.parse_scratch, self.options.processing.max_record_bytes);
             if (std.mem.eql(u8, entry.cursor, self.position.cursor())) return error.RepeatedJournalCursor;
-            const next = try self.position.withCursor(entry.cursor);
+            const next = try self.position.afterEntry(entry);
             var cursor: [checkpoint_bytes]u8 = undefined;
             var occurrence: [518]u8 = undefined;
             const candidate = self.record(entry, &next, &cursor, &occurrence);
             const revision = self.pipe.revision;
             if (self.pending_expected) |identity| try checkCandidate(candidate, identity);
             committing.* = true;
-            try pipeline.Pipeline.acknowledge(candidate, &self.pipe);
+            if (candidate.oversized_bytes != null) {
+                var acknowledged: usize = 0;
+                try pipeline.Pipeline.acknowledgeBatch(&.{candidate}, &acknowledged, &self.pipe);
+            } else try pipeline.Pipeline.acknowledge(candidate, &self.pipe);
             committing.* = false;
             if (self.pipe.revision == revision) return error.RepeatedJournalCursor;
             self.position = next;
             self.pending_expected = null;
+            if (candidate.oversized_bytes != null) records.warnOversized(candidate, self.pipe.jail, self.nowMs(), &self.last_oversized_notice_ms);
             delivered += 1;
         }
         return delivered;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Stages a configuration reload from a request or signal and applies it on the worker as one durable generation commit.
+// Does:  Stages a configuration reload from a request or signal without waiting and applies it on the worker as one generation commit.
 // Holds: Live state changes only after commitReloadGeneration succeeds, except a host address refresh, which never empties a known list.
 
 const std = @import("std");
@@ -17,6 +17,7 @@ const diag_mod = @import("../diag/diag.zig");
 const reload_mod = @import("../runtime/reload.zig");
 const log_level = @import("../platform/log_level.zig");
 const audit = @import("../platform/audit.zig");
+const ipc = @import("../net/ipc.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
 const SelfAddresses = shared.self_addresses.SelfAddresses;
@@ -41,7 +42,14 @@ pub fn Methods(comptime Coordinator: type) type {
             for (plan.workspaces) |workspace| cost = try cost.plus(workspace);
             return cost;
         }
-        pub fn stageReload(self: *Coordinator, wait_ms: u64) ReloadOutcome {
+        pub const ReloadOrigin = struct { request_id: [32]u8, ticket: ?ipc.Ticket, peer_uid: u32 };
+        pub const Staged = union(enum) { finished: ReloadOutcome, staged };
+        // Does:  Reads and classifies the configuration, then hands a live or unchanged one to the worker; the outcome is delivered later.
+        pub fn stageReload(self: *Coordinator, origin: ReloadOrigin) Staged {
+            const outcome = stageReloadInner(self, origin) orelse return .staged;
+            return .{ .finished = outcome };
+        }
+        fn stageReloadInner(self: *Coordinator, origin: ReloadOrigin) ?ReloadOutcome {
             const arena = self.allocator.create(std.heap.ArenaAllocator) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
             arena.* = std.heap.ArenaAllocator.init(self.allocator);
             var keep_arena = false;
@@ -75,7 +83,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const classified = self.inspectPublicationLocked(ReloadClassificationInput{ .proposed = proposed }, classifyReloadLocked);
             const current_generation = classified.generation;
             const classification = classified.classification;
-            var out = ReloadOutcome{ .kind = switch (classification.kind) {
+            const out = ReloadOutcome{ .kind = switch (classification.kind) {
                 .noop => .noop,
                 .live => .applied,
                 .restart_required => .restart_required,
@@ -84,62 +92,55 @@ pub fn Methods(comptime Coordinator: type) type {
             // Why: The worker re-reads the host addresses and each custom jail's ignore_file, so an unchanged configuration goes there too.
             if (classification.kind != .live and classification.kind != .noop) return out;
             const request = self.allocator.create(ReloadRequest) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
-            request.* = .{ .config_digest = digest, .proposed = proposed, .arena = arena };
+            request.* = .{ .config_digest = digest, .proposed = proposed, .arena = arena, .request_id = origin.request_id, .ticket = origin.ticket, .peer_uid = origin.peer_uid };
             keep_arena = true;
             self.mutex.lockUncancelable(shared.runtime.io());
-            if (self.reload_request != null) {
+            if (self.reload_active != null) {
                 self.mutex.unlock(shared.runtime.io());
                 self.freeRequest(request);
                 return ReloadOutcome.single(.rejected, "reload already in progress", .{});
             }
-            self.reload_request = request;
-            var timer = shared.clock.Timer.start() catch null;
-            while (!request.done) {
-                const elapsed_ms: u64 = if (timer) |*t| t.read() / std.time.ns_per_ms else wait_ms;
-                if (elapsed_ms >= wait_ms) break;
-                self.reload_wake.waitTimeout(shared.runtime.io(), &self.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds((wait_ms - elapsed_ms) * std.time.ns_per_ms) } }) catch {};
-            }
-            if (!request.done) {
-                // Why: A request the worker never took is withdrawn unchanged; once taken, the worker finishes it and frees it.
-                if (self.reload_request == request) {
-                    self.reload_request = null;
-                    const deferred = request.outcome;
-                    self.mutex.unlock(shared.runtime.io());
-                    self.freeRequest(request);
-                    return deferred orelse ReloadOutcome.single(.rejected, "worker did not accept the reload within {d} ms; no state was changed", .{wait_ms});
-                }
-                request.abandoned = true;
+            self.reload_reply_timer = self.armReplyDeadline(reload_wait_ms, Coordinator.onReloadDeadline) catch |failure| {
                 self.mutex.unlock(shared.runtime.io());
-                return ReloadOutcome.single(.uncertain, "worker is still applying the reload; inspect status generation", .{});
-            }
-            out = request.outcome.?;
+                self.freeRequest(request);
+                return ReloadOutcome.single(.rejected, "reply deadline timer unavailable: {s}; no state was changed", .{@errorName(failure)});
+            };
+            self.reload_active = request;
+            self.reload_request = request;
             self.mutex.unlock(shared.runtime.io());
-            self.freeRequest(request);
-            return out;
+            return null;
         }
+        pub const reload_wait_ms: u64 = 2000;
         pub fn applyReload(self: *Coordinator, request: *ReloadRequest) void {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.reload) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
+            const was_clean = self.storeClean();
             const outcome = self.applyReloadInner(request) catch |err| switch (err) {
-                error.StorageCapacity => ReloadOutcome.single(.rejected, "state file at capacity (StorageCapacity); new generation not admitted; current generation retained; retry when fail2zig status shows intake open", .{}),
                 error.StorageRebuilding => if (deferReload(self, request)) return else recoveringRefusal(),
-                else => ReloadOutcome.single(.rejected, "reload failed before publication: {s}; current generation retained", .{@errorName(err)}),
+                // Why: A failed commit or rollback leaves the store flagged for reopen, so whether the generation landed is unknown.
+                else => if (was_clean and !self.storeClean()) ReloadOutcome.single(
+                    .uncertain,
+                    "reload commit result uncertain after {s}; storage reopens before the next change; run fail2zig status to see the generation in force",
+                    .{@errorName(err)},
+                ) else if (err == error.StorageCapacity)
+                    ReloadOutcome.single(.rejected, "state file at capacity (StorageCapacity); nothing was committed and the running generation is kept; retry when fail2zig status shows intake open", .{})
+                else
+                    ReloadOutcome.single(.rejected, "reload rolled back before commit: {s}; nothing was committed and the running generation is kept", .{@errorName(err)}),
             };
+            std.log.info("native reload: outcome={s} request={s}", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(request.request_id, .lower) });
+            // Why: The event loop frees the request once done is set and the mutex is released, so the worker touches nothing after this.
             self.mutex.lockUncancelable(shared.runtime.io());
             request.outcome = outcome;
             request.done = true;
-            const abandoned = request.abandoned;
-            self.reload_wake.broadcast(shared.runtime.io());
             self.mutex.unlock(shared.runtime.io());
-            if (abandoned) self.freeRequest(request);
-            std.log.info("native reload: outcome={s}", .{@tagName(outcome.kind)});
+            self.wakeLoop();
         }
-        // Does:  Requeues a reload for the worker's next turn while storage rebuilds after a change; false when its caller stopped waiting.
-        // Holds: A requeued request carries the recovery refusal, so a caller whose wait expires returns that refusal and no state changed.
+        // Does:  Requeues a reload for the worker's next turn while storage rebuilds after a change; false once its deadline reply is sent.
+        // Holds: A requeued request carries the recovery refusal, so a deadline that finds it queued replies with that refusal.
         fn deferReload(self: *Coordinator, request: *ReloadRequest) bool {
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            if (request.abandoned or self.reload_request != null) return false;
+            if (request.deadline_replied or self.reload_request != null) return false;
             request.outcome = recoveringRefusal();
             self.reload_request = request;
             return true;
@@ -410,7 +411,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     var reason: reload_mod.Reason = .{};
                     const written = std.fmt.bufPrint(
                         &reason.bytes,
-                        "generation applied but the mutation revision was not read back: {s}; restart fail2zig before changing bans",
+                        "generation committed but the mutation revision was not read back: {s}; restart fail2zig before changing bans",
                         .{@errorName(err)},
                     ) catch reason.bytes[0..0];
                     reason.len = @intCast(written.len);
@@ -499,22 +500,45 @@ pub fn Methods(comptime Coordinator: type) type {
             for (self.live_cfg.jails) |*jail| if (std.mem.eql(u8, jail.name, name)) return jail.ignore_file;
             return null;
         }
-        pub fn auditReload(kind: ReloadKind, peer_uid: u32) void {
-            audit.write(.{ .command = "reload", .target = "-", .jail = null, .peer_uid = peer_uid, .outcome = @tagName(kind) });
+        pub fn auditReload(outcome: []const u8, peer_uid: u32, request_id: [32]u8) void {
+            const id = std.fmt.bytesToHex(request_id, .lower);
+            audit.write(.{ .command = "reload", .target = "-", .jail = null, .peer_uid = peer_uid, .outcome = outcome, .request = &id });
         }
-        pub fn reloadResponse(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, peer_uid: u32) !shared.Response {
-            var outcome = self.stageReload(2000);
-            auditReload(outcome.kind, peer_uid);
+        // Does:  Stages a socket reload and returns deferred, or answers now when it is refused before reaching the worker.
+        pub fn reloadSubmit(self: *Coordinator, a: std.mem.Allocator, peer: ipc.Peer) !ipc.Reply {
+            const request_id = peer.request_id orelse newRequestId();
+            switch (self.stageReload(.{ .request_id = request_id, .ticket = peer.ticket, .peer_uid = peer.uid })) {
+                .staged => return .deferred,
+                .finished => |outcome| {
+                    auditReload(@tagName(outcome.kind), peer.uid, request_id);
+                    return .{ .now = try self.reloadReply(a, outcome, request_id) };
+                },
+            }
+        }
+        pub fn newRequestId() [32]u8 {
+            var id: [32]u8 = undefined;
+            shared.runtime.io().random(&id);
+            return id;
+        }
+        // Does:  Renders the reload_v1 reply; a zero generation is shown as the generation the daemon runs, never as one not committed.
+        pub fn reloadReply(self: *Coordinator, a: std.mem.Allocator, reported: ReloadOutcome, request_id: [32]u8) !shared.Response {
+            var outcome = reported;
             if (std.mem.allEqual(u8, &outcome.generation, 0)) {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 outcome.generation = self.published_generation;
                 self.mutex.unlock(shared.runtime.io());
             }
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            defer out.deinit(a);
             {
-                var aw: std.Io.Writer.Allocating = .fromArrayList(a, out);
-                defer out.* = aw.toArrayList();
+                var aw: std.Io.Writer.Allocating = .fromArrayList(a, &out);
+                defer out = aw.toArrayList();
                 const w = &aw.writer;
-                try w.print("{{\"schema_version\":1,\"outcome\":\"{s}\",\"generation\":\"{s}\",\"reasons\":[", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(outcome.generation, .lower) });
+                try w.print("{{\"schema_version\":1,\"outcome\":\"{s}\",\"request_id\":\"{s}\",\"generation\":\"{s}\",\"reasons\":[", .{
+                    @tagName(outcome.kind),
+                    &std.fmt.bytesToHex(request_id, .lower),
+                    &std.fmt.bytesToHex(outcome.generation, .lower),
+                });
                 for (outcome.reasonSlice(), 0..) |reason, i| {
                     if (i > 0) try w.writeByte(',');
                     try std.json.Stringify.encodeJsonString(reason.slice(), .{}, w);
@@ -525,7 +549,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .applied, .noop => .{ .ok = .{ .payload = try out.toOwnedSlice(a) } },
                 .rejected => .{ .err = .{ .code = 409, .message = try out.toOwnedSlice(a) } },
                 .restart_required => .{ .err = .{ .code = 412, .message = try out.toOwnedSlice(a) } },
-                .uncertain => .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } },
+                .uncertain, .pending => .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } },
                 .partial => .{ .err = .{ .code = 507, .message = try out.toOwnedSlice(a) } },
             };
         }

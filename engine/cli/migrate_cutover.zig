@@ -562,6 +562,8 @@ const RestorePaths = struct {
     derived: []u8,
     kept: []u8,
     marker: []u8,
+    // Why: The restored hash is synced into owner-only staging beside the marker before the swap, so resume needs no store write mid-swap.
+    record: []u8,
     fn init(ctx: *Context) !RestorePaths {
         const source = ctx.loaded.doc.source_db.?;
         const source_dir = std.fs.path.dirname(source) orelse ".";
@@ -575,18 +577,30 @@ const RestorePaths = struct {
             .derived = try std.fmt.allocPrint(ctx.allocator, "{s}/.{s}.f2z-restore", .{ source_dir, base }),
             .kept = try std.fmt.allocPrint(ctx.allocator, "{s}.pre-rollback-{s}", .{ source, tag }),
             .marker = try std.fmt.allocPrint(ctx.allocator, "{s}/restored-{s}", .{ ctx.options.staging_dir, tag }),
+            .record = try std.fmt.allocPrint(ctx.allocator, "{s}/restoring-{s}", .{ ctx.options.staging_dir, tag }),
         };
     }
     fn deinit(self: *RestorePaths, allocator: std.mem.Allocator) void {
         allocator.free(self.derived);
         allocator.free(self.kept);
         allocator.free(self.marker);
+        allocator.free(self.record);
     }
-    fn exists(path: []const u8) bool {
-        std.Io.Dir.accessAbsolute(shared.runtime.io(), path, .{}) catch return false;
+    // Holds: Only FileNotFound reads as absent; any other failure to look is returned, so it never becomes evidence of a missing file.
+    fn exists(path: []const u8) !bool {
+        std.Io.Dir.accessAbsolute(shared.runtime.io(), path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
         return true;
     }
 };
+
+// Does:  Refuses a resume whose rollback file could not be looked up, leaving the step open and recording nothing.
+fn lookupFailed(path: []const u8, err: anyerror, stderr: *std.Io.Writer) ExitClass {
+    stderr.print("migrate rollback: cannot look up {s}: {s}; the step stays open and nothing was recorded, fix access and rerun\n", .{ path, @errorName(err) }) catch {};
+    return .rejected;
+}
 
 fn rollbackPhases(ctx: *Context, log: *journal.Journal, stderr: *std.Io.Writer) !ExitClass {
     const now = shared.clock.microTimestamp();
@@ -600,7 +614,12 @@ fn rollbackPhases(ctx: *Context, log: *journal.Journal, stderr: *std.Io.Writer) 
             return .rejected;
         }
         // Why: The marker is written only after the swap completes, so its presence means the source is already restored.
-        if (RestorePaths.exists(paths.marker)) return releaseDestination(ctx, log, open, stderr);
+        const marker_present = RestorePaths.exists(paths.marker) catch |err| return lookupFailed(paths.marker, err, stderr);
+        if (marker_present) {
+            // Why: A run interrupted after the marker but before this flag would otherwise leave carried-back deltas unmarked.
+            try ctx.store.markMigrationDeltasApplied(ctx.run_id);
+            return releaseDestination(ctx, log, open, stderr);
+        }
         return resumeRestore(ctx, log, open, expected, &paths, stderr);
     }
     switch (log.state()) {
@@ -620,11 +639,13 @@ fn rollbackPhases(ctx: *Context, log: *journal.Journal, stderr: *std.Io.Writer) 
 }
 
 fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, expected: [32]u8, paths: *RestorePaths, stderr: *std.Io.Writer) !ExitClass {
-    if (!RestorePaths.exists(paths.source)) {
-        if (RestorePaths.exists(paths.derived)) {
+    const source_present = RestorePaths.exists(paths.source) catch |err| return lookupFailed(paths.source, err, stderr);
+    if (!source_present) {
+        const derived_present = RestorePaths.exists(paths.derived) catch |err| return lookupFailed(paths.derived, err, stderr);
+        if (derived_present) {
             const derived_sha = try snapshot.sha256File(paths.derived);
             try finishSwap(ctx, paths);
-            try writeMarker(paths.marker, derived_sha);
+            try writeDigest(paths.marker, derived_sha);
             try ctx.store.markMigrationDeltasApplied(ctx.run_id);
             stderr.print(
                 "migrate rollback: completed the interrupted swap; source restored at {s}. Start the source service, verify it protects, then rerun with --source-verified\n",
@@ -632,8 +653,10 @@ fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
             ) catch {};
             return .unavailable;
         }
-        if (RestorePaths.exists(paths.kept)) {
+        const kept_present = RestorePaths.exists(paths.kept) catch |err| return lookupFailed(paths.kept, err, stderr);
+        if (kept_present) {
             try moveDatabase(ctx.allocator, paths.kept, paths.source);
+            try syncDirectory(std.fs.path.dirname(paths.source) orelse ".");
             return restoreSource(ctx, log, step, expected, paths, stderr);
         }
         try log.finish(step, .rollback_failed, "source missing with no derived or kept file", .failed, shared.clock.microTimestamp());
@@ -642,6 +665,23 @@ fn resumeRestore(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
             .{paths.source},
         ) catch {};
         return .partial;
+    }
+    // Why: An absent or malformed record cannot prove the swap, so the run falls through to the snapshot check and its refusal.
+    const recorded: ?[32]u8 = readDigest(paths.record) catch |err| switch (err) {
+        error.FileNotFound, error.MalformedDigest => null,
+        else => return lookupFailed(paths.record, err, stderr),
+    };
+    if (recorded) |restored| {
+        const raw = snapshot.sha256File(paths.source) catch |err| {
+            stderr.print("migrate rollback: cannot hash {s}: {s}; the step stays open, nothing is released\n", .{ paths.source, @errorName(err) }) catch {};
+            return .uncertain;
+        };
+        if (std.mem.eql(u8, &raw, &restored)) {
+            try writeDigest(paths.marker, restored);
+            try ctx.store.markMigrationDeltasApplied(ctx.run_id);
+            stderr.print("migrate rollback: {s} already holds the restored database; the interrupted swap is recorded as complete\n", .{paths.source}) catch {};
+            return releaseDestination(ctx, log, step, stderr);
+        }
     }
     const current = sourceFingerprint(ctx) catch |err| {
         stderr.print("migrate rollback: cannot fingerprint {s}: {s}; the step stays open, nothing is released\n", .{ paths.source, @errorName(err) }) catch {};
@@ -753,6 +793,11 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
         stderr.writeAll("migrate rollback: the source changed while the restore was prepared; nothing replaced\n") catch {};
         return .partial;
     }
+    // Why: The source has not moved yet, so a failed record write is a preparation failure and a rerun classifies the source as unchanged.
+    writeDigest(paths.record, derived_sha) catch |err| {
+        stderr.print("migrate rollback: cannot record the restored hash in {s}: {s}; the source was not moved and the step stays open, free space or fix access and rerun\n", .{ paths.record, @errorName(err) }) catch {};
+        return .rejected;
+    };
     try moveDatabase(ctx.allocator, paths.source, paths.kept);
     faultNamed("rollback_swap");
     finishSwap(ctx, paths) catch |err| {
@@ -761,7 +806,8 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
         stderr.print("migrate rollback: rename into place failed: {s}; the original is back at {s}, rerun after fixing the directory\n", .{ @errorName(err), paths.source }) catch {};
         return .rejected;
     };
-    try writeMarker(paths.marker, derived_sha);
+    faultNamed("rollback_marker");
+    try writeDigest(paths.marker, derived_sha);
     try ctx.store.markMigrationDeltasApplied(ctx.run_id);
     stderr.print(
         "migrate rollback: source database restored at {s} (previous kept at {s}); {d} deltas carried back, {d} unsupported. Start the source service, verify it protects, then run: fail2zig migrate rollback --run-id {s} --source-verified ...\n",
@@ -774,8 +820,11 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
 fn finishSwap(ctx: *Context, paths: *RestorePaths) !void {
     _ = ctx;
     try std.Io.Dir.renameAbsolute(paths.derived, paths.source, shared.runtime.io());
-    // Why: A rename is durable only once its directory is fsynced (fsync(2)).
-    const dir_path = std.fs.path.dirname(paths.source) orelse ".";
+    try syncDirectory(std.fs.path.dirname(paths.source) orelse ".");
+}
+
+// Why: A rename or a new entry is durable only once its directory is fsynced (fsync(2)).
+fn syncDirectory(dir_path: []const u8) !void {
     const fd = try sys.open(dir_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     defer sys.close(fd);
     const rc = std.os.linux.fsync(fd);
@@ -794,12 +843,25 @@ fn moveDatabase(allocator: std.mem.Allocator, from: []const u8, to: []const u8) 
     }
 }
 
-fn writeMarker(path: []const u8, derived_sha: [32]u8) !void {
+// Holds: The file and its directory entry are both synced before this returns.
+fn writeDigest(path: []const u8, digest: [32]u8) !void {
     const io = shared.runtime.io();
-    var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .permissions = .fromMode(0o600) });
-    defer file.close(io);
-    try file.writeStreamingAll(io, &std.fmt.bytesToHex(derived_sha, .lower));
-    try file.sync(io);
+    {
+        var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, &std.fmt.bytesToHex(digest, .lower));
+        try file.sync(io);
+    }
+    try syncDirectory(std.fs.path.dirname(path) orelse ".");
+}
+
+fn readDigest(path: []const u8) ![32]u8 {
+    var buffer: [65]u8 = undefined;
+    const text = try std.Io.Dir.cwd().readFile(shared.runtime.io(), path, &buffer);
+    if (text.len != 64) return error.MalformedDigest;
+    var digest: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&digest, text) catch return error.MalformedDigest;
+    return digest;
 }
 
 fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pending, stderr: *std.Io.Writer) !ExitClass {

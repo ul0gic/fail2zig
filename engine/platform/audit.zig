@@ -12,6 +12,7 @@ pub const AuditEvent = struct {
     jail: ?[]const u8,
     peer_uid: u32,
     outcome: []const u8,
+    request: ?[]const u8 = null,
 
     pub fn format(self: AuditEvent, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("audit: command=");
@@ -22,15 +23,20 @@ pub const AuditEvent = struct {
         try writeValue(writer, self.jail orelse "-");
         try writer.print(" uid={d} outcome=", .{self.peer_uid});
         try writeValue(writer, self.outcome);
+        if (self.request) |request| {
+            try writer.writeAll(" request=");
+            try writeValue(writer, request);
+        }
     }
 
-    pub fn logFields(self: AuditEvent) [5]logger.Field {
+    pub fn logFields(self: AuditEvent) [6]logger.Field {
         return .{
             logger.Field.str("command", self.command),
             logger.Field.str("target", self.target),
             logger.Field.str("jail", self.jail orelse "-"),
             logger.Field.uint("uid", self.peer_uid),
             logger.Field.str("outcome", self.outcome),
+            logger.Field.str("request", self.request orelse "-"),
         };
     }
 };

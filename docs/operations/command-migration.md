@@ -288,14 +288,21 @@ The rollback is journaled under the same run in two phases:
    fingerprint mismatch finishes the step as `rollback_failed` with nothing written (exit 4).
    Environment failures (unreadable recovery point or source, no space, a failed rename
    after which the original is put back) are `operational_failure`, exit 1, and the run stays
-   resumable. Otherwise the post-cutover deltas are carried back: native bans into
+   resumable. A failure to write or sync `restoring-<run16>` (no space, a quota, an I/O
+   error) also happens before the original moves: the command exits 1, leaves the step open
+   with no outcome recorded, and a rerun repeats the restore. Otherwise the post-cutover
+   deltas are carried back: native bans into
    `bans`/`bips`, released or expired staged owners removed from `bips`, and scopes with
    protocol or port restrictions reported as `unsupported`. The derived database is written
-   beside the source, fsync'd and given the original's owner and mode; the original moves to
+   beside the source, fsync'd and given the original's owner and mode, and its SHA-256 is
+   written to `restoring-<run16>` in the staging directory. The original then moves to
    `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm` siblings (nothing is
-   deleted); the derived file is renamed into place and the directory is synced; a durable
-   marker `restored-<run16>` in the staging directory records the completed swap. The command
-   then exits 3 and prints the next command.
+   deleted); the derived file is renamed into place and the source directory is synced; the
+   marker `restored-<run16>` in the staging directory then records the completed swap. Each
+   staging file is fsync'd together with the staging directory, so both survive a power loss.
+   The command then exits 3 and prints the next command. If the marker cannot be written
+   after the swap, the command exits 5 with the step open; a rerun finds the source matching
+   `restoring-<run16>` and writes the marker.
 2. **Release the destination.** Requires `--source-verified`, the source control socket
    recorded in the plan, and a running `fail2ban-server` process (a stale socket is refused).
    The daemon accepts the release only while the rollback step is open; native owners stay.
@@ -303,17 +310,32 @@ The rollback is journaled under the same run in two phases:
    refused (1) release leaves the step open for a rerun; an unreachable daemon or a rejected
    request exits 3.
 
-A rerun with `--run-id` classifies by the marker and the files: marker present, release only;
-source missing with the derived file present, the swap is completed; source missing with only
-the kept copy, it is moved back and the restore repeats; source unchanged, the restore repeats;
-source changed with no marker, `rollback_failed`. Not lab-exercised: bans that expire during
-the outage window, and a rename failure after the original has been moved aside.
+A rerun with `--run-id` classifies by the marker, the files and the recorded hash, in this
+order. A lookup of the marker, the source, the derived file, the kept copy or
+`restoring-<run16>` that fails for any reason other than absence (permission denied, a
+missing search permission on a directory, an I/O error) exits 1, leaves the step open and
+records nothing; fix access and rerun. Only a path that does not exist counts as missing.
+
+- Marker present: release only.
+- Source missing, derived file present: the swap is completed and the marker written (exit 3).
+- Source missing, only the kept copy present: the copy is moved back and the restore repeats.
+- Source whose SHA-256 equals the one in `restoring-<run16>`: the swap had completed before
+  the interruption, so the marker is written and the run continues as with the marker
+  present. Without `--source-verified` it exits 3 and asks for the release. If the source
+  cannot be hashed, the step stays open (exit 5).
+- Source unchanged from the plan's snapshot: the restore repeats.
+- Any other source: `rollback_failed` (exit 4). A missing or malformed
+  `restoring-<run16>` matches no source.
+
+Not lab-exercised: bans that expire during the outage window, and a rename failure after the
+original has been moved aside.
 
 `F2Z_MIGRATE_FAULT=<name>` is a qualification hook that terminates the command right after
 the named step's intent is journaled; besides the cutover step names it accepts
-`rollback_derived` (after the derived database is durable) and `rollback_swap` (after the
-original is moved aside). It exists for rehearsals of the resume paths only and has no
-operational use.
+`rollback_derived` (after the derived database is durable), `rollback_swap` (after the
+original is moved aside) and `rollback_marker` (after the restored source is renamed into
+place and its directory synced, before the marker is written). It exists for rehearsals of
+the resume paths only and has no operational use.
 
 ## Differences by design
 

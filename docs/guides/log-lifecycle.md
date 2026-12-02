@@ -22,6 +22,28 @@ lost. Records written after the committed offset and then removed from the file
 before they were read were never read; the policies below record that loss, they
 do not recover those records.
 
+On first attachment an undated file source starts at EOF if the file ends in a
+newline. If the last line is unfinished, it starts immediately after the last
+complete newline, or at byte zero if the file contains none. It reads the
+unfinished line once its writer completes it. A restart uses the saved boundary.
+
+File records have a 2,048-byte limit including the encoded newline. The reader
+scans a longer line in bounded chunks and keeps its checkpoint at the start of
+the line until it finds the newline. At a partial EOF it waits for the writer.
+On completion, the daemon commits one `rejected-oversized` disposition and the
+offset just past the newline. Matching resumes with the next record. After a
+restart, an unfinished line is read again from the saved checkpoint.
+The reader expects the writer to append to an unfinished line. A rewrite that
+keeps the saved prefix and regrows between reads can look like ordinary growth.
+
+Journal sources apply the same 2,048-byte limit to `MESSAGE`. For a JSON line
+over 64 KiB, the reader streams the entry in bounded chunks and checks the
+whole object through its newline. The top-level `__CURSOR` can follow the
+message. Once the reader verifies the entry and its single cursor, the daemon
+commits one oversized rejection at that cursor and continues with the next
+entry. A malformed entry or a missing, repeated or invalid cursor pauses the
+source at the previous checkpoint.
+
 ## Rotation
 
 A rotated-out file that was read to its end is retired when the writer moves on,
@@ -47,7 +69,11 @@ no stop or restart is needed. Under
 The writer recreated the file, so a different file sits at the path and the
 previous one exists nowhere in its directory. PortSentry does this at every start.
 Reason `replaced`; the same policy split as truncation. Under `restart` the
-source resumes at offset 0 of the replacement.
+source resumes at offset 0 of the replacement. A file replaced while the daemon
+runs is not a loss: the daemon still holds the previous file open, reads it to
+its end and then follows the new file, as for a rotation. The `replaced` reason
+applies when the daemon starts and its committed file is nowhere in the
+directory.
 
 ## Changed prefix
 
@@ -55,7 +81,11 @@ Same inode, size at or above the committed offset, but the file's first bytes
 differ from what was read: reason `prefix_changed`. It happens when a writer
 rewrites the file in place, or deletes the log and creates it again on an inode
 number the filesystem reuses. Under `refuse` the source pauses as for
-truncation, and `status` shows `(ResumeLost: prefix_changed)`. Under `restart` the source resumes at offset 0 and records a
+truncation. Status shows `(ResumeLost: prefix_changed)` and explains that
+repair does not apply. Check which process rewrote the file. Restoring the
+original file contents can reestablish continuity. To accept the loss, choose
+`on_truncation = "restart"` for this jail and restart the daemon.
+Under `restart` the source resumes at offset 0 and records a
 continuity-loss event with reason `replaced`, because the bytes that were read
 are no longer in the file.
 
@@ -113,17 +143,21 @@ relying on `reload`, which is not a confirmed way to clear the pause.
 | `ok`              | Reading at the committed offset.                                               |
 | `missing (cause)` | No file at the path; healthy, resumes when one appears. JSON `source_missing`. |
 | `waiting (cause)` | Waiting for room, for example `RetryCapacity` when the tracking pool is full or `StorageCapacity` when the state file is at its page capacity; resumes by itself. |
-| `paused (cause)`  | A continuity loss under `refuse`, which `repair-source` acknowledges; `status` names its reason (`truncated`, `prefix_changed` or `replaced`); or a [refused path](#refused-paths) (`NotRegularFile`, `LogPathSymlink`, `LogPathWritableByOthers`), which you clear by fixing the path and restarting the daemon. |
+| `paused (cause)`  | Status gives the cause and the command for a repairable loss. A changed prefix requires investigation. For a [refused path](#refused-paths), fix the path and restart the daemon. |
 | `broken (cause)`  | The source failed; the cause in parentheses names why.                         |
 
 `status` adds `Sources: N unhealthy`, one `Paused:` block per paused source with
-its `Repair:` command, a `Waiting:` or `Broken:` row with the cause for a jail whose
+its repair command or an explanation, a `Waiting:` or `Broken:` row with the cause for a jail whose
 source is unhealthy but not paused, a `Missing:` row per configured path with no file, and a
 `Loss events:` row for every source that resumed
 under `restart`, including after a changed prefix. `--details` lists each retained event, newest first, up to 256
 per source. In JSON, `paused_sources` counts the paused sources and `sources[]`
 carries, per source, `state`, `cause`, `loss_reason`, `inode`, `committed_offset`,
-`observed_size`, `repair`, `loss_events` and `last_loss`. Use
+`observed_size`, `repair`, `loss_events` and `last_loss`. A reading source with
+oversized rejections also appears here. Its `oversized_rejections` count is saved
+with its cursor. Table output shows positive counts under `Oversized:`. Plain
+output reports the count on a `source_rejections` line. Retiring the file cursor
+also retires its count. Use
 `status --output json`; there is no `--json` flag.
 
 A continuity pause keeps the cause `ResumeLost`; the reason the daemon detected
@@ -134,19 +168,20 @@ log rewritten in place under `refuse`, `status --output json` reports a row like
 this one:
 
 ```json
-{"jail":"sshd","kind":"file","path":"/var/log/auth.log","on_truncation":"refuse","state":"paused","cause":"ResumeLost","loss_reason":"prefix_changed","inode":1835021,"committed_offset":4096,"observed_size":4210,"repair":"fail2zig repair-source --jail sshd --source /var/log/auth.log --token ack-1835021-4096-1796203200 --acknowledge-truncation","loss_events":0,"last_loss":null}
+{"jail":"sshd","kind":"file","path":"/var/log/auth.log","on_truncation":"refuse","state":"paused","cause":"ResumeLost","loss_reason":"prefix_changed","inode":1835021,"committed_offset":4096,"observed_size":4210,"repair":null,"loss_events":0,"last_loss":null,"oversized_rejections":0}
 ```
 
 Plain output ends the `source` line with the reason, or `-`:
 
 ```text
 source	sshd	file	/var/log/auth.log	paused	ResumeLost	refuse	0	-	-	prefix_changed
+source_rejections	sshd	file	/var/log/auth.log	1835021	0
 ```
 
 At startup the daemon log names it after the size:
 
 ```text
-native: jail=sshd source=file path=/var/log/auth.log paused at startup: ResumeLost (inode=1835021 committed_offset=4096 size=4210 reason=prefix_changed); other jails enforce; to repair, stop fail2zig and run: fail2zig repair-source --jail sshd --source /var/log/auth.log --token ack-1835021-4096-1796203200 --acknowledge-truncation
+native: jail=sshd source=file path=/var/log/auth.log paused at startup: ResumeLost (inode=1835021 committed_offset=4096 size=4210 reason=prefix_changed); other jails enforce; no offline repair applies to this cause; see fail2zig status
 ```
 
 ## `on_truncation` rules
@@ -184,7 +219,7 @@ can be copied as it is. Repeating the same command replays the committed outcome
 The newest 256 outcomes are kept; an older token stays reserved and is refused,
 and a different token after a successful repair is refused because the source is
 no longer truncated. The repair refuses a source with nothing to acknowledge, a
-pending receipt, or a checkpoint changed since observation. Exit 0 on success or
+rewritten prefix, a pending receipt, or a checkpoint changed since observation. Exit 0 on success or
 replay, 1 on refusal, 2 on usage errors. Through a running daemon it can also exit
 3 when the daemon cannot serve the repair, and 5 when the connection fails after
 the request was sent; after a 5 the outcome is unknown, so repeat the same command.

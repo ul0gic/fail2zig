@@ -34,6 +34,7 @@ const IgnoreOutcome = struct {
     mutation_revision: u64 = 0,
     enforced: bool = false,
     reasons: []const []const u8 = &.{},
+    request_id: ?[]const u8 = null,
     jail: []const u8 = "",
     address: []const u8 = "",
     entry: []const u8 = "",
@@ -149,6 +150,7 @@ fn writeIgnoreOutcomePlain(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     try writer.print("enforced\t{}\n", .{o.enforced});
     try printEscaped(writer, "generation\t{}\n", .{o.generation});
     try writer.print("mutation_revision\t{d}\n", .{o.mutation_revision});
+    if (o.request_id) |id| try printEscaped(writer, "request_id\t{}\n", .{id});
     try printEscaped(writer, "jail\t{}\naddress\t{}\nentry\t{}\n", .{ o.jail, o.address, o.entry });
     if (std.mem.eql(u8, o.kind, "ignore_remove")) {
         for (o.still_ignored_by) |covering| try printEscaped(writer, "still_ignored_by\t{}\n", .{covering});
@@ -192,6 +194,8 @@ fn writeIgnoreReasons(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
         if (refused) try writer.writeAll("Refused: no reason reported.\n") else try printEscaped(writer, "Outcome {}: no reason reported.\n", .{o.outcome});
     }
     if (stale) try writer.writeAll("Retry the command.\n");
+    const unsettled = std.mem.eql(u8, o.outcome, "pending") or std.mem.eql(u8, o.outcome, "uncertain");
+    if (unsettled) if (o.request_id) |id| try printEscaped(writer, "Request {} is recorded in the daemon's audit log with its final outcome.\n", .{id});
 }
 
 fn writeIgnoreRemoveTable(writer: *std.Io.Writer, o: IgnoreOutcome) !void {

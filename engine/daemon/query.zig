@@ -41,6 +41,7 @@ pub const SourceJson = struct {
     repair: ?[]const u8,
     loss_events: u16,
     last_loss: ?LossJson,
+    oversized_rejections: ?u64 = null,
 };
 
 pub const legacy_allowance = shared.protocol.max_payload_size - 16;

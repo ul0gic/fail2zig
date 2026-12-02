@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Serves the framed command protocol on the daemon's Unix socket: admits peers, reads a frame, dispatches it, writes one response.
-// Holds: A mutation reaches a handler only for a peer classed admin from its SO_PEERCRED credentials, never from frame content.
+// Does:  Serves the framed command protocol on the Unix socket: admits peers, reads a frame, dispatches it, writes one reply now or later.
+// Holds: A mutation reaches a handler only for a peer classed admin by SO_PEERCRED; a deferred reply reaches only the asking connection.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -44,13 +44,20 @@ pub const Error = error{
     NotLinux,
 };
 
+// Does:  Names one admitted connection, so a reply delivered later reaches it and never a later client in the same slot.
+pub const Ticket = struct { slot: u8, serial: u64 };
+
 pub const Peer = struct {
     class: auth.PeerClass,
     uid: u32,
     gid: u32,
     pid: i32,
     request_id: ?[auth.request_id_len]u8,
+    ticket: Ticket,
 };
+
+// Does:  A handler's answer: a response to write now, or deferred, when the handler later calls completeDeferred with the peer's ticket.
+pub const Reply = union(enum) { now: shared.Response, deferred };
 
 pub const DispatchFn = *const fn (
     ctx: ?*anyopaque,
@@ -63,7 +70,7 @@ pub const DispatchAuthFn = *const fn (
     cmd: shared.Command,
     peer: Peer,
     allocator: std.mem.Allocator,
-) anyerror!shared.Response;
+) anyerror!Reply;
 
 pub const CommandHandler = struct {
     ctx: ?*anyopaque = null,
@@ -84,6 +91,9 @@ const ClientReg = struct {
     sent: usize = 0,
     drain_deadline_ms: u64 = 0,
     idle_deadline_ms: u64 = 0,
+    slot: u8 = 0,
+    serial: u64 = 0,
+    deferred: bool = false,
 
     fn reset(self: *ClientReg) void {
         self.len = 0;
@@ -118,6 +128,7 @@ pub const IpcServer = struct {
     idle_deadline_ms: u64 = default_idle_deadline_ms,
     clock: ClockFn = monotonicMs,
     deadline_timer: event_loop_mod.TimerHandle = .invalid,
+    next_serial: u64 = 1,
     handler: CommandHandler = .{
         .ctx = null,
         .dispatch = defaultDispatch,
@@ -276,6 +287,13 @@ pub const IpcServer = struct {
     pub fn checkDeadlines(self: *IpcServer, now_ms: u64) void {
         for (self.clients) |slot| {
             const cli = slot orelse continue;
+            if (cli.deferred) {
+                if (now_ms >= cli.idle_deadline_ms) {
+                    std.log.warn("ipc: client fd={d} uid={d} got no reply within {d} ms; closing", .{ cli.fd, cli.cred.uid, self.idle_deadline_ms });
+                    self.closeClient(cli);
+                }
+                continue;
+            }
             if (cli.pending != null) {
                 if (now_ms >= cli.drain_deadline_ms) {
                     std.log.warn("ipc: client fd={d} uid={d} did not drain response within {d} ms; closing", .{ cli.fd, cli.cred.uid, self.drain_deadline_ms });
@@ -362,7 +380,10 @@ pub const IpcServer = struct {
             .class = auth.classifyPeer(cred, self.self_uid),
             .buf = self.pool[i * client_buffer_size ..][0..client_buffer_size],
             .idle_deadline_ms = self.clock() +| self.idle_deadline_ms,
+            .slot = @intCast(i),
+            .serial = self.next_serial,
         };
+        self.next_serial +%= 1;
 
         try self.loop.addFd(fd, linux.EPOLL.IN, onClientEvent, @ptrCast(cli));
         self.clients[i] = cli;
@@ -380,6 +401,11 @@ pub const IpcServer = struct {
     }
 
     fn handleClientEvent(self: *IpcServer, cli: *ClientReg, events: u32) void {
+        // Why: A deferred request owns the connection until its reply, so further input or a hangup closes it like input during a drain.
+        if (cli.deferred) {
+            if (events & (linux.EPOLL.IN | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0) self.rejectInputDuringDrain(cli);
+            return;
+        }
         // Why: A client has one response in flight; input that arrives before it drains is answered by closing the client.
         if (cli.pending != null) {
             if (events & linux.EPOLL.OUT != 0) {
@@ -452,7 +478,7 @@ pub const IpcServer = struct {
                         return;
                     };
                     cli.reset();
-                    if (cli.pending != null) return;
+                    if (cli.pending != null or cli.deferred) return;
                     continue;
                 }
             }
@@ -520,16 +546,19 @@ pub const IpcServer = struct {
             .gid = cli.cred.gid,
             .pid = cli.cred.pid,
             .request_id = request_id,
+            .ticket = .{ .slot = cli.slot, .serial = cli.serial },
         };
         // Why: The plain dispatch path carries no peer identity, so a mutation without dispatch_auth installed is refused.
-        const result = if (self.handler.dispatch_auth) |f|
+        const result: anyerror!Reply = if (self.handler.dispatch_auth) |f|
             f(self.handler.ctx, cmd, peer, self.allocator)
         else if (auth.classifyTag(tag) == .mutation)
-            @as(anyerror!shared.Response, error.MutationHandlerNotInstalled)
-        else
-            self.handler.dispatch(self.handler.ctx, cmd, self.allocator);
+            error.MutationHandlerNotInstalled
+        else if (self.handler.dispatch(self.handler.ctx, cmd, self.allocator)) |now|
+            .{ .now = now }
+        else |err|
+            err;
 
-        const resp = result catch |err| switch (err) {
+        const reply = result catch |err| switch (err) {
             error.MutationHandlerNotInstalled => {
                 std.log.warn("ipc: mutation tag {d} refused: no authenticated handler installed", .{tag});
                 return self.queueErr(cli, 403, "mutation requires root or daemon uid");
@@ -539,9 +568,30 @@ pub const IpcServer = struct {
                 return self.queueErr(cli, 500, "handler error");
             },
         };
+        const resp = switch (reply) {
+            .now => |value| value,
+            .deferred => {
+                cli.deferred = true;
+                cli.idle_deadline_ms = self.clock() +| self.idle_deadline_ms;
+                return;
+            },
+        };
         defer resp.deinit(self.allocator);
 
         try self.queueResponse(cli, resp);
+    }
+
+    // Does:  Writes a deferred reply to the connection the ticket names; false when that connection has closed, so nothing is written.
+    pub fn completeDeferred(self: *IpcServer, ticket: Ticket, resp: shared.Response) bool {
+        const cli = self.clients[ticket.slot] orelse return false;
+        if (cli.serial != ticket.serial or !cli.deferred) return false;
+        cli.deferred = false;
+        self.queueResponse(cli, resp) catch |err| {
+            std.log.info("ipc: client fd={d} deferred reply failed ({s}); closing", .{ cli.fd, @errorName(err) });
+            self.closeClient(cli);
+            return false;
+        };
+        return true;
     }
 
     const QueueError = std.mem.Allocator.Error || sys.WriteError || error{ NoSpaceLeft, ShortWrite, EventLoopError };

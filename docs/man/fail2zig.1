@@ -182,14 +182,14 @@ The read-only commands include
 .PP
 Every mutation request, including the online form of
 .BR repair-source ,
-writes exactly one
+writes one
 .B info
 line with scope
 .B audit
 to the daemon log once its outcome is known, for example:
 .PP
 .nf
-audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=applied
+audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=applied request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f
 .fi
 .PP
 .B command
@@ -214,9 +214,18 @@ when there is none (as for
 is the caller's uid from the socket credentials, and
 .B outcome
 is the daemon's outcome
-.RB ( applied ", " rejected ", " absent ", " partial ", " uncertain ", " noop
+.RB ( applied ", " rejected ", " absent ", " partial ", " uncertain ", " pending ", " noop
 or
-.BR restart_required ).
+.BR restart_required ),
+and
+.B request
+is the request id the reply also carries as
+.BR request_id .
+A request answered
+.B pending
+writes a second line with the same
+.B request
+and its final outcome when the daemon finishes it.
 With
 .B log_format = \(dqjson\(dq
 the same keys are fields of the line's JSON object.
@@ -356,6 +365,10 @@ block per source with the jail, path and cause, then the exact
 command and the reminder that firewall rules for every jail stay in place while the
 daemon is stopped. The command is never truncated to the terminal width. When no
 offline repair applies to the cause, the block reads that and points to the daemon log.
+A changed prefix is one such cause. Its JSON repair field is null.
+The
+.B Oversized:
+row identifies a source whose cursor includes one or more rejected oversized records.
 A continuity loss under
 .B on_truncation = \(dqrefuse\(dq
 keeps the cause
@@ -407,7 +420,7 @@ when the daemon response predates this field.
 .IP \(bu 2
 .B sources
 \(em array, always present, empty when none: every source that is paused or has at least one
-retained loss event, plus configured missing file paths or patterns, ordered by jail then path. Each element has
+retained loss event or oversized rejection, plus configured missing file paths or patterns, ordered by jail then path. Each element has
 .BR jail ,
 .B kind
 .RB ( file
@@ -440,6 +453,8 @@ otherwise null),
 (integers or null),
 .B repair
 (the exact command, or null when no repair applies),
+.B oversized_rejections
+(the count saved with this source's cursor, or null for a row without a source cursor),
 .B loss_events
 (retained count, 0 to 256) and
 .B last_loss
@@ -484,7 +499,9 @@ line per listed source (jail, kind, path or \-, state, cause or \-, on_truncatio
 loss event count, latest loss wall_us or \-, latest loss committed offset or \-,
 loss_reason or \-), one
 .B source_repair
-line (jail, path, command) for each source whose repair is non-null, and with
+line (jail, path, command) for each source whose repair is non-null, one
+.B source_rejections
+line (jail, kind, path or \-, inode or \-, count) for each source reporting an oversized rejection count, and with
 .B --details
 one
 .B loss_event
@@ -1016,6 +1033,23 @@ Propose the current configuration file as a new generation. Outcomes:
 .BR noop ", " applied ", " rejected " or " restart_required
 (the restart-only keys are listed in
 .BR reasons ).
+.B rejected
+means nothing was committed and the running generation is kept.
+.B partial
+(exit 4) means the generation committed but its mutation revision was not read
+back; restart fail2zig before changing bans.
+.B uncertain
+(exit 5) means the commit or its rollback failed, so whether the new generation
+landed is unknown; storage reopens before the next change; run
+.B status
+to see the generation in force.
+.B pending
+(exit 5) means the daemon had no outcome within 2 seconds and is still applying
+the reload; its final outcome goes to the audit line with the same
+.BR request_id .
+The reply's
+.B generation
+is the generation the daemon is running when it replies.
 A reload that is not rejected and needs no restart also re-reads the host's addresses for
 .BR ignoreself ,
 even when the configuration is unchanged; a change or a failed read is named in
@@ -1030,8 +1064,8 @@ means nothing changed.
 .IP
 A change that rebuilds the sources, such as a policy change or an added jail, leaves storage
 .B recovering
-for a moment after it applies. A reload sent during that recovery waits up to 2 seconds
-for storage to turn healthy, then applies as usual. If storage is still recovering after
+for a moment after it applies. A reload sent during that recovery is held until storage
+turns healthy, then applies as usual. If storage is still recovering after
 2 seconds, the reload is
 .B rejected
 with the reason
@@ -1312,12 +1346,23 @@ snapshot and fingerprints the live source (WAL-aware); a mismatch is
 .B rollback_failed
 (exit 4) with nothing written, an environment failure is
 .B operational_failure
-(exit 1) and resumable. It then carries the post-cutover deltas back, moves the original
-with its journal siblings to
+(exit 1) and resumable. It then carries the post-cutover deltas back, records the derived
+database's SHA-256 in
+.I restoring-<run16>
+in the staging directory (a failed write or sync there exits 1 with the source unmoved and
+the step open), moves the original with its journal siblings to
 .IR <source>.pre-rollback-<run16> ,
 renames the fsync'd derived database into place, records a
 .I restored-<run16>
-marker in the staging directory and exits 3 with the next command. Then, with
+marker in the staging directory (each staging file is synced with its directory) and exits
+3 with the next command. A rerun without the marker whose source matches the recorded hash
+writes the marker and continues to the release; a source matching neither that hash nor the
+snapshot is
+.BR rollback_failed .
+A rerun that cannot look up the marker, source, derived file, kept copy or recorded hash for
+any reason other than absence (permission denied, an I/O error) exits 1 with the step open
+and nothing recorded.
+On a later run with
 .BR \-\-source\-verified ,
 the source control socket present and a running
 .B fail2ban-server
@@ -1628,7 +1673,9 @@ Daemon or transport unavailable (no socket, refused, timeout).
 A durable effect was applied but kernel confirmation is incomplete.
 .TP
 .B 5
-A durable effect may have been applied and could not be established.
+A durable effect may have been applied and could not be established, or the
+request was still running when its reply deadline passed
+.RB ( pending ).
 .
 .SH FILES
 .TP

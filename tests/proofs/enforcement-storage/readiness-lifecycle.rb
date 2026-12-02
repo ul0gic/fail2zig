@@ -1,0 +1,126 @@
+#!/usr/bin/env ruby
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 fail2zig maintainers
+# Does:  Proves READY follows admission and recovery, reload and stop are announced, and a start that fails admission never claims READY.
+# Holds: Every daemon is a log-only transient unit in its own network namespace with a proof-owned notification socket.
+
+require "json"
+require "securerandom"
+require_relative "../proof"
+
+Proof.run "CTL-066" do
+  token = SecureRandom.hex(4)
+  run_dir = scratch_dir "run", owner: "fail2zig", mode: 0o750
+  notify_dir = scratch_dir "notify"
+  logs = scratch_dir "logs"
+  notify = "#{notify_dir}/notify.sock"
+  received = "#{notify_dir}/received.txt"
+  socket = "#{run_dir}/fail2zig.sock"
+  log = "#{logs}/auth.log"
+  File.write log, ""
+  File.write received, ""
+  body = lambda do |state: "#{run_dir}/state.sqlite", extra: ""|
+    <<~TOML
+      [global]
+      native_ingestion = true
+      state_file = "#{state}"
+      socket_path = "#{socket}"
+      metrics_enabled = false
+      [defaults]
+      enforce = false
+      maxretry = 3
+      #{extra}
+      [jails.sshd]
+      filter = "sshd"
+      source = "file"
+      timestamp = "undated"
+      logpath = ["#{log}"]
+    TOML
+  end
+  config = "#{run_dir}/config.toml"
+  File.write config, body.call
+  # Why: Under timestamp = "undated" the sshd filter matches the message body alone, so the lines carry no syslog prefix.
+  failure = "Failed password for root from 192.0.2.10 port 50022 ssh2\n"
+
+  background "ruby", "-rsocket", "-e", <<~RUBY, notify, received
+    server = Socket.new(:UNIX, :DGRAM)
+    server.bind(Socket.sockaddr_un(ARGV[0]))
+    File.chmod(0o666, ARGV[0])
+    File.open(ARGV[1], "a") do |out|
+      loop { out.puts(server.recv(4096).tr("\\n", " ")); out.flush }
+    end
+  RUBY
+  wait_until(5, "the notification socket") { File.socket?(notify) }
+  messages = -> { File.read(received).lines.map(&:strip) }
+  # Why: The proof owns NOTIFY_SOCKET (sd_notify(3)), since systemd accepts notifications only from its own cgroup's main process.
+  launch = lambda do |name, path|
+    unit = "f2z-proof-notify-#{token}-#{name}.service"
+    on_exit { command "systemctl", "stop", unit; command "systemctl", "reset-failed", unit }
+    command "systemd-run", "--unit=#{unit}", "--property=Type=exec", "--setenv=NOTIFY_SOCKET=#{notify}",
+            "--property=User=fail2zig", "--property=Group=fail2zig", "--property=PrivateNetwork=yes",
+            executable, "--config", path
+    unit
+  end
+
+  holds "refused: a start that fails admission claiming READY" do
+    bad = "#{run_dir}/bad.toml"
+    File.write bad, body.call(state: "#{run_dir}/missing/state.sqlite")
+    File.chmod 0o644, bad
+    before = messages.call.size
+    unit = launch.call("bad", bad)
+    wait_until(10, "the refused start to exit") { journal(unit).match?(/status=\d+\//) }
+    sent = messages.call.drop(before)
+    [sent.none? { |m| m.include?("READY=1") }, "#{journal(unit).lines.grep(/status=/).first.to_s.strip[0, 100]}; sent #{sent.inspect}"]
+  end
+
+  unit = nil
+  holds "accepted: READY=1 is sent once admission completes, and status answers at that moment" do
+    unit = launch.call("live", config)
+    wait_until(15, "READY=1") { messages.call.any? { |m| m.include?("READY=1") } }
+    state = status_json(socket)
+    [state["state"] == "log-only" && state["storage"] == "healthy", "state #{state["state"]}, storage #{state["storage"]}"]
+  end
+
+  holds "accepted: after a restart on a state with a decision, READY=1 comes with the decision recovered" do
+    File.write log, failure * 3, mode: "a"
+    wait_until(10, "the decision") { status_json(socket).fetch("decisions_total", 0) >= 1 }
+    command "systemctl", "stop", unit
+    before = messages.call.size
+    unit = launch.call("restarted", config)
+    wait_until(15, "READY=1 after the restart") { messages.call.drop(before).any? { |m| m.include?("READY=1") } }
+    decisions = status_json(socket).fetch("decisions_total", 0)
+    [decisions == 1, "decisions #{decisions} at READY"]
+  end
+
+  holds "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1" do
+    File.write config, body.call(extra: "bantime = 120")
+    before = messages.call.size
+    command "systemctl", "kill", "--kill-who=main", "--signal=HUP", unit
+    wait_until(10, "RELOADING then READY") do
+      sent = messages.call.drop(before)
+      sent.index { |m| m.include?("RELOADING=1") }.to_i < sent.rindex { |m| m.include?("READY=1") }.to_i
+    end
+    [true, messages.call.drop(before).join(" | ")[0, 140]]
+  end
+
+  holds "refused: an invalid configuration on SIGHUP announcing a reload" do
+    File.write config, body.call(extra: "proof_unknown_key = 1")
+    before = messages.call.size
+    generation = status_json(socket)["generation"]
+    command "systemctl", "kill", "--kill-who=main", "--signal=HUP", unit
+    sleep 2
+    sent = messages.call.drop(before)
+    same = status_json(socket)["generation"] == generation
+    File.write config, body.call(extra: "bantime = 120")
+    [sent.empty? && same, "sent #{sent.inspect}; generation unchanged #{same}"]
+  end
+
+  holds "accepted: SIGTERM sends STOPPING=1, exits 0 and removes the control socket" do
+    before = messages.call.size
+    command "systemctl", "stop", unit, seconds: 20
+    stopping = messages.call.drop(before).any? { |m| m.include?("STOPPING=1") }
+    # Why: A transient unit is unloaded once inactive, so its exit is read from the manager's journal lines for the unit.
+    clean = journal(unit).include?("Deactivated successfully") && !journal(unit).match?(/status=\d+\//)
+    [stopping && clean && !File.exist?(socket), "STOPPING #{stopping}, clean exit #{clean}, socket left #{File.exist?(socket)}"]
+  end
+end

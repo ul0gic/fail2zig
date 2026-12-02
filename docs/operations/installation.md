@@ -436,13 +436,16 @@ gone. The daemon pauses that source, restores bans for every
 jail, enforces every other enabled jail, sends `READY=1` and keeps running, so
 `systemctl is-active fail2zig` reports `active` and protection reports degraded
 with cause `SourcePaused`. `fail2zig status` and the startup journal line name the
-source and print the exact `fail2zig repair-source` command. Configuration,
+source and print the exact `fail2zig repair-source` command for those losses.
+A file whose saved prefix changed on the same inode also pauses under `refuse`.
+Status and the startup journal give the reason `prefix_changed` and explain that
+repair does not apply. Configuration,
 storage, firewall and schema refusals still stop the start. A rotated-out file that
 was read to its end before it was removed does not pause anything.
 
 The jail's `on_truncation` key chooses what happens next (see `fail2zig.toml(5)`):
 
-- `"refuse"`, the default, keeps the source paused. Run the printed
+- `"refuse"`, the default, keeps the source paused. For a repairable loss, run the printed
   `repair-source` command (see `fail2zig(1)`). It works while the daemon is
   running and withdraws no jail's rules; the offline form is for a daemon that
   cannot start. `status` still introduces the command with `stop fail2zig, then

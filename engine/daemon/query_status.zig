@@ -62,6 +62,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .repair = if (entry.repair) |repair| (if (redact) redacted_text else try memory.text(repair)) else null,
                     .loss_events = entry.loss_events,
                     .last_loss = if (entry.last_loss) |event| lossJson(event) else null,
+                    .oversized_rejections = entry.oversized_rejections,
                 };
                 offset += 1;
             };

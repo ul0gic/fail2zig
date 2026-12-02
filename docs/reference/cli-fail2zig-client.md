@@ -55,9 +55,10 @@ configured paths and addresses from its members. Add to the group only people yo
 trust with the whole configuration, and run read-only monitoring tools under a
 separate account outside it, for example one that reads the
 [Prometheus endpoint](#prometheus-and-http-alternatives). `ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls,
-`history reset`, `reload` and the online `repair-source` each write one `audit`
-line to the daemon log with the command, target, caller UID and outcome.
-`firewall withdraw` writes no audit line.
+`history reset`, `reload`, `firewall withdraw` and the online `repair-source` each
+write an `audit` line to the daemon log with the command, target, caller UID,
+outcome and `request=<id>`. A request answered `pending` writes a second line with
+the same id and its final outcome when the daemon finishes it.
 
 Every command has a help page: `fail2zig help <command>` or `<command> --help`,
 the offline tools included. `fail2zig <typo>` exits 2 and suggests the nearest
@@ -104,12 +105,16 @@ where `<max_pages>` is SQLite's limit of 278,528 pages, `Used pages: <used_pages
 new work waits when these, plus the pages owed to admitted work, reach 262,144) and `Tracking pool: <tracked> of <limit> tracked,
 <banned> of <limit> banned` against the shared pool of 65,536 tracked addresses
 and 65,536 live bans. A paused file source appears as a `Paused:` block with the
-jail, path, cause and the exact `repair-source` command. A continuity loss under
+jail, path and cause. For a repairable loss it includes the exact `repair-source`
+command. For a changed prefix it explains that repair does not apply. A continuity loss under
 `on_truncation = "refuse"` keeps the cause `ResumeLost` and adds the reason the
 daemon detected, `truncated`, `prefix_changed` or `replaced`, for example
 `Paused: sshd /var/log/auth.log (ResumeLost: prefix_changed)`; any other pause
 shows no reason. In JSON each `sources` entry carries `loss_reason` (one of those
-three, or `null`) after `cause`. Plain output prints one tab-separated `source`
+three, or `null`) after `cause`. A listed source with a cursor reports its
+`oversized_rejections` count. A positive count also lists a healthy source.
+Plain output adds a `source_rejections` line with the jail, kind, path or `-`,
+inode or `-` and count. Plain output prints one tab-separated `source`
 line per listed source: jail, kind, path or `-`, state, cause or `-`,
 `on_truncation` or `-`, loss event count, latest loss `wall_us` or `-`, latest
 loss committed offset or `-`, and `loss_reason` or `-`. A source that resumed
@@ -320,8 +325,15 @@ is not this host's, then pass `--force`.
 Manual bans are never checked against the ignore list; a ban of an ignored address
 is applied with a warning naming the ignore source.
 
-JSON mutation reports include `outcome`, `enforced`, generation/revision and
-reasons. Exit 4 means partial and exit 5 means uncertain; neither is success.
+JSON mutation reports include `outcome`, `request_id`, `enforced`,
+generation/revision and reasons; text output prints `request_id` after
+`mutation_revision`. After `applied` from a command that changes bans, the next
+`list` shows the change. Exit 4 means `partial`, which includes a change confirmed
+in the kernel that `list` does not show yet. Exit 5 means `uncertain` or `pending`:
+`pending` means the reply deadline (3 s for a ban or unban) passed while the daemon
+was still running the request, and its final outcome goes to the audit line with
+the same `request_id`. Neither exit is success; see the
+[outcome table](api.md#mutation-and-reload-outcomes).
 There is no `unban --all` command. Review `list --output json` and unban specific
 address/jail owners deliberately.
 
@@ -433,8 +445,19 @@ sudo fail2zig reload
 Reload validates a complete proposed generation before publishing it. An invalid
 proposal leaves the running generation intact. Outcomes are `noop`, `applied`,
 `rejected` or `restart_required`, with reasons identifying the boundary;
-`rejected` and `restart_required` exit 1. A reload that committed but could not
-confirm every effect reports `partial` (exit 4) or `uncertain` (exit 5).
+`rejected` and `restart_required` exit 1, and `rejected` means nothing was
+committed. Three outcomes leave work to check:
+
+- `partial` (exit 4): the generation committed, but the mutation revision was not
+  read back; restart fail2zig before changing bans.
+- `uncertain` (exit 5): the commit or its rollback failed, so whether the new
+  generation landed is unknown; storage reopens before the next change. Run
+  `fail2zig status` to see the generation in force.
+- `pending` (exit 5): no outcome within 2 seconds; the daemon is still applying
+  the reload. Its final outcome goes to the audit line with the same `request_id`.
+
+Text output prints `outcome`, `generation`, `request_id` and one `reason` line per
+reason. `generation` is the generation the daemon is running when it replies.
 These outcome objects, refusals included, are printed on standard output. An
 error that is not a reload outcome, such as `mutation requires root or daemon uid`
 for a caller in the monitor group, is printed on standard error as an error
@@ -442,8 +465,8 @@ object (`{"error":{"code":403,"message":"..."}}` in JSON mode) and exits 1.
 
 A change that rebuilds the sources, such as a policy change or an added jail,
 leaves storage `recovering` for a moment after it applies. A reload sent during
-that recovery waits up to 2 seconds for storage to turn healthy, then applies as
-usual. If storage is still recovering after 2 seconds, the reload is `rejected`
+that recovery is held until storage turns healthy, then applies as usual. If
+storage is still recovering after 2 seconds, the reload is `rejected`
 with the reason `reload refused: storage is still recovering from the previous
 change; retry` and nothing changes; send it again. When storage is paused by a
 failure or needs intervention, the reload is rejected at once, without waiting.
@@ -467,7 +490,8 @@ changed live; `noop` means nothing changed.
 
 Edit configuration for policy changes. fail2ban's runtime `set` API, arbitrary
 regex mutation and dynamic actions are not supported. `SIGHUP` uses the same
-reload boundary. A restart-required outcome is not confirmation that your edit
+reload boundary without a reply: the daemon logs `native reload (SIGHUP):` lines with
+the outcome, reasons and request id, and writes the audit line. A restart-required outcome is not confirmation that your edit
 has taken effect.
 
 ## Exit classes
@@ -479,7 +503,7 @@ has taken effect.
 | 2    | usage       | Invalid arguments or local validation failure.                                           |
 | 3    | unavailable | Socket missing, refused or timed out.                                                    |
 | 4    | partial     | Durable effect applied but confirmation incomplete.                                      |
-| 5    | uncertain   | Effect may have applied; outcome not established.                                        |
+| 5    | uncertain   | Effect may have applied; outcome not established, or still `pending` at the deadline.    |
 
 Use JSON for automation and branch on these classes, not formatted table text.
 In JSON mode, standard output holds at most one JSON document. For `ban`,

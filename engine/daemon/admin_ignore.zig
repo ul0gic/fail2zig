@@ -26,6 +26,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const configuredIgnoreDeadlines = Coordinator.configuredIgnoreDeadlines;
         const findConfigJail = Coordinator.findConfigJail;
         const hostExclusion = @import("ignore.zig").Methods(Coordinator).hostExclusion;
+        const publishChangedOwners = admin.Methods(Coordinator).publishChangedOwners;
         const ignoreCell = Coordinator.ignoreCell;
         const max_lifted_bans = Coordinator.max_lifted_bans;
         const max_listed_bans = Coordinator.max_listed_bans;
@@ -223,8 +224,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 ban.lift = .incomplete;
                 ban.reason = "kernel removal not confirmed within the deadline";
             };
-            if (ignore_state.lifting) self.publishOwners() catch |failure| if (failure != error.StaleEffect) {
-                std.log.warn("native: owner view not republished after ignore lifts: {s}", .{@errorName(failure)});
+            if (ignore_state.lifting) switch (publishChangedOwners(self, request)) {
+                .published => {},
+                .wait => return,
+                .missing => for (ignore_state.bans[0..ignore_state.ban_count]) |*ban| if (ban.lift == .confirmed) {
+                    ban.lift = .incomplete;
+                    ban.reason = "kernel removal confirmed; the owner list was not updated";
+                },
             };
             self.completeAdmin(request, self.finishIgnoreAdd(request));
         }

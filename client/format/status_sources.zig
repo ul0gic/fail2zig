@@ -109,6 +109,7 @@ pub const SourceEntry = struct {
     repair: ?[]const u8 = null,
     loss_events: ?u32 = null,
     last_loss: ?LossEvent = null,
+    oversized_rejections: ?u64 = null,
     resolver_cause: ?[]const u8 = null,
     held_ms: ?u64 = null,
 };
@@ -142,6 +143,17 @@ pub fn writeSourcePlain(writer: *std.Io.Writer, source: SourceEntry) !void {
     try writer.writeByte('\t');
     try writeEscaped(writer, source.loss_reason orelse "-");
     try writer.writeByte('\n');
+    if (source.oversized_rejections) |count| {
+        try writer.writeAll("source_rejections\t");
+        try writeEscaped(writer, source.jail orelse "-");
+        try writer.writeByte('\t');
+        try writeEscaped(writer, source.kind orelse "-");
+        try writer.writeByte('\t');
+        try writeEscaped(writer, source.path orelse "-");
+        try writer.writeByte('\t');
+        try writeOptInt(writer, source.inode, "-");
+        try writer.print("\t{d}\n", .{count});
+    }
     if (source.resolver_cause) |cause| {
         try writer.writeAll("source_dns_hold\t");
         try writeEscaped(writer, source.jail orelse "-");
@@ -256,6 +268,15 @@ fn missingValue(buffer: []u8, source: SourceEntry) []const u8 {
     return sourceLocation(buffer, source);
 }
 
+fn oversizedValue(buffer: *[512]u8, source: SourceEntry) ?[]const u8 {
+    const count = source.oversized_rejections orelse return null;
+    if (count == 0) return null;
+    var location_buffer: [2 * diagnostic_max_bytes + 1]u8 = undefined;
+    const location = sourceLocation(&location_buffer, source);
+    if (source.inode) |inode| return std.fmt.bufPrint(buffer, "{d}  {s} (inode {d})", .{ count, location, inode }) catch "oversized records";
+    return std.fmt.bufPrint(buffer, "{d}  {s}", .{ count, location }) catch "oversized records";
+}
+
 fn utcWithZone(buffer: *[40]u8, wall_us: ?i64) []const u8 {
     var time_buffer: [32]u8 = undefined;
     const time = formatUtc(&time_buffer, wall_us);
@@ -337,9 +358,9 @@ pub fn writeSourcesNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color
         try writer.writeByte('\n');
     }
     for (s.sources orelse &.{}) |source| {
-        if (!hasLossEvents(source)) continue;
         var value_buffer: [512]u8 = undefined;
-        try writeStatusNarrowRow(writer, "Loss events: ", lossValue(&value_buffer, source), columns);
+        if (hasLossEvents(source)) try writeStatusNarrowRow(writer, "Loss events: ", lossValue(&value_buffer, source), columns);
+        if (oversizedValue(&value_buffer, source)) |value| try writeStatusNarrowRow(writer, "Oversized: ", value, columns);
     }
 }
 
@@ -367,9 +388,9 @@ pub fn writeSourcesBoxed(writer: *std.Io.Writer, s: StatusPayload, color: Color,
         try rowLabelStyled(writer, color, Color.yellow, label, pausedValue(&value_buffer, source), width, false);
     }
     for (s.sources orelse &.{}) |source| {
-        if (!hasLossEvents(source)) continue;
         var value_buffer: [512]u8 = undefined;
-        try rowLabel(writer, "Loss events:", lossValue(&value_buffer, source), width);
+        if (hasLossEvents(source)) try rowLabel(writer, "Loss events:", lossValue(&value_buffer, source), width);
+        if (oversizedValue(&value_buffer, source)) |value| try rowLabel(writer, "Oversized:", value, width);
     }
 }
 
@@ -389,6 +410,7 @@ pub fn sourcesWidth(s: StatusPayload) usize {
             }
         }
         if (hasLossEvents(source)) used = @max(used, rowUsed(lossValue(&value_buffer, source)));
+        if (oversizedValue(&value_buffer, source)) |value| used = @max(used, rowUsed(value));
     }
     return used;
 }

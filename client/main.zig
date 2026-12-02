@@ -756,6 +756,7 @@ const AdminOutcome = struct {
     enforced: bool = false,
     reasons: []const []const u8 = &.{},
     warning: ?[]const u8 = null,
+    request_id: ?[]const u8 = null,
 };
 
 fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat) !void {
@@ -776,6 +777,7 @@ fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, paylo
     try writer.print("enforced\t{}\n", .{parsed.value.enforced});
     try writeOutcomeLine(writer, "generation\t", parsed.value.generation);
     try writer.print("mutation_revision\t{d}\n", .{parsed.value.mutation_revision});
+    if (parsed.value.request_id) |id| try writeOutcomeLine(writer, "request_id\t", id);
     for (parsed.value.reasons) |reason| try writeOutcomeLine(writer, "reason\t", reason);
     if (parsed.value.warning) |warning| try writeOutcomeLine(writer, if (fmt == .plain) "warning\t" else "warning: ", warning);
 }
@@ -816,7 +818,7 @@ fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io
     return adminExit(resp);
 }
 
-const ReloadOutcome = struct { schema_version: u32 = 0, outcome: []const u8 = "", generation: []const u8 = "", reasons: []const []const u8 = &.{} };
+const ReloadOutcome = struct { schema_version: u32 = 0, outcome: []const u8 = "", generation: []const u8 = "", request_id: ?[]const u8 = null, reasons: []const []const u8 = &.{} };
 
 fn isReloadOutcome(allocator: std.mem.Allocator, payload: []const u8) bool {
     const parsed = std.json.parseFromSlice(ReloadOutcome, allocator, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
@@ -837,6 +839,7 @@ fn writeReloadOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payl
     defer parsed.deinit();
     try writeOutcomeLine(writer, "outcome\t", parsed.value.outcome);
     try writeOutcomeLine(writer, "generation\t", parsed.value.generation);
+    if (parsed.value.request_id) |id| try writeOutcomeLine(writer, "request_id\t", id);
     for (parsed.value.reasons) |reason| try writeOutcomeLine(writer, "reason\t", reason);
 }
 

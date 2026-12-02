@@ -920,20 +920,23 @@ whose source is journald or internal. The diagnostics are
 and
 .BR TruncationPolicyNotAllowedInDefaults .
 .IP
-Three events are covered: a file truncated in place below its committed offset,
+The policy covers a file truncated in place below its committed offset, a change
+to the saved prefix on the same inode,
 a rotated-out file that was removed while it still held unread bytes, and a log
 replaced by a different file when its previous file exists nowhere in its
 directory (for example deleted and recreated by its writer). With
 .BR refuse ,
-the source is paused until
+the source pauses. A changed prefix appears as
+.BR prefix_changed .
+Status explains that repair does not apply. For the other three losses
 .B fail2zig repair-source
-acknowledges the loss; the daemon still starts and the other jails enforce. A
+acknowledges the loss. The daemon still starts and the other jails enforce. A
 source whose path is absent stays paused and
 .B repair-source
 does not acknowledge it. With
 .BR restart ,
 the source resumes without pausing: at offset 0 of the same file after a
-truncation, at the current file's committed offset after a removed rotated
+truncation or a changed prefix, at the current file's committed offset after a removed rotated
 file, or at offset 0 of the replacement after a replaced log. A rotated file that
 still exists in the directory is followed, never skipped. Each resumption records a
 durable continuity-loss event, shown by

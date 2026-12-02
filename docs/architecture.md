@@ -300,9 +300,40 @@ The local Unix socket uses peer credentials for authorization. Read-only monitor
 available to the configured service/monitor group; mutations require root or the daemon UID. Status distinguishes
 policy decisions, installed protection, uncertainty and degraded dependencies.
 
+One event loop thread serves the socket, the HTTP endpoints, timers and signals; one
+storage worker owns the SQLite connection and every transaction. An administrative
+command or a reload, from the socket or from `SIGHUP`, is checked and parsed on the
+loop, handed to the worker, and the loop goes back to serving. It never waits for the
+worker. When the worker finishes, it wakes the loop through an eventfd and the loop
+writes the reply. One administrative command and one reload are in flight at a time;
+another is rejected with `administration already in progress` or `reload already in
+progress` until the first has its reply. Each has a reply deadline kept by a loop
+timer: 3 s for most commands, 4 s for `ignore add --unban`, 10 s for `firewall
+withdraw` and the migration steps, and 2 s for a reload. If the worker has not started
+the request by then, it is withdrawn and rejected with nothing changed. If the worker
+is still running it, the caller gets outcome `pending` and the worker finishes it
+later. A caller that disconnects does not stop the worker, and nothing is written to
+the closed connection.
+
+The reply names one of these outcomes, and the audit line repeats it:
+
+| Outcome | What happened |
+| --- | --- |
+| `rejected` | Nothing was committed; the store rolled back cleanly and the running generation is kept. |
+| `uncertain` | A commit or rollback failed, so whether the change landed is unknown; storage reopens before the next change. |
+| `partial` | The change committed and a later step failed: a revision read-back, or kernel confirmation within the deadline. |
+| `pending` | The reply deadline passed while the worker still holds the request. |
+
+Every administrative and reload reply carries a `request_id`: the id the client sent,
+or a fresh one for `SIGHUP`. The `generation` in a reply is the generation the daemon
+is running, never one that was not committed.
+
 Every mutation request writes one `info` log line with scope `audit` once its outcome is
-known, carrying the command, target, jail, the peer uid from the socket credentials and
-the outcome. This covers `firewall withdraw`, the activation and rollback steps of
+known, carrying the command, target, jail, the peer uid from the socket credentials,
+the outcome and `request=<id>`. A request answered `pending` writes a line with
+`outcome=pending` at its deadline and a second line with the same id and the final
+outcome when the worker finishes it, so a late outcome links to the request that
+started it. This covers `firewall withdraw`, the activation and rollback steps of
 `fail2zig migrate` (`migrate activate`, `migrate rollback`) and a raw `setting_batch`
 request (`setting batch`, always rejected); these four carry `target=-`, as `reload`
 does. A request refused while it is still being parsed (a malformed body or a missing

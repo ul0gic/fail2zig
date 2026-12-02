@@ -283,6 +283,25 @@ proofs:
       - "accepted: the root process only writes and renames the bundle after the fork"
     also_proven_by: null
 
+  - id: "CTL-111"
+    control: "A migration rollback records the restored database's SHA-256 in staging before the source swap and syncs every staging entry with its directory; a rerun with no marker whose source matches that record completes the swap, and a source matching neither the record nor the snapshot stays rollback_failed."
+    script: "supply-config-migration/rollback-resume.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-351"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "setup: a migration run is planned, staged and activated"
+      - "setup: a rollback killed after the swap and before the marker leaves the restored source and no marker"
+      - "accepted: the rerun recognises the completed swap, writes the marker and asks for the release"
+      - "refused: a source changed after an interrupted swap being taken as restored"
+      - "refused: a source directory the rollback cannot search being recorded as a missing source"
+      - "accepted: once the directory can be searched again the interrupted rollback resumes and completes"
+      - "refused: a rollback on a full staging directory moving the source"
+      - "refused: a rollback that cannot record the restored hash moving the source"
+      - "accepted: once staging can be written the rollback reruns and restores the source"
+    also_proven_by: null
+
   - id: "CTL-099"
     control: "Migration activation checks every imported ban against the destination jail's effective exclusions, host addresses and ignoreip included, skips an excluded one inside the activation transaction so it never goes live, and lists every skip with its reason."
     script: "supply-config-migration/migration-exclusions.rb"
@@ -474,4 +493,168 @@ proofs:
       - "refused: any installed file, its mode or owner changing"
       - "refused: the running service being restarted or left without its process"
       - "refused: a staging directory left behind"
+    also_proven_by: null
+
+  - id: "CTL-073"
+    control: "Read the primary TOML within its size limit and reject unsafe write modes, invalid syntax and out-of-range values during admission."
+    script: "supply-config-migration/config-parsing.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004"]
+    threats: ["THR-332"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the shipped root:fail2zig 0640 configuration validates"
+      - "refused: a start on a world-writable configuration"
+      - "refused: an unknown key, reported at its file, line and column"
+      - "refused: invalid TOML syntax, reported at its location"
+      - "refused: an out-of-range value"
+      - "refused: a configuration over the 16 MiB size limit, without parsing it"
+    also_proven_by: null
+
+  - id: "CTL-040"
+    control: "A file source compares identity and position and pauses or records a loss for recognized discontinuities, subject to the active prefix-reset exception."
+    script: "ingestion-detection/file-source-continuity.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-008"]
+    threats: ["THR-031"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a rename rotation is followed to the old file's end and the new file is read"
+      - "accepted: a log rotated while the daemon is stopped is followed from its checkpoint at the next start"
+      - "refused: a truncation in place being read on under the default policy"
+      - "refused: a log replaced while the daemon is stopped being read on under the default policy"
+      - "accepted: under on_truncation = \"restart\" a truncation is read again from the start and recorded as a loss"
+    also_proven_by: null
+
+  - id: "CTL-046"
+    control: "Bind a source repair to its durable token and target and consult the recorded result on replay."
+    script: "operator-surfaces/source-repair-token.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-005"]
+    threats: ["THR-101", "THR-205"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the token printed by status resumes the paused source and later failures count"
+      - "accepted: the same command again replays the committed outcome and changes nothing"
+      - "refused: a different token after the repair succeeded"
+      - "refused: the used token for another jail's source"
+      - "refused: status offering a repair command for a source paused on a changed prefix"
+    also_proven_by: null
+
+  - id: "CTL-066"
+    control: "Derive readiness from admitted state and recovery, then report the transition through the configured notification endpoint."
+    script: "enforcement-storage/readiness-lifecycle.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-264"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "refused: a start that fails admission claiming READY"
+      - "accepted: READY=1 is sent once admission completes, and status answers at that moment"
+      - "accepted: after a restart on a state with a decision, READY=1 comes with the decision recovered"
+      - "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1"
+      - "refused: an invalid configuration on SIGHUP announcing a reload"
+      - "accepted: SIGTERM sends STOPPING=1, exits 0 and removes the control socket"
+    also_proven_by: null
+
+  - id: "CTL-071"
+    control: "Select the service and monitor identities and apply the defined ownership and access modes to installed state and configuration."
+    script: "supply-config-migration/installed-permissions.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-305"]
+    needs: ["root", "ruby", "setpriv", "installed fail2zig service", "deploy/fail2zig.service from the same checkout"]
+    cases:
+      - "accepted: the state directory is the service account's, 0750"
+      - "accepted: the state file and its sidecars are owner-only, 0600"
+      - "accepted: the configuration directory is root's with the service group, 0750"
+      - "accepted: the configuration is root's with the service group, 0640"
+      - "accepted: the binary is root's, 0755"
+      - "accepted: the installed unit is root's, 0644, and byte-identical to the shipped unit"
+      - "accepted: the daemon keeps the unit's RuntimeDirectoryMode 0710 under UMask 0077"
+      - "accepted: the control socket is the service account's with group access, 0660"
+      - "refused: a member of the service group reading the state file"
+      - "accepted: a member of the service group reads the configuration (accepted trade RSK-015)"
+      - "refused: a user outside the service group reading the configuration or the state file"
+    also_proven_by: null
+
+  - id: "CTL-112"
+    control: "A finite ban keeps its owner's original deadline across stop and restart on every backend: a stop leaves the kernel rule in place, a restart reconciles it without resetting the listed deadline or the kernel timeout, and the rule leaves the kernel at that deadline."
+    script: "enforcement-storage/ban-deadline-restart.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-354"]
+    needs: ["root", "ruby", "iproute2", "nft", "ipset", "iptables", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: <backend>: a ban is installed in the kernel and listed with its deadline (nftables, ipset, iptables)"
+      - "accepted: <backend>: a stop leaves the ban in the kernel"
+      - "refused: <backend>: a restart resetting the ban's deadline or kernel timeout"
+      - "accepted: <backend>: the ban leaves the kernel at its original deadline"
+    also_proven_by: null
+
+  - id: "CTL-113"
+    control: "Each start recounts the live-ban counter from the live owner rows; a mismatch is corrected and logged as a warning, a repeat on the next start is logged as an error naming a writer that bypasses the counter triggers, and a clean start clears the streak."
+    script: "enforcement-storage/live-counter-recount.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-355"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a clean restart keeps the counter and logs no counter warning"
+      - "refused: a drifted counter surviving the next start"
+      - "accepted: drift again on the next start is logged as a writer bypassing the counter"
+      - "accepted: a clean start after the drift resets the streak without a warning"
+    also_proven_by: null
+
+  - id: "CTL-033"
+    control: "The access-log matchers take the first address field and the sensor matcher checks its two address fields for agreement."
+    script: "ingestion-detection/access-sensor-attribution.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-003"]
+    needs: ["ruby"]
+    cases:
+      - "accepted: nginx-botsearch attributes a probe to the first field when the path, referer and agent carry another address"
+      - "accepted: apache-badbots attributes a listed agent to the first field, IPv6 included"
+      - "refused: a line whose first field is not an address"
+      - "refused: a request field forged with quotes to carry a second request and address"
+      - "refused: a probe path answered 200, which is not a failed probe"
+      - "accepted: a PortSentry record whose two address fields agree"
+      - "refused: a PortSentry record whose address fields disagree"
+      - "refused: a PortSentry record that shows a resolved host name"
+    also_proven_by: null
+
+  - id: "CTL-114"
+    control: "The event loop never waits on the storage worker: an admin or reload request is answered when the worker finishes it, or with a pending reply at its deadline, and every reply carries a request id; a late outcome is audited under that id, and a reload reply says the previous generation was kept only when it rolled back before commit."
+    script: "operator-surfaces/admin-deadline-reply.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-004"]
+    threats: ["THR-107", "THR-321", "THR-322"]
+    needs: ["root", "ruby", "strace", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "setup: the daemon runs one event loop and one worker thread"
+      - "accepted: a ban held by a slow worker gets a pending reply at its 3 s deadline, with a request id"
+      - "refused: status waiting on the worker while the ban is outstanding"
+      - "accepted: the ban's late outcome is audited under the same request id"
+      - "accepted: a reload held by a slow worker replies pending at its 2 s deadline and never claims the old generation"
+      - "accepted: the reload's late outcome is audited under the same request id"
+      - "refused: SIGTERM waiting for a slow worker's request past a prompt stop"
+    also_proven_by: null
+
+  - id: "CTL-115"
+    control: "A complete file or journal record over the 2,048-byte limit is skipped without matching, committed as rejected-oversized with the checkpoint past it in one transaction, and counted per source; its source keeps detecting. A source pauses only when the next trustworthy boundary is unknown."
+    script: "ingestion-detection/oversized-records.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001", "BND-007"]
+    threats: ["THR-007", "THR-022"]
+    needs: ["root", "ruby", "systemd", "journald", "ssh client and the host's sshd", "fail2zig service account"]
+    cases:
+      - "accepted: a 2,048-byte line including its newline is a record, not oversized"
+      - "refused: a failure hidden in a 2,049-byte line being matched"
+      - "accepted: the source keeps reading after an oversized line, with no pause"
+      - "accepted: another jail decides while this one skips oversized lines"
+      - "accepted: first attachment to a file ending partway through a line reads that line once when it completes"
+      - "refused: a restart reading the completed line a second time"
+      - "refused: an unprivileged user's journal entry over 64 KiB pausing the sshd journal jail"
+      - "accepted: the journal jail decides genuine sshd failures that follow, with the oversized entry counted once"
     also_proven_by: null

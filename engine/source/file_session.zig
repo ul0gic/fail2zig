@@ -63,6 +63,7 @@ const Retained = struct {
     pending: ?durable.Store.PendingSource = null,
     descriptor: ?std.Io.File = null,
     proposal: ?files.Resume = null,
+    tail_search: ?files.FileSource.TailSearch = null,
     continuity: ?files.ContinuityFailure = null,
     continuity_reported: bool = false,
     fn deinit(self: Retained, a: std.mem.Allocator) void {
@@ -343,6 +344,7 @@ pub const Session = struct {
                 .pending = pending,
                 .descriptor = source.file orelse if (previous) |entry| entry.descriptor else null,
                 .proposal = if (!source.baseline_committed) source.committed orelse (if (previous) |entry| entry.proposal else null) else null,
+                .tail_search = if (initialized) source.tail_search else if (previous) |entry| entry.tail_search else source.tail_search,
                 .continuity = if (initialized) source.continuity_failure else if (previous) |entry| entry.continuity else source.continuity_failure,
                 .continuity_reported = if (initialized) source.continuity_reported else if (previous) |entry| entry.continuity_reported else source.continuity_reported,
             };
@@ -449,6 +451,7 @@ pub const Session = struct {
                 source.continuity_failure = previous.continuity;
                 source.continuity_reported = previous.continuity_reported;
                 source.in_operation = previous.in_operation;
+                if (!source.baseline_committed) source.tail_search = previous.tail_search;
             } else self.repair_states[self.repair_count] = try repair.Repair.init(try repair.Binding.init(self.processor.generation, source.source_id), self.nowMs());
         }
     }
@@ -748,7 +751,7 @@ pub const Session = struct {
             result.committed_offset = saved.offset;
             result.observed_size = saved.observed_size;
         }
-        if (cause != .other) {
+        if (source.baseline_committed and cause != .other and result.loss_reason != .prefix_changed) {
             var buffer: [56]u8 = undefined;
             if (std.fmt.bufPrint(&buffer, "ack-{d}-{d}-{d}", .{ result.inode, result.committed_offset, result.detected_s })) |text| {
                 result.repair_token = buffer;
@@ -911,11 +914,28 @@ pub const Session = struct {
     }
     const Acknowledgment = struct {
         session: *Session,
+        source: *files.FileSource,
         pending: ?durable.ReceiptIdentity,
         committing: bool = false,
+
+        fn notice(self: *Acknowledgment, record: records.Record) void {
+            if (record.oversized_bytes != null) records.warnOversized(record, self.session.pipe.jail, self.session.nowMs(), &self.source.last_oversized_notice_ms);
+        }
+
+        fn single(record: records.Record, context: ?*anyopaque) !void {
+            const self: *Acknowledgment = @ptrCast(@alignCast(context.?));
+            if (record.oversized_bytes != null) {
+                // Why: Reserving and finishing the rejection together keeps a long record out of pending-receipt verification.
+                var acknowledged: usize = 0;
+                return run(&.{record}, &acknowledged, self);
+            }
+            return pipeline.Pipeline.acknowledge(record, &self.session.pipe);
+        }
+
         fn run(batch: []const records.Record, acknowledged: *usize, context: ?*anyopaque) !void {
             const self: *Acknowledgment = @ptrCast(@alignCast(context.?));
             acknowledged.* = 0;
+            defer for (batch[0..acknowledged.*]) |item| self.notice(item);
             defer if (comptime build_options.diag) {
                 for (batch[0..acknowledged.*]) |item| if (item.kind == .data) diag_mod.count(.file_records, 1);
             };
@@ -1025,7 +1045,7 @@ pub const Session = struct {
             receipt_in_flight = false;
             expected = null;
         }
-        var acknowledgment = Acknowledgment{ .session = self, .pending = expected };
+        var acknowledgment = Acknowledgment{ .session = self, .source = source, .pending = expected };
         var delivered = try self.pollFile(source, state, &acknowledgment, source.policy == .refuse or expected != null or self.candidate_source != null or state.state.phase == .polling);
         if (source.pending_loss != null) {
             if (try self.settleLoss(index, receipt_in_flight)) acknowledgment.pending = null;
@@ -1058,37 +1078,15 @@ pub const Session = struct {
         try self.sources.addResume(path, source, parsed.value);
         if (!try self.sources.sources.items[self.sources.sources.items.len - 1].verifyContinuity()) return error.ResumeLost;
     }
-    const PendingProbe = struct {
-        identity: durable.ReceiptIdentity,
-        fn verify(record: records.Record, context: ?*anyopaque) !void {
-            const self: *PendingProbe = @ptrCast(@alignCast(context.?));
-            const saved = self.identity;
-            // Why: Success is returned as PendingRecordVerified, so the poll stops at the first record without acknowledging it.
-            if (record.kind != .data or !saved.sameRecord(.{
-                .jail = saved.jail,
-                .source = record.source,
-                .occurrence = record.occurrence,
-                .cursor = record.cursor,
-                .raw_hash = record.raw_hash,
-                .generation = saved.generation,
-            })) return error.PendingRecordMismatch;
-            return error.PendingRecordVerified;
-        }
-    };
     fn restorePending(identity: durable.ReceiptIdentity, _: time.Timestamp, context: ?*anyopaque) !void {
         const self: *Session = @ptrCast(@alignCast(context.?));
         if (!std.mem.eql(u8, identity.jail, self.pipe.jail)) return;
         if (!std.mem.eql(u8, &identity.generation, &self.processor.generation)) return error.SourceGenerationMismatch;
         for (self.sources.sources.items, 0..) |*source, index| {
             if (!std.mem.eql(u8, source.source_id, identity.source)) continue;
-            var probe = PendingProbe{ .identity = identity };
-            _ = source.poll(PendingProbe.verify, &probe) catch |err| {
-                if (err != error.PendingRecordVerified) return err;
-                source.health = .healthy;
-                self.next_source = index;
-                return;
-            };
-            return error.PendingRecordUnavailable;
+            try source.verifyPending(identity);
+            self.next_source = index;
+            return;
         }
         return error.PendingSourceMissing;
     }
@@ -1117,7 +1115,8 @@ pub const Session = struct {
             const index = self.next_source % count;
             self.next_source = (index + 1) % count;
             const source = &self.sources.sources.items[index];
-            if (source.poll(pipeline.Pipeline.acknowledge, &self.pipe) catch |err| {
+            var acknowledgment = Acknowledgment{ .session = self, .source = source, .pending = null };
+            if (source.poll(Acknowledgment.single, &acknowledgment) catch |err| {
                 self.next_source = index;
                 self.sources.health = if (err == error.ReceiptClockReversed) .clock_failed else source.health;
                 return err;

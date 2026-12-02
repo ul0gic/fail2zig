@@ -430,8 +430,9 @@ protection; unknown built-in filters without native rule files fail validation.
 `on_truncation` applies to every `logpath` of the jail and covers a file truncated
 in place, a file whose first bytes changed since they were read
 (`prefix_changed`), a rotated-out file removed with unread bytes, and a log
-replaced by a different file. `refuse` pauses the source until `repair-source` acknowledges the
-loss; the daemon keeps running and other jails enforce. `restart` resumes and
+replaced by a different file. `refuse` pauses the affected source while other jails
+continue enforcing. A changed prefix cannot be acknowledged with `repair-source`.
+For a repairable loss, `status` gives the command. `restart` resumes and
 records a continuity-loss event. The diagnostics are `InvalidTruncationPolicy`,
 `TruncationPolicyNotFileSource` and `TruncationPolicyNotAllowedInDefaults`. A
 change is restart-only. Neither value recovers records that were never read.
@@ -439,6 +440,30 @@ change is restart-only. Neither value recovers records that were never read.
 <span id="source-1"></span>
 
 ### Source and time contracts
+
+On first attachment an undated file source skips complete lines already in the
+file. If the file ends partway through a line, it starts at that line's beginning.
+A file with no newline starts at byte zero. After a checkpoint is saved the
+source resumes there.
+
+The record limit is 2,048 bytes. For files it includes the encoded newline.
+For the journal it applies to the bytes of `MESSAGE` before text decoding.
+The daemon skips a complete oversized record without matching it. It commits
+`rejected-oversized` and advances to the next record in the same transaction.
+An unfinished file line waits for its newline.
+
+The daemon buffers up to 64 KiB of each journal JSON line. For a longer line
+it validates the whole object in bounded chunks through the terminating newline.
+The top-level `__CURSOR` field may appear anywhere in the object. It must occur
+exactly once and contain a string of 1 to 512 decoded bytes with no NUL. After
+validation the daemon counts one oversized rejection and saves that cursor.
+Invalid JSON or a missing, repeated or invalid cursor leaves the source paused
+at its previous checkpoint. The journal format allows fields in any order.
+[Journal JSON format](https://systemd.io/JOURNAL_EXPORT_FORMATS/#journal-json-format)
+
+A valid smaller envelope that exceeds the 256-field limit or the 512 KiB
+parsing workspace is also rejected with its envelope byte count. The per-source
+count in `status --output json` is `oversized_rejections`.
 
 | Key                       | Contract                                                                                                                                   |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |

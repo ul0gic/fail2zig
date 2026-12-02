@@ -229,9 +229,15 @@ pub fn journalCost(options: JournalOptions) !Component {
     if (options.max_record_bytes == 0 or options.max_record_bytes > journal.max_line_bytes or options.max_decoded_bytes == 0 or options.max_decoded_bytes > journal.max_line_bytes or options.batch_records == 0 or options.batch_records > 128) return error.InvalidResourceLimit;
     const output = try mul(try add(options.batch_records, 1), journal.max_line_bytes + 1);
     const pending_bytes = 64 + store.Limits.source_bytes * 2 + store.Limits.cursor_bytes;
-    const live = Cost{ .bytes = try add(@sizeOf(journal_session.Session) + journal.parse_bytes + pending_bytes, try add(options.max_decoded_bytes, output)), .allocations = 9 };
+    const live = Cost{
+        .bytes = try add(@sizeOf(journal_session.Session) + journal.parse_bytes + pending_bytes, try add(options.max_decoded_bytes, output)),
+        .allocations = 9,
+        .fds = @as(journal.Child, undefined).pipes.len,
+    };
     const maximum_argv_bytes = 160 * 4160;
-    const spawn = try options.environment.spawnCost(160, maximum_argv_bytes);
+    var spawn = try options.environment.spawnCost(160, maximum_argv_bytes);
+    // Why: The two read ends stay with the session across worker turns and are already charged to its live descriptor budget.
+    spawn.fds -= live.fds;
     const query_argv = Cost{ .bytes = 3 * (maximum_argv_bytes + 160 * @sizeOf([]const u8)), .allocations = 168 };
     const snapshot = try journal_session.RecoverySnapshot.reservation(1);
     const combined = try live.plus(.{ .bytes = snapshot.bytes, .allocations = snapshot.allocations, .fds = snapshot.descriptors });

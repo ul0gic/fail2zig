@@ -340,29 +340,29 @@ pub const Processor = struct {
             const offset = record.byte_start orelse 0;
             if (record.byte_start == null and self.options.timestamp != .journal) return error.MissingSourceOffset;
             var encoding_replaced = false;
-            var decoding_rejected = false;
-            const decoded = if (self.options.timestamp == .journal) blk: {
+            var rejected: ?policy.Reason = if (record.oversized_bytes != null) .oversized else null;
+            const decoded = if (rejected != null) "" else if (self.options.timestamp == .journal) blk: {
                 const value = text.decode(self.options.encoding, record.message, self.scratch, offset, self.options.bom) catch |failure| switch (failure) {
                     error.InvalidEncoding, error.IncompleteEncoding, error.OutputTooSmall => {
-                        decoding_rejected = true;
+                        rejected = .malformed;
                         break :blk "";
                     },
                     else => return failure,
                 };
                 if (std.mem.indexOfAny(u8, value, "\x00\r\n") != null) {
-                    decoding_rejected = true;
+                    rejected = .malformed;
                     break :blk "";
                 }
                 break :blk value;
             } else blk: {
                 const value = try text.decodeFile(self.options.encoding, record.message, self.scratch, offset, self.options.bom);
                 // Why: An overflowed decode has no matchable prefix, so the record is rejected as malformed but still gets a disposition.
-                decoding_rejected = value.exceeded;
+                if (value.exceeded) rejected = .malformed;
                 encoding_replaced = value.replaced;
                 break :blk value.text;
             };
             var inferred_year: ?u16 = null;
-            const input: policy.Input = if (decoding_rejected) .{ .rejected = .malformed } else switch (self.options.timestamp) {
+            const input: policy.Input = if (rejected) |reason| .{ .rejected = reason } else switch (self.options.timestamp) {
                 .field => |field| blk: {
                     const parsed = try fieldInput(field, decoded, receipt);
                     inferred_year = parsed.inferred_year;
@@ -380,7 +380,7 @@ pub const Processor = struct {
                 now.us = try selected(record, now.us, consumer.context);
             };
             processing_us = now.us;
-            outcome = if (decoding_rejected) .{ .rejected = .{ .reason = .malformed, .receipt = receipt } } else try policy.evaluate(
+            outcome = if (rejected) |reason| .{ .rejected = .{ .reason = reason, .receipt = receipt } } else try policy.evaluate(
                 if (self.options.timestamp == .undated) .undated else .timestamped,
                 input,
                 receipt,

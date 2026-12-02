@@ -159,9 +159,10 @@ or a set are missing, the daemon refuses it as `ForeignState`; see
 | `waiting (StorageCapacity)` | The state file is at its page capacity; intake resumes by itself as old records are cleaned up. | Watch the `State file:` row in `status`. |
 | `waiting (...)` | A bounded internal queue is full. | It resumes by itself. Persistent waiting belongs in a support bundle. |
 | `paused (truncated)`, `paused (replaced)`, `paused (rotated_unread_removed)` | The file changed in a way that may have lost unread lines, and `on_truncation` is `refuse`. | Run the `repair-source` command that `status` prints. |
+| `ResumeLost: prefix_changed` | The file is long enough to resume, but its prefix differs from the committed one. | Inspect the writer and the file. Status explains that repair does not apply. See [changed prefix](log-lifecycle.md#changed-prefix). |
 | `broken (...)` | The source reader failed; the cause, exit status and its error output are shown. | Fix the named cause. For a journal source, check that `journalctl` runs for the service user. |
 
-For a paused file, `status` prints a `Paused:` block and the exact command:
+For a repairable file loss, copy the command from the `Paused:` block.
 
 ```bash
 sudo fail2zig repair-source --jail sshd --source /var/log/auth.log \
@@ -173,6 +174,20 @@ is emptied on purpose (PortSentry's history file, for example) should use
 `on_truncation = "restart"`. See [log file lifecycle](log-lifecycle.md).
 
 ## A jail matches nothing
+
+Check `fail2zig status --output json` for a source with a rising
+`oversized_rejections` count. The limit is 2,048 bytes including the encoded
+newline in a file, or 2,048 bytes of journal `MESSAGE`. A journal JSON envelope
+over 64 KiB also counts as oversized once the reader verifies the complete
+entry. A rejected event contributes no failure. Later entries can still
+match. The daemon logs the source and byte count at most once per minute per
+source. Inspect the producer's logging format if ordinary events exceed the
+limit.
+
+An incomplete file line waits for its newline. If a journal source pauses,
+check the cause in `status` and the daemon log. A malformed JSON entry or
+a missing, repeated or invalid top-level `__CURSOR` leaves the previous
+checkpoint in place. The cursor may follow a large `MESSAGE`.
 
 Test the jail's filter against real lines, offline:
 
@@ -234,6 +249,43 @@ reports the jump. Watch the host's time synchronization, and after a large corre
 Root and the service user may run every command. A member of the `fail2zig`
 group may only read, and sees status and jail health but not ban lists, history
 or firewall items. See the [administration reference](../reference/cli-fail2zig-client.md).
+
+## A command answers `pending`, `uncertain` or `partial`
+
+`ban`, `unban`, `ignore`, the `jail` controls, `history reset`, `firewall withdraw`,
+the migration steps and `reload` each print an `outcome` and a `request_id`.
+Three outcomes mean the change may not be what you asked for:
+
+| Outcome | Exit | What happened | What to do |
+| --- | --- | --- | --- |
+| `pending` | 5 | The daemon had no outcome within the reply deadline (2 s for `reload`, 3 s for most commands, 10 s for `firewall withdraw` and migration) and is still running the request. | Wait, then find the final outcome in the audit line with the same id. Do not repeat the command until it is there. |
+| `uncertain` | 5 | A commit or its rollback failed, or the kernel outcome is unknown. Storage reopens before the next change. | Run `sudo fail2zig status` until storage is healthy, then check the ban, jail or generation the command was meant to change. |
+| `partial` | 4 | The change committed and a later step failed: kernel confirmation did not arrive in time, the ban list that `list` reads was not updated, or a reload's revision was not read back. | For a ban or unban, check `sudo fail2zig list`. After a `partial` reload, restart fail2zig before changing bans. |
+
+`rejected` means nothing was committed and the running generation is kept; the
+reason names the cause.
+
+Find the final outcome of a `pending` request by its id. With the default text
+log format:
+
+```bash
+sudo journalctl -u fail2zig --no-pager | grep 'request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f'
+```
+
+Replace the id with the one your command printed. The matching lines include:
+
+```text
+audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=pending request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f
+native admin: request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f finished after its deadline reply: outcome=applied
+audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=applied request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f
+```
+
+The daemon keeps serving `status` and other commands while a request is pending.
+A second administrative command is rejected with `administration already in
+progress`, and a second reload with `reload already in progress`, until the first
+one finishes; retry after the final audit line appears. A request can stay
+pending while the worker is busy, for example while it reinstalls bans after a
+start.
 
 ## `reload` answers `restart_required`
 
