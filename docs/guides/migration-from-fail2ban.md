@@ -97,6 +97,9 @@ fail2zig migrate validate --plan plan.json [--source-dir <dir>] [--snapshot <fil
 needs `--replay-window`, otherwise the plan records a `replay-window-missing` blocker.
 `--runtime-socket` records the source service's control socket for a later rollback
 (default `/var/run/fail2ban/fail2ban.sock`).
+The plan file must be a regular file, not a symlink, owned by the user running the migration
+(or root) and writable by no one else; `migrate plan` writes it that way (mode 0600), and every
+command that takes `--plan` refuses any other file with `PlanFileUnsafe` or `NotRegularFile`.
 
 Run preparation and native destination operations as the same UID that will own the native
 daemon store. A root-created destination database is not reopenable by the `fail2zig` service
@@ -149,6 +152,71 @@ activation. Start the destination service explicitly after offline staging, then
 printed resume command against its socket to complete activation. The installer does not
 perform this handoff.
 
+### Configuration files must still match the plan
+
+`validate` and the cutover's first step hash every jail file and every filter and action the
+plan classified, including their `.local` overlays, `.d` drop-ins and includes. The plan
+records a filter or action even when none of its files existed, so a file added after
+planning counts as a change: for example, a new `filter.d/sshd.local` for a jail that used
+the built-in `sshd` filter with no files of its own. The cutover checks the filters and
+actions again just before staging, so a resumed run cannot stage against a classification
+that is out of date. If a file was added, changed or deleted, cutover stops before anything
+is staged and exits 1. At the first step the messages are:
+
+```
+migrate cutover: plan drifted: filter-changed:sshd
+migrate cutover: the plan is drifted; plan again
+```
+
+At staging the message is:
+
+```
+migrate cutover: refused: filter-changed:sshd; the plan's classification is stale, plan again
+```
+
+The reason is `filter-removed` or `action-removed` when every file planned for it is gone,
+`filter-changed` or `action-changed` for any other difference, or
+`<kind>-unreadable:<name>:<error>`. A plan made by an earlier release is refused with
+`plan-schema-outdated:1`, because it did not record filters and actions that had no files.
+The run is recorded as failed, so a rerun with the same `--run-id` is refused too. To
+recover, run `migrate plan` again and start a new cutover with the new plan file.
+
+Every fail2ban configuration file that migration reads or hashes must be a regular file.
+A FIFO, device or socket is refused, and so is a file larger than 1 MiB, the same limit the
+configuration parser applies. The type and size are checked on the open descriptor that is
+then read. Database files (the source, its snapshot and the recovery point) are hashed under
+the 1 GiB source limit.
+
+### Imported bans on excluded addresses are skipped
+
+At activation the daemon checks every imported ban against its current policy for the
+destination jail: the host's own addresses when that jail resolves `ignoreself`, and the
+jail's effective ignore list (configured `ignoreip` entries and runtime `fail2zig ignore`
+entries). A network ban is skipped when it overlaps any excluded address. A ban is also
+skipped when the daemon cannot decide it, for example when a custom-rule jail ignores a
+hostname whose addresses are not cached yet. The daemon checks the policy at activation,
+not at planning or staging, so the decision follows the configuration that is running.
+
+A skipped ban never becomes a firewall rule. Activation removes its staged row in the same
+transaction, so verification does not wait for it and rollback neither releases it nor
+writes it back to the fail2ban database. The rest of the activation proceeds. The daemon
+logs how many bans it skipped, and the table output of the cutover report and
+`migrate status` lists them (fields are tab-separated):
+
+```
+skipped_excluded	2
+skipped	sshd	192.0.2.10	ignoreself
+skipped	sshd	198.51.100.0/24	ignoreip
+```
+
+The reason is `ignoreself`, `ignoreself-unread`, `ignoreip`, `ignore-runtime`,
+`ignore-hostname-unresolved` or `ignore-check-failed`. `ignoreself-unread` means the daemon
+could not read the host's addresses at start and has not read them since, so a jail that
+resolves `ignoreself` skips every imported ban until a retry succeeds. The list is kept in the journal's activation step, which holds 4096
+bytes. When more bans are skipped than fit, the listing ends with `skipped	and <N> more`.
+`skipped_excluded` always gives the total. With `--output json`, the report carries the same
+data as `skipped_excluded` with `total`, `entries` and `not_listed`.
+
 ### Rollback
 
 Source restoration must write beside the original fail2ban database and restore its original
@@ -178,7 +246,12 @@ After the restore reports its next step, start fail2ban and verify source protec
 start the destination daemon so the second `--source-verified` operation can release its
 owners through IPC. That second operation uses the ordinary migration invocation prefix;
 the extra restore capabilities are unnecessary. Keep the source serving until rollback
-completion is confirmed. The general arguments are:
+completion is confirmed. The release checks only that the recorded control socket path
+exists and a `fail2ban-server` process runs; neither shows that fail2ban enforces the
+restored bans. Before you pass
+`--source-verified`, confirm in fail2ban and in the kernel's firewall rules that the
+restored bans are in effect, and leave fail2zig's protection in place until then.
+The general arguments are:
 
 ```
 fail2zig migrate rollback --plan plan.json --state-file <db> --staging-dir <dir> \
@@ -227,6 +300,10 @@ reads its current file from the start, each undated file source starts at the en
 of its current file, and each journal source starts at the time its session
 starts. A timestamped line older than the jail's `findtime` does not count; a
 newer one counts, including a failure fail2ban already counted.
+
+Recent failures can therefore produce a ban right after cutover. Cut over during a
+quiet period; after the first start, run `sudo fail2zig list` and unban any address
+banned only for activity from before cutover.
 
 With reset/replay the planner requires a replay window, and cutover reports the
 outcome as not lossless. The window is an acknowledgement; neither cutover nor

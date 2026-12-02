@@ -153,9 +153,11 @@ interrupted runs, backups and refusal meanings.
 Coming from v0.4.9:
 
 - `bantime_increment_decay = 0` still means escalation memory is never reset by
-  time. The memory for each jail and address is now capped at 65,536 rows per
-  table, and at the cap the least recently written address without a live ban is
-  forgotten, so a returning address can start again at the base `bantime`.
+  time. The memory for each jail and address is now trimmed back toward 65,536
+  rows per table: above it, the oldest addresses with no retry decision and no
+  firewall rule still in place or unsettled are forgotten, so a returning address can start again at the base
+  `bantime`. Addresses that still have one are kept, so a table can stay above
+  65,536 rows until enough of them become idle.
 - `state_file_max_pages` and the `State file:` line now report SQLite's limit of
   278,528 pages, 16,384 above the capacity of 262,144 pages that new work is
   measured against. An alert that compares `fail2zig_state_file_pages` with

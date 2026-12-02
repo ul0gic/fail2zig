@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Builds, encodes and restores the native allowlist of networks, self addresses and hostnames, and checks addresses against it.
-// Holds: Only a literal, self or cached hostname match ignores an address; an uncached hostname yields pending, never not_ignored.
+// Holds: Only a literal, self, host or cached hostname match ignores an address; an uncached hostname yields pending, never not_ignored.
 
 const std = @import("std");
 const dns = @import("dns.zig");
@@ -20,6 +20,8 @@ pub const Options = struct {
     self_required: bool = false,
     self_ready: bool = false,
     self_addresses: []const Ip = &.{},
+    // Does:  Points at the live host addresses the jail excludes; outside payload and generation, so an address change needs no checkpoint.
+    host: ?*const []const Ip = null,
 };
 pub const Dependency = struct { request: dns.Request, revision: u64, valid_until_us: i64 };
 pub const Decision = struct {
@@ -148,6 +150,7 @@ pub const Snapshot = struct {
     }
     pub fn check(self: *const Snapshot, ip: Ip, cache: ?*const dns.Cache, now_us: i64) !Decision {
         try validateIp(ip);
+        if (self.options.host) |host| for (host.*) |address| if (address.eql(ip)) return .{ .kind = .ignored, .origin = .self };
         for (self.entries) |entry| switch (entry) {
             .network => |network| if (network.contains(ip)) return .{ .kind = .ignored, .origin = .literal },
             .self => |address| if (address.eql(ip)) return .{ .kind = .ignored, .origin = .self },

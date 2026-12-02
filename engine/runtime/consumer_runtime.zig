@@ -37,7 +37,14 @@ pub const DnsOptions = struct {
     clock: Clock,
 };
 pub const Poll = struct { kind: enum { idle, waiting, ready, unknown }, source: ?*bridge.Coordinator = null };
-const Slot = struct { owner: *bridge.Coordinator, retry_after_ms: u64 = 0 };
+const Slot = struct {
+    owner: *bridge.Coordinator,
+    retry_after_ms: u64 = 0,
+    waiting_since_ms: ?u64 = null,
+    // Does:  Names why the last lookup for the held record went unanswered; null until one does.
+    unresolved: ?[]const u8 = null,
+};
+pub const Hold = struct { jail: []const u8, source: []const u8, cause: []const u8, since_ms: u64 };
 const Scan = struct {
     after: [16384]u8 = undefined,
     length: usize = 0,
@@ -408,9 +415,11 @@ pub const DnsRuntime = struct {
                 const index = self.next;
                 self.next = (self.next + 1) % self.count;
                 const slot = &self.slots[index];
+                releaseHold(slot);
                 if (slot.retry_after_ms > now_ms) continue;
                 if (slot.owner.pendingRequest()) |pending| {
                     try client.begin(pending.request, now_ms);
+                    if (slot.waiting_since_ms == null) slot.waiting_since_ms = now_ms;
                     self.active = index;
                     self.retire_examined = 0;
                     self.retire_next_expiry = null;
@@ -429,13 +438,15 @@ pub const DnsRuntime = struct {
         if (self.completion == null) self.completion = try client.poll(now_ms, now_us);
         const result = self.completion orelse return .{ .kind = .waiting, .source = slot.owner };
         result.validateCompletion(pending.request, now_ms, now_us) catch |failure| {
-            if (failure == error.DnsResultExpired) return self.unknown(slot, now_ms);
+            if (failure == error.DnsResultExpired) return self.unknown(slot, now_ms, @tagName(dns.Reason.expired));
             return failure;
         };
-        if (result.answer.kind != .positive and result.answer.kind != .negative) return self.unknown(slot, now_ms);
+        if (result.answer.kind != .positive and result.answer.kind != .negative) {
+            return self.unknown(slot, now_ms, if (result.answer.reason != .none) @tagName(result.answer.reason) else @tagName(result.answer.kind));
+        }
         // Why: A zero TTL answer may serve only the transaction in progress and should not be cached (RFC 1035 section 3.2.1).
         if (result.answer.ttl_seconds == 0) {
-            if (result.answer.kind != .positive or pending.purpose != .subject) return self.unknown(slot, now_ms);
+            if (result.answer.kind != .positive or pending.purpose != .subject) return self.unknown(slot, now_ms, "zero_ttl");
             try slot.owner.provideImmediate(result, now_ms, now_us);
         } else {
             const stage = slot.owner.prepareDnsResult(result, now_ms, now_us) catch |failure| {
@@ -449,16 +460,36 @@ pub const DnsRuntime = struct {
             stage.state.publish(stage.state.context);
         }
         const owner = slot.owner;
+        slot.waiting_since_ms = null;
+        slot.unresolved = null;
         self.active = null;
         self.completion = null;
         return .{ .kind = .ready, .source = owner };
     }
-    fn unknown(self: *DnsRuntime, slot: *Slot, now_ms: u64) !Poll {
+    fn unknown(self: *DnsRuntime, slot: *Slot, now_ms: u64, cause: []const u8) !Poll {
         if (slot.owner.pendingRequest()) |pending| try slot.owner.cancelRequest(pending.request.id);
+        slot.unresolved = cause;
         slot.retry_after_ms = std.math.add(u64, now_ms, 1000) catch return error.DnsClockOverflow;
         self.active = null;
         self.completion = null;
         return .{ .kind = .unknown, .source = slot.owner };
+    }
+    fn releaseHold(slot: *Slot) void {
+        if (slot.owner.pendingRequest() != null or slot.owner.waiting_occurrence != null) return;
+        slot.waiting_since_ms = null;
+        slot.unresolved = null;
+    }
+    // Does:  Copies each source whose held record has had a lookup go unanswered, with its cause and when the wait began.
+    pub fn holds(self: *DnsRuntime, out: []Hold) usize {
+        var count: usize = 0;
+        for (self.slots[0..self.count]) |*slot| {
+            releaseHold(slot);
+            const cause = slot.unresolved orelse continue;
+            if (count == out.len) break;
+            out[count] = .{ .jail = slot.owner.settings.jail, .source = slot.owner.incarnation, .cause = cause, .since_ms = slot.waiting_since_ms.? };
+            count += 1;
+        }
+        return count;
     }
 };
 pub const JailOptions = struct {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Decides whether a manual ban target would cover a loopback address, an address of this host or the SSH client's address.
-// Holds: A target inside 127.0.0.0/8 or ::1, or containing a loopback, host or SSH peer address, is protected; nothing else is.
+// Holds: A target covering a loopback, host or SSH peer address is protected; otherwise incomplete host discovery leaves it unverified.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -12,9 +12,12 @@ const SelfAddresses = shared.self_addresses.SelfAddresses;
 
 pub const GuardReason = enum { loopback, host_address, ssh_peer };
 
+pub const Unverified = enum { read_failed, address_cap, dump_interrupted };
+
 pub const GuardVerdict = union(enum) {
     allowed,
     protected: struct { matched: IpAddress, reason: GuardReason },
+    unverified: Unverified,
 };
 
 const Loopback = struct { range: IgnoreEntry, address: IpAddress };
@@ -24,18 +27,25 @@ const loopbacks = [_]Loopback{
     .{ .range = .{ .family = .v6, .address = @as([15]u8, @splat(0)) ++ .{1}, .prefix = 128 }, .address = .{ .ipv6 = 1 } },
 };
 
-pub fn check(target: IgnoreEntry, self: SelfAddresses, ssh_connection: ?[]const u8) GuardVerdict {
+// Does:  Judges a target against the host's addresses, where null means the host-address read failed.
+pub fn check(target: IgnoreEntry, self: ?SelfAddresses, ssh_connection: ?[]const u8) GuardVerdict {
     for (loopbacks) |loopback| {
         if (loopback.range.contains(target.network())) return protect(target.network(), .loopback);
         if (target.contains(loopback.address)) return protect(loopback.address, .loopback);
     }
-    for (self.addresses) |address| {
+    const addresses: []const IpAddress = if (self) |list| list.addresses else &.{};
+    for (addresses) |address| {
         if (target.contains(address)) return protect(address, .host_address);
     }
     if (sshPeer(ssh_connection)) |peer| {
         if (target.contains(peer)) return protect(peer, .ssh_peer);
     }
-    return .allowed;
+    const list = self orelse return .{ .unverified = .read_failed };
+    const incomplete = list.incomplete orelse return .allowed;
+    return .{ .unverified = switch (incomplete) {
+        .address_cap => .address_cap,
+        .dump_interrupted => .dump_interrupted,
+    } };
 }
 
 fn protect(matched: IpAddress, reason: GuardReason) GuardVerdict {

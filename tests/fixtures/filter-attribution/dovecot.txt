@@ -1,0 +1,11 @@
+# Genuine line 4: https://dovecot.org/list/dovecot/2017-September/109259.html (13:49:47, Dovecot 2.2.27 on Debian 9.1).
+# Genuine line 5: https://dovecot.org/list/dovecot/2017-September/109259.html (13:26:06, same installation).
+# Mail wrapping removed. User names and both IP fields anonymized; the two IPs in each published record are equal. Lines 6 and 7 are synthetic.
+Sep 05 13:49:47 imap-login: Info: Disconnected (auth failed, 1 attempts in 6 secs): user=<reader@example.org>, method=PLAIN, rip=192.0.2.21, lip=192.0.2.21, secured
+Sep 05 13:26:06 imap-login: Info: Disconnected (auth failed, 1 attempts in 4 secs): user=<reader@example.net>, method=PLAIN, rip=192.0.2.21, lip=192.0.2.21, secured
+imap-login: Disconnected (auth failed, 1 attempts): user=<reader-rip%3D203.0.113.71>, method=PLAIN, rip=198.51.100.21, lip=192.0.2.21
+pop3-login: Disconnected (auth failed, 1 attempts): user=<reader-rip%3D192.0.2.72>, method=PLAIN, rip=2001:db8::21, lip=2001:db8::22
+imap-login: Login: user=<sample rip=203.0.113.81>, method=PLAIN, rip=192.0.2.81, lip=198.51.100.81
+pop3-login: Disconnected (no auth attempts): user=<sample rip=203.0.113.82>, rip=192.0.2.82
+# Genuine PAM worker event from the same Dovecot 2.2.27 report (13:49:42), with identifying fields anonymized.
+Sep 05 13:49:42 auth-worker(31116): Info: pam(reader@example.org,198.51.100.21,<IFCT0m9Y0KjAqAFk>): pam_authenticate() failed: Authentication failure (password mismatch?)

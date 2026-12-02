@@ -38,6 +38,10 @@ and its cause is shown as today. Journal sources keep one commit per record.
 SQLite stores source checkpoints, retry state, policy state, active ownership, enforcement intent
 and confirmed history. One daemon owns the state lock. Incompatible state, corrupt state, missing
 required consumers or unsafe semantic generations cause startup refusal rather than a silent reset.
+SQLite does not enforce column types, so the daemon checks each source checkpoint field's
+storage class when it reads it: a cursor or checkpoint payload that is not a BLOB, or a
+checkpoint revision that is not an INTEGER, is refused with the cause `InvalidRecord`
+and ingestion pauses instead of resuming from a converted value.
 Storage failure pauses affected ingestion while retained protection and administrative health
 remain observable.
 
@@ -57,12 +61,26 @@ commit together, and encoding warnings are rate-limited without printing raw pay
 This behavior is not present in releases through v0.4.2.
 
 The repair reads legacy processor checkpoints; older binaries cannot restore its
-extended checkpoints. Current state uses SQLite schema 28: a state last written by v0.4.8
-(schema 26) upgrades in one transaction after a coherent `.pre27-backup`, and one last
-written by v0.4.7 (schema 25) first takes the schema 26 step after `.pre26-backup`; v0.4.7 is the
-minimum supported upgrade source, and states last written by earlier releases upgrade
-through v0.4.7 first. Reverting the binary alone is not a
-supported rollback; restore the matching backup with the previous binary.
+extended checkpoints. Current state uses SQLite schema 29. A state last written by
+v0.4.9 (schema 28) takes one step to 29; one last written by v0.4.8 (schema 26)
+first takes the step to 28, and one last written by v0.4.7 (schema 25) the step to
+26 before that. Each step writes and verifies its backup (`.pre26-backup`,
+`.pre27-backup`, `.pre29-backup`) and then commits in its own transaction, so an
+interruption leaves the state at the last schema committed. The schema 29 step
+renames its backup into place before its commit. v0.4.7 is the minimum supported
+upgrade source; states last written by earlier releases upgrade through v0.4.7
+first.
+
+The schema commit is not the end of startup. The store's remaining checks, the
+receipt limit and the receipt clock, run after it, and so does the rest of
+daemon start. A start refused after that commit leaves a valid schema 29 file that
+the previous binary refuses with `UnsupportedSchema`. Fix the cause and start this
+release again, or follow [Roll back](guides/upgrading.md#roll-back) in the upgrade
+guide: restore the matching backup and reinstall the binary that wrote it.
+Reverting the binary alone is not a supported rollback. A start killed between the
+schema 29 backup's rename and its commit refuses later starts with
+`SchemaBackupExists`; the upgrade guide gives the
+[recovery steps](guides/upgrading.md#if-the-start-was-killed-between-the-rename-and-the-commit).
 
 A file truncated in place below its saved position is refused rather than re-read. The
 `repair-source` command acknowledges one such truncation, records a replayable token
@@ -85,11 +103,18 @@ Ignore policy, DNS results, recurrence and finite, permanent or escalating bans 
 Attacker-controlled log content is data and is never evaluated as code or shell syntax.
 
 A jail's effective ignore list joins its configured `ignoreip`, its runtime entries and,
-with `ignoreself` (on by default), the host's own addresses with source `self`. The self
+with `ignoreself` (on by default), the host's own addresses with source `self`. A jail
+with custom rules applies the same rule: its ignore snapshot points at the daemon's
+current host list, which stays out of the snapshot's payload and generation. The self
 list is every IPv4 and IPv6 address of every interface, loopback included, read with one
-`NETLINK_ROUTE` `RTM_GETADDR` dump at start and inside every reload; it is never refreshed
-on a timer and `/proc` is never read. When the dump fails, the daemon logs a warning and
-uses an empty self list. The administrative client reads the same list with the same code
+`NETLINK_ROUTE` `RTM_GETADDR` dump at start and inside every reload that is not rejected
+and needs no restart, including one with unchanged configuration; `/proc` is never read.
+A reload whose only change is the host list reports `applied`. When the dump fails at
+start, the daemon logs one warning, starts with an empty self list and retries the dump
+on the worker tick, 1 s later and then with the wait doubled up to 60 s, until a dump
+succeeds; `status` reports the failure meanwhile, and a success is published the way a
+reload publishes it. Once a list has been read, nothing refreshes it on a timer. When the
+dump fails at a reload, the last list stays and the reload outcome names the cause. The administrative client reads the same list with the same code
 for its lockout guard, which refuses `ban` of loopback, a host address, the caller's SSH
 peer or a network containing one unless `--force` is given. The guard is a convenience;
 authorization stays the socket's peer-credential check.
@@ -138,25 +163,48 @@ The enforcement view follows storage incrementally: a commit that changes up to 
 example a migration activation) rebuilds it from storage. On nftables the kernel inventory
 is a shadow: the last complete readback, kept current by the acknowledgements of the
 daemon's own batches, by the kernel's own change events (the daemon subscribes to the
-nf_tables notification group and reads every element added or removed in its table), and
+nf_tables notification group and reads every element added or removed in its table and
+every change to the table, its chain, rules and sets), and
 by the daemon's own expiry schedule, since the kernel removes expired elements silently.
+The daemon recognises its own objects by address family, table name and set name, in both
+the event stream and the readback: its table is in the `inet` family, and nftables scopes
+a table name by family, so an event about a same-named table in `ip`, `ip6` or any other
+family is about a different table and leaves the shadow and status unchanged.
 The daemon's own echo events are recognised by the port id of the socket that sent the
-batch and skipped. The whole table is read back as one audit every 60 s, and at once after
-the event socket overflows, after a gap in the kernel's generation ids, after an event the
-daemon cannot decode, and at admission, reload, jail retirement and withdrawal; an
+batch and skipped; every socket the daemon changes the table through, including the
+short-lived ones for scoped rules and withdrawals, has its port recorded. The whole table
+is read back as one audit every 60 s, and at once after the event socket overflows, after
+a gap in the kernel's generation ids, after an event the daemon cannot decode, after
+another process changes the table, its chain, rules or sets (`nft delete table`, `nft
+flush ruleset`, `nft flush table`), and at admission, reload, jail retirement and withdrawal; an
 interrupted dump is retried. On iptables and ipset the inventory is the two-pass agreement
 over tool output, re-read on a 5 s cadence or as soon as a ban deadline passes. A foreign
-removal of a live ban's element, for example after `nft flush set`, is seen in the event
-stream and the ban is dispatched again within the next effect slice; a foreign element
-added to the owned set is reported as an unowned entry. Status reports the age of the
-last audit and whether the event stream is healthy, so the actual detection latency is
-visible.
+removal of a live ban's element, for example after `nft flush set` or `nft destroy
+element`, is seen in the event stream and the ban is dispatched again within the next
+effect slice; a foreign element added to the owned set is reported as an unowned entry.
+Status reports the age of the last audit and whether the event stream is healthy, so the
+actual detection latency is visible.
+
+When an audit finds the daemon's table gone, the daemon installs it again without a
+restart. This is what a host firewall reload does: Debian's stock `/etc/nftables.conf`
+starts with `flush ruleset`, which deletes every table, including the daemon's. The
+daemon forgets its view of the kernel, reports protection `unknown` with cause
+`InstallationLost`, and runs admission again, which creates the table, sets, chain and
+drop rules only when no table of that name exists and then verifies its marker. The first
+clean audit of the new table clears the cause, and every live ban in the state database is
+dispatched again in batches. Bans are not enforced from the deletion until each is
+replayed. An audit that fails because the table disappeared while it was being read
+reads the table once more and, if it is gone, takes the same path. The storage health
+gate stays healthy throughout, and a tool that deletes the
+table repeatedly costs one full replay each time. A table that is still present but
+damaged, with its chain, rules or a set removed (for example by `nft flush table`), is
+not replaced: the audit refuses it as `ForeignState` and enforcement stops until an
+operator deletes the table and restarts the daemon.
 
 Idle cost was measured on `f2z-target` (Debian 13, one vCPU, 4 GiB, kernel
 6.12.111+deb13-amd64, nftables backend) with 2,000 installed bans. Over a 5 minute window
 of 301 one-second intervals the daemon used a mean of 2.61 % CPU, a median of 2.0 % and a
-maximum of 6.0 %, and its journal child processes a further 1.36 % mean. A clean
-`systemctl stop` at that size took 1 s and withdrew the rules in 32 batched turns. On the
+maximum of 6.0 %, and its journal child processes a further 1.36 % mean. On the
 same VM, resized to 8 vCPU and 16 GiB, with 65,536 installed bans, a cold restart (every element reinstalled) reached
 readiness in 373 s and idled at 12 % of one core over 3 minutes, against 371 s and 21 %
 before installs were confirmed by acknowledgement and drift by events; with 20,000 bans the
@@ -166,13 +214,25 @@ These are the figures measured on that host, not a guarantee for other hosts.
 
 A new ban is dispatched from the inventory (no separate pre-read on nftables; the tool
 transports keep theirs because their mutations are several invocations) and marked in
-memory as sent. On nftables pending host bans are installed together, up to 64 in one
-atomic batch, and settled in one commit from the kernel's acknowledgement of the batch
+memory as sent. Pending host bans are installed together, up to 1,024 in one dispatch.
+On nftables one dispatch is one atomic kernel batch, further limited to what fits in
+its 512 KiB message buffer, and its proof is the kernel's acknowledgement of the batch
 end, which the kernel sends only after the whole batch committed; no readback is taken to
-prove an acknowledged install. On ipset and iptables pending host bans are installed
-together, up to 1,024 in one dispatch, checked by the one readback that follows and
-settled in one commit. A mutation whose acknowledgment times out is settled by the next
-readback that postdates the send;
+prove an acknowledged install. On ipset and iptables the proof is the one readback that
+follows the dispatch.
+
+Kernel commit and durable publication are two separate boundaries. The kernel commits
+the batch first. The daemon then records the outcome in the state file in commits of at
+most 64 bans, each carrying the same kernel proof (the acknowledgement time or the
+readback), and halves the commit size, down to one ban, when a commit is rolled back by
+an interruption it can retry. One acknowledged batch can therefore take several state
+commits, and an interruption between them leaves part of the batch installed in the
+kernel but not yet recorded as settled. Those bans stay pending in the state file and
+nothing reports them as confirmed. When effect work resumes, in the running daemon or
+at the next start, they are dispatched again and settled from that dispatch's proof;
+on nftables a batch replaces an element that is already present by deleting and adding
+it inside the same atomic batch, so the ban stays in the kernel throughout. A mutation whose
+acknowledgment times out is settled by the next readback that postdates the send;
 a kernel-rejected nftables batch is a non-mutation retried from a fresh readback.
 Transient readback and mutation signals (an interrupted dump, a two-pass disagreement,
 a timeout) retry with bounded backoff and never pause ingestion. A scoped rule group
@@ -205,7 +265,25 @@ source's poll turn.
 A stop leaves the daemon's realized rules in the kernel, where they keep their timeouts, and keeps
 owners and deadlines; the log reports how many rules stayed. The next start reconciles what it
 finds, so a restart with the rules present keeps protection throughout and only reinstalls what is
-missing before READY. The stop-time history drain is bounded to two seconds; the next start resumes
+missing before READY.
+
+Only some rules carry their own deadline into the kernel, so a finite ban whose
+deadline passes while the daemon is stopped ends in one of two ways:
+
+| Backend   | Host ban (address only)                                   | Scoped rule (protocol, ports, interface or target)         |
+| --------- | --------------------------------------------------------- | ---------------------------------------------------------- |
+| nftables  | Set element with a kernel timeout: the kernel removes it at the deadline | No kernel timeout: stays and keeps blocking            |
+| ipset     | Set entry with a kernel timeout: the kernel removes it at the deadline   | No kernel timeout: stays and keeps blocking            |
+| iptables  | Rule with no kernel timeout: stays and keeps blocking      | No kernel timeout: stays and keeps blocking                |
+
+A rule that stays blocks its address past the ban's deadline for as long as the daemon
+is down. Deadlines are stored as absolute times, so a restart does not extend a ban.
+At the next start the overdue ban is due for expiry: the daemon deletes a rule that
+stayed and settles a kernel-expired element from a readback that shows it gone, and the
+enforcement view does not report ready while any expiry is due. If the daemon is not
+started again, those rules stay until an operator removes them, for example with
+`fail2zig firewall withdraw` before the stop. While the daemon runs but its storage is
+unhealthy, it still tries to remove each finite rule whose deadline has passed. The stop-time history drain is bounded to two seconds; the next start resumes
 it. Withdrawal is an explicit operator act: `fail2zig firewall withdraw` removes every realized rule
 in batches with a readback after each, while the daemon runs and whatever the storage health, and
 holds enforcement off in memory until the next start. Owners and deadlines stay, `status` reports
@@ -224,15 +302,20 @@ policy decisions, installed protection, uncertainty and degraded dependencies.
 
 Every mutation request writes one `info` log line with scope `audit` once its outcome is
 known, carrying the command, target, jail, the peer uid from the socket credentials and
-the outcome. The durable record of a mutation remains its `admin_requests` row; the audit
-line adds nothing the status output does not already show. With `log_format = "json"`
+the outcome. This covers `firewall withdraw`, the activation and rollback steps of
+`fail2zig migrate` (`migrate activate`, `migrate rollback`) and a raw `setting_batch`
+request (`setting batch`, always rejected); these four carry `target=-`, as `reload`
+does. A request refused while it is still being parsed (a malformed body or a missing
+field) writes no audit line. The durable record of a mutation remains its
+`admin_requests` row; `firewall withdraw` has none, so its audit line is the only record
+of the caller. With `log_format = "json"`
 (restart-only, default `text`) every log line is one JSON object with `ts`, `level`,
 `scope` and `msg`, plus the audit keys as fields.
 
 A reload validates the whole proposed configuration first; any failure rejects it and
 the running generation is untouched. It then applies policy transitions, ignore lists
 (including `ignoreself`, `ignoretime` and duration changes, rebuilt with a freshly read
-self list), escalation decay, `banip` lists and added jails, commits the generation, and
+self list, or the last one when the read fails), escalation decay, `banip` lists and added jails, commits the generation, and
 removes jails last, so a failed reload never has to recreate a removed jail. An added jail
 is built by the same per-jail construction as at start. A removed jail is fenced from
 new work by a durable retirement intent. Bounded Store transactions release its owners,
@@ -256,8 +339,9 @@ Status separates what the daemon knows from what is installed. `active_bans` is 
 the kernel inventory holds: on nftables the shadow kept by acknowledgements and events,
 on the tool transports the last complete readback. `knowledge` is `fresh` while the last
 audit is within the verification cadence plus one wake (60 s on nftables with events, 5 s
-otherwise) and, on nftables, while the event stream is healthy; `stale` after an overflow
-or a missed audit; and `none` before the first readback or under a fatal backend cause,
+otherwise) and, on nftables, while the event stream is healthy; `stale` after an overflow,
+a missed audit or a foreign change to the table, until the audit that follows; and `none`
+before the first readback, while a lost table is installed again, or under a fatal backend cause,
 with `confirmed_at_us` and `knowledge_age_ms` alongside. Stale knowledge keeps the last
 count and reports protection as `degraded`; no knowledge reports the count as absent and
 protection as `unknown`, never as zero.
@@ -306,25 +390,41 @@ marks those unresolved outcomes superseded. This also repairs existing absent ef
 it preserves confirmed history and does not record an expired decision as a confirmed ban.
 
 Admission reserves room for every live ban to expire, be released or be confirmed, so terminal
-transitions never meet a row limit. A request that would break that reserve, or that would
-exceed the daemon-wide retry-subject capacity when no idle subject can be evicted, is
-refused as retryable backpressure: the source keeps its receipt, the
+transitions never meet a row limit. A request that would break that reserve, or that
+needs retry room the tracking pool cannot make (below), is refused as retryable
+backpressure: the source keeps its receipt, the
 jail reports its source unhealthy with the cause (`ReserveBackpressure` or
 `RetryCapacity`) in `status` and `jails`, and ingestion resumes once expiry or retirement
-frees space. Retry capacity is three bounds on the shared `retry_states` rows: at most 131,072
-rows in total, at most 65,536 rows without a live ban (tracked subjects and bans whose lease
-has expired), and at most 65,536 rows with a live ban. A new subject is refused once the row
-total is reached, whether or not it would ban at once; an existing row is never refused by the
-total. Rows leave through retirement or eviction, so a lapsed ban keeps counting as tracked
-until it is retired or evicted. Retry subjects whose lease and retry window have both lapsed
-are retired one per maintenance turn regardless of load.
+frees space.
 
-When a new subject needs a tracked row and the tracked bound is reached, the commit that
-admits it first evicts the tracked subject with the oldest last activity whose lease is
-not live, across all jails (a lapsed ban awaiting retirement counts), moving its decision
-rows to the retired tables as retirement does. A subject with a live ban is never evicted,
-and the live-ban bound keeps its backpressure. Evictions are counted per jail since start
-and logged at most once per jail per 60 s. Escalation decay is a runtime parameter of the
+The tracking pool is the shared `retry_states` table, one row per jail and address. Its
+admission checks three numbers, and only when a failure adds a new row or bans an address
+that has no live ban:
+
+- **Live bans: 65,536.** A failure that would ban another address while 65,536 rows
+  hold a live ban is refused with `RetryCapacity`. Nothing is evicted for it.
+- **Tracked rows: 65,536.** Rows without a live ban are tracked, and that includes a
+  ban whose lease has lapsed and that retirement has not yet removed. A new row while
+  65,536 or more rows are tracked must first evict one.
+- **Total rows: 131,072.** A new row while the table holds 131,072 rows must also
+  first evict one.
+
+The tracked count is not a strict maximum. Admission checks it only when it adds a row,
+and a live ban whose lease lapses becomes a tracked row without passing admission, so
+the tracked count can rise above 65,536 when bans lapse; the total stays at or below
+131,072, because a new row past it is always preceded by an eviction or refused.
+Rows leave through retirement or eviction. Retry subjects whose lease and retry window
+have both lapsed are retired one per maintenance turn regardless of load.
+
+To evict, the commit that admits the new row takes the 16 rows with the oldest last
+activity whose lease is not live, across all jails (a lapsed ban awaiting retirement
+counts), and evicts the first of them whose firewall entry is settled absent, moving its
+decision rows to the retired tables as retirement does. A candidate whose rule is still
+installed or not yet confirmed removed is skipped. If all 16 are skipped, nothing is
+evicted and the failure is refused with `RetryCapacity`, even when an evictable row
+exists further down; it is admitted on a later attempt, once those removals have
+settled. A subject with a live ban is never evicted. Evictions are counted per jail
+since start and logged at most once per jail per 60 s. Escalation decay is a runtime parameter of the
 retry admission, never part of the stored policy or any generation: when a subject's last
 ban ended more than `bantime_increment_decay` ago (default 30 days, `0` disables), reading
 its escalation history deletes the summary and starts its count at zero. A permanent or
@@ -396,10 +496,17 @@ applied or expired only its latest observation is kept, and the bounded maintena
 walk clears the evidence text of retry decisions and confirmed events whose ban ended
 more than `history_retention` ago (seconds, default 86400).
 
-Per-address memory is capped. The retired retry rows (`retry_retired`) and the
-escalation summaries (`confirmed_policy_summaries`) hold at most 65,536 rows each. A
-write above the cap forgets the least recently written address that has no live ban
-and no surviving decision; admission never waits for a memory row. Evictions are
+Per-address memory has an eviction threshold, separate from the tracking pool. The
+retired retry rows (`retry_retired`) and the escalation summaries
+(`confirmed_policy_summaries`) are each trimmed back toward 65,536 rows. A write that
+leaves a table above 65,536 rows, and a maintenance turn that finds no earlier
+maintenance work to do, examines the 32 rows of that table at the oldest end of its
+insertion order. A row whose address has no retry decision and no
+firewall entry still present or unsettled is deleted, up to the number of rows over
+the threshold. A row whose address still has one is held: it is moved to the newest
+end, not deleted. When all 32 examined rows are held, that pass deletes nothing and
+the table stays above 65,536 rows until a later pass finds idle rows, so 65,536 is
+not a strict maximum. Admission never waits for a memory row. Evictions are
 counted and logged at most once a minute per table. An evicted address that returns is
 treated as a first offender, also with `bantime_increment_decay = 0`, which disables
 forgetting by time only.

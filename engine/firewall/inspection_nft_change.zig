@@ -57,8 +57,19 @@ pub fn Methods(comptime Inspector: type) type {
                 try sock.setSendBuffer(install_batch_bytes * 2);
                 self.install = sock;
             }
-            self.last_install_port = self.install.?.port_id;
+            self.rememberPort(self.install.?.port_id);
             return &self.install.?;
+        }
+        // Does:  Opens a short-lived socket for one change batch and records its port, so the events that batch causes count as own.
+        fn changeSocket(self: *Inspector) Error!nl.NetlinkSocket {
+            const sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            self.rememberPort(sock.port_id);
+            return sock;
+        }
+        pub fn ownedTable(self: *const Inspector, family: u8, table: []const u8) bool {
+            var name_buf: [28]u8 = undefined;
+            // Why: nft(8) scopes a table by its address family, so a same-named table outside inet is another object.
+            return family == nl.NFPROTO.INET and mem.eql(u8, table, self.installation.name(&name_buf));
         }
         pub fn drainEvents(self: *Inspector, sink: EventSink, max_datagrams: usize) Error!usize {
             const sock = &(self.events orelse return 0);
@@ -78,8 +89,7 @@ pub fn Methods(comptime Inspector: type) type {
             return datagrams;
         }
         pub fn applyEvent(self: *Inspector, snapshot: *Snapshot, event: nft.ElementEvent, offset_ms: i64) Error!?EventDelta {
-            var name_buf: [28]u8 = undefined;
-            if (!mem.eql(u8, event.table, self.installation.name(&name_buf))) return null;
+            if (!self.ownedTable(event.family, event.table)) return null;
             const index: usize = if (mem.eql(u8, event.set, "banned_ipv4")) 0 else if (mem.eql(u8, event.set, "banned_ipv6")) 1 else return error.ForeignState;
             const capacity = self.limits.max_bytes / @sizeOf(Entry);
             var delta = EventDelta{};
@@ -101,7 +111,7 @@ pub fn Methods(comptime Inspector: type) type {
         pub fn withdrawNft(self: *Inspector, present: []const DispatchToken, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
-            var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            var sock = try changeSocket(self);
             defer sock.close();
             var host_count: usize = 0;
             var scoped_count: usize = 0;
@@ -244,7 +254,7 @@ pub fn Methods(comptime Inspector: type) type {
             return self.mutateScopedNft(token, name, timer, progress);
         }
         pub fn mutateLegacyNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
-            var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            var sock = try changeSocket(self);
             defer sock.close();
             var key_buf: [16]u8 = undefined;
             const scoped_address = try legacyAddress(token.scope);
@@ -292,7 +302,7 @@ pub fn Methods(comptime Inspector: type) type {
         pub fn mutateScopedNft(self: *Inspector, token: DispatchToken, name: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             const part_count = nft.scopeRulePartCount(token.scope) catch |err| return scopeBuildError(err);
             if (part_count > nft.max_scope_rule_parts) return error.LimitExceeded;
-            var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            var sock = try changeSocket(self);
             defer sock.close();
 
             var request_buf: [256]u8 align(4) = undefined;
@@ -356,7 +366,7 @@ pub fn Methods(comptime Inspector: type) type {
         }
         // Holds: readNft accepts only these values (hook 1 NF_INET_LOCAL_IN, priority -1, policy 1 NF_ACCEPT), so the two change together.
         pub fn createNft(self: *Inspector, name: []const u8, marker: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
-            var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            var sock = try changeSocket(self);
             defer sock.close();
             var payloads: [6][1024]u8 align(4) = undefined;
             const data = [_][]const u8{

@@ -24,6 +24,8 @@ pub const Prepared = struct {
     jail_name: []u8,
     logical_source: []const u8 = "",
     parent_generation: [32]u8 = undefined,
+    // Does:  Holds the host addresses the daemon publishes for this jail's ignoreself; every ignore snapshot of the jail points here.
+    host_addresses: []const shared.IpAddress = &.{},
     ignore_options: ignore.Options = undefined,
     initial_ignore: *ignore.Snapshot = undefined,
     settings: bridge.Settings = undefined,
@@ -84,7 +86,7 @@ pub const Prepared = struct {
         }
         self.programs = self.program_views[0..self.count];
         self.parent_generation = hash.state.finalResult();
-        self.ignore_options = .{ .parent_generation = self.parent_generation, .resolver_generation = resolver_generation, .family = .both };
+        self.ignore_options = .{ .parent_generation = self.parent_generation, .resolver_generation = resolver_generation, .family = .both, .host = &self.host_addresses };
         const snapshot = try buildIgnore(a, self.ignore_options, literals, jail.ignore_file);
         errdefer snapshot.destroy();
         var hostname_count = hostname_rules;

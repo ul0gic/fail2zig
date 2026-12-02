@@ -204,6 +204,8 @@ pub const Jail = struct {
     source_error: ?anyerror = null,
     source_missing: bool = false,
     source_diagnostic: ?journal_sessions.FailureDiagnostic = null,
+    // Does:  The source whose held record waits on unanswered DNS lookups; written only under the mutex, with the path copied in.
+    dns_hold: ?struct { cause: []const u8, since_ms: u64, path_len: ?usize, path: [std.fs.max_path_bytes]u8 } = null,
     last_journal_notice: ?journal_sessions.FailureDiagnostic = null,
     zone: ?*timezone.Zone = null,
     retirement: RetirementPass = .{},
@@ -244,6 +246,7 @@ pub const SourceStatus = struct {
     on_truncation: ?config.TruncationPolicy,
     state: enum { paused, reading, missing, waiting, broken },
     cause: ?[]const u8,
+    loss_reason: ?files.Discontinuity = null,
     inode: ?u64,
     committed_offset: ?u64,
     observed_size: ?u64,
@@ -566,6 +569,7 @@ pub const Coordinator = struct {
     generation_admitted: bool = false,
     jail_storage: []Jail = &.{},
     self_addresses: ?shared.self_addresses.SelfAddresses = null,
+    self_address_retry: ?@import("ignore.zig").SelfAddressRetry = null,
     metrics_state: metrics_mod.Metrics = .{},
     published_pool: PublishedRetryPool = .{},
     published_footprint: ?@import("../store/footprint.zig").StateFileFootprint = null,
@@ -1550,6 +1554,7 @@ pub const Coordinator = struct {
     pub const rebuildIgnoreLists = IgnoreMethods.rebuildIgnoreLists;
     pub const ignoreSourceText = IgnoreMethods.ignoreSourceText;
     pub const expireIgnoreEntries = IgnoreMethods.expireIgnoreEntries;
+    pub const retrySelfAddresses = IgnoreMethods.retrySelfAddresses;
     const RecoveryMethods = @import("recovery.zig").Methods(@This());
     pub const driver = RecoveryMethods.driver;
     pub const effectBindings = RecoveryMethods.effectBindings;

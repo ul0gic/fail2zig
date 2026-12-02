@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Activates and rolls back migrated owners and settles each run against kernel readback.
-// Holds: Activation needs a recorded success for every earlier step and reports applied only when every activated owner is in the kernel.
+// Holds: An owner goes live only when this host's policy for its jail does not exclude it; applied means every live owner is in the kernel.
 
 const std = @import("std");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const durable = @import("../store/store.zig");
+const shared = @import("shared");
+const canonical_scope = @import("../firewall/scope.zig");
+const ignore_set = @import("../detect/ignore_set.zig");
+const config = @import("../config/config.zig");
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
+        const IgnoreMethods = @import("ignore.zig").Methods(Coordinator);
         const AdminOutcomeView = Coordinator.AdminOutcomeView;
         const AdminRequest = Coordinator.AdminRequest;
         const monotonic = Coordinator.monotonic;
@@ -52,7 +57,7 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             const seq = try self.store.beginMigrationStep(run_id, .activate_owners, "", now);
             const clock = effect.Clock{ .prepared_us = now, .context = self, .read = wallClockEffect };
-            const activated = self.store.activateStagedOwners(run_id, generations[0..count], clock) catch |err| {
+            const activation = self.store.activateStagedOwners(run_id, generations[0..count], .{ .context = self, .reason = migrationExclusion }, clock) catch |err| {
                 try self.store.finishMigrationStep(run_id, seq, .operational_failure, @errorName(err), null, self.clock.wallUs());
                 if (err == error.MigrationJailUnknown) return self.adminDetail(
                     request,
@@ -62,7 +67,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("activation failed: {s}", .{@errorName(err)}), null);
             };
             request.mutation_committed = true;
-            request.committed_count = activated;
+            request.committed_count = activation.activated;
+            if (activation.excluded != 0) std.log.warn(
+                "native migration: {d} imported bans were skipped because the destination excludes their address; `fail2zig migrate status` lists them",
+                .{activation.excluded},
+            );
             try self.store.finishMigrationStep(run_id, seq, .success, "", .activating, self.clock.wallUs());
             request.verify_seq = try self.store.beginMigrationStep(run_id, .verify_protection, "", self.clock.wallUs());
             request.scope_key = @as([32]u8, @splat(0));
@@ -102,6 +111,57 @@ pub fn Methods(comptime Coordinator: type) type {
             request.phase = .awaiting;
             request.deadline_ms = monotonic(self) + 5000;
             return base;
+        }
+        // Does:  Decides whether this destination's policy for a jail excludes an imported scope: its host addresses or its ignore list.
+        // Holds: A scope that overlaps an excluded address, or whose exclusion cannot be decided now, is excluded and never made live.
+        pub fn migrationExclusion(context: *anyopaque, name: []const u8, scope: canonical_scope.Scope) ?[]const u8 {
+            const self: *Coordinator = @ptrCast(@alignCast(context));
+            const jail = for (self.jails) |*candidate| {
+                if (!candidate.retiring and std.mem.eql(u8, candidate.name, name)) break candidate;
+            } else return null;
+            const ban = Coordinator.subjectEntry(scope.subject);
+            // Why: Until a retry follows a failed start read this host's addresses are unknown, so no ban can be shown clear of them.
+            if (self.self_address_retry != null) if (Coordinator.findConfigJail(self.live_cfg, jail.name)) |jail_cfg| {
+                if (config.resolveJailFromConfig(jail_cfg, self.live_cfg.defaults).ignoreself) return "ignoreself-unread";
+            };
+            for (IgnoreMethods.hostExclusion(self.live_cfg, jail.name, self.selfAddressList())) |own| if (ban.contains(own)) return "ignoreself";
+            if (Coordinator.ignoreCell(jail)) |cell| {
+                if (scope.subject.kind == .host) {
+                    if (cell.*.check(ban.network())) |item| return ignoreReason(item.source);
+                } else for (cell.*.entries) |*item| {
+                    if (!item.expired and Coordinator.banRelation(item.entry, ban) != null) return ignoreReason(item.source);
+                }
+            }
+            const runtime = jail.consumer orelse return null;
+            const live = runtime.ignores.live;
+            if (scope.subject.kind == .host) {
+                const decision = live.check(ban.network(), runtime.dns_runtime.cacheForConsumers(), self.clock.wallUs()) catch return "ignore-check-failed";
+                return switch (decision.kind) {
+                    .ignored => if (decision.origin == .self) "ignoreself" else "ignoreip",
+                    .pending => "ignore-hostname-unresolved",
+                    .not_ignored => null,
+                };
+            }
+            for (live.entries) |entry| switch (entry) {
+                .network => |network| {
+                    const base: shared.IpAddress = switch (network) {
+                        .v4 => |value| .{ .ipv4 = value.net },
+                        .v6 => |value| .{ .ipv6 = value.net },
+                    };
+                    if (network.contains(ban.network()) or ban.contains(base)) return "ignoreip";
+                },
+                .self => |address| if (ban.contains(address)) return "ignoreself",
+                // Why: A hostname's addresses are not known synchronously, so a network ban cannot be proven clear of them.
+                .hostname => return "ignore-hostname-unresolved",
+            };
+            return null;
+        }
+        fn ignoreReason(source: ignore_set.Source) []const u8 {
+            return switch (source) {
+                .config, .both => "ignoreip",
+                .runtime => "ignore-runtime",
+                .self => "ignoreself",
+            };
         }
         pub fn closeInterruptedMigrationStep(self: *Coordinator, run_id: [32]u8, now: i64) !void {
             if (try self.store.pendingMigrationStep(run_id)) |open| {

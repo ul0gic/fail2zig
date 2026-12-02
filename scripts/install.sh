@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
 # Does:  Installs a verified fail2zig release or a local build as a systemd service, without starting it.
-# Holds: No account, directory or file outside staging is touched until every download matches SHA256SUMS and no process holds the state.
+# Holds: Nothing outside root-controlled staging changes until downloads verify, no process holds the state or runs as the host account.
 
 set -euo pipefail
 
@@ -50,12 +50,23 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Options:
-  --dry-run               Print every action without executing it.
+  --dry-run               Print each install change instead of making it.
+                          A dry run still downloads and verifies the release
+                          into a new staging directory under $TMPDIR (default
+                          /tmp), removed on exit.
+                          When <config-dir>/config.toml exists, it runs the
+                          staged executable once with --test-config to read
+                          the configured state file and socket paths.
   --local-bin <dir>       Install from a local directory containing a freshly
                           built `fail2zig` executable instead of downloading
                           a release.
-  --version <tag>         Version tag to install (default: latest).
+  --version <tag>         Version tag to install (default: latest), in the
+                          form vMAJOR.MINOR.PATCH; a leading v may be left out.
                           Equivalent to FAIL2ZIG_VERSION=<tag>.
+
+Each download has a time and size bound, and SHA256SUMS must list each
+file exactly once; the installer stops before changing anything when a
+bound is exceeded or the manifest entry is missing or repeated.
   -h, --help              Show this help.
 
 Environment overrides:
@@ -120,13 +131,44 @@ TARGET="$(detect_target)"
 log "detected target: ${TARGET}"
 
 
+MiB=1048576
+# Why: The largest v0.4.12 release executable is 8,341,256 bytes, so 32 MiB leaves about four times that.
+EXECUTABLE_MAX_BYTES=$((32 * MiB))
+# Why: The largest v0.4.12 text asset is fail2zig.1 at 57,600 bytes and the latest-release API response about 58 KB.
+TEXT_MAX_BYTES=$((1 * MiB))
+# Why: The v0.4.12 x86_64 staged files total 8,475,267 bytes; the executable bound plus 1 MiB for all text files caps the sum.
+STAGE_MAX_BYTES=$((EXECUTABLE_MAX_BYTES + MiB))
+# Why: At 300 seconds the 8.3 MB executable needs about 28 KB/s; curl(1) restarts --max-time on each of the four attempts.
+EXECUTABLE_MAX_SECONDS=300
+# Why: At 60 seconds a text asset of 1 MiB needs about 17 KB/s; v0.4.12 text assets are under 58 KB.
+TEXT_MAX_SECONDS=60
+
+# Does:  Downloads one URL to a file within a byte limit and a per-attempt time limit, or stops the install naming the bound.
+download() {
+  local url="$1" dest="$2" name="$3" limit="$4" seconds="$5" bound="$6" rc=0 size
+  curl -fsSL --retry 3 --max-time "${seconds}" --max-filesize "${limit}" -o "${dest}" "${url}" || rc=$?
+  # Why: curl(1) exits 28 when --max-time expires and 63 when --max-filesize is exceeded.
+  case "${rc}" in
+    0) ;;
+    28) die "download of ${name} timed out at its ${seconds}-second per-attempt time bound; nothing was installed" ;;
+    63) die "${name} exceeds ${bound}; nothing was installed" ;;
+    *) die "download of ${name} failed (curl exit ${rc}); nothing was installed" ;;
+  esac
+  # Why: Before curl 8.4.0, --max-filesize has no effect when the server does not announce the size (curl(1)).
+  size="$(wc -c < "${dest}")"
+  [ "${size}" -le "${limit}" ] || die "${name} exceeds ${bound}; nothing was installed"
+}
+
+# Does:  Prints the release tag to install, resolving "latest" through the GitHub API and adding a missing leading v.
 resolve_version() {
   local v="$1"
   if [ "${v}" = "latest" ]; then
     log "resolving latest release from github.com/${REPO}..."
     local api="https://api.github.com/repos/${REPO}/releases/latest"
     local tag
-    tag="$(curl -fsSL "${api}" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    download "${api}" "${WORKDIR}/latest-release.json" "the latest release metadata" \
+      "${TEXT_MAX_BYTES}" "${TEXT_MAX_SECONDS}" "its ${TEXT_MAX_BYTES}-byte size bound"
+    tag="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "${WORKDIR}/latest-release.json" | head -n1)"
     [ -n "${tag}" ] || die "could not resolve latest release tag (GitHub API returned no tag_name)"
     echo "${tag}"
   else
@@ -137,15 +179,50 @@ resolve_version() {
   fi
 }
 
+# Does:  Stops the install unless the tag has the vMAJOR.MINOR.PATCH form every fail2zig release is published under.
+check_release_tag() {
+  local shown
+  [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && return
+  printf -v shown '%q' "$1"
+  die "release tag must have the form vMAJOR.MINOR.PATCH (got: ${shown}); nothing was installed"
+}
+
+
+check_staging_parent() {
+  local parts=() paths=(/) acc="" part dir owner mode
+  local fix="unset TMPDIR or point it at a root-owned directory"
+  [[ "$TMPDIR_BASE" == /* ]] || die "staging directory must be an absolute path: ${TMPDIR_BASE}; ${fix}"
+  IFS=/ read -ra parts <<< "${TMPDIR_BASE#/}"
+  for part in "${parts[@]}"; do
+    [ -n "$part" ] || continue
+    acc="$acc/$part"; paths+=("$acc")
+  done
+  # Why: Another user who can rename any directory on this path could swap the verified files before root installs them.
+  for dir in "${paths[@]}"; do
+    [ ! -L "$dir" ] || die "staging path is a symbolic link: ${dir}; ${fix}"
+    [ -d "$dir" ] || die "staging path is not a directory: ${dir}; ${fix}"
+    # Why: stat(1) reports the named directory itself without -L, and %a includes the sticky bit as 01000.
+    read -r owner mode < <(stat -c '%u %a' "$dir")
+    [ "$owner" = 0 ] || die "staging directory is not owned by root: ${dir}; ${fix}"
+    (( (8#$mode & 0022) == 0 || (8#$mode & 01000) != 0 )) ||
+      die "staging directory is writable by other users without the sticky bit: ${dir}; ${fix}"
+  done
+}
+
+# Why: Only a root run executes and installs from staging, so a non-root dry run keeps the user's own TMPDIR.
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+  require_cmd stat
+  check_staging_parent
+fi
+WORKDIR="$(mktemp -d "${TMPDIR_BASE}/fail2zig-install.XXXXXX")"
+log "staging in ${WORKDIR}"
+
 RESOLVED_TAG=""
 if [ -z "${LOCAL_BIN}" ]; then
   RESOLVED_TAG="$(resolve_version "${VERSION}")"
+  check_release_tag "${RESOLVED_TAG}"
   log "using release: ${RESOLVED_TAG}"
 fi
-
-
-WORKDIR="$(mktemp -d "${TMPDIR_BASE}/fail2zig-install.XXXXXX")"
-log "staging in ${WORKDIR}"
 
 
 stage_from_release() {
@@ -154,12 +231,10 @@ stage_from_release() {
   local version="${tag#v}"
 
   local daemon_asset="fail2zig-v${version}-${TARGET}"
-  local asset
-
-  log "downloading SHA256SUMS"
-  curl -fsSL --retry 3 -o "${WORKDIR}/SHA256SUMS" "${base}/SHA256SUMS"
+  local asset limit seconds bound staged=0
 
   for asset in \
+    SHA256SUMS \
     "${daemon_asset}" \
     fail2zig.service \
     fail2zig.toml.example \
@@ -168,19 +243,43 @@ stage_from_release() {
     LICENSE \
     SQLITE-NOTICE.md
   do
+    limit="${TEXT_MAX_BYTES}"
+    seconds="${TEXT_MAX_SECONDS}"
+    if [ "${asset}" = "${daemon_asset}" ]; then
+      limit="${EXECUTABLE_MAX_BYTES}"
+      seconds="${EXECUTABLE_MAX_SECONDS}"
+    fi
+    bound="its ${limit}-byte size bound"
+    # Why: The file's own limit shrinks to what the staging bound has left, so curl stops the transfer that would cross it.
+    if [ $((STAGE_MAX_BYTES - staged)) -lt "${limit}" ]; then
+      limit=$((STAGE_MAX_BYTES - staged))
+      bound="the ${STAGE_MAX_BYTES}-byte bound on all staged release files"
+      # Why: curl(1) treats --max-filesize 0 as no limit.
+      [ "${limit}" -gt 0 ] || die "${asset} exceeds ${bound}; nothing was installed"
+    fi
     log "downloading ${asset}"
-    curl -fsSL --retry 3 -o "${WORKDIR}/${asset}" "${base}/${asset}"
-    verify_sha "${asset}"
+    download "${base}/${asset}" "${WORKDIR}/${asset}" "${asset}" "${limit}" "${seconds}" "${bound}"
+    staged=$((staged + $(wc -c < "${WORKDIR}/${asset}")))
+    [ "${asset}" = SHA256SUMS ] || verify_sha "${asset}"
   done
 
   echo "${daemon_asset}" > "${WORKDIR}/.daemon_name"
 }
 
+# Does:  Checks a staged asset against the one SHA256SUMS line naming it exactly, with or without a leading ./.
 verify_sha() {
   local asset="$1"
-  local expected
-  expected="$(sed -n "s/^\\([0-9a-f]\\{64\\}\\)  \\(\\.\\/\\)\\{0,1\\}${asset}\$/\\1/p" "${WORKDIR}/SHA256SUMS" | head -n1)"
-  [ -n "${expected}" ] || die "no SHA256 entry for ${asset} in SHA256SUMS"
+  local expected count
+  # Why: The name is compared as a literal string, so regular-expression characters in it match only themselves.
+  expected="$(ASSET="${asset}" awk '
+    BEGIN { name = ENVIRON["ASSET"] }
+    {
+      digest = substr($0, 1, 64); rest = substr($0, 65)
+      if (digest ~ /^[0-9a-f]+$/ && length(digest) == 64 && (rest == "  " name || rest == "  ./" name)) print digest
+    }' "${WORKDIR}/SHA256SUMS")"
+  count="$(printf '%s' "${expected}" | grep -c '^' || :)"
+  [ "${count}" -ne 0 ] || die "no SHA256SUMS entry for ${asset}; nothing was installed"
+  [ "${count}" -eq 1 ] || die "SHA256SUMS lists ${asset} ${count} times; refusing an ambiguous manifest; nothing was installed"
 
   local actual
   actual="$(sha256sum "${WORKDIR}/${asset}" | awk '{print $1}')"
@@ -232,12 +331,20 @@ done
 for cmd in getent stat readlink od awk; do require_cmd "$cmd"; done
 
 check_stopped() {
-  local proc fd target comm state_path
+  local proc fd target state_path installed="${PREFIX}/bin/fail2zig"
+  local account_proc key uid_real uid_eff uid_saved uid_fs proc_mnt self_mnt
+  self_mnt="$(stat -L -c '%d:%i' "/proc/$$/ns/mnt" 2>/dev/null || :)"
+  # Why: sd_booted(3) defines /run/systemd/system as the test that systemd is PID 1; systemctl(1) is-active exits 0 only for an active unit.
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet fail2zig.service; then
+    die "fail2zig.service is active; stop it before installing (systemctl stop fail2zig.service)"
+  fi
   for proc in /proc/[0-9]*; do
     [ -d "$proc" ] || continue
     [ "${proc##*/}" != "$$" ] || continue
-    comm="$(cat "$proc/comm" 2>/dev/null || :)"
-    [ "$comm" != fail2zig ] || die "stop every fail2zig daemon before installing (active PID ${proc##*/})"
+    # Why: proc(5) exe is the inode the process runs, so a binary replaced since exec is left to the state-holder checks below.
+    if [ -e "$installed" ] && [[ "$proc/exe" -ef "$installed" ]]; then
+      die "PID ${proc##*/} is running ${installed}; stop it before installing"
+    fi
     for fd in "$proc"/fd/*; do
       for state_path in "$STATE_FILE" "$STATE_FILE-wal" "$STATE_FILE-shm"; do
         if [ -e "$state_path" ] && [[ "$fd" -ef "$state_path" ]]; then
@@ -250,7 +357,30 @@ check_stopped() {
           die "state is open by PID ${proc##*/}; stop every writer before installing" ;;
       esac
     done
+    if [ -n "$SERVICE_UID" ] && [ "$SERVICE_UID" != 0 ]; then
+      account_proc=""
+      # Why: proc(5) gives the real, effective, saved and filesystem uids on the Uid line, and a vanished process has no status.
+      while read -r key uid_real uid_eff uid_saved uid_fs _; do
+        [ "$key" = Uid: ] || continue
+        case " $uid_real $uid_eff $uid_saved $uid_fs " in *" $SERVICE_UID "*) account_proc=1 ;; esac
+        break
+      done 2>/dev/null < "$proc/status" || :
+      if [ -n "$account_proc" ]; then
+        # Why: namespaces(7) gives processes in one mount namespace the same device and inode on their ns/mnt links.
+        proc_mnt="$(stat -L -c '%d:%i' "$proc/ns/mnt" 2>/dev/null || :)"
+        if [ -n "$self_mnt" ] && [ -n "$proc_mnt" ] && [ "$proc_mnt" != "$self_mnt" ]; then
+          account_proc=""
+        fi
+      fi
+      [ -z "$account_proc" ] || die "PID ${proc##*/} runs as ${SYSTEM_USER}; stop every process of that account before installing"
+    fi
   done
+}
+
+# Why: chmod(1) follows symbolic links, so a link planted where another account writes would redirect root's change.
+require_regular_target() {
+  [ ! -L "$1" ] || die "refusing symlink before changing ownership or mode: $1"
+  [ ! -e "$1" ] || [ -f "$1" ] || die "refusing non-regular file before changing ownership or mode: $1"
 }
 
 check_state() {
@@ -294,6 +424,7 @@ if [ -f "$CONFIG_DIR/config.toml" ]; then
   [ ! -L "$CONFIG_DIR/config.toml" ] || die "refusing symlink configuration"
   # Why: curl creates the verified release file without execute permission, and dry-run also runs this check.
   chmod 0700 "$DAEMON_STAGED"
+  log "running the staged executable with --test-config to read state and socket paths from ${CONFIG_DIR}/config.toml"
   effective="$("$DAEMON_STAGED" --config "$CONFIG_DIR/config.toml" --test-config)" ||
     die "staged fail2zig could not check ${CONFIG_DIR}/config.toml (exit $?)"
   STATE_FILE="$(printf '%s\n' "$effective" | sed -n 's/^config: state_file=//p')"
@@ -342,6 +473,7 @@ if [ "$DRY_RUN" -ne 1 ]; then
 fi
 run install -d -o "$SYSTEM_USER" -g "$SYSTEM_GROUP" -m 0750 "$STATE_DIR"
 for path in "$STATE_FILE" "$STATE_FILE-wal" "$STATE_FILE-shm"; do
+  require_regular_target "$path"
   if [ -e "$path" ]; then
     run chown --no-dereference "$SYSTEM_USER:$SYSTEM_GROUP" "$path"
     run chmod 0600 "$path"
@@ -365,6 +497,7 @@ if [ -f "${WORKDIR}/fail2zig.toml.example" ]; then
   run install -o root -g "${SYSTEM_GROUP}" -m 0640 \
     "${WORKDIR}/fail2zig.toml.example" "${CONFIG_DIR}/fail2zig.toml.example"
 
+  require_regular_target "${CONFIG_DIR}/config.toml"
   if [ -f "${CONFIG_DIR}/config.toml" ]; then
     log "existing ${CONFIG_DIR}/config.toml bytes preserved; set administrator-owned service-readable permissions"
     run chown root:"$SYSTEM_GROUP" "${CONFIG_DIR}/config.toml"

@@ -36,10 +36,24 @@ hyphens and underscores are the ones that need no quoting in commands.
 | `[jails.<name>]` sections     | 256 (`TooManyJails`)                    |
 | Enabled jails                 | At least 1, at most 64 (`NativeJailLimit`) |
 
-Keep configuration administrator-owned and readable by the service. World-writable
-or non-root-group-writable configuration is refused. A non-root owner warns.
-The installer preserves existing operator configuration; check its permissions
-when changing the service group.
+Keep configuration administrator-owned and readable by the service. The daemon
+applies the same admission rules to the configuration file at start and at every
+reload, and reads the file only after it passes them:
+
+- The path must not end in a symbolic link (`ConfigSymlink`). Point `--config`
+  at the link's target instead.
+- It must be a regular file (`ConfigNotRegularFile`). A FIFO, device or socket
+  is refused without waiting for a writer.
+- It must not be writable by other users (`ConfigWorldWritable`), or by its
+  group when that group is not root (`ConfigGroupWritable`). A group-writable
+  file whose group is root is accepted.
+- It must be at most 16 MiB (`FileTooLarge`).
+- A file not owned by root is accepted with the warning
+  `config: <path> is owned by uid <uid>, not root`.
+
+The installer installs `config.toml` as `root:fail2zig` with mode `0640`, which
+passes every rule. It preserves existing operator configuration and resets that
+owner and mode on upgrade; check them when changing the service group.
 
 ## Duration strings
 
@@ -95,7 +109,7 @@ remain plain integers.
 | Key                                         | Type / default                          | Meaning                                                                                                          |
 | ------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | <span id="log_level"></span>`log_level`     | String, `"info"`                        | `debug`, `info`, `warn` or `err`. Live reload supported.                                                         |
-| `log_target`                                | String, `"stderr"`                      | Stderr or an absolute log-file path. Changing the target requires restart; SIGUSR1 reopens it after rotation.    |
+| `log_target`                                | String, `"stderr"`                      | Stderr or an absolute log-file path. The file must not be the socket, the state database, its `-wal`, `-shm` or `-journal` file, or any jail's `logpath` ([path collisions](#path-collisions)). Changing the target requires restart; SIGUSR1 reopens it after rotation. |
 | <span id="log_format"></span>`log_format`   | String, `"text"`                        | `"json"` writes every daemon log line as one JSON object (`ts`, `level`, `scope`, message fields). Restart-only. |
 | <span id="socket_path"></span>`socket_path` | String, `"/run/fail2zig/fail2zig.sock"` | Local administration and monitoring socket. Absolute path shorter than 108 bytes.                                |
 | <span id="pid_file"></span>`pid_file`       | String, `"/run/fail2zig/fail2zig.pid"`  | Deprecated compatibility key; warns when explicitly set and is not written. Use systemd MainPID.                 |
@@ -124,7 +138,11 @@ no extra flag. Under the shipped systemd unit a custom `socket_path` or
 | <span id="history_max_matches"></span>`history_max_matches` | Integer `0–1024`, `10`                    | Matched log lines kept per address across all jails. A jail can lower its own share.                                           |
 
 The database and its parent must belong to the daemon UID. The historical
-`.bin` extension does not make it the legacy binary format. Native startup
+`.bin` extension does not make it the legacy binary format. The daemon trusts
+history that is consistent with itself: anyone who can write as the daemon UID can
+change bans and history in a way the daemon cannot detect. Keep that account and the
+state directory restricted to the service, and keep backups where that account
+cannot write if you need to check history independently. Native startup
 refuses corrupt, incompatible or inaccessible required state instead of starting
 empty. New work (log records, manual bans, `banip` additions, `ignore add`, a new
 reload) is admitted only while the file's used pages, plus the pages owed to work
@@ -215,8 +233,54 @@ unsupported; leave this setting at its built-in default.
 ### DNS and timezone data
 
 `dns_server` is an optional resolver IP literal; `dns_port` defaults to `53`,
-accepts `1–65535` and must stay `53` unless `dns_server` is set. Native hostname rules use bounded resolution and retain retry state;
-a hostname is not an arbitrary command. `timezone_root` defaults to
+accepts `1–65535` and must stay `53` unless `dns_server` is set. The daemon does
+not use the system resolver or `/etc/resolv.conf`: every lookup goes to
+`dns_server` on `dns_port`. With `dns_server` unset no lookup leaves the host, and
+a jail that needs one is refused at start with `HostnameResolutionRequired`.
+
+Only a jail with `rule_files` looks up names, for two reasons:
+
+- A rule with `"subject_kind": "hostname"`. The name sent is the host name the
+  rule captured from the log line, so whoever writes that line chooses the name
+  the resolver is asked about.
+- A host name in the jail's `ignoreip` or `ignore_file`. The name sent is the one
+  you configured. A jail without `rule_files` accepts only addresses and networks
+  in `ignoreip` and makes no lookups.
+
+Each lookup asks for A and AAAA records over UDP with recursion requested, and
+repeats the question over TCP when the reply is truncated. Queries and replies are
+plain DNS: they are not encrypted and not DNSSEC-validated, so every network hop
+between the host and the resolver sees the names. A reply counts only when it
+comes from the configured address and port and carries the query's random 16-bit
+id, name and record type. Past those checks the answer is trusted as it stands:
+every address in a host-name subject's answer (up to 16) is handled as if the rule
+had matched that address, and no address in an exclusion's answer is banned. A
+resolver, or anyone who can answer in its place, can therefore have an unrelated
+address banned or excluded. An answer is cached for its TTL, at most 300 s; an
+answer that the name does not exist, for at most 30 s.
+
+When that trust is unsuitable, keep rule subjects as addresses
+(`"subject_kind": "ip"`, the default), write exclusions as addresses or networks,
+and leave `dns_server` unset. Then no name leaves the host.
+
+When a log line needs a hostname answer, the jail holds that line until the
+resolver gives a definite answer: an address list or a name that does not exist.
+No reply within the lookup's 4-second limit (two attempts of 2 s each), a server
+failure, or an answer that cannot be cached is not an answer. The daemon
+asks again about once a second and keeps the line, its receipt and the source's
+position; it does not ban an address that a pending hostname exclusion might cover,
+and it does not skip the line. While the line is held, the jail reads nothing
+else from its files, so its backlog grows; other jails keep reading. The hold has
+no deadline and clears by itself on the first definite answer.
+
+`fail2zig status` shows a held source as a `Waiting:` row, for example
+`Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held 2m)`, and
+`fail2zig jails` shows `waiting (DnsUnresolved: expired, held 2m)` as the jail's
+source health. A resolver that does not reply shows as `expired`: the lookup's
+4-second limit has passed. A hold does not change the protection state. See the
+[client reference](cli-fail2zig-client.md) for the JSON fields.
+
+`timezone_root` defaults to
 `"/usr/share/zoneinfo"` for named timezone data. Leave these defaults unless the
 chosen input contract requires an explicit deployment setting.
 
@@ -232,7 +296,7 @@ chosen input contract requires an explicit deployment setting.
 | <span id="banaction"></span>`banaction`   | Deprecated string, `"nftables"`           | Compatibility spelling; `nftables`, `iptables`, `ipset` mean enforce, and `log-only` means observe.            |
 | <span id="ignoreip"></span>`ignoreip`     | String array, `[]`                        | IPs/CIDRs never banned, each optionally followed by a duration. The shipped example includes loopback ignores. |
 | <span id="banip"></span>`banip`           | String array, `[]`                        | IPs/CIDRs banned while listed, permanent or timed (`"198.51.100.0/24 1d"`). Applied at start and on reload.    |
-| <span id="ignoreself"></span>`ignoreself` | Boolean, `true`                           | Adds the host's own IPv4/IPv6 addresses, loopback included, to the effective ignore list with source `self`.   |
+| <span id="ignoreself"></span>`ignoreself` | Boolean, `true`                           | Excludes the host's own IPv4/IPv6 addresses, loopback included, in every jail, custom-rule jails too ([self](#self-exclusion)). |
 | <span id="ignoretime"></span>`ignoretime` | Seconds/duration, unset (`0`, permanent)  | Default life of an exclusion with no duration of its own, configured or `ignore add` without `--for`.          |
 
 Prefer `enforce = true/false` in new configurations. `banaction` remains accepted
@@ -254,9 +318,41 @@ An address in both the effective `ignoreip` and the effective `banip` of one jai
 as equal entries or one containing the other, is a configuration error: the daemon
 refuses to start, and `reload` reports `rejected` naming the jail and the address.
 
-`ignoreself` reads the host's addresses from the kernel at start and at every
-reload; an address assigned later counts from the next reload. `self` entries do
-not count against the 128-entry ignore limit. A jail list for `ignoreip` or
+<span id="self-exclusion"></span>
+`ignoreself` applies the same way to every jail: a jail with `rule_files`
+excludes the host's addresses exactly as a built-in jail does. The daemon reads
+the addresses from the kernel at start and at every reload that is not rejected
+and needs no restart, including a reload whose configuration is unchanged. An
+address assigned between reloads is excluded from the next reload. When the
+addresses changed, the reload reports the reason
+`host addresses changed: <count> found; ignoreself jails exclude them` and logs
+`native reload: host addresses changed: count=<count> addresses=<list>`. At start
+the daemon logs `native: host addresses read: count=<count> addresses=<list>`.
+
+A reload that finds changed addresses and nothing else to change reports
+outcome `applied`, because the jails' exclusions changed; it reports `noop` only
+when the addresses are the same.
+
+If a reload cannot read the addresses, every jail keeps excluding the last
+addresses it read, the daemon logs a warning naming the cause, and the reload
+reports the reason
+`host addresses could not be refreshed: <cause>; the last known host addresses stay excluded`.
+
+If the read fails at start, no host address is excluded until a read succeeds.
+The daemon logs the failure once,
+`native: this host's addresses could not be read: <cause>; ignoreself covers no address; retrying every 1 s to 60 s until a read succeeds`,
+and retries on its own: the first retry comes 1 s later, and each failed retry
+doubles the wait up to 60 s. Failed retries are not logged. While the read is
+failing, `fail2zig status` shows `Host addresses: unreadable (<cause>); retrying`
+and its JSON carries `"host_addresses":"unreadable"` with the cause in
+`host_addresses_cause`; once a read has succeeded they are `"read"` and `null`.
+When a retry or a reload reads the addresses, every `ignoreself` jail excludes
+them at once and the daemon logs
+`native: this host's addresses were read after a failed start read: count=<count> addresses=<list>; ignoreself jails exclude them`.
+
+`fail2zig ignore list` shows the host addresses with source `self` for every
+jail that excludes them, including a jail with `rule_files`.
+`self` entries do not count against the 128-entry ignore limit. A jail list for `ignoreip` or
 `banip` replaces, rather than appends to, the `[defaults]` list.
 
 `ignoretime` is unset or `0` for permanent. A jail value overrides `[defaults]`,
@@ -322,7 +418,7 @@ protection; unknown built-in filters without native rule files fail validation.
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | <span id="enabled"></span>`enabled`             | `true`; disabled jails are not started.                                                                                       |
 | <span id="filter"></span>`filter`               | Built-in service name, or the service name for a custom rule-file jail. Built-ins accept hyphen/underscore forms.             |
-| <span id="logpath"></span>`logpath`             | Array of file paths, default empty. Write absolute paths that the service can read: unlike `rule_files`, `journal_executables` and `ignore_file`, entries are not checked for being absolute. |
+| <span id="logpath"></span>`logpath`             | Array of file paths, default empty. Write absolute paths that the service can read: unlike `rule_files`, `journal_executables` and `ignore_file`, entries are not checked for being absolute. A symbolic link, or a file or directory any user can write, is refused when the source opens it ([refused paths](../guides/log-lifecycle.md#refused-paths)). |
 | `source`                                        | Inherits defaults. Prefer explicit source selection for reviewed configurations.                                              |
 | `maxretry`, `findtime`, `bantime`, `enforce`    | Override the corresponding default. `banaction` remains a deprecated compatibility input.                                     |
 | `ignoreip`, `banip`                             | Each replaces, rather than appends to, the defaults list. Repeat loopback entries when overriding `ignoreip`.                 |
@@ -332,8 +428,9 @@ protection; unknown built-in filters without native rule files fail validation.
 | `history_max_matches`                           | Optional integer `0–1024`; omitted inherits the global value. Jail-only: `[defaults]` does not define it. Applies on reload.  |
 
 `on_truncation` applies to every `logpath` of the jail and covers a file truncated
-in place, a rotated-out file removed with unread bytes, and a log replaced by a
-different file. `refuse` pauses the source until `repair-source` acknowledges the
+in place, a file whose first bytes changed since they were read
+(`prefix_changed`), a rotated-out file removed with unread bytes, and a log
+replaced by a different file. `refuse` pauses the source until `repair-source` acknowledges the
 loss; the daemon keeps running and other jails enforce. `restart` resumes and
 records a continuity-loss event. The diagnostics are `InvalidTruncationPolicy`,
 `TruncationPolicyNotFileSource` and `TruncationPolicyNotAllowedInDefaults`. A
@@ -418,7 +515,9 @@ resolved when the daemon starts. Inspect the actual source and readiness through
 `fail2zig reload` applies these changes without a restart:
 
 - `[global]`: `log_level` and `history_max_matches`. Every other global key is
-  restart-required.
+  restart-required. A reload that changes only `log_level` returns `applied`,
+  and the new level takes effect at once; `fail2zig config` shows it as
+  `global.log_level`.
 - Per jail: `maxretry`, `bantime`, every `bantime_increment_*` key, `ignoreip`,
   `ignoreself`, `ignoretime`, `banip` and `history_max_matches`.
 - Adding a jail section and removing one.
@@ -432,11 +531,33 @@ jail is also restart-required. An `ignoreip` edit is rejected when the configure
 entries plus the runtime entries of a jail exceed 128. See
 [reload outcomes](cli-fail2zig-client.md#reload).
 
+### Path collisions
+
+The socket, the state database, the daemon's log file and every jail's `logpath`
+must name different files. The daemon compares them by resolved path and by
+device and inode, so a symbolic link or hard link to another of these files also
+collides. The rules:
+
+- The socket must not be the state database or its `-wal`, `-shm` or `-journal`
+  file.
+- A `log_target` file must not be the socket, the state database or any of its
+  sidecar files.
+- A `logpath` entry must not be the socket, the state database or the
+  `log_target` file.
+
+The daemon checks these at start before it opens the log file, and refuses to
+start with `config: <first> and <second> are the same file; refusing to start`.
+A reload checks the proposed configuration, including any newly added jail's
+`logpath`, and returns `rejected` with `config: <first> and <second> are the same
+file`. A `log_target` or `logpath` whose parent directory does not exist yet is
+not treated as a collision.
+
 ### Validation errors
 
 | Error                                                       | Cause                                                              |
 | ----------------------------------------------------------- | ------------------------------------------------------------------ |
 | `ConfigWorldWritable`, `ConfigGroupWritable`                | The file's permissions let other users change it.                  |
+| `ConfigSymlink`, `ConfigNotRegularFile`                     | The configuration path ends in a symbolic link, or is not a regular file. |
 | `InvalidValue`                                              | A value of the wrong type or outside its range; also `source` with `backend`, or `enforce` with `banaction`, in one section. |
 | `InvalidMaxretry`, `InvalidIncrement`, `InvalidIgnoretime`  | The named policy key is out of range.                              |
 | `InvalidBanip`, `InvalidEntryDuration`                      | A `banip` entry or the duration on an entry does not parse.        |

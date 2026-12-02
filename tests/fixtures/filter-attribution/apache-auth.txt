@@ -1,0 +1,19 @@
+# Apache 2.0.50 error-log records, usernames and addresses anonymized: https://svn-haxx.apache.org/users/archive-2005-09/1094.shtml
+[error] [client 192.0.2.11] user alice: authentication failure for "/repos/repos1": Password Mismatch
+[error] [client 192.0.2.11] user test not found: /repos/repos1
+# Lead-supplied 2.4 forms; Apache documents the message IDs at https://cwiki.apache.org/confluence/spaces/HTTPD/pages/115522360/ListOfErrors
+[client 192.0.2.10:54321] AH01618: user alice not found: /private
+[client 192.0.2.10:54321] AH01617: user alice: authentication failure for "/private": Password Mismatch
+# Synthetic controls. The URI contains another address; the second record has no client field.
+[auth_basic:error] [client 192.0.2.12:54321] AH01618: user alice not found: /peers/198.51.100.12
+[auth_basic:error] AH01618: user alice not found: /audit/%5Bclient%20198.51.100.12%5D
+[client 192.0.2.13:4031] AH01618: user alice not found: /audit, referer: [client 203.0.113.13:443]
+[client 192.0.2.14:4032] AH01617: user alice: authentication failure for "/private": Password Mismatch, referer: [client 203.0.113.14:443]
+# Does:  Preserves the apache-auth input from the maintainer's 2 December 2026 review.
+[auth_basic:error] [pid 1] [client 192.0.2.1:1234] AH01617: user admin: authentication failure for "/private": Password Mismatch, referer: [client 
+[auth_basic:error] [pid 1] [client 192.0.2.1:1234] AH01617: user admin: authentication failure for "/private/[client x": Password Mismatch
+# Does:  Renders both Digest password mismatches from the Apache error catalog cited above.
+[auth_digest:error] [pid 2776] [client 192.0.2.10:54321] AH01792: user alice: password mismatch: /private
+[auth_digest:error] [pid 2776] [client 192.0.2.10:54321] AH01794: user alice: password mismatch: /private
+# Why: The maintainer's review pairs the Basic identifier with Digest wording as a refusal control.
+[client 192.0.2.10:54321] AH01617: user alice: password mismatch: /private

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds each jail's effective ignore list from configured literals, stored runtime entries, deadlines and host addresses.
-// Holds: A new list replaces the old one under the coordinator mutex; the displaced list is freed after the swap.
+// Does:  Builds each jail's ignore list from literals, runtime entries, deadlines and host addresses, retrying a failed start read of them.
+// Holds: Every jail, built-in or custom, excludes the host addresses exactly when it resolves ignoreself; lists swap under the mutex.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -14,6 +14,16 @@ const custom_ignore = @import("../detect/ignore.zig");
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
 const daemon = @import("daemon.zig");
 const Jail = daemon.Jail;
+const SelfAddresses = shared.self_addresses.SelfAddresses;
+
+// Does:  Tracks the retry of a failed start read of this host's addresses: last cause, current delay, next due time.
+pub const SelfAddressRetry = struct {
+    cause: anyerror,
+    delay_ms: u64,
+    due_ms: u64,
+};
+const self_address_retry_first_ms: u64 = 1000;
+const self_address_retry_max_ms: u64 = 60 * 1000;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
@@ -87,13 +97,90 @@ pub fn Methods(comptime Coordinator: type) type {
             return .{ .entries = timed, .stored = stored, .literals = deadlines };
         }
 
+        // Does:  Returns the host addresses a jail excludes: all of own when the jail resolves ignoreself, none otherwise.
+        pub fn hostExclusion(cfg: *const config.Config, name: []const u8, own: []const shared.IpAddress) []const shared.IpAddress {
+            const jail_cfg = findConfigJail(cfg, name) orelse return &.{};
+            return if (config.resolveJailFromConfig(jail_cfg, cfg.defaults).ignoreself) own else &.{};
+        }
+
+        // Does:  Points every custom-rule jail at its host exclusion from the live configuration and the current host addresses.
+        // Holds: Runs on the worker, or before it starts, with the coordinator mutex held wherever readers can run.
+        pub fn publishHostExclusions(self: *Coordinator) void {
+            for (self.jails) |*jail| if (jail.custom_plan) |assets| {
+                assets.host_addresses = hostExclusion(self.live_cfg, jail.name, self.selfAddressList());
+            };
+        }
+
+        // Does:  Replaces the host addresses, ends a start-read retry and republishes custom-rule exclusions; the caller holds the mutex.
+        pub fn installSelfAddresses(self: *Coordinator, list: SelfAddresses) void {
+            if (self.self_addresses) |*old| old.deinit(self.allocator);
+            self.self_addresses = list;
+            if (self.self_address_retry != null) {
+                self.self_address_retry = null;
+                std.log.info("native: this host's addresses were read after a failed start read: count={d} addresses={f}; ignoreself jails exclude them", .{ list.addresses.len, HostList{ .items = list.addresses } });
+            }
+            publishHostExclusions(self);
+        }
+
+        // Does:  Rebuilds each ignore list whose host exclusion changes with fresh, then installs fresh and swaps those lists in.
+        // Holds: On an error fresh is freed and the current host addresses and ignore lists stay in place.
+        pub fn publishSelfAddresses(self: *Coordinator, fresh: SelfAddresses) !void {
+            var list = fresh;
+            errdefer list.deinit(self.allocator);
+            var next_lists: [daemon.max_jails]?*ignore_set.EffectiveIgnore = @as([daemon.max_jails]?*ignore_set.EffectiveIgnore, @splat(null));
+            defer for (next_lists) |pending| if (pending) |next| next.deinit(self.allocator);
+            const now = self.clock.wallUs();
+            for (self.jails, 0..) |*jail, i| {
+                if (jail.retiring or ignoreCell(jail) == null) continue;
+                if (hostExclusion(self.live_cfg, jail.name, list.addresses).len == 0 and hostExclusion(self.live_cfg, jail.name, self.selfAddressList()).len == 0) continue;
+                next_lists[i] = try self.effectiveIgnore(self.live_cfg, jail.name, list.addresses, .read, now);
+            }
+            self.mutex.lockUncancelable(shared.runtime.io());
+            installSelfAddresses(self, list);
+            self.mutex.unlock(shared.runtime.io());
+            for (self.jails, 0..) |*jail, i| if (next_lists[i]) |next| {
+                next_lists[i] = null;
+                self.replaceIgnoreList(jail, next);
+            };
+        }
+
+        // Does:  Retries a failed start read of this host's addresses when due and publishes a success the way a reload does.
+        // Holds: The delay doubles from 1 s to a 60 s cap; a failed attempt only updates the cause status reports, and logs nothing.
+        pub fn retrySelfAddresses(self: *Coordinator, now_ms: u64) void {
+            const retry = if (self.self_address_retry) |*value| value else return;
+            if (now_ms < retry.due_ms) return;
+            const failure: anyerror = attempt: {
+                const fresh = shared.self_addresses.read(self.allocator) catch |err| break :attempt err;
+                publishSelfAddresses(self, fresh) catch |err| break :attempt err;
+                return;
+            };
+            self.mutex.lockUncancelable(shared.runtime.io());
+            retry.cause = failure;
+            self.mutex.unlock(shared.runtime.io());
+            retry.delay_ms = @min(retry.delay_ms * 2, self_address_retry_max_ms);
+            retry.due_ms = now_ms + retry.delay_ms;
+        }
+
+        // Does:  Formats a host address list as comma-separated addresses for one log line.
+        pub const HostList = struct {
+            items: []const shared.IpAddress,
+            pub fn format(self: HostList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                for (self.items, 0..) |address, i| {
+                    if (i != 0) try writer.writeByte(',');
+                    try address.format(writer);
+                }
+            }
+        };
+
         pub fn selfAddressList(self: *const Coordinator) []const shared.IpAddress {
             return if (self.self_addresses) |list| list.addresses else &.{};
         }
 
-        pub fn readSelfAddresses(self: *Coordinator) ?shared.self_addresses.SelfAddresses {
+        // Does:  Reads this host's addresses at start; on failure logs it once and schedules the worker's retry.
+        pub fn readSelfAddresses(self: *Coordinator) ?SelfAddresses {
             return shared.self_addresses.read(self.allocator) catch |failure| {
-                std.log.warn("native: this host's addresses could not be read: {s}; ignoreself covers no address until the next reload", .{@errorName(failure)});
+                std.log.warn("native: this host's addresses could not be read: {s}; ignoreself covers no address; retrying every 1 s to 60 s until a read succeeds", .{@errorName(failure)});
+                self.self_address_retry = .{ .cause = failure, .delay_ms = self_address_retry_first_ms, .due_ms = self.clock.monotonicMs() + self_address_retry_first_ms };
                 return null;
             };
         }
@@ -112,9 +199,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const count = try self.store.ignoreEntries(name, &runtime);
             const jail_cfg = findConfigJail(cfg, name);
             const literals = ignoreLiterals(cfg, jail_cfg);
-            const resolved: ?config.ResolvedJailConfig = if (jail_cfg) |value| config.resolveJailFromConfig(value, cfg.defaults) else null;
-            const listed: []const shared.IpAddress = if (resolved != null and resolved.?.ignoreself) own else &.{};
-            return ignore_set.EffectiveIgnore.build(self.allocator, literals, deadlines, runtime[0..count], listed, now_us);
+            return ignore_set.EffectiveIgnore.build(self.allocator, literals, deadlines, runtime[0..count], hostExclusion(cfg, name, own), now_us);
         }
 
         pub fn previewIgnoreDeadlines(self: *Coordinator, cfg: *const config.Config, name: []const u8, now_us: i64) !PreparedIgnoreDeadlines {
@@ -147,6 +232,8 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn rebuildIgnoreLists(self: *Coordinator) !void {
+            publishHostExclusions(self);
+            if (self.self_addresses) |list| std.log.info("native: host addresses read: count={d} addresses={f}; ignoreself jails exclude them", .{ list.addresses.len, HostList{ .items = list.addresses } });
             const now = self.clock.wallUs();
             for (self.jails) |*jail| {
                 if (ignoreCell(jail) == null) {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Sends sd_notify(3) state messages to the service manager and paces startup timeout extensions.
+// Does:  Sends sd_notify(3) state messages to the service manager, paces startup extensions, retries first READY, resends STATUS on change.
 // Holds: No message exceeds 512 bytes and no STATUS value carries a newline, so caller text cannot add another assignment.
 
 const std = @import("std");
@@ -62,15 +62,6 @@ pub const Notifier = struct {
         return self.send("READY=1\n");
     }
 
-    pub fn readyWithStatus(self: *const Notifier, text: []const u8) Error!Result {
-        if (std.mem.indexOfScalar(u8, text, '\n') != null) return error.MessageTooLong;
-        const ellipsis = "...";
-        const shown = if (text.len <= max_status_bytes) text else text[0 .. max_status_bytes - ellipsis.len];
-        var buf: [max_message_bytes]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "READY=1\nSTATUS={s}{s}\n", .{ shown, if (shown.len < text.len) ellipsis else "" }) catch return error.MessageTooLong;
-        return self.send(msg);
-    }
-
     pub fn stopping(self: *const Notifier) Error!Result {
         return self.send("STOPPING=1\n");
     }
@@ -87,10 +78,11 @@ pub const Notifier = struct {
     }
 
     pub fn status(self: *const Notifier, text: []const u8) Error!Result {
-        if (text.len > max_status_bytes) return error.MessageTooLong;
         if (std.mem.indexOfScalar(u8, text, '\n') != null) return error.MessageTooLong;
+        const ellipsis = "...";
+        const shown = if (text.len <= max_status_bytes) text else text[0 .. max_status_bytes - ellipsis.len];
         var buf: [max_message_bytes]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "STATUS={s}\n", .{text}) catch return error.MessageTooLong;
+        const msg = std.fmt.bufPrint(&buf, "STATUS={s}{s}\n", .{ shown, if (shown.len < text.len) ellipsis else "" }) catch return error.MessageTooLong;
         return self.send(msg);
     }
 
@@ -130,6 +122,8 @@ pub const Progress = struct {
     status_len: usize = 0,
     finished: bool = false,
     send_failed: bool = false,
+    ready_pending: bool = false,
+    ready_failed: bool = false,
 
     // Holds: Startup is extended only after progress advances, and never past extension_usec from the moment that advance was seen.
     pub fn report(self: *Progress, phase: Phase, label: []const u8, done: u64, total: u64) void {
@@ -159,10 +153,43 @@ pub const Progress = struct {
         self.last_sent_usec = now;
     }
 
+    // Does:  Ends startup progress; READY=1 then stays pending for deliverReady when a manager socket is configured.
     pub fn finish(self: *Progress) void {
         self.mutex.lockUncancelable(shared.runtime.io());
         defer self.mutex.unlock(shared.runtime.io());
+        if (!self.finished and self.notifier != null) self.ready_pending = true;
         self.finished = true;
+    }
+
+    // Holds: READY=1 counts as delivered only after a send succeeds, and is resent on every call until then.
+    pub fn deliverReady(self: *Progress) void {
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
+        if (!self.ready_pending) return;
+        const notifier = self.notifier orelse return;
+        if (notifier.ready()) |_| {
+            self.ready_pending = false;
+            if (self.ready_failed) std.log.info("sd_notify READY delivered after an earlier failed send", .{});
+        } else |err| {
+            if (!self.ready_failed) std.log.warn("sd_notify READY failed: {s}; retrying on each publication tick", .{@errorName(err)});
+            self.ready_failed = true;
+        }
+    }
+
+    // Holds: After finish, STATUS goes out only when its text differs from the last text sent, and a failed send is never retried.
+    pub fn publishStatus(self: *Progress, text: []const u8) void {
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
+        const notifier = self.notifier orelse return;
+        if (!self.finished) return;
+        const kept = text[0..@min(text.len, max_status_bytes)];
+        if (std.mem.eql(u8, kept, self.status_buf[0..self.status_len])) return;
+        @memcpy(self.status_buf[0..kept.len], kept);
+        self.status_len = kept.len;
+        _ = notifier.status(text) catch |err| {
+            if (!self.send_failed) std.log.warn("sd_notify STATUS failed: {s}", .{@errorName(err)});
+            self.send_failed = true;
+        };
     }
 
     pub fn migrationHook(self: *Progress) Hook {

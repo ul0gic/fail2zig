@@ -8,6 +8,7 @@ pub const Color = @import("format/shared.zig").Color;
 pub const shouldColor = @import("format/shared.zig").shouldColor;
 pub const diagnostic_max_bytes = @import("format/shared.zig").diagnostic_max_bytes;
 pub const escapeArgument = @import("format/shared.zig").escapeArgument;
+pub const writeEscaped = @import("format/shared.zig").writeEscaped;
 pub const LossEvent = @import("format/status_sources.zig").LossEvent;
 pub const LossReport = @import("format/status_sources.zig").LossReport;
 pub const formatStatus = @import("format/status.zig").formatStatus;

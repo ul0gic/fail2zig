@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Connects to the daemon's Unix socket and exchanges one framed command for one response.
-// Holds: Timeouts are set before connect, so connect, each send and each receive wait at most timeout_ms; zero means no limit (socket(7)).
+// Does:  Connects to the daemon's Unix socket after checking who can replace it and who listens, and trades one command for one response.
+// Holds: Nothing is sent until the socket, its directory and the listener uid pass; connect to last response byte takes at most timeout_ms.
 
 const std = @import("std");
 const posix = std.posix;
+const linux = std.os.linux;
 const shared = @import("shared");
 const sys = shared.sys;
 
@@ -23,6 +24,7 @@ pub const ClientError = error{
 pub const SocketClient = struct {
     fd: posix.socket_t,
     timeout_ms: u64,
+    deadline: Deadline,
     allocator: std.mem.Allocator,
     err_buf: [256]u8 = @as([256]u8, @splat(0)),
     err_len: usize = 0,
@@ -58,10 +60,10 @@ pub const SocketClient = struct {
         };
         const written = stream.buffered();
 
-        writeAll(self.fd, written) catch |e| return self.mapSendErr(e);
+        writeAll(self.fd, &self.deadline, written) catch |e| return self.mapSendErr(e);
 
         var rx_buf: [4096]u8 = undefined;
-        var sock_reader: SocketReader = .{ .fd = self.fd, .interface = .{ .vtable = &.{ .stream = SocketReader.stream }, .buffer = &rx_buf, .seek = 0, .end = 0 } };
+        var sock_reader: SocketReader = .{ .fd = self.fd, .deadline = &self.deadline, .interface = .{ .vtable = &.{ .stream = SocketReader.stream }, .buffer = &rx_buf, .seek = 0, .end = 0 } };
         const resp = shared.deserializeResponse(&sock_reader.interface, self.allocator) catch |e| {
             if (e == error.ReadFailed and sock_reader.err != null and sock_reader.err.? == error.WouldBlock) return self.mapDeserializeErr(error.WouldBlock);
             return self.mapDeserializeErr(e);
@@ -116,6 +118,13 @@ pub fn connect(
     timeout_ms: u64,
     diag: *DiagBuf,
 ) ClientError!SocketClient {
+    var deadline: Deadline = .{
+        .timer = shared.clock.Timer.start() catch |e| {
+            diag.set("cannot read the boot-time clock: {s}", .{@errorName(e)});
+            return error.SocketError;
+        },
+        .budget_ns = timeout_ms *| std.time.ns_per_ms,
+    };
     if (path.len == 0) {
         diag.set("socket path is empty", .{});
         return error.PathTooLong;
@@ -132,6 +141,8 @@ pub fn connect(
     @memset(&addr.path, 0);
     @memcpy(addr.path[0..path.len], path);
 
+    const owner_uid = try verifyListenerPath(path, diag);
+
     const fd = sys.socket(
         posix.AF.UNIX,
         posix.SOCK.STREAM | posix.SOCK.CLOEXEC,
@@ -143,14 +154,15 @@ pub fn connect(
     errdefer sys.close(fd);
 
     // Why: A Unix stream connect waits on a full listen backlog for up to SO_SNDTIMEO (net/unix/af_unix.c), so it is set first.
-    const tv = timeoutToTimeval(timeout_ms);
-    setTimeout(fd, posix.SO.SNDTIMEO, tv) catch |e| {
-        diag.set("failed to set send timeout: {s}", .{@errorName(e)});
-        return error.SocketError;
-    };
-    setTimeout(fd, posix.SO.RCVTIMEO, tv) catch |e| {
-        diag.set("failed to set recv timeout: {s}", .{@errorName(e)});
-        return error.SocketError;
+    deadline.arm(fd, posix.SO.SNDTIMEO) catch |e| switch (e) {
+        error.WouldBlock => {
+            diag.set("Daemon did not respond within {d}ms. Check daemon health.", .{timeout_ms});
+            return error.Timeout;
+        },
+        else => {
+            diag.set("failed to set send timeout: {s}", .{@errorName(e)});
+            return error.SocketError;
+        },
     };
 
     const addr_len: posix.socklen_t = @intCast(@sizeOf(posix.sockaddr.un));
@@ -184,14 +196,95 @@ pub fn connect(
         }
     };
 
+    try verifyListener(fd, path, owner_uid, diag);
+
     var client = SocketClient{
         .fd = fd,
         .timeout_ms = timeout_ms,
+        .deadline = deadline,
         .allocator = allocator,
     };
     @memcpy(client.err_buf[0..diag.len], diag.buf[0..diag.len]);
     client.err_len = diag.len;
     return client;
+}
+
+// Does:  Refuses a path that is not a socket or whose directory lets another user replace it; returns the socket's owner uid.
+fn verifyListenerPath(path: []const u8, diag: *DiagBuf) ClientError!u32 {
+    const sock = sys.fstatat(posix.AT.FDCWD, path, posix.AT.SYMLINK_NOFOLLOW) catch |e| return statRefusal(path, "its status", e, diag);
+    if (posix.S.ISLNK(sock.mode)) {
+        diag.set("refusing socket {s}: it is a symbolic link", .{path});
+        return error.SocketError;
+    }
+    if (!posix.S.ISSOCK(sock.mode)) {
+        diag.set("refusing socket {s}: it is not a socket", .{path});
+        return error.SocketError;
+    }
+
+    const parent_path = std.fs.path.dirname(path) orelse ".";
+    const parent = sys.fstatat(posix.AT.FDCWD, parent_path, posix.AT.SYMLINK_NOFOLLOW) catch |e| return statRefusal(path, "its directory's status", e, diag);
+    if (!posix.S.ISDIR(parent.mode)) {
+        diag.set("refusing socket {s}: its directory is not a directory", .{path});
+        return error.SocketError;
+    }
+    if (parent.uid != 0 and parent.uid != sock.uid) {
+        diag.set("refusing socket {s}: its directory is owned by uid {d}, not root or the socket's owner", .{ path, parent.uid });
+        return error.SocketError;
+    }
+    // Why: Write permission on a directory lets a user unlink and recreate its entries (unlink(2), bind(2)), so a socket can be swapped.
+    if ((parent.mode & (posix.S.IWGRP | posix.S.IWOTH)) != 0) {
+        diag.set("refusing socket {s}: its directory is writable by other users", .{path});
+        return error.SocketError;
+    }
+    return sock.uid;
+}
+
+fn statRefusal(path: []const u8, what: []const u8, e: sys.FStatAtError, diag: *DiagBuf) ClientError {
+    switch (e) {
+        error.FileNotFound => {
+            diag.set("Cannot connect to fail2zig daemon at {s}. Is the service running?", .{path});
+            return error.DaemonUnreachable;
+        },
+        error.AccessDenied => {
+            diag.set("Permission denied. fail2zig requires group 'fail2zig' membership.", .{});
+            return error.PermissionDenied;
+        },
+        error.NameTooLong => {
+            diag.set("socket path too long ({d} bytes)", .{path.len});
+            return error.PathTooLong;
+        },
+        error.SymLinkLoop, error.InvalidUtf8, error.SystemResources, error.Unexpected => {
+            diag.set("refusing socket {s}: cannot read {s} ({s})", .{ path, what, @errorName(e) });
+            return error.SocketError;
+        },
+    }
+}
+
+// Why: Field order and widths match struct ucred, which SO_PEERCRED fills (unix(7)).
+const PeerCred = extern struct {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+};
+
+// Does:  Refuses a connected listener whose credentials are not those of the socket's owner or root.
+// Holds: Runs before any request byte is sent on fd.
+fn verifyListener(fd: posix.socket_t, path: []const u8, owner_uid: u32, diag: *DiagBuf) ClientError!void {
+    var cred: PeerCred = undefined;
+    var len: posix.socklen_t = @sizeOf(PeerCred);
+    // Why: SO_PEERCRED reports the credentials the listener held when it called listen(2), which a later path swap cannot change (unix(7)).
+    const rc = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len);
+    switch (sys.linuxErrno(rc)) {
+        .SUCCESS => {},
+        else => |code| {
+            diag.set("refusing socket {s}: cannot read its listener's credentials (errno {d})", .{ path, @backingInt(code) });
+            return error.SocketError;
+        },
+    }
+    if (cred.uid != owner_uid and cred.uid != 0) {
+        diag.set("refusing socket {s}: its listener runs as uid {d}, not the socket's owner (uid {d}) or root", .{ path, cred.uid, owner_uid });
+        return error.SocketError;
+    }
 }
 
 pub const DiagBuf = struct {
@@ -213,9 +306,26 @@ pub const DiagBuf = struct {
     }
 };
 
-fn timeoutToTimeval(ms: u64) posix.timeval {
-    const secs: @FieldType(posix.timeval, "sec") = @intCast(ms / 1000);
-    const usecs: @FieldType(posix.timeval, "usec") = @intCast((ms % 1000) * 1000);
+// Does:  Holds one elapsed budget for a connection, from the start of connect to the last byte of the response.
+const Deadline = struct {
+    timer: shared.clock.Timer,
+    budget_ns: u64,
+
+    // Does:  Sets the socket's send or receive timeout to the budget left, or fails with WouldBlock once none is left.
+    fn arm(self: *Deadline, fd: posix.socket_t, optname: u32) (error{WouldBlock} || posix.SetSockOptError)!void {
+        // Why: A zero SO_SNDTIMEO or SO_RCVTIMEO never times out (socket(7)), so --timeout 0 keeps waiting without a budget.
+        if (self.budget_ns == 0) return;
+        const left = self.budget_ns -| self.timer.read();
+        if (left == 0) return error.WouldBlock;
+        try setTimeout(fd, optname, nsToTimeval(left));
+    }
+};
+
+fn nsToTimeval(ns: u64) posix.timeval {
+    // Why: A remainder under one microsecond rounds up, because a zero timeval would never time out (socket(7)).
+    const us = ns / std.time.ns_per_us + @intFromBool(ns % std.time.ns_per_us != 0);
+    const secs: @FieldType(posix.timeval, "sec") = @intCast(us / std.time.us_per_s);
+    const usecs: @FieldType(posix.timeval, "usec") = @intCast(us % std.time.us_per_s);
     return .{ .sec = secs, .usec = usecs };
 }
 
@@ -234,12 +344,17 @@ const SocketReadError = error{
 
 const SocketReader = struct {
     fd: posix.socket_t,
-    err: ?SocketReadError = null,
+    deadline: *Deadline,
+    err: ?(SocketReadError || posix.SetSockOptError) = null,
     interface: std.Io.Reader,
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *SocketReader = @alignCast(@fieldParentPtr("interface", r));
         const dest = limit.slice(try w.writableSliceGreedy(1));
+        self.deadline.arm(self.fd, posix.SO.RCVTIMEO) catch |e| {
+            self.err = e;
+            return error.ReadFailed;
+        };
         const n = socketRead(self.fd, dest) catch |e| {
             self.err = e;
             return error.ReadFailed;
@@ -261,9 +376,10 @@ fn socketRead(fd: posix.socket_t, buf: []u8) SocketReadError!usize {
     };
 }
 
-fn writeAll(fd: posix.socket_t, data: []const u8) !void {
+fn writeAll(fd: posix.socket_t, deadline: *Deadline, data: []const u8) !void {
     var offset: usize = 0;
     while (offset < data.len) {
+        try deadline.arm(fd, posix.SO.SNDTIMEO);
         const n = try sys.send(fd, data[offset..], 0);
         if (n == 0) return error.BrokenPipe;
         offset += n;

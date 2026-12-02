@@ -762,6 +762,7 @@ pub const Store = struct {
     pub const markMigrationDeltasApplied = MigrationMethods.markMigrationDeltasApplied;
     pub const migrationStepSucceeded = MigrationMethods.migrationStepSucceeded;
     pub const migrationActivatedKeys = MigrationMethods.migrationActivatedKeys;
+    pub const migrationStepDetail = MigrationMethods.migrationStepDetail;
 
     const LoadRepairMigrationMethods = @import("load_repair_migration.zig").Methods(@This());
     pub const loadRepairStatus = LoadRepairMigrationMethods.loadRepairStatus;

@@ -21,6 +21,21 @@ Without `--socket` the commands use the `socket_path` set in
 `/etc/fail2zig/config.toml`, else `/run/fail2zig/fail2zig.sock`. A missing or
 unreadable configuration falls back to that default without a message. The
 default timeout is 5000 ms; `firewall withdraw` uses at least 15000 ms.
+
+`--timeout` bounds each request to the daemon as a whole, from connecting to
+the last byte of the response. A daemon that sends its answer slowly cannot
+hold a request past it. A command that makes several requests gives each one
+the full timeout: `list` reads bans one page per request, `status --details`
+reads continuity events the same way, and `ban`, `unban`, the jail and ignore
+changes, `history reset` and `firewall withdraw` read the daemon's status
+before they send the change. `support-bundle --timeout` bounds each of its
+daemon requests the same way, but not the `journalctl` and `nft --version`
+commands it runs. When a request runs out of time, the command exits with class 3:
+
+```text
+error: Daemon did not respond within 5000ms. Check daemon health.
+```
+
 `table` is for people, `json` for scripts and `plain` is tab-separated.
 `ban --duration` and `ignore add --for` accept seconds or the configuration's
 duration syntax (`2m`, `1h30m`); `--timeout` remains an integer.
@@ -34,7 +49,12 @@ The socket is mode `0660`, and the caller is identified through `SO_PEERCRED`.
 
 Group membership alone does not grant ban, unban, ignore or reload authority, and
 it does not show ban lists, history or the firewall inventory. The shipped service uses `fail2zig:fail2zig`; the installer supports a
-custom group. `ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls,
+custom group. The same group can read `/etc/fail2zig/config.toml` (mode `0640`,
+group `fail2zig`), so the redaction in `config` and `ignore list` does not hide
+configured paths and addresses from its members. Add to the group only people you
+trust with the whole configuration, and run read-only monitoring tools under a
+separate account outside it, for example one that reads the
+[Prometheus endpoint](#prometheus-and-http-alternatives). `ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls,
 `history reset`, `reload` and the online `repair-source` each write one `audit`
 line to the daemon log with the command, target, caller UID and outcome.
 `firewall withdraw` writes no audit line.
@@ -84,14 +104,38 @@ where `<max_pages>` is SQLite's limit of 278,528 pages, `Used pages: <used_pages
 new work waits when these, plus the pages owed to admitted work, reach 262,144) and `Tracking pool: <tracked> of <limit> tracked,
 <banned> of <limit> banned` against the shared pool of 65,536 tracked addresses
 and 65,536 live bans. A paused file source appears as a `Paused:` block with the
-jail, path, cause and the exact `repair-source` command; a source that resumed
+jail, path, cause and the exact `repair-source` command. A continuity loss under
+`on_truncation = "refuse"` keeps the cause `ResumeLost` and adds the reason the
+daemon detected, `truncated`, `prefix_changed` or `replaced`, for example
+`Paused: sshd /var/log/auth.log (ResumeLost: prefix_changed)`; any other pause
+shows no reason. In JSON each `sources` entry carries `loss_reason` (one of those
+three, or `null`) after `cause`. Plain output prints one tab-separated `source`
+line per listed source: jail, kind, path or `-`, state, cause or `-`,
+`on_truncation` or `-`, loss event count, latest loss `wall_us` or `-`, latest
+loss committed offset or `-`, and `loss_reason` or `-`. A source that resumed
 under `on_truncation = "restart"` shows a `Loss events:` row, and `--details`
 lists each retained event. A source that is unhealthy but not paused appears as a
 `Waiting:` or `Broken:` row with the jail, source kind and cause, and `Cause:`
-names that error instead of `unknown`. JSON adds `state_file_bytes`, `state_file_pages`,
+names that error instead of `unknown`. A jail that holds a log line until a DNS
+lookup is answered shows a `Waiting:` row with the jail, path, `DnsUnresolved`, the
+resolver's cause and how long the line has been held, for example `Waiting: sshd
+/var/log/auth.log (DnsUnresolved: expired, held 2m)`, where `expired` means the
+resolver did not reply within the lookup's 4-second limit; it clears on the first
+definite answer and does not change `Cause:` or the protection state. In JSON this is
+a `sources` entry with `state` `waiting`, `cause` `DnsUnresolved`, `resolver_cause`
+(`server`, `unavailable`, `truncated`, `invalid`, `incomplete`,
+`capacity`, `cancelled`, `expired`, `alias`, `unknown` or `zero_ttl`) and `held_ms`; plain
+output adds a `source_dns_hold` line with the jail, path, resolver cause and
+`held_ms` ([DNS and timezone data](config.md#dns-and-timezone-data)). JSON adds `state_file_bytes`, `state_file_pages`,
 `state_file_max_pages`, `state_file_used_pages`, `pool_tracked`, `pool_banned`, `pool_tracking_limit`,
 `pool_ban_limit`, `paused_sources` and a `sources` array. Use
 `status --output json`; there is no `--json` flag.
+
+If the daemon could not read the host's addresses for `ignoreself` at start,
+`status` shows `Host addresses: unreadable (<cause>); retrying` until a retry or
+a reload reads them. JSON adds `host_addresses` (`read` or `unreadable`) and
+`host_addresses_cause` (the error name, or `null` once a read has succeeded)
+([configuration reference](config.md#self-exclusion)).
 
 A configured log path or glob with no file shows as a `Missing:` row with its jail
 and path; JSON and plain output add `missing_sources`. It is an availability
@@ -103,7 +147,10 @@ healthy state: the log is absent and reading resumes when it appears. `waiting
 (RetryCapacity)` means the jail is waiting for room in the tracking pool and
 resumes as room frees. `waiting (StorageCapacity)` means the state file has reached
 its page capacity: the source keeps its position without pausing, rules stay
-enforced, and reading resumes by itself when room returns. In `jails`, MODE is configured enforcement and PROTECTION
+enforced, and reading resumes by itself when room returns. `waiting
+(DnsUnresolved: <resolver cause>, held <age>)` means the jail holds a log line until
+a DNS lookup is answered; JSON adds `dns_held`, `dns_cause` and `dns_held_ms`, and
+plain output keeps its 11 columns. In `jails`, MODE is configured enforcement and PROTECTION
 is observed protection. A plain-output ban count of `-` is unknown; `0` means
 known empty. See the [log file lifecycle](../guides/log-lifecycle.md) for the
 source states.
@@ -256,6 +303,20 @@ address of this host, or the client address of the SSH session it runs in, or a
 `--scope net` network containing one. The refusal exits 1 and names the matched
 address and `--force`. `--force` applies the ban; it is a guard against a typing
 mistake, not a security boundary, and the daemon's own authorization is unchanged.
+
+The guard keeps at most 256 host addresses. When it cannot list every one, it
+cannot rule out that the target is an address of this host, so it also refuses
+every target that matches no protected address, with exit 1:
+
+```text
+error: refusing to ban 192.0.2.7: host address discovery was incomplete (the host has more than 256 addresses and only the first 256 were read), so the target may cover an address of this host; use --force to override
+```
+
+The parenthesis names the cause: `the host has more than 256 addresses and only
+the first 256 were read`, `the host's addresses changed while they were being
+read` (the kernel marked its address dump as interrupted; run the ban again), or
+`the kernel did not answer the address request`. Otherwise check that the target
+is not this host's, then pass `--force`.
 Manual bans are never checked against the ignore list; a ban of an ignored address
 is applied with a warning naming the ignore source.
 
@@ -288,7 +349,9 @@ deadline the daemon deletes it. Without `--for` the entry takes the jail's
 `ignore remove` removes runtime entries only. A configured entry is edited in
 `ignoreip` and applied with `reload`; the refusal names the file. `ignore list`
 shows JAIL, ADDRESS, SOURCE (`config`, `runtime`, `config+runtime` or `self`) and
-EXPIRES (`-`, the time left, or `expired`). An expired runtime entry is removed;
+EXPIRES (`-`, the time left, or `expired`). Every jail with `ignoreself` on,
+including a jail with `rule_files`, lists the host's addresses as `self` rows
+with EXPIRES `-`. An expired runtime entry is removed;
 an expired configured entry stays listed until it is removed from the file.
 Monitoring-group members may run `ignore list` with addresses redacted.
 
@@ -350,12 +413,16 @@ sudo fail2zig support-bundle --out - --include-addresses > bundle.json
 the SHA-256 of the configuration file, state-file page and per-table sizes, kernel
 readback counts, memory, host basics and the last warnings and errors from the
 daemon log (default 200 lines, at most 2,000). Run it as root; it also works while
-the daemon is stopped. Addresses become `v4-<hash>` or `v6-<hash>` unless
-`--include-addresses` is given; paths other than configured log paths become
-`<path>`; the bundle carries no ban list. The default output is
-`./fail2zig-support-<UTC time>.json`, mode 0600, never overwritten. Exit 4 means
-the bundle was written with sections that record an error. Read the file before
-attaching it. See the [support-bundle guide](../operations/support-bundle.md).
+the daemon is stopped. A root run reads only the journal as root and collects
+everything else in a child process running as the `fail2zig` account. Addresses become `v4-<hash>` or `v6-<hash>` unless
+`--include-addresses` is given; path fields and words starting with `/`, other than
+configured log paths, become `<path>`; host names in address fields and this host's
+name become `<host>`; the bundle carries no ban list. Free text such as log lines can
+still contain parts of paths with spaces and other names a message quotes. The
+default output is `./fail2zig-support-<UTC time>.json`, mode 0600, never
+overwritten, and appears only once complete. Exit 4 means the bundle was written
+with sections that record an error. Read the file before attaching it. See the
+[support-bundle guide](../operations/support-bundle.md).
 
 ## Reload
 
@@ -368,6 +435,18 @@ proposal leaves the running generation intact. Outcomes are `noop`, `applied`,
 `rejected` or `restart_required`, with reasons identifying the boundary;
 `rejected` and `restart_required` exit 1. A reload that committed but could not
 confirm every effect reports `partial` (exit 4) or `uncertain` (exit 5).
+These outcome objects, refusals included, are printed on standard output. An
+error that is not a reload outcome, such as `mutation requires root or daemon uid`
+for a caller in the monitor group, is printed on standard error as an error
+object (`{"error":{"code":403,"message":"..."}}` in JSON mode) and exits 1.
+
+A change that rebuilds the sources, such as a policy change or an added jail,
+leaves storage `recovering` for a moment after it applies. A reload sent during
+that recovery waits up to 2 seconds for storage to turn healthy, then applies as
+usual. If storage is still recovering after 2 seconds, the reload is `rejected`
+with the reason `reload refused: storage is still recovering from the previous
+change; retry` and nothing changes; send it again. When storage is paused by a
+failure or needs intervention, the reload is rejected at once, without waiting.
 
 | Live changes                                                                                                                                                                                                                           | Require restart                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -379,7 +458,12 @@ a `banip` edit bans or lifts at once. An added enabled jail starts in the same
 reload. A removed jail's bans are lifted and its elements removed last, after
 every other change has committed; its history is kept, so `history --jail <name>`
 still shows it. One jail that fails validation rejects the whole reload with a
-message naming it, and every running jail is unchanged.
+message naming it, and every running jail is unchanged. A reload that is not
+rejected and needs no restart also re-reads the host's addresses for `ignoreself`,
+even when the configuration is unchanged, and names a change or a failed read in
+its reasons ([configuration reference](config.md#self-exclusion)). A reload whose
+only change is in the host's addresses reports `applied`, since the exclusions
+changed live; `noop` means nothing changed.
 
 Edit configuration for policy changes. fail2ban's runtime `set` API, arbitrary
 regex mutation and dynamic actions are not supported. `SIGHUP` uses the same
@@ -398,7 +482,12 @@ has taken effect.
 | 5    | uncertain   | Effect may have applied; outcome not established.                                        |
 
 Use JSON for automation and branch on these classes, not formatted table text.
-Refusals that are not outcome objects are printed on standard error.
+In JSON mode, standard output holds at most one JSON document. For `ban`,
+`unban`, `ignore`, `reload` and the other mutations, the daemon's outcome object,
+refusals included, goes to standard output. An error whose message does not parse
+as that command's outcome object goes to standard error as
+`{"error":{"code":N,"message":"..."}}`, with the exit class of its code. Local
+refusals, such as the `ban` guard, are plain `error:` lines on standard error.
 
 `list` exits 1 when the ban set or the configuration changes while it pages
 through a long listing; run it again. `status --details` can exit 1 or 3 after

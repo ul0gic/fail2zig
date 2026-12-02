@@ -4,7 +4,7 @@ description: 'The HTTP endpoints, every Prometheus metric, the health and status
 sidebar_position: 5
 category: Reference
 audience: operator
-last_verified: 2026-11-16
+last_verified: 2026-12-02
 ---
 
 fail2zig exposes two read interfaces for monitoring. The HTTP listener serves
@@ -47,9 +47,10 @@ curl --fail http://127.0.0.1:9100/api/health
 | Method              | `GET` only. Any other method, `HEAD` included, returns 405 `only GET`.             |
 | Query string        | Ignored.                                                                           |
 | Request size        | 8 KiB of headers. A larger request returns 413 `request too large`.                |
-| Read deadline       | 5 seconds from accept.                                                             |
+| Read deadline       | 5 seconds from accept. The listener checks deadlines once a second, so a client that has not sent a complete request is closed without a response between 5 and 6 seconds after accept, with or without other traffic. |
 | Concurrent clients  | 16. A further connection is closed without a response.                             |
 | Accept rate         | 100 connections per second. Excess connections are closed and logged.              |
+| Accepts per wake-up | 16. Connections still queued are taken on the event loop's next pass, so a burst does not hold the loop away from clients already connected. |
 | Response size       | 64 KiB. A larger body returns 500.                                                 |
 | Connection          | One request per connection; every response carries `Connection: close`.            |
 

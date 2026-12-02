@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Reads the kernel set, keeps it as the held inventory and matches each live effect against it.
+// Does:  Reads the kernel set, keeps it as the held inventory, matches each live effect against it and forgets it when the table is gone.
 // Holds: A held inventory counts as current only if read after the last mutation was sent, or while subscribed events stay healthy.
 
 const std = @import("std");
@@ -17,7 +17,7 @@ pub fn Methods(comptime Manager: type) type {
     return struct {
         // Holds: Refuses the inventory if any kernel element is not claimed by a live effect with the same scope and effect id.
         pub fn validateInventory(self: *Manager, snapshot: *const firewall.Snapshot) !void {
-            if (snapshot.state != .owned) return error.InstallationMismatch;
+            if (snapshot.state != .owned) return error.InstallationLost;
             const installed = snapshot.entries;
             if (installed.len > self.owned_marks.capacity()) return error.LimitExceeded;
             self.owned_marks.setRangeValue(.{ .start = 0, .end = installed.len }, false);
@@ -110,8 +110,9 @@ pub fn Methods(comptime Manager: type) type {
             if (comptime build_options.diag) diag_mod.readbackSucceeded();
             self.events_healthy = self.events_subscribed;
             self.last_generation = null;
-            if (self.status.diagnostic) |diagnostic| if (transientReadback(diagnostic.cause) or diagnostic.cause == error.UnownedInstalledEffect) {
+            if (self.status.diagnostic) |diagnostic| if (transientReadback(diagnostic.cause) or diagnostic.cause == error.UnownedInstalledEffect or diagnostic.cause == error.InstallationLost) {
                 if (diagnostic.cause == error.UnownedInstalledEffect) std.log.info("native: the kernel set holds only owned elements again; protection restored", .{});
+                if (diagnostic.cause == error.InstallationLost) std.log.info("native: the firewall table is installed again; live bans are being replayed", .{});
                 self.status.diagnostic = null;
                 self.status.cause = null;
                 self.status.uncertain = false;
@@ -127,6 +128,14 @@ pub fn Methods(comptime Manager: type) type {
             var snapshot = self.inspector.inspect() catch |failure| {
                 self.recordFirewallDirect(.readback, failure);
                 if (transientReadback(failure)) return self.deferReadback();
+                if (failure == error.ForeignState or failure == error.UnknownState) {
+                    // Why: A deletion between the audit's dumps reads as missing parts; only a fresh read with no table changes that.
+                    if (self.inspector.inspect()) |reread| {
+                        var fresh = reread;
+                        defer fresh.deinit();
+                        if (fresh.state != .owned) return error.InstallationLost;
+                    } else |_| {}
+                }
                 return propagateFirewall(Step, failure);
             };
             if (comptime build_options.diag) diag_mod.limit(.kernel_elements, snapshot.entries.len, firewall.max_inventory_entries);
@@ -161,6 +170,19 @@ pub fn Methods(comptime Manager: type) type {
             self.status.ready = false;
             self.status.uncertain = true;
             self.status.cause = failure;
+            self.backOff();
+            return .{ .wait = self.waitDue() };
+        }
+        // Does:  Forgets the kernel view once the owned table is gone, so the next step re-admits it and dispatch replays each live effect.
+        // Holds: Only an absent table reaches here; a present table with missing parts fails as ForeignState and is never replaced.
+        pub fn installationLost(self: *Manager) Step {
+            if (self.readback_failures == 0) std.log.warn("native: the firewall table is gone; installing it again and replaying live bans", .{});
+            self.forgetKernel();
+            self.admitted = false;
+            // Why: Status reports protection unknown, not stale, while no readback of the new table exists.
+            self.last_readback_ns = null;
+            self.recordFirewallDirect(.readback, error.InstallationLost);
+            self.status.ready = false;
             self.backOff();
             return .{ .wait = self.waitDue() };
         }

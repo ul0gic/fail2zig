@@ -22,11 +22,12 @@ runtime; journal and legacy firewall backends still use their documented host to
 ## Quick start
 
 ```bash
-# Inspect the installer before running it as root.
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | less
+# Download the installer once and read it.
+curl -fsSLO https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh
+less install.sh
 
-# Install the latest release. The installer verifies downloaded assets and does not start the service.
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | sudo bash
+# Run the copy you read. It installs the latest release, verifies downloaded assets and does not start the service.
+sudo bash install.sh
 
 # Review /etc/fail2zig/config.toml, then validate and start protection.
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
@@ -56,7 +57,7 @@ or start them from a fresh state.
   explicitly chooses `on_no_backend = "log-only"`.
 - **Operator visibility.** `status`, `stats`, `jails`, `list`, `history` and the read-only
   `firewall show` command expose protection and its last sampled firewall
-  observation. Optional loopback HTTP serves metrics, health and events.
+  observation. Optional loopback HTTP serves Prometheus metrics, redacted status and health; it has no event stream.
 - **Controlled migration.** The fail2ban importer reports unsupported settings;
   the supported migration workflow plans and validates an offline state projection
   before journaled cutover. Exact fail2ban compatibility is not promised.

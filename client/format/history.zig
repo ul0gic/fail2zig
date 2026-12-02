@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Renders the confirmed ban history page as JSON, plain item lines or a table, with its generation and next-page cursor.
-// Holds: Matched lines and scope matches are escaped; jail, origin, address, ids, generation and cursor print as the daemon sent them.
+// Holds: Every daemon-supplied string in plain and table output passes through writeEscaped or renderDiagnostic before the terminal.
 
 const std = @import("std");
 const OutputFormat = @import("shared.zig").OutputFormat;
@@ -10,6 +10,8 @@ const terminalColumns = @import("shared.zig").terminalColumns;
 const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
 const repeatChar = @import("shared.zig").repeatChar;
 const matchedText = @import("shared.zig").matchedText;
+const renderDiagnostic = @import("shared.zig").renderDiagnostic;
+const writeEscaped = @import("shared.zig").writeEscaped;
 const writeMatchedLine = @import("shared.zig").writeMatchedLine;
 const padRightPrint = @import("shared.zig").padRightPrint;
 const longestLen = @import("shared.zig").longestLen;
@@ -60,8 +62,14 @@ fn shortHex(opt: ?[]const u8) []const u8 {
 }
 
 fn writePageFooter(writer: *std.Io.Writer, generation: ?[]const u8, next_cursor: ?[]const u8) !void {
-    try writer.print("generation: {s}\n", .{generation orelse "-"});
-    if (next_cursor) |cursor| try writer.print("more available: rerun with --cursor {s}\n", .{cursor});
+    try writer.writeAll("generation: ");
+    try writeEscaped(writer, generation orelse "-");
+    try writer.writeAll("\n");
+    if (next_cursor) |cursor| {
+        try writer.writeAll("more available: rerun with --cursor ");
+        try writeEscaped(writer, cursor);
+        try writer.writeAll("\n");
+    }
 }
 
 fn writeHistoryPlain(writer: *std.Io.Writer, p: HistoryPayload) !void {
@@ -87,7 +95,7 @@ fn writeHistoryPlainWithDetails(writer: *std.Io.Writer, p: HistoryPayload, detai
         try plainOpt(writer, try itemKey(&key, i, "event_id"), it.event_id_hex);
         if (details) {
             var matched: [diagnostic_max_bytes]u8 = undefined;
-            try plainOpt(writer, try itemKey(&key, i, "matches"), matchedText(&matched, it.matches));
+            try writer.print("{s}\t{s}\n", .{ try itemKey(&key, i, "matches"), matchedText(&matched, it.matches) });
         }
     }
     try plainOpt(writer, "next_cursor", p.next_cursor);
@@ -111,8 +119,9 @@ fn writeHistoryTableWithDetails(writer: *std.Io.Writer, p: HistoryPayload, color
         var widest_seq: usize = 0;
         for (items) |it| {
             var addr: [64]u8 = undefined;
+            var shown: [diagnostic_max_bytes]u8 = undefined;
             var match: [scope_match_max_bytes]u8 = undefined;
-            widest_addr = @max(widest_addr, scopeAddress(&addr, it.scope).len);
+            widest_addr = @max(widest_addr, renderDiagnostic(&shown, scopeAddress(&addr, it.scope)).len);
             widest_match = @max(widest_match, scopeMatch(&match, it.scope).len);
             widest_seq = @max(widest_seq, formatOptU64Local(it.sequence).len);
         }
@@ -136,16 +145,17 @@ fn writeHistoryTableWithDetails(writer: *std.Io.Writer, p: HistoryPayload, color
         try writer.writeAll("\n");
         for (items) |it| {
             var addr: [64]u8 = undefined;
+            var shown: [diagnostic_max_bytes]u8 = undefined;
             var match: [scope_match_max_bytes]u8 = undefined;
             var when: [32]u8 = undefined;
             try padRightPrint(writer, formatOptU64Local(it.sequence), seq_col);
-            try writeCell(writer, it.jail orelse "-", jail_col);
-            try writeCell(writer, it.origin orelse "-", origin_col);
-            try writeCell(writer, scopeAddress(&addr, it.scope), addr_col);
+            try writeCell(writer, renderDiagnostic(&shown, it.jail orelse "-"), jail_col);
+            try writeCell(writer, renderDiagnostic(&shown, it.origin orelse "-"), origin_col);
+            try writeCell(writer, renderDiagnostic(&shown, scopeAddress(&addr, it.scope)), addr_col);
             try writeCell(writer, scopeMatch(&match, it.scope), match_col);
             try padRightPrint(writer, formatUtc(&when, it.confirmed_us), 21);
             try padRightPrint(writer, boolStr(it.native_retry), 7);
-            try padRightPrint(writer, shortHex(it.decision_id_hex), 13);
+            try padRightPrint(writer, renderDiagnostic(&shown, shortHex(it.decision_id_hex)), 13);
             try writer.writeAll("\n");
             if (details) try writeMatchedLine(writer, it.matches, terminalColumns());
         }

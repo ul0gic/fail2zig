@@ -157,6 +157,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn writeJails(self: *Coordinator, output: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
             var rows: [max_jails]JailListRow = undefined;
+            var holds: [max_jails]?struct { cause: []const u8, held_ms: u64 } = undefined;
             const count = capture: {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
@@ -188,6 +189,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .cause = jail.source_error,
                     .diagnostic = jail.source_diagnostic,
                 };
+                for (self.jails, 0..) |*jail, i| holds[i] = if (jail.dns_hold) |*hold| .{ .cause = hold.cause, .held_ms = effect_ms -| hold.since_ms } else null;
                 break :capture self.jails.len;
             };
             var sink = query_v1.ByteSink{ .out = output, .allocator = a, .limit = shared.protocol.max_payload_size - 16 };
@@ -224,6 +226,9 @@ pub fn Methods(comptime Coordinator: type) type {
                         .source_exit_code = if (row.diagnostic) |detail| detail.exit_code else null,
                         .source_signal = if (row.diagnostic) |detail| detail.signal else null,
                         .source_stderr_present = if (row.diagnostic) |detail| @as(?bool, detail.stderr_present) else null,
+                        .dns_held = holds[i] != null,
+                        .dns_cause = if (holds[i]) |hold| @as(?[]const u8, hold.cause) else null,
+                        .dns_held_ms = if (holds[i]) |hold| @as(?u64, hold.held_ms) else null,
                     },
                     .{},
                     w,

@@ -1,0 +1,11 @@
+# IMAP failure: https://sourceforge.net/p/courier/mailman/message/7635608/
+# POP3 failure: https://sourceforge.net/p/courier/mailman/courier-imap/thread/1111947626.4246f96a8cc37%40secure.mail.sokodo.net/?page=3
+# The first two records use example hosts, users and addresses. The following records are synthetic.
+Nov 20 00:16:24 mail.example imapd: LOGIN FAILED, ip=[::ffff:192.0.2.21]
+Mar 12 16:20:46 mail.example pop3d-ssl: LOGIN FAILED, user=reader, ip=[::ffff:198.51.100.22]
+Nov 20 00:16:24 mail.example imapd: LOGIN FAILED, ip=[::ffff:192.0.2.21], ip=[::ffff:203.0.113.41]
+Mar 12 16:20:46 mail.example pop3d-ssl: LOGOUT, ip=[::ffff:198.51.100.22], user=reader ip=[::ffff:203.0.113.42]
+imapd: LOGOUT, user=reader ip=[203.0.113.43], ip=[192.0.2.43]
+pop3d-ssl: LOGOUT, user=reader ip=[203.0.113.44], ip=[198.51.100.44]
+# Does:  Preserves the anonymized Courier-IMAP 4.16.0 PLAIN failure from https://sourceforge.net/p/courier/mailman/message/33501000/
+imapd: LOGIN FAILED, method=PLAIN, ip=[::ffff:192.0.2.131]

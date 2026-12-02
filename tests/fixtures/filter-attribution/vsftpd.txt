@@ -1,0 +1,8 @@
+# Debian 8.4, vsftpd 3.0.2-17+deb8u1, /var/log/vsftpd.log. https://bugs.debian.org/827726
+# The first two records are consecutive in the report. The mapped IPv4 address was anonymized.
+Mon Jun 20 05:26:09 2016 [pid 6760] CONNECT: Client "::ffff:192.0.2.25"
+Mon Jun 20 05:26:11 2016 [pid 6759] [administrator] FAIL LOGIN: Client "::ffff:192.0.2.25"
+Mon Jun 20 05:26:12 2016 [pid 6759] [Client "198.51.100.9"] OK LOGIN: Client "::ffff:192.0.2.25"
+Mon Jun 20 05:26:13 2016 [pid 6759] [review] FTP command: Client "::ffff:192.0.2.25", "CWD Client 203.0.113.9"
+[pid 6760] [reader Client "198.51.100.26"] OK LOGIN: Client "192.0.2.26"
+[pid 6761] [user Client "203.0.113.27"] OK LOGIN: Client "192.0.2.27"

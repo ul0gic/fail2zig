@@ -285,7 +285,7 @@ pub fn controlCost(metrics: bool, response_capacity: usize) Error!Component {
     };
     if (metrics) {
         const Client = @typeInfo(@typeInfo(@TypeOf(@as(http.HttpServer, undefined).clients[0])).optional.child).pointer.child;
-        live = try live.plus(.{ .bytes = @sizeOf(http.HttpServer) + http.max_clients * @sizeOf(Client), .allocations = http.max_clients + 1, .fds = http.max_clients + 1 });
+        live = try live.plus(.{ .bytes = @sizeOf(http.HttpServer) + http.max_clients * @sizeOf(Client), .allocations = http.max_clients + 1, .fds = http.max_clients + 2 });
     }
     return .{ .live = try live.plus(.{ .bytes = try mul(response_capacity, 4), .allocations = 64 }) };
 }

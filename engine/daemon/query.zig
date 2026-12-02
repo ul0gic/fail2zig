@@ -34,6 +34,7 @@ pub const SourceJson = struct {
     on_truncation: ?[]const u8,
     state: []const u8,
     cause: ?[]const u8,
+    loss_reason: ?[]const u8,
     inode: ?u64,
     committed_offset: ?u64,
     observed_size: ?u64,
@@ -89,7 +90,7 @@ pub const IgnoreJail = struct {
     custom: bool = false,
     literals: []const []const u8,
     ignoretime_s: ?u64,
-    ignoreself: bool,
+    host: []const shared.IpAddress,
 };
 pub const IgnoreProjection = struct { items: []ignore_set.Item, hostnames: [][]const u8 };
 pub const CaptureMemory = struct {

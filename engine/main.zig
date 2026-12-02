@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Routes the one executable's arguments to the daemon, the administrative client or an offline tool, and starts the daemon.
-// Holds: The daemon runs only after its configuration loads and validates and the socket directory exists; earlier failures exit nonzero.
+// Holds: The daemon runs only after its configuration loads and validates, its paths do not collide and the socket directory exists.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -341,6 +341,14 @@ fn printConfigLoadError(
             );
             return;
         },
+        error.ConfigNotRegularFile => {
+            try w.print("config: {s}: not a regular file; refusing to start\n", .{path});
+            return;
+        },
+        error.ConfigSymlink => {
+            try w.print("config: {s}: symbolic link; refusing to start — fix: pass --config the link's target\n", .{path});
+            return;
+        },
         else => {},
     }
     if (diag.line == 0) {
@@ -399,6 +407,14 @@ fn runDaemon(heap: std.mem.Allocator, cfg: *const config_mod.Config, config_path
         log_target.install(null);
         value.drain();
         value.deinit();
+    };
+    var collision: @import("config/paths.zig").Collision = .{};
+    // Why: The log file is opened for append before the daemon admits its paths, so a log file naming the state database is refused first.
+    @import("config/paths.zig").checkCollisions(heap, cfg, &collision) catch |err| {
+        if (err == error.NativePathAlias) {
+            std.log.err("config: {s} and {s}{s} are the same file; refusing to start", .{ collision.first, collision.second, collision.suffix });
+        } else std.log.err("config: path collision check failed: {s}; refusing to start", .{@errorName(err)});
+        std.process.exit(shared.ExitClass.rejected.code());
     };
     const to_stderr = std.mem.eql(u8, cfg.global.log_target, "stderr");
     if (!to_stderr or cfg.global.log_format == .json) {

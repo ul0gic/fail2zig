@@ -37,6 +37,9 @@ pub const JailEntry = struct {
     source_stderr_present: ?bool = null,
     source_paused: ?bool = null,
     source_missing: ?bool = null,
+    dns_held: ?bool = null,
+    dns_cause: ?[]const u8 = null,
+    dns_held_ms: ?u64 = null,
 };
 
 pub fn formatJails(
@@ -172,7 +175,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
         try writeCell(writer, protectionStr(j), protection_col);
         try color.off(writer);
         try writeCell(writer, if (j.log_source) |source| renderDiagnostic(&source_buffer, source) else "-", source_col);
-        if (j.source_healthy) |h| try color.on(writer, if (h and j.source_missing != true) Color.green else Color.yellow);
+        if (j.source_healthy) |h| try color.on(writer, if (h and j.source_missing != true and j.dns_held != true) Color.green else Color.yellow);
         var health_buffer: [diagnostic_max_bytes]u8 = undefined;
         try writeCell(writer, formatJailHealth(&health_buffer, j), health_col);
         try color.off(writer);
@@ -213,7 +216,7 @@ fn writeJailsSummary(writer: *std.Io.Writer, jails: []const JailEntry, color: Co
         try writeCell(writer, stateStr(j), state_col);
         try color.off(writer);
         try writeCell(writer, if (j.log_source) |value| renderDiagnostic(&source, value) else "-", source_col);
-        if (j.source_healthy) |value| try color.on(writer, if (value and j.source_missing != true) Color.green else Color.yellow);
+        if (j.source_healthy) |value| try color.on(writer, if (value and j.source_missing != true and j.dns_held != true) Color.green else Color.yellow);
         try writeCell(writer, formatJailHealth(&health, j), health_col);
         try color.off(writer);
         try writeCell(writer, modeStr(j), mode_col);
@@ -312,6 +315,14 @@ fn protectionStr(j: JailEntry) []const u8 {
 
 fn formatJailHealth(buffer: []u8, jail: JailEntry) []const u8 {
     const healthy = jail.source_healthy orelse return "unknown";
+    if (healthy and jail.dns_held == true) {
+        var resolver_buffer: [40]u8 = undefined;
+        const held_s: u32 = @intCast(@min((jail.dns_held_ms orelse 0) / 1000, std.math.maxInt(u32)));
+        return std.fmt.bufPrint(buffer[0..@min(buffer.len, diagnostic_max_bytes)], "waiting (DnsUnresolved: {s}, held {s})", .{
+            renderDiagnostic(&resolver_buffer, jail.dns_cause orelse "unknown"),
+            formatDurationSecs(if (jail.dns_held_ms == null) null else held_s),
+        }) catch "waiting (DnsUnresolved)";
+    }
     if (healthy) return if (jail.source_missing == true) "missing (FileNotFound)" else "ok";
     var cause_buffer: [40]u8 = undefined;
     const cause = if (jail.cause) |value|

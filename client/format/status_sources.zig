@@ -18,6 +18,7 @@ const padRightPrint = @import("shared.zig").padRightPrint;
 const col_max = @import("shared.zig").col_max;
 const writeCell = @import("shared.zig").writeCell;
 const formatUtc = @import("shared.zig").formatUtc;
+const formatDurationSecs = @import("shared.zig").formatDurationSecs;
 
 pub const StatusPayload = struct {
     version: ?[]const u8 = null,
@@ -71,6 +72,8 @@ pub const StatusPayload = struct {
     intake: ?[]const u8 = null,
     intake_cause: ?[]const u8 = null,
     waiting_sources: ?u32 = null,
+    host_addresses: ?[]const u8 = null,
+    host_addresses_cause: ?[]const u8 = null,
     pool_sample_available: ?bool = null,
     pool_sample_pending: ?bool = null,
     pool_sample_as_of_us: ?i64 = null,
@@ -99,12 +102,15 @@ pub const SourceEntry = struct {
     on_truncation: ?[]const u8 = null,
     state: ?[]const u8 = null,
     cause: ?[]const u8 = null,
+    loss_reason: ?[]const u8 = null,
     inode: ?u64 = null,
     committed_offset: ?u64 = null,
     observed_size: ?u64 = null,
     repair: ?[]const u8 = null,
     loss_events: ?u32 = null,
     last_loss: ?LossEvent = null,
+    resolver_cause: ?[]const u8 = null,
+    held_ms: ?u64 = null,
 };
 
 pub const LossReport = union(enum) {
@@ -133,7 +139,20 @@ pub fn writeSourcePlain(writer: *std.Io.Writer, source: SourceEntry) !void {
     } else {
         try writer.writeAll("-\t-");
     }
+    try writer.writeByte('\t');
+    try writeEscaped(writer, source.loss_reason orelse "-");
     try writer.writeByte('\n');
+    if (source.resolver_cause) |cause| {
+        try writer.writeAll("source_dns_hold\t");
+        try writeEscaped(writer, source.jail orelse "-");
+        try writer.writeByte('\t');
+        try writeEscaped(writer, source.path orelse "-");
+        try writer.writeByte('\t');
+        try writeEscaped(writer, cause);
+        try writer.writeByte('\t');
+        try writeOptInt(writer, source.held_ms, "-");
+        try writer.writeByte('\n');
+    }
     if (source.repair) |repair| {
         try writer.writeAll("source_repair\t");
         try writeEscaped(writer, source.jail orelse "-");
@@ -216,6 +235,20 @@ fn pausedValue(buffer: []u8, source: SourceEntry) []const u8 {
     var cause_buffer: [diagnostic_max_bytes]u8 = undefined;
     const location = sourceLocation(&location_buffer, source);
     const cause = renderDiagnostic(&cause_buffer, source.cause orelse "unknown");
+    if (source.resolver_cause) |resolver| {
+        var resolver_buffer: [diagnostic_max_bytes]u8 = undefined;
+        const held_s: u32 = @intCast(@min((source.held_ms orelse 0) / 1000, std.math.maxInt(u32)));
+        return std.fmt.bufPrint(buffer, "{s} ({s}: {s}, held {s})", .{
+            location,
+            cause,
+            renderDiagnostic(&resolver_buffer, resolver),
+            formatDurationSecs(if (source.held_ms == null) null else held_s),
+        }) catch "held source";
+    }
+    if (source.loss_reason) |reason| {
+        var reason_buffer: [diagnostic_max_bytes]u8 = undefined;
+        return std.fmt.bufPrint(buffer, "{s} ({s}: {s})", .{ location, cause, renderDiagnostic(&reason_buffer, reason) }) catch "paused source";
+    }
     return std.fmt.bufPrint(buffer, "{s} ({s})", .{ location, cause }) catch "paused source";
 }
 

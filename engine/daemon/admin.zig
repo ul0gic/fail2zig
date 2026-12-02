@@ -687,7 +687,7 @@ pub fn Methods(comptime Coordinator: type) type {
             expected_generation: []const u8,
             expected_mutation_revision: u64,
         };
-        pub fn auditCommand(kind: durable.Store.AdminKind) ?[]const u8 {
+        pub fn auditCommand(kind: durable.Store.AdminKind) []const u8 {
             return switch (kind) {
                 .ban => "ban",
                 .unban => "unban",
@@ -699,11 +699,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 .group_disable => "jail disable",
                 .history_reset => "history reset",
                 .repair_source => "repair-source",
-                .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw => null,
+                .setting_batch => "setting batch",
+                .migration_activate => "migrate activate",
+                .migration_rollback => "migrate rollback",
+                .firewall_withdraw => "firewall withdraw",
             };
         }
         pub fn auditAdmin(kind: durable.Store.AdminKind, body: AdminBody, outcome: durable.Store.AdminOutcome, peer_uid: u32) void {
-            const command_name = auditCommand(kind) orelse return;
+            const command_name = auditCommand(kind);
             var buffer: [96]u8 = undefined;
             const target: []const u8 = switch (kind) {
                 .group_pause, .group_resume, .group_enable, .group_disable => body.jail orelse "-",

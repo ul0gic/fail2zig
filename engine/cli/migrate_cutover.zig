@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Runs, reports and rolls back a fail2ban migration cutover as steps journalled in the fail2zig state file.
-// Holds: Rollback replaces the source database only while it and the recovery point hash to the plan's snapshot, rechecked before the swap.
+// Holds: Staging imports only the hash-checked recovery point, and only while every classified filter and action matches the plan.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -227,6 +227,14 @@ fn writeReport(report: *const journal.Report, output: Output, stdout: *std.Io.Wr
                 .{ &report.run_id_hex, @tagName(report.state), @tagName(report.outcome), @tagName(report.observed_protection.destination), @tagName(report.observed_protection.source) },
             );
             for (report.steps) |step| try stdout.print("step\t{d}\t{s}\t{s}\n", .{ step.seq, @tagName(step.step), @tagName(step.outcome) });
+            const skipped = report.exclusions.total();
+            if (skipped != 0) {
+                try stdout.print("skipped_excluded\t{d}\n", .{skipped});
+                var it = report.exclusions.iterator();
+                while (it.next()) |entry| try stdout.print("skipped\t{s}\t{s}\t{s}\n", .{ entry.jail, entry.address, entry.reason });
+                const unlisted = report.exclusions.unlisted();
+                if (unlisted != 0) try stdout.print("skipped\tand {d} more\n", .{unlisted});
+            }
         },
     }
 }
@@ -288,6 +296,7 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
             if (validation.outcome != .valid) {
                 try log.finish(pending, .validation_failed, @tagName(validation.outcome), .failed, shared.clock.microTimestamp());
                 for (validation.reasons) |reason| stderr.print("migrate cutover: plan {s}: {s}\n", .{ @tagName(validation.outcome), reason }) catch {};
+                stderr.print("migrate cutover: the plan is {s}; plan again\n", .{@tagName(validation.outcome)}) catch {};
                 return .{ .stop = .rejected };
             }
             try log.finish(pending, .success, "valid", .validated, shared.clock.microTimestamp());
@@ -350,7 +359,22 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
         .stage_destination => {
             const pending = try log.begin(step, "", now);
             faultAfterIntent(step);
-            var staging = try import_mod.import(ctx.allocator, .{ .snapshot_path = ctx.loaded.doc.snapshot.?.path, .document = &ctx.loaded.doc, .backend = ctx.options.backend, .now_us = now });
+            {
+                // Why: A resumed run reaches staging without repeating validate_plan, so filters and actions are checked again here.
+                var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer scratch.deinit();
+                const changed = try plan_mod.assetDrift(scratch.allocator(), ctx.loaded, ctx.loaded.doc.source_dir);
+                if (changed.len != 0) {
+                    try log.finish(pending, .validation_failed, "filter or action changed since planning", .failed, shared.clock.microTimestamp());
+                    for (changed) |reason| stderr.print("migrate cutover: refused: {s}; the plan's classification is stale, plan again\n", .{reason}) catch {};
+                    return .{ .stop = .rejected };
+                }
+            }
+            var name_buffer: [64]u8 = undefined;
+            const recovery_path = try std.fs.path.join(ctx.allocator, &.{ ctx.options.staging_dir, recoveryPointName(&name_buffer, ctx.run_id) });
+            defer ctx.allocator.free(recovery_path);
+            // Why: The recovery point is the copy whose hash matched the plan, so the import reads exactly the bytes that were checked.
+            var staging = try import_mod.import(ctx.allocator, .{ .snapshot_path = recovery_path, .document = &ctx.loaded.doc, .backend = ctx.options.backend, .now_us = now });
             defer staging.deinit();
             if (staging.report.blocked()) {
                 try log.finish(pending, .validation_failed, "import blockers", .failed, shared.clock.microTimestamp());

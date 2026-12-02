@@ -1,0 +1,21 @@
+# Apache 2.2.21 OPTIONS record: https://lists.apache.org/thread/kx48w9t93vf44nbfrrk5jommmdv8k2n2
+# Apache 2.4 oversized-header record, Philip Martin's 13 February 2015 comment: https://issues.apache.org/jira/browse/SVN-4557
+[error] [client 192.0.2.20] Invalid URI in request OPTIONS * HTTP/1.0
+[Fri Feb 13 13:54:00.615892 2015] [core:info] [pid 7227:tid 140524568680192] [client 2001:db8::1:54944] AH00560: Request header exceeds LimitRequestFieldSize after merging: If
+# Lead-supplied AH00126 form with an illustrative request target: https://cwiki.apache.org/confluence/spaces/HTTPD/pages/115522360/ListOfErrors
+[client 192.0.2.10:54321] AH00126: Invalid URI in request GET /docs/% HTTP/1.1
+# Synthetic controls. The request contains another address; the second record has no client field.
+[core:error] [client 192.0.2.21:54321] AH00126: Invalid URI in request GET /peers/198.51.100.21/% HTTP/1.1
+[core:error] AH00126: Invalid URI in request GET /audit/%5Bclient%20198.51.100.21%5D/% HTTP/1.1
+[client 192.0.2.22:4031] AH00126: Invalid URI in request OPTIONS * HTTP/1.0, referer: [client 203.0.113.22:443]
+[client 192.0.2.23:4032] AH00567: request failed: error reading the headers, referer: [client 203.0.113.23:443]
+# Supplemental Apache 2.4 forms rendered from the error catalog: https://cwiki.apache.org/confluence/spaces/HTTPD/pages/115522360/ListOfErrors
+[client 192.0.2.24:44321] AH00561: Request header exceeds LimitRequestFieldSize: Host
+[client 192.0.2.24:44321] AH00562: Request header exceeds LimitRequestFieldSize after folding: X-Test
+[client 192.0.2.24:44321] AH00563: Number of request headers exceeds LimitRequestFields
+[client 192.0.2.24:44321] AH00564: Request header field is missing ':' separator: example
+[client 192.0.2.24:44321] AH00565: request failed: URI too long (longer than 8190)
+[client 192.0.2.24:44321] AH00566: request failed: invalid characters in URI
+[client 192.0.2.24:44321] AH00567: request failed: error reading the headers
+# Does:  Preserves the apache-overflows input from the maintainer's 2 December 2026 review.
+[core:error] [pid 1] [client 192.0.2.1:1234] AH00126: Invalid URI in request GET /[client 203.0.113.9:1] HTTP/1.1

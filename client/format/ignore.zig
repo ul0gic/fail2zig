@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Renders ignore add, remove and list outcomes, including the bans each change kept or lifted and the commands that lift them.
+// Does:  Recognises and renders ignore add, remove and list outcomes, including the bans each change kept or lifted and how to lift them.
 // Holds: Jail, address, entry and ban text goes through writeEscaped, and a suggested shell argument is single-quoted unless it is bare.
 
 const std = @import("std");
@@ -127,6 +127,12 @@ fn networkBase(scope: []const u8) []const u8 {
     return scope[0 .. std.mem.indexOfScalar(u8, scope, '/') orelse scope.len];
 }
 
+pub fn isIgnoreOutcome(allocator: std.mem.Allocator, payload_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(IgnoreOutcome, allocator, payload_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+    parsed.deinit();
+    return true;
+}
+
 pub fn formatIgnoreOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat) !void {
     switch (fmt) {
         .json => try writeJsonDocument(writer, payload_json),
@@ -139,7 +145,10 @@ pub fn formatIgnoreOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer,
 }
 
 fn writeIgnoreOutcomePlain(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
-    try writer.print("kind\t{s}\noutcome\t{s}\nenforced\t{}\ngeneration\t{s}\nmutation_revision\t{d}\n", .{ o.kind, o.outcome, o.enforced, o.generation, o.mutation_revision });
+    try printEscaped(writer, "kind\t{}\noutcome\t{}\n", .{ o.kind, o.outcome });
+    try writer.print("enforced\t{}\n", .{o.enforced});
+    try printEscaped(writer, "generation\t{}\n", .{o.generation});
+    try writer.print("mutation_revision\t{d}\n", .{o.mutation_revision});
     try printEscaped(writer, "jail\t{}\naddress\t{}\nentry\t{}\n", .{ o.jail, o.address, o.entry });
     if (std.mem.eql(u8, o.kind, "ignore_remove")) {
         for (o.still_ignored_by) |covering| try printEscaped(writer, "still_ignored_by\t{}\n", .{covering});

@@ -486,7 +486,12 @@ pub fn validateDiag(cfg: *const Config, out: *ValidationDiagnostic) ValidationEr
             return validationFailure(out, .jail, .banip, .banip_limit, j.name, error.BanListLimit);
 
         for (j.logpath) |lp| {
-            std.Io.Dir.cwd().access(shared.runtime.io(), lp, .{}) catch {
+            const cwd = std.Io.Dir.cwd();
+            // Why: A file source opens a log with O_NOFOLLOW and refuses a symbolic link, so the link itself is examined, never its target.
+            const is_link = if (cwd.statFile(shared.runtime.io(), lp, .{ .follow_symlinks = false })) |stat| stat.kind == .sym_link else |_| false;
+            if (is_link) {
+                std.log.warn("config: jail '{s}' logpath is a symbolic link and will be refused; configure its target: {s}", .{ j.name, lp });
+            } else cwd.access(shared.runtime.io(), lp, .{}) catch {
                 std.log.warn("config: jail '{s}' logpath not found (may appear later): {s}", .{ j.name, lp });
             };
         }

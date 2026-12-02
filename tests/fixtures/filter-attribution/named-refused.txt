@@ -1,0 +1,11 @@
+# Genuine line 4: ISC bind-users, Dec 19 11:59:46, https://lists.isc.org/pipermail/bind-users/2001-December/035207.html
+# Genuine line 5: Ubuntu BIND 9.18.12, https://lists.isc.org/pipermail/dhcp-users/2023-April/022864.html
+# Peer addresses, query name and machine names anonymized. Mail wrapping removed. Lines 6 and 7 are synthetic.
+Dec 19 11:59:46 dns1 in.named[9654]: client 192.0.2.41#53: query (cache) denied
+Apr 25 14:51:38 dns2 named[184617]: client @0x7f20082400b8 198.51.100.41#50112 (host.example.net): query (cache) 'host.example.net/AAAA/IN' denied (allow-query-cache did not match)
+client @0xabc 192.0.2.42#51001 (client-203.0.113.75.example): query (cache) 'client-203.0.113.75.example/A/IN' denied
+client @0xdef 2001:db8::42#51002 (client-198.51.100.76.example): query (cache) 'client-198.51.100.76.example/AAAA/IN' denied
+client 192.0.2.43#51003 (203.0.113.43#53.example): query: 203.0.113.43#53.example IN A +E(0)
+client 198.51.100.44#51004 (203.0.113.44#443.example): query: 203.0.113.44#443.example IN AAAA +E(0)
+# Genuine REFUSED query diagnostic, anonymized: https://lists.isc.org/pipermail/bind-users/2017-December/099353.html
+Dec 17 12:21:02 dns.example named[27539]: client @0x7f1598233f50 198.51.100.45#60568 (host.example): query failed (REFUSED) for host.example/IN/A at query.c:6896

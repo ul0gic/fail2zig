@@ -397,7 +397,7 @@ test "cli entry: migrate inspect and snapshot are read-only preparation with exa
     const supported = try run(a, &.{ exe, "migrate", "inspect", "--source-dir", "tests/fixtures/fail2ban/config/supported" });
     defer supported.deinit(a);
     try testing.expectEqual(@as(u8, 0), supported.code);
-    try testing.expect(std.mem.startsWith(u8, supported.stdout, "{\"schema_version\":1"));
+    try testing.expect(std.mem.startsWith(u8, supported.stdout, "{\"schema_version\":2"));
     const again = try run(a, &.{ exe, "migrate", "inspect", "--source-dir", "tests/fixtures/fail2ban/config/supported" });
     defer again.deinit(a);
     try testing.expectEqualStrings(supported.stdout, again.stdout);
@@ -722,6 +722,11 @@ test "cli entry: versioned queries, readiness and a file log target with SIGUSR1
     const refused = try run(a, &.{ exe, "--socket", h.socket_path, "--timeout", "2000", "--output", "json", "status" });
     defer refused.deinit(a);
     try testing.expect(refused.code != 0);
+    // Why: The client refuses an unsafe socket directory before connecting, so a raw connection is what makes the daemon recheck on accept.
+    if (h.sendCommand(.{ .query_v1 = try shared.Command.Body.init("{\"schema_version\":1,\"kind\":\"health\"}") })) |reply| {
+        a.free(reply);
+        return error.TestUnexpectedResult;
+    } else |_| {}
     const degraded = try readHttpHealth(a, health_port);
     defer a.free(degraded);
     try testing.expect(std.mem.indexOf(u8, degraded, "503") != null);

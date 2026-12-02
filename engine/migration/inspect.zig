@@ -11,7 +11,7 @@ const registry = @import("../filters/registry.zig");
 const duration = @import("shared").duration;
 const IpAddress = @import("shared").IpAddress;
 
-pub const schema_version: u32 = 1;
+pub const schema_version: u32 = 2;
 
 pub const Error = fail2ban.Error || error{
     SourceUnreadable,
@@ -73,7 +73,7 @@ pub const Group = struct {
 };
 
 pub const AssetKind = enum { filter, action };
-pub const StockState = enum { modified, stock, unknown };
+pub const StockState = enum { modified, stock, unknown, absent };
 
 pub const Asset = struct {
     name: []const u8,
@@ -233,6 +233,25 @@ pub fn inspect(allocator: std.mem.Allocator, options: Options) Error!Manifest {
     renderJson(&manifest, &counting.writer) catch return error.OutOfMemory;
     if (counting.fullCount() > options.limits.max_manifest_bytes) return error.ManifestTooLarge;
     return manifest;
+}
+
+fn assetDir(kind: AssetKind) []const u8 {
+    return switch (kind) {
+        .filter => "filter.d",
+        .action => "action.d",
+    };
+}
+
+// Does:  Loads a filter or action with its .local overlays, drop-in files and includes, as classification reads it.
+pub fn loadAsset(a: std.mem.Allocator, source_dir: []const u8, kind: AssetKind, name: []const u8) Error!fail2ban.ParsedIni {
+    return fail2ban.loadConfig(a, source_dir, try std.fs.path.join(a, &.{ assetDir(kind), name }));
+}
+
+// Holds: The digest covers every loaded file's hash in load order, so any file changed, added or removed changes it.
+pub fn assetDigest(loaded: *const fail2ban.ParsedIni) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (loaded.sources.items) |occ| hash.update(&occ.sha256);
+    return hash.finalResult();
 }
 
 pub fn exitClass(manifest: *const Manifest) ExitClass {
@@ -520,23 +539,18 @@ const Builder = struct {
     }
 
     fn inspectAsset(self: *Builder, asset_kind: AssetKind, name: []const u8, recognized: bool, reasons: *std.ArrayListUnmanaged([]const u8), kind: *DispositionKind) Error!bool {
-        const dir = switch (asset_kind) {
-            .filter => "filter.d",
-            .action => "action.d",
-        };
-        const stem = try std.fs.path.join(self.a, &.{ dir, name });
-        const loaded = fail2ban.loadConfig(self.a, self.options.source_dir, stem) catch |err| switch (err) {
+        const loaded = loadAsset(self.a, self.options.source_dir, asset_kind, name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                try self.addReason(reasons, kind, .blocker, try std.fmt.allocPrint(self.a, "asset-unreadable:{s}:{s}", .{ stem, @errorName(err) }));
+                try self.addReason(reasons, kind, .blocker, try std.fmt.allocPrint(self.a, "asset-unreadable:{s}/{s}:{s}", .{ assetDir(asset_kind), name, @errorName(err) }));
                 return false;
             },
         };
-        if (loaded.sources.items.len == 0) return false;
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        var state: StockState = .stock;
+        const present = loaded.sources.items.len != 0;
+        // Why: An asset with no files is recorded too, so a file that appears after planning changes its digest.
+        const digest = assetDigest(&loaded);
+        var state: StockState = if (present) .stock else .absent;
         for (loaded.sources.items) |occ| {
-            hash.update(&occ.sha256);
             if (isOverlay(occ, name)) {
                 state = .modified;
                 continue;
@@ -549,14 +563,13 @@ const Builder = struct {
                 },
             }
         }
-        var digest: [32]u8 = undefined;
-        hash.final(&digest);
         const label = @tagName(asset_kind);
         var asset_reasons = std.ArrayListUnmanaged([]const u8).empty;
         var asset_kind_disposition: DispositionKind = .supported;
         if (!recognized) {
-            try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, try std.fmt.allocPrint(self.a, "custom-{s}", .{label}));
-        } else if (state != .stock) {
+            const prefix: []const u8 = if (present) "custom" else "unknown";
+            try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, try std.fmt.allocPrint(self.a, "{s}-{s}", .{ prefix, label }));
+        } else if (state == .modified or state == .unknown) {
             const reason = if (state == .modified)
                 try std.fmt.allocPrint(self.a, "stock-{s}-modified", .{label})
             else
@@ -578,7 +591,7 @@ const Builder = struct {
                 .disposition = .{ .kind = asset_kind_disposition, .reasons = try asset_reasons.toOwnedSlice(self.a) },
             });
         }
-        return true;
+        return present;
     }
 
     fn addReason(self: *Builder, reasons: *std.ArrayListUnmanaged([]const u8), kind: *DispositionKind, severity: DispositionKind, reason: []const u8) Error!void {
@@ -753,6 +766,7 @@ pub fn renderJson(manifest: *const Manifest, writer: *std.Io.Writer) !void {
             .modified => "true",
             .stock => "false",
             .unknown => "\"unknown\"",
+            .absent => "\"absent\"",
         });
         try writer.writeAll(",\"disposition\":");
         try jsonDisposition(writer, asset.disposition);
@@ -789,6 +803,7 @@ pub fn renderTable(manifest: *const Manifest, writer: *std.Io.Writer) !void {
                 .modified => "modified",
                 .stock => "stock",
                 .unknown => "unknown",
+                .absent => "absent",
             };
             try writeCell(writer, asset.name, 21);
             try writer.print(" {s:<8} {s:<10} {s:<16} ", .{ @tagName(asset.kind), stock, @tagName(asset.disposition.kind) });

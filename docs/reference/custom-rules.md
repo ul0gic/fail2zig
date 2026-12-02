@@ -193,6 +193,16 @@ resolves it before banning. The jail then needs a configured resolver
 (`dns_server`); without one the daemon refuses with `HostnameResolutionRequired`.
 In `rule-test`, pass `--identity dns --dns-server <ip:port>`.
 
+The captured name comes from the log line, so whoever writes the line chooses
+which name is sent to `dns_server` on `dns_port`, in plain, unencrypted DNS.
+Every address in the answer, up to 16, is then handled as if the rule had matched
+it, so a resolver that answers with an unrelated address can have that address
+banned. The daemon checks only that the reply comes from the configured endpoint
+and matches the query; it does not validate DNSSEC. If you cannot trust the
+resolver and the path to it that far, capture an address instead (`"subject_kind":
+"ip"`); a rule with an address subject never makes a lookup. See
+[DNS and timezone data](config.md#dns-and-timezone-data) for the full contract.
+
 ## Limits
 
 | Limit                          | Value         |

@@ -154,13 +154,44 @@ pub fn restartedIncarnation(file: std.Io.File, committed: Resume) !Resume {
     return next;
 }
 
+// Does:  Opens a watched log, refusing a symbolic link at the final component and a file or parent directory any user may write.
+// Holds: The file is opened inside the directory whose mode was checked, so an ancestor swapped after the check cannot move it.
 pub fn openRegularAt(directory: std.Io.Dir, path: []const u8) !std.Io.File {
-    // Why: O_NONBLOCK lets the open of a FIFO at the path return at once (fifo(7)), so the regular-file check can refuse it.
-    const fd = try std.posix.openat(directory.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    const parent_path = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.basename(path);
+    const parent = try std.posix.openat(directory.handle, parent_path, .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    defer sys.close(parent);
+    if ((try sys.fstat(parent)).mode & std.posix.S.IWOTH != 0) {
+        std.log.warn("native: log path={f} refused: its directory is writable by any user, so any user could write its records", .{shared.types.fmtEscapes(path)});
+        return error.LogPathWritableByOthers;
+    }
+    // Why: O_NOFOLLOW fails with ELOOP on a symbolic link at the final component (open(2)); O_NONBLOCK returns at once on a FIFO (fifo(7)).
+    const fd = std.posix.openat(parent, name, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| {
+        if (err == error.SymLinkLoop) {
+            warnSymlink(parent, name, path);
+            return error.LogPathSymlink;
+        }
+        return err;
+    };
     errdefer sys.close(fd);
     const stat = try sys.fstat(fd);
     if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
+    if (stat.mode & std.posix.S.IWOTH != 0) {
+        std.log.warn("native: log path={f} refused: the file is writable by any user, so any user could write its records", .{shared.types.fmtEscapes(path)});
+        return error.LogPathWritableByOthers;
+    }
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+fn warnSymlink(parent: std.posix.fd_t, name: []const u8, path: []const u8) void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (sys.readlinkat(parent, name, &buffer)) |target| std.log.warn(
+        "native: log path={f} refused: it is a symbolic link to {f}; configure the target path instead",
+        .{ shared.types.fmtEscapes(path), shared.types.fmtEscapes(target) },
+    ) else |err| std.log.warn(
+        "native: log path={f} refused: it is a symbolic link (target unreadable: {s}); configure the target path instead",
+        .{ shared.types.fmtEscapes(path), @errorName(err) },
+    );
 }
 
 pub const FileSource = struct {
@@ -316,6 +347,16 @@ pub const FileSource = struct {
         return .prefix_changed;
     }
 
+    // Does:  Names the loss an on_truncation restart records for a discontinuity, or null when the source must pause under any policy.
+    fn restartReason(kind: Discontinuity) ?LossReason {
+        return switch (kind) {
+            .truncated => .truncated,
+            // Why: Same inode with a different prefix means the bytes read are gone, as when a deleted log's inode is reused.
+            .prefix_changed => .replaced,
+            .missing, .replaced => null,
+        };
+    }
+
     fn continuityLost(self: *FileSource, kind: Discontinuity, observed: ?Observed) error{ResumeLost} {
         const r = self.committed.?;
         self.continuity_failure = .{
@@ -337,7 +378,7 @@ pub const FileSource = struct {
     fn restartOn(self: *FileSource, file: std.Io.File, observed: Observed, reason: LossReason) !void {
         const r = self.committed.?;
         const next = restartedIncarnation(file, r) catch |err| {
-            if (err == error.ResumeLost) return self.continuityLost(if (reason == .replaced) .replaced else .truncated, observed);
+            if (err == error.ResumeLost) return self.continuityLost(classify(r, observed), observed);
             return err;
         };
         if (self.pending_loss == null) {
@@ -364,7 +405,7 @@ pub const FileSource = struct {
 
     fn lostOrRestarted(self: *FileSource, file: std.Io.File, r: Resume, observed: Observed) !void {
         const kind = classify(r, observed);
-        if (self.policy == .restart and kind == .truncated) return self.restartOn(file, observed, .truncated);
+        if (self.policy == .restart) if (restartReason(kind)) |reason| return self.restartOn(file, observed, reason);
         return self.continuityLost(kind, observed);
     }
 
@@ -442,13 +483,13 @@ pub const FileSource = struct {
             };
             if (search.visited >= discovery_entries_per_episode) return error.DiscoveryEntryLimit;
             search.visited += 1;
-            const observed = sys.fstatat(search.directory.handle, entry.name, 0) catch |err| {
+            const observed = sys.fstatat(search.directory.handle, entry.name, std.posix.AT.SYMLINK_NOFOLLOW) catch |err| {
                 if (err == error.FileNotFound) continue;
                 return err;
             };
             if (!std.posix.S.ISREG(observed.mode) or observed.dev != expected.device or observed.ino != expected.inode) continue;
             const f = openRegularAt(search.directory, entry.name) catch |err| {
-                if (err == error.FileNotFound or err == error.NotRegularFile) continue;
+                if (err == error.FileNotFound or err == error.NotRegularFile or err == error.LogPathSymlink) continue;
                 return err;
             };
             const stat = sys.fstat(f.handle) catch |err| {
@@ -779,8 +820,9 @@ pub const FileSource = struct {
             return err;
         };
         if (shrunk or !std.mem.eql(u8, &fingerprint, &r.prefix_hash)) {
-            if (self.policy == .restart and classify(r, observed) == .truncated) {
-                try self.restartOn(f, observed, .truncated);
+            const restart = if (self.policy == .restart) restartReason(classify(r, observed)) else null;
+            if (restart) |reason| {
+                try self.restartOn(f, observed, reason);
                 self.health = .healthy;
                 return false;
             }

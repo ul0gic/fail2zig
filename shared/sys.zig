@@ -1681,32 +1681,6 @@ pub fn connect(sock: socket_t, sock_addr: *const sockaddr, len: socklen_t) Conne
     }
 }
 
-pub const GetSockOptError = error{
-    AccessDenied,
-
-    InvalidProtocolOption,
-
-    SystemResources,
-} || UnexpectedError;
-
-pub fn getsockopt(fd: socket_t, level: i32, optname: u32, opt: []u8) GetSockOptError!void {
-    var len: socklen_t = undefined;
-    switch (errno(system.getsockopt(fd, level, optname, opt.ptr, &len))) {
-        .SUCCESS => {
-            std.debug.assert(len == opt.len);
-        },
-        .BADF => unreachable,
-        .NOTSOCK => unreachable,
-        .INVAL => unreachable,
-        .FAULT => unreachable,
-        .NOPROTOOPT => return error.InvalidProtocolOption,
-        .NOMEM => return error.SystemResources,
-        .NOBUFS => return error.SystemResources,
-        .ACCES => return error.AccessDenied,
-        else => |err| return unexpectedErrno(err),
-    }
-}
-
 pub fn getsockoptError(sockfd: fd_t) ConnectError!void {
     var err_code: i32 = undefined;
     var size: u32 = @sizeOf(u32);
@@ -1815,13 +1789,15 @@ fn statxTime(value: linux.statx_timestamp) timespec {
 }
 
 // Does:  Calls statx(2), the one file-status call both standard libraries still reach, and converts its result.
+// Holds: Every lookup keeps stat(2) semantics: the caller's flags plus AT_NO_AUTOMOUNT, so no lookup mounts an automount point.
 fn statxRaw(dirfd: fd_t, pathname: [*:0]const u8, flags: u32) struct { code: E, stat: Stat } {
     var raw: linux.Statx = undefined;
     const rc = linux.syscall5(
         .statx,
         @as(usize, @bitCast(@as(isize, dirfd))),
         @intFromPtr(pathname),
-        flags,
+        // Why: stat(2) never triggers an automount on the last path component; statx(2) does unless AT_NO_AUTOMOUNT is passed.
+        flags | linux.AT.NO_AUTOMOUNT,
         statx_basic_stats,
         @intFromPtr(&raw),
     );

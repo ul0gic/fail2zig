@@ -21,6 +21,12 @@ pub const client_read_deadline_ms: i64 = 5_000;
 
 pub const max_accepts_per_second: u32 = 100;
 
+// Why: One dispatch takes at most a full client table, the listen backlog's depth; level-triggered epoll reports the rest (epoll(7)).
+const max_accepts_per_dispatch: usize = max_clients;
+
+// Why: Ticking at the accept bucket's one-second width closes a silent client within one second after its read deadline.
+const deadline_sweep_ms: u64 = 1_000;
+
 pub const Error = error{
     SocketCreateFailed,
     BindFailed,
@@ -91,6 +97,7 @@ pub const HttpServer = struct {
     clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     accept_bucket_epoch_s: i64 = 0,
     accept_bucket_count: u32 = 0,
+    sweep_timer: event_loop_mod.TimerHandle = .invalid,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -139,6 +146,10 @@ pub const HttpServer = struct {
                 slot.* = null;
             }
         }
+        if (self.sweep_timer != .invalid) {
+            self.loop.cancelTimer(self.sweep_timer) catch {};
+            self.sweep_timer = .invalid;
+        }
         if (self.started) {
             self.loop.removeFd(self.listen_fd) catch {};
             self.started = false;
@@ -169,6 +180,9 @@ pub const HttpServer = struct {
             onListenReadable,
             @ptrCast(self),
         ) catch return error.EventLoopError;
+        errdefer self.loop.removeFd(self.listen_fd) catch {};
+        self.sweep_timer = self.loop.addTimer(deadline_sweep_ms, onSweepTick, @ptrCast(self), false) catch
+            return error.EventLoopError;
         self.started = true;
     }
 
@@ -182,11 +196,18 @@ pub const HttpServer = struct {
         self.acceptPending(fd);
     }
 
+    fn onSweepTick(expirations: u64, userdata: ?*anyopaque) void {
+        _ = expirations;
+        const self: *HttpServer = @ptrCast(@alignCast(userdata.?));
+        self.sweepDeadlines();
+    }
+
     fn acceptPending(self: *HttpServer, listen_fd: posix.fd_t) void {
-        // Why: No timer runs here; stalled clients are swept when the next connection arrives.
+        // Why: Expired clients release their slots before this batch is admitted, without waiting for the next tick.
         self.sweepDeadlines();
 
-        while (true) {
+        var accepted: usize = 0;
+        while (accepted < max_accepts_per_dispatch) : (accepted += 1) {
             const accept_flags: u32 = posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
             const cfd = sys.accept(listen_fd, null, null, accept_flags) catch |err| switch (err) {
                 error.WouldBlock => return,

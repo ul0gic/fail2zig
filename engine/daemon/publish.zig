@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Publishes the pool, jail, owner, source-status and health snapshots that IPC and HTTP readers see.
-// Holds: READY is sent once, and only after the readiness report shows every component verified.
+// Does:  Publishes the pool, jail, owner, source-status and health snapshots that IPC, HTTP and the systemd status line show.
+// Holds: READY follows the STATUS line, only after the readiness report shows every component verified, and stops once a send succeeds.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -34,6 +34,8 @@ pub fn Methods(comptime Coordinator: type) type {
         const ControlEscaped = Coordinator.ControlEscaped;
         const shell_safe = Coordinator.shell_safe;
         const quiet_interval_ms = Coordinator.quiet_interval_ms;
+        const monotonic = Coordinator.monotonic;
+        const StatusMethods = @import("query_status.zig").Methods(Coordinator);
 
         pub fn publishPool(self: *Coordinator, now_ms: u64) !void {
             if (!self.published_pool.pending) if (self.last_pool_ms) |last| if (now_ms -| last < quiet_interval_ms) return;
@@ -417,7 +419,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     const cause = @errorName(state.snapshot().last_cause orelse error.SourceInterventionRequired);
                     var detail_buffer: [192]u8 = undefined;
                     const detail = switch (facts.cause) {
-                        .resume_lost => try std.fmt.bufPrint(
+                        .resume_lost => if (facts.loss_reason) |reason| try std.fmt.bufPrint(
+                            &detail_buffer,
+                            " (inode={d} committed_offset={d} size={f} reason={s})",
+                            .{ facts.inode, facts.committed_offset, OptionalNumber{ .value = facts.observed_size }, @tagName(reason) },
+                        ) else try std.fmt.bufPrint(
                             &detail_buffer,
                             " (inode={d} committed_offset={d} size={f})",
                             .{ facts.inode, facts.committed_offset, OptionalNumber{ .value = facts.observed_size } },
@@ -574,6 +580,7 @@ pub fn Methods(comptime Coordinator: type) type {
                             paused_seen = true;
                             entry.state = .paused;
                             entry.cause = @errorName(state.snapshot().last_cause orelse error.SourceInterventionRequired);
+                            entry.loss_reason = paused.loss_reason;
                             entry.inode = paused.inode;
                             entry.committed_offset = paused.committed_offset;
                             entry.observed_size = paused.observed_size;
@@ -695,32 +702,67 @@ pub fn Methods(comptime Coordinator: type) type {
             return text.toOwnedSlice();
         }
 
-        fn writePausedStatus(self: *Coordinator, writer: *std.Io.Writer) !bool {
-            var paused: usize = 0;
+        const SourceState = @FieldType(SourceStatus, "state");
+
+        // Holds: The text names jails and causes but never a path, since systemd shows STATUS to every local user.
+        fn writeStatusLine(self: *Coordinator, writer: *std.Io.Writer) !void {
+            const effect_ms = monotonic(self);
+            const view = StatusMethods.protectionView(self, self.worker_observation.read(observationMs(), self.observationWall()), self.knowledge(effect_ms));
+            switch (view.protection) {
+                .active => try writer.writeAll("Enforcing"),
+                .@"log-only" => try writer.writeAll("Log-only"),
+                .unknown, .degraded => {
+                    try writer.writeAll(if (view.protection == .unknown) "Unknown" else "Degraded");
+                    if (!std.mem.eql(u8, view.cause, "none")) try writer.print(" ({s})", .{view.cause});
+                },
+            }
+            var listed = false;
+            for ([_]SourceState{ .paused, .broken, .waiting }) |state| {
+                if (try writeSourceGroup(self, writer, state)) listed = true;
+            }
+            if (!listed) try writer.print("; {d} {s}", .{ self.jails.len, if (self.jails.len == 1) "jail" else "jails" });
+            if (listed or view.protection == .unknown or view.protection == .degraded) try writer.writeAll("; see fail2zig status");
+        }
+
+        fn writeSourceGroup(self: *Coordinator, writer: *std.Io.Writer, state: SourceState) !bool {
+            var count: usize = 0;
             var first: ?SourceStatus = null;
-            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == .paused) {
+            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == state) {
                 if (first == null) first = entry;
-                paused += 1;
+                count += 1;
             };
             const only = first orelse return false;
-            if (paused == 1) {
-                try writer.print("Enforcing; 1 source paused: {f}", .{shared.types.fmtEscapes(only.jail)});
-                if (only.path) |path| try writer.print(" {f}", .{shared.types.fmtEscapes(path)});
-                try writer.print(" ({s}); see fail2zig status", .{only.cause orelse "SourceInterventionRequired"});
+            if (count == 1) {
+                try writer.print("; 1 source {s}: {f}", .{ @tagName(state), shared.types.fmtEscapes(only.jail) });
+                if (only.cause) |cause| try writer.print(" ({s})", .{cause});
                 return true;
             }
-            try writer.print("Enforcing; {d} sources paused (", .{paused});
+            try writer.print("; {d} sources {s} (", .{ count, @tagName(state) });
             var listed: usize = 0;
             var previous: []const u8 = "";
-            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == .paused) {
+            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == state) {
                 if (listed != 0 and std.mem.eql(u8, previous, entry.jail)) continue;
                 if (listed != 0) try writer.writeAll(", ");
                 try writer.print("{f}", .{shared.types.fmtEscapes(entry.jail)});
                 previous = entry.jail;
                 listed += 1;
             };
-            try writer.writeAll("); see fail2zig status");
+            try writer.writeByte(')');
             return true;
+        }
+
+        fn publishStatusLine(self: *Coordinator) void {
+            const progress = self.startup_progress orelse return;
+            if (progress.notifier == null) return;
+            var text_buffer: [4 * sd_notify.max_status_bytes]u8 = undefined;
+            var stream: std.Io.Writer = .fixed(&text_buffer);
+            self.mutex.lockUncancelable(shared.runtime.io());
+            writeStatusLine(self, &stream) catch |err| switch (err) {
+                // Why: A full buffer already holds more than max_status_bytes, which the notifier cuts to that length with an ellipsis.
+                error.WriteFailed => {},
+            };
+            self.mutex.unlock(shared.runtime.io());
+            progress.publishStatus(stream.buffered());
         }
 
         pub fn journalFailureDetail(jail: *const Jail, failure: anyerror) ?journal_sessions.FailureDiagnostic {
@@ -834,24 +876,18 @@ pub fn Methods(comptime Coordinator: type) type {
                     .{ @tagName(snapshot.phase), if (snapshot.last_failure) |failure| @errorName(failure.cause) else "none", snapshot.committed_records },
                 );
             }
-            // Holds: READY is sent once, and only after readinessReport reports every component verified.
+            // Holds: READY is first attempted only after readinessReport reports every component verified, and always after STATUS.
             if (!self.notified_ready) {
                 const report = self.readinessReport();
                 if (report.ready) {
                     self.notified_ready = true;
                     if (comptime build_options.diag) diag_mod.startupReady();
                     if (self.startup_progress) |progress| progress.finish();
-                    if (self.notifier) |notifier| {
-                        var text_buffer: [4 * sd_notify.max_status_bytes]u8 = undefined;
-                        var stream: std.Io.Writer = .fixed(&text_buffer);
-                        const paused = writePausedStatus(self, &stream) catch |err| switch (err) {
-                            error.WriteFailed => true,
-                        };
-                        _ = (if (paused) notifier.readyWithStatus(stream.buffered()) else notifier.ready()) catch |err| std.log.warn("sd_notify READY failed: {s}", .{@errorName(err)});
-                    }
+                    publishStatusLine(self);
                     std.log.info("native: ready; all readiness components verified", .{});
                 } else self.reportReadinessProgress(report);
-            }
+            } else publishStatusLine(self);
+            if (self.startup_progress) |progress| progress.deliverReady();
             self.notifyReloadReady();
         }
     };

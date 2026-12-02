@@ -77,6 +77,8 @@ pub const PausedSource = struct {
     pub const Cause = enum { resume_lost, rotated_incarnation_lost, other };
     path: []const u8,
     cause: Cause,
+    // Does:  The continuity loss the source detected behind a ResumeLost pause; never missing, which path_absent reports.
+    loss_reason: ?files.Discontinuity = null,
     inode: u64,
     committed_offset: u64,
     observed_size: ?u64,
@@ -728,6 +730,7 @@ pub const Session = struct {
         };
         if (source.continuity_failure) |failure| {
             result.path_absent = failure.kind == .missing;
+            if (cause == .resume_lost and failure.kind != .missing) result.loss_reason = failure.kind;
             result.inode = failure.committed_inode;
             result.committed_offset = failure.committed_offset;
             result.observed_size = failure.observed_size;
@@ -966,6 +969,10 @@ pub const Session = struct {
         }
         self.next_source = (index + 1) % count;
         return self.pollSourceTurn(index);
+    }
+    pub fn sourcePath(self: *const Session, source_id: []const u8) ?[]const u8 {
+        for (self.sources.sources.items) |source| if (std.mem.eql(u8, source.source_id, source_id)) return source.path;
+        return null;
     }
     pub fn resumeConsumerSource(self: *Session, source_id: []const u8) !usize {
         try self.pipe.admit();

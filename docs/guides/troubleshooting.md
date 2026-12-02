@@ -51,6 +51,9 @@ It prints `config: OK (N jail(s) configured)` or the same error the daemon would
 | --- | --- | --- |
 | `config: <path>: world-writable (mode NNNN); refusing to start` | Anyone on the host can edit the file. | `chmod 0640 <path>`, as the line says. |
 | `config: <path>: writable by a non-root group (mode NNNN); refusing to start` | A group other than root can edit the file. | `chmod 0640 <path>`. |
+| `config: <path>: symbolic link; refusing to start — fix: pass --config the link's target` | The configuration path ends in a symbolic link. | Pass the link's target to `--config`. |
+| `config: <path>: not a regular file; refusing to start` | The path names a FIFO, device, socket or directory. | Point `--config` at a regular file. |
+| `config: <first> and <second> are the same file; refusing to start` | The socket, state database, `log_target` file or a `logpath` name one file. | Give each its own path. See [path collisions](../reference/config.md#path-collisions). |
 | `config: <path>:<line>:<col>: <Error> (key 'k' in [section])` | A key, section or value the parser does not accept. Unknown keys are errors, never ignored. | Correct the line. See the [configuration reference](../reference/config.md). |
 | `config: validation failed: <Error>; <detail>` | The file parses but a setting is not allowed. | See the validation table in the [configuration reference](../reference/config.md). |
 | `config: validation failed: NativeIngestionRequired` | `native_ingestion = false`. | Remove the key or set it to `true`. |
@@ -68,6 +71,12 @@ A configuration owned by a user other than root logs
 | `firewall: saved backend 'X' conflicts with requested backend 'Y' (InstallationMismatch)` | `firewall` was changed while the state file still belongs to the earlier backend. | Restore `firewall = "X"` or `"auto"`. Do not delete the state file to switch backends. |
 | `firewall: saved namespace selector ... conflicts with requested selector ... (InstallationMismatch)` | `firewall_namespace` was changed against existing state. | Restore the previous `firewall_namespace`. |
 | `NativeNamespaceAlreadyRunning` | Another enforcing fail2zig daemon runs in the same network namespace. | Stop the other daemon, or see [a second installation](../operations/installation.md#a-second-installation-in-the-same-network-namespace). |
+
+On the `ipset` and `iptables` backends the daemon runs the `iptables`,
+`ip6tables` and `ipset` programs. If it keeps failing to start one of them
+(`SpawnFailed` or `SystemError`) although the file exists and is executable, each
+failed start can leave resources charged to the daemon. Reinstall the package that
+provides the tool, restart the service, and check `fail2zig status`.
 
 ### State file
 
@@ -132,6 +141,13 @@ kernel.
 | `ClockUncertain` | The system clock moved in a way the daemon cannot order. | Check time synchronisation on the host. |
 | `WorkerStalled` | The storage worker has not made progress. | Check disk health and the journal; collect a support bundle. |
 
+`Protection: unknown` with cause `InstallationLost` means another process deleted the
+daemon's nftables table, usually a host firewall reload that runs `flush ruleset`. The
+daemon installs the table again and replays every live ban without a restart; the cause
+clears at the first audit of the new table. If the table is present but its chain, rules
+or a set are missing, the daemon refuses it as `ForeignState`; see
+[Host firewall reloads](../operations/installation.md#host-firewall-reloads).
+
 ## A jail's source is paused, waiting or missing
 
 `fail2zig jails` shows the health of each source.
@@ -190,13 +206,21 @@ Test failed logins and successful logins both, not one matching line.
 
 A ban the daemon has not confirmed is never reported as active.
 
+A finite ban ends at an absolute time on the host's wall clock. If the clock steps
+forward, for example after a large time-synchronization correction, the daemon
+treats every ban whose end the new time has passed as expired, and nothing separate
+reports the jump. Watch the host's time synchronization, and after a large correction check
+`fail2zig list` for bans you expect to still be in force.
+
 ## An address was not banned, or a ban was refused
 
 - **Ignored addresses.** `ignoreip`, `ignoreself` (the host's own addresses) and
   runtime entries from `fail2zig ignore add` are never banned by detection.
 - **`refusing to ban <address>: ...; use --force to override`.** The client
   refuses a manual ban that covers loopback, one of the host's own addresses, or
-  the address of your own SSH session. `--force` overrides it.
+  the address of your own SSH session. It also refuses any ban when it could not
+  list every host address; the message then says `host address discovery was
+  incomplete` and why. `--force` overrides it.
 - **Not enough failures.** A ban needs `maxretry` matches inside `findtime`.
 
 ## A command cannot reach the daemon

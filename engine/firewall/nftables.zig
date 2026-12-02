@@ -102,7 +102,9 @@ pub const ElementEvent = struct {
     generation: u16,
 };
 pub const GenerationEvent = struct { id: u32, pid: u32 };
-pub const Event = union(enum) { elements: ElementEvent, generation: GenerationEvent, other: u16 };
+// Does:  A change to a table, chain, rule, set, object or flowtable, named by the family and table it belongs to.
+pub const StructureEvent = struct { family: u8, table: []const u8, pid: u32 };
+pub const Event = union(enum) { elements: ElementEvent, generation: GenerationEvent, structure: StructureEvent, other: u16 };
 
 pub fn decodeEvent(item: netlink.MessageIterator.View) netlink.Error!Event {
     const kind = @backingInt(item.hdr.type);
@@ -110,7 +112,7 @@ pub fn decodeEvent(item: netlink.MessageIterator.View) netlink.Error!Event {
     if (item.payload.len < @sizeOf(netlink.nfgenmsg)) return error.TruncatedMessage;
     const message: u16 = kind & 0xff;
     switch (message) {
-        NFT_MSG.NEWSETELEM, NFT_MSG.DELSETELEM => {
+        NFT_MSG.NEWSETELEM, NFT_MSG.DELSETELEM, NFT_MSG.DESTROYSETELEM => {
             var table: ?[]const u8 = null;
             var set: ?[]const u8 = null;
             var elements: []const u8 = &.{};
@@ -122,7 +124,7 @@ pub fn decodeEvent(item: netlink.MessageIterator.View) netlink.Error!Event {
                 else => {},
             };
             return .{ .elements = .{
-                .removed = message == NFT_MSG.DELSETELEM,
+                .removed = message != NFT_MSG.NEWSETELEM,
                 .family = item.payload[0],
                 .table = table orelse return error.TruncatedMessage,
                 .set = set orelse return error.TruncatedMessage,
@@ -132,7 +134,16 @@ pub fn decodeEvent(item: netlink.MessageIterator.View) netlink.Error!Event {
             } };
         },
         NFT_MSG.NEWGEN => return .{ .generation = .{ .id = try generationId(item.payload), .pid = item.hdr.pid } },
-        else => return .{ .other = kind },
+        else => {
+            var attrs = netlink.Attributes{ .bytes = item.payload[@sizeOf(netlink.nfgenmsg)..] };
+            // Why: Every nf_tables object enum numbers its table name 1, as NFTA_RULE_TABLE (include/uapi/linux/netfilter/nf_tables.h).
+            while (try attrs.next()) |attr| if (attr.kind == 1) return .{ .structure = .{
+                .family = item.payload[0],
+                .table = attributeText(attr.value),
+                .pid = item.hdr.pid,
+            } };
+            return error.TruncatedMessage;
+        },
     }
 }
 

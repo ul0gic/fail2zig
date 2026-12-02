@@ -50,6 +50,7 @@ pub const Error = error{
     ExpiredIntent,
     UnsupportedDeadline,
     InvalidInstallation,
+    InstallationLost,
     ToolUnavailable,
     PermissionDenied,
     Timeout,
@@ -395,7 +396,7 @@ pub const EffectResult = union(enum) {
 };
 pub const InstallResult = union(enum) {
     verified: struct { snapshot: Snapshot, changed: bool, observed_start_wall_us: i64, observed_wall_us: i64 },
-    acknowledged: struct { sent_wall_us: i64, acked_wall_us: i64, port_id: u32 },
+    acknowledged: struct { sent_wall_us: i64, acked_wall_us: i64 },
     uncertain: FailureContext,
     pub fn deinit(self: *InstallResult) void {
         switch (self.*) {
@@ -433,7 +434,9 @@ pub const Inspector = struct {
     dump_interruptions: u64 = 0,
     events: ?nl.NetlinkSocket = null,
     install: ?nl.NetlinkSocket = null,
-    last_install_port: u32 = 0,
+    // Does:  The netlink ports of the sockets this inspector changed the kernel through, so events they caused are recognised.
+    own_ports: [64]u32 = @as([64]u32, @splat(0)),
+    own_port_cursor: u8 = 0,
     clock_rate: if (build_options.diag) u32 else void = if (build_options.diag) 1 else {},
     test_fault_after_mutations: if (@import("builtin").is_test) ?usize else void = if (@import("builtin").is_test) null else {},
     test_between_reads: if (@import("builtin").is_test) ?*const fn (*Inspector) void else void = if (@import("builtin").is_test) null else {},
@@ -461,6 +464,14 @@ pub const Inspector = struct {
     }
     pub fn subscribed(self: *const Inspector) bool {
         return self.events != null;
+    }
+    pub fn rememberPort(self: *Inspector, port_id: u32) void {
+        if (port_id == 0 or self.ownPort(port_id)) return;
+        self.own_ports[self.own_port_cursor] = port_id;
+        self.own_port_cursor = (self.own_port_cursor + 1) % @as(u8, self.own_ports.len);
+    }
+    pub fn ownPort(self: *const Inspector, port_id: u32) bool {
+        return port_id != 0 and mem.indexOfScalar(u32, &self.own_ports, port_id) != null;
     }
 
     pub fn admitInstallation(self: *Inspector, intent: DurableInstallationIntent) Error!AdmissionResult {
@@ -575,6 +586,7 @@ pub const Inspector = struct {
         var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         var baseline = try self.inspect();
         defer baseline.deinit();
+        if (baseline.state != .owned) return error.InstallationLost;
         const held = self.retained_bytes;
         self.retained_bytes = held + baseline.entries.len * @sizeOf(Entry);
         defer self.retained_bytes = held;
@@ -697,7 +709,7 @@ pub const Inspector = struct {
         const consumed = installed catch |err| return .{ .result = .{ .uncertain = self.failure(.effect_dispatch, err, progress) }, .consumed = tokens.len };
         const observation_start = self.clockAt(clock, &elapsed) catch |err| return .{ .result = .{ .uncertain = self.failure(.effect_verify, err, progress) }, .consumed = consumed };
         if (transport == .nftables) return .{
-            .result = .{ .acknowledged = .{ .sent_wall_us = sent_wall_us, .acked_wall_us = observation_start, .port_id = self.last_install_port } },
+            .result = .{ .acknowledged = .{ .sent_wall_us = sent_wall_us, .acked_wall_us = observation_start } },
             .consumed = consumed,
         };
         var after = self.inspect() catch |err| return .{ .result = .{ .uncertain = self.failure(.effect_verify, err, progress) }, .consumed = consumed };
@@ -869,6 +881,7 @@ pub const Inspector = struct {
     pub const installSocket = InspectionNftChangeMethods.installSocket;
     pub const drainEvents = InspectionNftChangeMethods.drainEvents;
     pub const applyEvent = InspectionNftChangeMethods.applyEvent;
+    pub const ownedTable = InspectionNftChangeMethods.ownedTable;
     pub const withdrawNft = InspectionNftChangeMethods.withdrawNft;
     pub const installNft = InspectionNftChangeMethods.installNft;
     pub const mutateNft = InspectionNftChangeMethods.mutateNft;

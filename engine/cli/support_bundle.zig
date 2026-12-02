@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Collects daemon, configuration, state, firewall, memory, log and host diagnostics into one redacted JSON support bundle.
-// Holds: Every string value passes the redactor before any byte is written; an absolute path outside the log paths always becomes <path>.
+// Holds: A root run parses nothing as root, every string is redacted before it is written, and the named output appears only whole.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,6 +24,12 @@ const max_config_bytes = 16 * 1024 * 1024;
 const max_pages: usize = 512;
 const page_limit: u32 = 256;
 const max_glob_matches = 4096;
+// Why: A bundle holds at most 512 continuity pages and 6 other daemon replies of one IPC payload each, plus the log; 4x covers indenting.
+const max_bundle_bytes: u64 = 4 * ((max_pages + 6) * @as(u64, shared.protocol.max_payload_size) + @as(u64, max_log_lines) * max_log_line_bytes);
+// Why: An absolute path keeps a root caller's PATH from choosing the program; Debian's nftables package installs nft here.
+const nft_path = "/usr/sbin/nft";
+// Why: The shipped unit runs the daemon as User=fail2zig, and the installer creates that account and gives it the state directory.
+const service_account = "fail2zig";
 
 pub const Options = struct {
     config: []const u8 = default_config,
@@ -114,6 +120,157 @@ fn execute(arena: std.mem.Allocator, options: Options, version: []const u8, stdo
 }
 
 fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitClass {
+    if (std.os.linux.geteuid() == 0) return collectAsAccount(arena, options, version, stdout, stderr);
+    const collected = try collect(arena, options, version, null, stderr);
+    if (!try emit(arena, try outPath(arena, options), collected, stdout, stderr)) return .rejected;
+    return collected.finish(stderr);
+}
+
+// Does:  Runs a root invocation: reads the journal as root, then forks a child that drops to the service account to collect the rest.
+// Holds: The root process reads no configuration, state or log file and parses nothing; it runs journalctl and copies the child's bytes.
+fn collectAsAccount(arena: std.mem.Allocator, options: Options, version: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitClass {
+    const account = std.process.getUserInfo(shared.runtime.io(), service_account) catch |err| {
+        stderr.print("support-bundle: run as root, the bundle is collected as the {s} account, which cannot be found ({s}); run it as an account that can read the state file\n", .{ service_account, @errorName(err) }) catch {};
+        return .rejected;
+    };
+    // Why: Choosing journal or file needs the configuration, which root does not parse, so root reads the journal whenever lines are asked.
+    const journal: ?Journal = if (options.log_lines == 0) null else try readJournal(arena, options.log_lines);
+    const out_path = try outPath(arena, options);
+    // Why: Close-on-exec keeps the write end out of the programs the child runs, so the parent sees end of file when the child exits.
+    const fds = try shared.sys.pipe2(.{ .CLOEXEC = true });
+    const pid = shared.sys.fork() catch |err| {
+        shared.sys.close(fds[0]);
+        shared.sys.close(fds[1]);
+        return err;
+    };
+    if (pid == 0) {
+        shared.sys.close(fds[0]);
+        std.process.exit(collectInChild(arena, options, version, account, journal, fds[1], stderr).code());
+    }
+    shared.sys.close(fds[1]);
+    var collector: Collector = .{ .pid = pid, .fd = fds[0] };
+    defer _ = collector.reap();
+    const written = emit(arena, out_path, &collector, stdout, stderr) catch |err| {
+        if (err != error.BundleTooLarge) return err;
+        stderr.print("support-bundle: the collector sent more than {d} bytes, more than any bundle can hold; it was stopped and no complete bundle was written\n", .{max_bundle_bytes}) catch {};
+        return .rejected;
+    };
+    if (!written) return .rejected;
+    return collector.reap();
+}
+
+// Does:  Runs in the forked child: drops to the account, collects and redacts the bundle, and writes its bytes to the pipe at fd.
+fn collectInChild(arena: std.mem.Allocator, options: Options, version: []const u8, account: std.process.UserInfo, journal: ?Journal, fd: std.posix.fd_t, stderr: *std.Io.Writer) ExitClass {
+    dropTo(account) catch |err| {
+        stderr.print("support-bundle: cannot drop to the {s} account: {s}\n", .{ service_account, @errorName(err) }) catch {};
+        return .rejected;
+    };
+    const collected = collect(arena, options, version, journal, stderr) catch |err| {
+        stderr.print("support-bundle: {s}\n", .{@errorName(err)}) catch {};
+        return .rejected;
+    };
+    const io = shared.runtime.io();
+    const pipe: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer pipe.close(io);
+    writeContent(io, pipe, collected) catch |err| {
+        stderr.print("support-bundle: {s}\n", .{@errorName(err)}) catch {};
+        return .rejected;
+    };
+    return collected.finish(stderr);
+}
+
+// Does:  Moves the process to the account's uid and gid for good, and fails unless root can no longer be regained.
+fn dropTo(account: std.process.UserInfo) !void {
+    const linux = std.os.linux;
+    const errno = shared.sys.linuxErrno;
+    const no_groups = [0]linux.gid_t{};
+    // Why: These are per-thread kernel calls (setresuid(2)), and after fork(2) the child has one thread, so they cover the whole process.
+    if (errno(linux.setgroups(0, &no_groups)) != .SUCCESS) return error.ClearGroupsFailed;
+    // Why: setgroups(2) and setresgid(2) need CAP_SETGID, which leaving uid 0 clears (capabilities(7)), so groups and gid change first.
+    if (errno(linux.setresgid(account.gid, account.gid, account.gid)) != .SUCCESS) return error.SetGidFailed;
+    if (errno(linux.setresuid(account.uid, account.uid, account.uid)) != .SUCCESS) return error.SetUidFailed;
+    // Why: With real, effective and saved uid all changed no root uid is left to return to, so setuid(2) to 0 must fail with EPERM.
+    if (errno(linux.setuid(0)) == .SUCCESS) return error.RootRegained;
+    var real: linux.uid_t = undefined;
+    var effective: linux.uid_t = undefined;
+    var saved: linux.uid_t = undefined;
+    if (errno(linux.getresuid(&real, &effective, &saved)) != .SUCCESS) return error.UidUnreadable;
+    if (real != account.uid or effective != account.uid or saved != account.uid) return error.UidNotDropped;
+}
+
+// Does:  Streams the child's bundle bytes, then reaps it; a child past the cap is killed, or one not exiting success or partial fails it.
+const Collector = struct {
+    pid: std.posix.pid_t,
+    fd: ?std.posix.fd_t,
+    status: ?u32 = null,
+
+    fn writeTo(self: *Collector, writer: *std.Io.Writer) !void {
+        var buffer: [4096]u8 = undefined;
+        const file: std.Io.File = .{ .handle = self.fd.?, .flags = .{ .nonblocking = false } };
+        var reader = file.readerStreaming(shared.runtime.io(), &buffer);
+        var room: u64 = max_bundle_bytes + 1;
+        while (room != 0) room -= reader.interface.stream(writer, .limited64(room)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        if (room == 0) {
+            try std.posix.kill(self.pid, std.posix.SIG.KILL);
+            _ = self.reap();
+            return error.BundleTooLarge;
+        }
+        const class = self.reap();
+        if (class != .success and class != .partial) return error.CollectorFailed;
+    }
+
+    // Why: Closing the read end first stops a child still writing (EPIPE, pipe(7)), so the wait cannot block on a full pipe.
+    fn reap(self: *Collector) ExitClass {
+        if (self.fd) |fd| {
+            shared.sys.close(fd);
+            self.fd = null;
+        }
+        const status = self.status orelse shared.sys.waitpid(self.pid, 0).status;
+        self.status = status;
+        if (!std.posix.W.IFEXITED(status)) return .rejected;
+        return std.enums.fromInt(ExitClass, std.posix.W.EXITSTATUS(status)) orelse .rejected;
+    }
+};
+
+const Collected = struct {
+    tree: Value,
+    failures: []const []const u8,
+
+    fn writeTo(self: Collected, writer: *std.Io.Writer) !void {
+        try std.json.Stringify.value(self.tree, .{ .whitespace = .indent_2 }, writer);
+        try writer.writeByte('\n');
+    }
+
+    fn finish(self: Collected, stderr: *std.Io.Writer) ExitClass {
+        for (self.failures) |message| stderr.print("support-bundle: incomplete section {s}\n", .{message}) catch {};
+        return if (self.failures.len == 0) .success else .partial;
+    }
+};
+
+fn outPath(arena: std.mem.Allocator, options: Options) ![]const u8 {
+    return options.out orelse try std.fmt.allocPrint(arena, "fail2zig-support-{s}.json", .{try utcStamp(arena, shared.clock.timestamp(), .compact)});
+}
+
+// Does:  Writes the bundle to stdout when out_path is "-", or else to out_path and prints the path; false means stderr says why.
+fn emit(arena: std.mem.Allocator, out_path: []const u8, content: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    if (std.mem.eql(u8, out_path, "-")) {
+        try stdout.flush();
+        var buffer: [4096]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &buffer);
+        try content.writeTo(&stdout_writer.interface);
+        try stdout_writer.interface.flush();
+        return true;
+    }
+    if (!try writeFile(arena, out_path, content, stderr)) return false;
+    try stdout.print("{s}\n", .{out_path});
+    return true;
+}
+
+// Does:  Collects every section and redacts the whole tree; journal is the root parent's journalctl read, or null to read it here.
+fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, journal: ?Journal, stderr: *std.Io.Writer) !Collected {
     const loaded: ?config_mod.Config = config_mod.Config.loadFile(arena, options.config) catch |err| blk: {
         stderr.print("support-bundle: config {s}: {s}; continuing with the daemon's view\n", .{ options.config, @errorName(err) }) catch {};
         break :blk null;
@@ -141,40 +298,59 @@ fn collectAndWrite(arena: std.mem.Allocator, options: Options, version: []const 
     try root.put(arena, "state", try stateSection(&bundle, loaded));
     try root.put(arena, "kernel_readback", try readbackSection(&bundle, stats));
     try root.put(arena, "memory", try memorySection(&bundle, loaded, status));
-    try root.put(arena, "log", try logSection(&bundle, loaded, options.log_lines));
+    try root.put(arena, "log", try logSection(&bundle, loaded, options.log_lines, journal));
     try root.put(arena, "host", try hostSection(&bundle));
 
-    var redactor = Redactor{ .include_addresses = options.include_addresses, .log_paths = try logPaths(arena, loaded, effective) };
+    const uts = std.posix.uname();
+    var redactor = Redactor{
+        .include_addresses = options.include_addresses,
+        .log_paths = try logPaths(arena, loaded, effective),
+        .host_name = try arena.dupe(u8, std.mem.sliceTo(&uts.nodename, 0)),
+    };
     // Why: A fresh key per bundle keeps an address's label from matching its label in any other bundle.
     shared.runtime.io().random(&redactor.key);
     var tree: Value = .{ .object = root };
     try redactor.value(arena, &tree);
+    return .{ .tree = tree, .failures = bundle.failures.items };
+}
 
-    const out_path = options.out orelse try std.fmt.allocPrint(arena, "fail2zig-support-{s}.json", .{try utcStamp(arena, shared.clock.timestamp(), .compact)});
-    if (std.mem.eql(u8, out_path, "-")) {
-        try stdout.flush();
-        var buffer: [4096]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &buffer);
-        try std.json.Stringify.value(tree, .{ .whitespace = .indent_2 }, &stdout_writer.interface);
-        try stdout_writer.interface.writeByte('\n');
-        try stdout_writer.interface.flush();
-    } else {
-        // Why: The bundle carries host and daemon detail, so it is created owner-only and never over an existing file.
-        const io = shared.runtime.io();
-        const file = std.Io.Dir.cwd().createFile(io, out_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| {
-            stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(err) }) catch {};
-            return .rejected;
-        };
-        defer file.close(io);
-        var buffer: [4096]u8 = undefined;
-        var file_writer = file.writerStreaming(io, &buffer);
-        try std.json.Stringify.value(tree, .{ .whitespace = .indent_2 }, &file_writer.interface);
-        try file_writer.interface.writeByte('\n');
-        try file_writer.interface.flush();
-        try stdout.print("{s}\n", .{out_path});
-    }
-    for (bundle.failures.items) |message| stderr.print("support-bundle: incomplete section {s}\n", .{message}) catch {};
-    return if (bundle.failures.items.len == 0) .success else .partial;
+// Does:  Writes the bundle to an owner-only temporary file beside out_path and renames it to out_path; false means stderr says why.
+// Holds: out_path is never replaced and appears only with the whole bundle in it; a failed attempt removes its temporary file.
+fn writeFile(arena: std.mem.Allocator, out_path: []const u8, content: anytype, stderr: *std.Io.Writer) !bool {
+    const io = shared.runtime.io();
+    const dir = std.Io.Dir.cwd();
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const temp_path = try std.fmt.allocPrint(arena, "{s}.{s}.partial", .{ out_path, &std.fmt.bytesToHex(nonce, .lower) });
+    // Why: The bundle carries host and daemon detail, so even the temporary file is created owner-only and exclusively.
+    const file = dir.createFile(io, temp_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| {
+        stderr.print("support-bundle: cannot create {s}: {s}\n", .{ temp_path, @errorName(err) }) catch {};
+        return false;
+    };
+    const written = writeContent(io, file, content);
+    file.close(io);
+    written catch |err| {
+        removeTemp(io, dir, temp_path, stderr);
+        return err;
+    };
+    // Why: renameat2(2) with RENAME_NOREPLACE moves the finished file into place in one step and fails with EEXIST instead of replacing.
+    dir.renamePreserve(temp_path, dir, out_path, io) catch |err| {
+        removeTemp(io, dir, temp_path, stderr);
+        stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(err) }) catch {};
+        return false;
+    };
+    return true;
+}
+
+fn writeContent(io: std.Io, file: std.Io.File, content: anytype) !void {
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writerStreaming(io, &buffer);
+    try content.writeTo(&file_writer.interface);
+    try file_writer.interface.flush();
+}
+
+fn removeTemp(io: std.Io, dir: std.Io.Dir, temp_path: []const u8, stderr: *std.Io.Writer) void {
+    dir.deleteFile(io, temp_path) catch |err| stderr.print("support-bundle: cannot remove {s}: {s}\n", .{ temp_path, @errorName(err) }) catch {};
 }
 
 fn section(bundle: *Bundle, name: []const u8, reply: Reply) !Value {
@@ -428,9 +604,17 @@ fn memorySection(bundle: *Bundle, loaded: ?config_mod.Config, status: Reply) !Va
     return .{ .object = object };
 }
 
-fn isLevelLine(line: []const u8) bool {
-    return std.mem.startsWith(u8, line, "warning:") or std.mem.startsWith(u8, line, "warning(") or
-        std.mem.startsWith(u8, line, "error:") or std.mem.startsWith(u8, line, "error(");
+// Does:  Recognises a warning or error line in either file log format, text or JSON, whatever log_format is set to now.
+fn isLevelLine(arena: std.mem.Allocator, line: []const u8) !bool {
+    if (std.mem.startsWith(u8, line, "warning:") or std.mem.startsWith(u8, line, "warning(") or
+        std.mem.startsWith(u8, line, "error:") or std.mem.startsWith(u8, line, "error(")) return true;
+    if (line[0] != '{') return false;
+    // Why: A JSON log line carries std.log's level tag name (warn, err) in its level field, not the text form's warning or error.
+    const fields = std.json.parseFromSliceLeaky(struct { level: []const u8 }, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.mem.eql(u8, fields.level, "warn") or std.mem.eql(u8, fields.level, "err");
 }
 
 fn keepLast(arena: std.mem.Allocator, bytes: []const u8, limit: u16, filter: bool, skip_first: bool) !Value {
@@ -440,7 +624,7 @@ fn keepLast(arena: std.mem.Allocator, bytes: []const u8, limit: u16, filter: boo
     var selected = std.ArrayListUnmanaged([]const u8).empty;
     while (split.next()) |line| {
         if (line.len == 0) continue;
-        if (filter and !isLevelLine(line)) continue;
+        if (filter and !try isLevelLine(arena, line)) continue;
         try selected.append(arena, line[0..@min(line.len, max_log_line_bytes)]);
     }
     const start = selected.items.len -| limit;
@@ -448,7 +632,20 @@ fn keepLast(arena: std.mem.Allocator, bytes: []const u8, limit: u16, filter: boo
     return .{ .array = lines };
 }
 
-fn logSection(bundle: *Bundle, loaded: ?config_mod.Config, limit: u16) !Value {
+const Journal = union(enum) { read: std.process.RunResult, failed: []const u8 };
+
+fn readJournal(arena: std.mem.Allocator, limit: u16) !Journal {
+    const lines_arg = try std.fmt.allocPrint(arena, "--lines={d}", .{limit});
+    // Why: journalctl(1) --no-hostname drops the host name field that every short output line otherwise carries.
+    const result = runCapped(
+        arena,
+        &.{ config_mod.journalctl_path, "--unit=fail2zig.service", "--priority=warning", lines_arg, "--output=short-iso", "--no-hostname", "--no-pager", "--quiet" },
+        @as(usize, max_log_lines) * max_log_line_bytes * 2,
+    ) catch |err| return .{ .failed = @errorName(err) };
+    return .{ .read = result };
+}
+
+fn logSection(bundle: *Bundle, loaded: ?config_mod.Config, limit: u16, journal: ?Journal) !Value {
     const arena = bundle.arena;
     var object: ObjectMap = .empty;
     const cfg = loaded orelse return bundle.failed("log", "configuration file could not be loaded");
@@ -458,12 +655,10 @@ fn logSection(bundle: *Bundle, loaded: ?config_mod.Config, limit: u16) !Value {
     }
     if (std.mem.eql(u8, cfg.global.log_target, "stderr")) {
         try object.put(arena, "source", .{ .string = "journal" });
-        const lines_arg = try std.fmt.allocPrint(arena, "--lines={d}", .{limit});
-        const result = runCapped(
-            arena,
-            &.{ config_mod.journalctl_path, "--unit=fail2zig.service", "--priority=warning", lines_arg, "--output=short-iso", "--no-pager", "--quiet" },
-            @as(usize, max_log_lines) * max_log_line_bytes * 2,
-        ) catch |err| return bundle.failed("log", @errorName(err));
+        const result = switch (journal orelse try readJournal(arena, limit)) {
+            .read => |read| read,
+            .failed => |message| return bundle.failed("log", message),
+        };
         if (result.term != .exited or result.term.exited != 0) {
             const reason = std.mem.trim(u8, result.stderr, &std.ascii.whitespace);
             const first = reason[0 .. std.mem.indexOfScalar(u8, reason, '\n') orelse reason.len];
@@ -498,8 +693,10 @@ fn hostSection(bundle: *Bundle) !Value {
     if (procFields(arena, "/proc/meminfo", &.{ "MemTotal", "MemAvailable" }, &memory)) {
         try object.put(arena, "memory", .{ .object = memory });
     } else |err| try object.put(arena, "memory", try bundle.failed("host.memory", @errorName(err)));
-    const nft = runCapped(arena, &.{ "nft", "--version" }, 4096) catch |err| {
-        try object.put(arena, "nft", try bundle.failed("host.nft", @errorName(err)));
+    const nft = runCapped(arena, &.{ nft_path, "--version" }, 4096) catch |err| {
+        // Why: A host that enforces through ipset or iptables has no nft, and the other diagnostics stand without it.
+        const recorded: Value = if (err == error.FileNotFound) .{ .string = "not installed" } else try bundle.failed("host.nft", @errorName(err));
+        try object.put(arena, "nft", recorded);
         return .{ .object = object };
     };
     if (nft.term != .exited or nft.term.exited != 0) {
@@ -572,22 +769,56 @@ fn appendPattern(arena: std.mem.Allocator, paths: *std.ArrayListUnmanaged([]cons
     for (expanded) |path| try paths.append(arena, path);
 }
 
+const FieldKind = enum { text, path, address };
+
+// Does:  Names the JSON fields whose whole value is a path or an address, so the redactor replaces it instead of scanning it as text.
+fn fieldKind(name: []const u8) FieldKind {
+    const path_fields = [_][]const u8{ "path", "logpath", "socket_path", "state_file", "timezone_root", "ignore_file" };
+    const address_fields = [_][]const u8{ "address", "ignoreip", "dns_server", "metrics_bind" };
+    for (path_fields) |field| if (std.mem.eql(u8, name, field)) return .path;
+    for (address_fields) |field| if (std.mem.eql(u8, name, field)) return .address;
+    return .text;
+}
+
+const AddressAt = struct { ip: shared.IpAddress, end: usize };
+
 const Redactor = struct {
     key: [32]u8 = undefined,
     include_addresses: bool,
     log_paths: []const []const u8,
+    host_name: []const u8,
 
     fn value(self: *const Redactor, arena: std.mem.Allocator, node: *Value) !void {
+        try self.walk(arena, .text, node);
+    }
+
+    fn walk(self: *const Redactor, arena: std.mem.Allocator, kind: FieldKind, node: *Value) !void {
         switch (node.*) {
-            .string => |original| node.* = .{ .string = try self.redactText(arena, original) },
-            .array => |*array| for (array.items) |*item| try self.value(arena, item),
-            .object => |*object| for (object.values()) |*item| try self.value(arena, item),
+            .string => |original| node.* = .{ .string = switch (kind) {
+                .text => try self.redactText(arena, original),
+                .path => self.redactPath(original),
+                .address => try self.redactAddress(arena, original),
+            } },
+            .array => |*array| for (array.items) |*item| try self.walk(arena, kind, item),
+            .object => |*object| for (object.keys(), object.values()) |name, *item| try self.walk(arena, fieldKind(name), item),
             else => {},
         }
     }
 
+    fn redactPath(self: *const Redactor, path: []const u8) []const u8 {
+        if (path.len == 0) return path;
+        for (self.log_paths) |log_path| if (std.mem.eql(u8, log_path, path)) return path;
+        return "<path>";
+    }
+
+    // Does:  Labels a field value that is an address and turns any other non-empty value, such as a host name, into <host>.
+    fn redactAddress(self: *const Redactor, arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+        const found = addressAt(text) orelse return if (text.len == 0) text else "<host>";
+        return self.addressWord(arena, text, found);
+    }
+
     fn isDelimiter(byte: u8) bool {
-        return std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "\"'`,;()[]{}<>=|", byte) != null;
+        return std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "\"'`,;()[]{}<>=|@", byte) != null;
     }
 
     fn redactText(self: *const Redactor, arena: std.mem.Allocator, input: []const u8) ![]const u8 {
@@ -612,12 +843,22 @@ const Redactor = struct {
             for (self.log_paths) |path| if (std.mem.eql(u8, path, word)) return null;
             return "<path>";
         }
-        if (self.include_addresses) return null;
+        const core = std.mem.trimEnd(u8, word, ".,:");
+        if (self.host_name.len != 0 and std.mem.eql(u8, core, self.host_name)) return try std.mem.concat(arena, u8, &.{ "<host>", word[core.len..] });
+        const found = addressAt(word) orelse return null;
+        return try self.addressWord(arena, word, found);
+    }
+
+    fn addressAt(word: []const u8) ?AddressAt {
         const end = if (shared.IpAddress.parse(word)) |_| word.len else |_| addressEnd(std.mem.trimEnd(u8, word, ".,:")) orelse return null;
         const ip = shared.IpAddress.parse(word[0..end]) catch return null;
-        if (ip.isUnenforceable()) return null;
+        return .{ .ip = ip, .end = end };
+    }
+
+    fn addressWord(self: *const Redactor, arena: std.mem.Allocator, word: []const u8, found: AddressAt) ![]const u8 {
+        if (self.include_addresses or found.ip.isUnenforceable()) return word;
         var label_buffer: [16]u8 = undefined;
-        return try std.mem.concat(arena, u8, &.{ self.label(ip, &label_buffer), word[end..] });
+        return std.mem.concat(arena, u8, &.{ self.label(found.ip, &label_buffer), word[found.end..] });
     }
 
     fn addressEnd(core: []const u8) ?usize {

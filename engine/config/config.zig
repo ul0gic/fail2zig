@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Defines the typed global, default and jail settings and loads the native configuration file into them.
-// Holds: A configuration file larger than max_config_bytes, or writable by others or by a non-root group, is refused before parsing.
+// Holds: A config file that is a symbolic link, not regular, other- or non-root-group-writable, or over max_config_bytes is never parsed.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -32,6 +32,8 @@ pub const Error = error{
     ReadFailed,
     ConfigWorldWritable,
     ConfigGroupWritable,
+    ConfigNotRegularFile,
+    ConfigSymlink,
     InvalidTruncationPolicy,
     TruncationPolicyNotFileSource,
     TruncationPolicyNotAllowedInDefaults,
@@ -266,28 +268,39 @@ pub const Config = struct {
 
     pub fn loadFileDiag(arena: std.mem.Allocator, path: []const u8, out: *Diagnostic) Error!Config {
         out.* = .{};
-        const io = shared.runtime.io();
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return switch (err) {
+        return parseDiag(arena, try readFile(arena, path, out), out);
+    }
+
+    // Does:  Admits the configuration file for startup and reload alike and reads it from the descriptor that was checked.
+    // Holds: Bytes are read only from a regular file reached without a final symbolic link that no other user or non-root group can write.
+    pub fn readFile(arena: std.mem.Allocator, path: []const u8, out: *Diagnostic) Error![]u8 {
+        // Why: O_NONBLOCK lets open return at once on a FIFO with no writer or a device, which fstat then refuses (open(2), fifo(7)).
+        const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
+        const fd = std.posix.openat(std.posix.AT.FDCWD, path, flags, 0) catch |err| return switch (err) {
             error.FileNotFound => error.FileNotFound,
-            error.AccessDenied => error.AccessDenied,
+            error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+            // Why: O_NOFOLLOW makes open fail with ELOOP when the final component is a symbolic link (open(2)).
+            error.SymLinkLoop => error.ConfigSymlink,
             else => error.ReadFailed,
         };
-        defer file.close(io);
+        defer sys.close(fd);
 
-        const st = sys.fstat(file.handle) catch return error.ReadFailed;
+        const st = sys.fstat(fd) catch return error.ReadFailed;
         out.mode = st.mode & 0o7777;
+        if (!std.posix.S.ISREG(st.mode)) return error.ConfigNotRegularFile;
         try checkConfigPerms(st.mode, st.gid);
         if (st.uid != 0) {
             std.log.warn("config: {s} is owned by uid {d}, not root", .{ path, st.uid });
         }
 
-        var reader = file.reader(io, &.{});
-        const bytes = reader.interface.allocRemaining(arena, .limited(max_config_bytes)) catch |err| return switch (err) {
+        // Why: O_NONBLOCK has no effect on reads from a regular file (open(2)), so the bounded read below never sees EAGAIN.
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        var reader = file.reader(shared.runtime.io(), &.{});
+        return reader.interface.allocRemaining(arena, .limited(max_config_bytes)) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.StreamTooLong => error.FileTooLarge,
             else => error.ReadFailed,
         };
-        return parseDiag(arena, bytes, out);
     }
 
     pub fn checkConfigPerms(mode: u32, gid: u32) error{ ConfigWorldWritable, ConfigGroupWritable }!void {

@@ -8,18 +8,120 @@ installer does not start or restart the service. Review configuration and state 
 ## Installer
 
 ```bash
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | less
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | sudo bash -s -- --dry-run
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | sudo bash
+curl -fsSLO https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh
+less install.sh
+sudo bash install.sh --dry-run
+sudo bash install.sh
 ```
+
+Download the installer once and run the copy you read; fetching it a second time
+can return different bytes.
 
 The [installer](../../scripts/install.sh) detects the target architecture, resolves
 the latest release unless `FAIL2ZIG_VERSION` is set, downloads the executable,
 support files and `SHA256SUMS`, and verifies every file it installs. It creates a
 non-login `fail2zig` service account, preserves existing configuration, installs
 the unit and man pages, and refuses active state writers or a legacy binary state
-file. It does not recursively change state ownership. To use a locally built
-binary, run `sudo scripts/install.sh --local-bin zig-out/bin` from the checkout.
+file. It refuses while `fail2zig.service` is active, while any process runs the
+installed `<prefix>/bin/fail2zig`, while any process holds the state file or
+its `-wal` or `-shm` open, or, once the `fail2zig` account exists, while any
+process in the installer's mount namespace runs as that account's uid. A
+container process that runs with the same uid in its own mount namespace does
+not block the install; when the installer cannot read a matching process's mount
+namespace, it refuses. It names the unit or PID; stop that service or
+process and run it again. It does not recursively change state ownership. To use
+a locally built binary, run `sudo scripts/install.sh --local-bin zig-out/bin` from the checkout.
+
+Run as root, the installer stages and verifies the release in a new directory
+under `$TMPDIR`, or `/tmp` when `TMPDIR` is unset. It refuses to stage unless
+that directory and every directory above it is owned by root and is either
+writable only by root or carries the sticky bit, as `/tmp` does. `sudo -E` keeps
+your own `TMPDIR`, which can point into your home directory:
+
+```text
+fail2zig: error: staging directory is not owned by root: /home/alice; unset TMPDIR or point it at a root-owned directory
+```
+
+### Release tags and the checksum manifest
+
+`--version` and `FAIL2ZIG_VERSION` take a tag of the form `vMAJOR.MINOR.PATCH`,
+the form every release is published under. You can leave out the leading `v`:
+`0.4.12` installs `v0.4.12`. The tag that the GitHub API returns for `latest`
+must have the same form. Any other tag stops the installer before it downloads
+release files:
+
+```text
+fail2zig: error: release tag must have the form vMAJOR.MINOR.PATCH (got: v0.4.12-rc1); nothing was installed
+```
+
+Each downloaded file must appear on exactly one `SHA256SUMS` line, as
+`<digest>  <file>` or `<digest>  ./<file>`. The installer compares the file name
+as a literal string. A missing or repeated entry stops the installation:
+
+```text
+fail2zig: error: no SHA256SUMS entry for fail2zig.service; nothing was installed
+fail2zig: error: SHA256SUMS lists fail2zig.service 2 times; refusing an ambiguous manifest; nothing was installed
+```
+
+### Download time and size bounds
+
+Every download has a size bound and a time bound for each attempt. curl makes
+up to four attempts per file, so one file can take up to four times its time
+bound, plus a few seconds between attempts.
+
+| Download | Size bound | Time bound per attempt |
+|---|---|---|
+| Release executable | 32 MiB | 300 seconds |
+| `SHA256SUMS`, unit, example config, man pages, notices | 1 MiB each | 60 seconds |
+| Latest-release lookup from the GitHub API | 1 MiB | 60 seconds |
+| All staged release files together | 33 MiB | not bounded separately |
+
+For comparison, the v0.4.12 x86_64 executable is 8,341,256 bytes, and all the
+files the installer stages for that release total 8,475,267 bytes. When a bound
+is exceeded, the installer stops before changing anything and names the bound:
+
+```text
+fail2zig: error: download of fail2zig-v0.4.12-x86_64-linux-musl timed out at its 300-second per-attempt time bound; nothing was installed
+fail2zig: error: fail2zig.1 exceeds its 1048576-byte size bound; nothing was installed
+fail2zig: error: LICENSE exceeds the 34603008-byte bound on all staged release files; nothing was installed
+```
+
+On a link slower than about 28 KB/s, the executable download hits its time
+bound. Use [manual installation](#manual-installation) on such a host.
+
+### What a dry run does
+
+`--dry-run` prints each change to the system as a `DRY-RUN:` line instead of
+making it: account creation, ownership and mode changes, and the files it would
+install. To report accurate checks, it still does the following:
+
+- It resolves the release and downloads every release file into a new staging
+  directory under `$TMPDIR`, or `/tmp` when `TMPDIR` is unset, applying the
+  tag, checksum, time and size checks above. With `--local-bin`, it copies the
+  local files instead. The installer logs the directory as
+  `fail2zig: staging in <directory>` and removes it when it exits.
+- When `<config-dir>/config.toml` exists, it runs the staged executable once as
+  `fail2zig --config <config-dir>/config.toml --test-config`. This only reads
+  and validates the configuration, then prints the configured `state_file` and
+  `socket_path`, which the state checks use. The release executable runs only
+  after its SHA-256 matches `SHA256SUMS`. The installer logs this step:
+
+  ```text
+  fail2zig: running the staged executable with --test-config to read state and socket paths from /etc/fail2zig/config.toml
+  ```
+
+- It checks the existing `fail2zig` account and the state files. It skips the
+  check for a running service or state writer.
+
+Run without root, a dry run stages under your own `TMPDIR` and runs as you.
+Unless you belong to the service group, it cannot see a `config.toml` inside
+the installed configuration directory (mode 0750), so it skips the
+`--test-config` step and checks the default state path instead. On an existing
+installation, run the dry run with `sudo`.
+
+Before it changes the owner or mode of the state file, its `-wal` and `-shm`
+files or `config.toml`, the installer refuses a symbolic link or anything other
+than a regular file at that path, and names the path.
 
 On an existing installation the installer also sets `config.toml` to owner
 `root`, the service group and mode 0640, removes a retired
@@ -68,6 +170,15 @@ for file in "fail2zig-${VERSION}-${ARCH}" fail2zig.service fail2zig.toml.example
     SHA256SUMS | sha256sum --check --strict || exit 1
 done
 sudo install -m 0755 "fail2zig-${VERSION}-${ARCH}" /usr/local/bin/fail2zig
+```
+
+`SHA256SUMS` comes from the same release, so it detects a damaged download, not a
+replaced release. Each release asset also carries a GitHub artifact attestation
+from the release workflow. With the GitHub CLI, check that a file was built by
+that workflow:
+
+```bash
+gh attestation verify "fail2zig-${VERSION}-${ARCH}" --repo ul0gic/fail2zig
 ```
 
 For a **fresh installation**, create the service account and install the verified
@@ -251,6 +362,32 @@ sudo nft delete table inet f2z_<hash>
 
 An in-place upgrade on the same state directory is unaffected.
 
+## Host firewall reloads
+
+A reload of the host firewall that removes the daemon's table does not need a fail2zig
+restart. Debian's stock `/etc/nftables.conf` starts with `flush ruleset`, so
+`systemctl reload nftables` and `systemctl restart nftables` delete every table, including
+the daemon's `f2z_<hash>`. `systemctl stop nftables` (which runs `nft flush ruleset`),
+`nft delete table inet f2z_<hash>` and `nft destroy table inet f2z_<hash>` have the same
+effect. The daemon sees the change in the nftables event stream, audits the
+table, finds it gone, installs it again and replays every live ban from its state
+database. Until the first audit of the new table, `fail2zig status` reports protection
+`unknown` with cause `InstallationLost`; then the cause clears and the confirmed counts
+rise as the replay proceeds. Bans are not enforced between the deletion and their replay.
+
+A table that is still present but damaged is not repaired. If its chain, rules or a set
+were removed, for example by `nft flush table inet f2z_<hash>`, the audit refuses it as
+`ForeignState` and enforcement stops. Stop the daemon, delete the table and start it
+again; the start installs the table and replays every live ban:
+
+```bash
+sudo systemctl stop fail2zig
+sudo nft delete table inet f2z_<hash>
+sudo systemctl start fail2zig
+```
+
+Find the table name with `sudo nft list tables | grep ' f2z_'`.
+
 ## Upgrading existing state
 
 Stop the daemon and all other state writers before installation. Preserve the
@@ -404,7 +541,7 @@ same access the shipped unit grants:
 | Read and write `/var/lib/fail2zig` | The state file. |
 | Create and serve a Unix socket in `/run/fail2zig` | The administrative commands. |
 | Read `/etc/fail2zig` and `/usr/share/zoneinfo` | Configuration and time zone data. |
-| Outbound DNS queries to `dns_server` | Only when a custom rule resolves host names. |
+| Outbound DNS queries to `dns_server` on `dns_port` | Only when a custom jail has a host-name rule subject or a host name in `ignoreip` or `ignore_file`. |
 | Listen on the metrics port | Only when `metrics_enabled = true`. |
 
 If the daemon starts under systemd on a permissive host and fails on an

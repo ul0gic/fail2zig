@@ -35,8 +35,10 @@ it still held unread bytes is a continuity loss with reason
 
 Same inode, size below the committed offset: reason `truncated`. Under `refuse`,
 the default, the source pauses, the daemon keeps running and every other jail
-keeps enforcing. `status` shows a `Paused:` block with the jail, path and cause,
-then the exact `repair-source` command. It applies through the running daemon;
+keeps enforcing. `status` shows a `Paused:` block with the jail, path, cause
+`ResumeLost` and the reason, for example
+`Paused: sshd /var/log/auth.log (ResumeLost: truncated)`, then the exact
+`repair-source` command. It applies through the running daemon;
 no stop or restart is needed. Under
 `restart` the source resumes at offset 0 of the file and records the event.
 
@@ -46,6 +48,16 @@ The writer recreated the file, so a different file sits at the path and the
 previous one exists nowhere in its directory. PortSentry does this at every start.
 Reason `replaced`; the same policy split as truncation. Under `restart` the
 source resumes at offset 0 of the replacement.
+
+## Changed prefix
+
+Same inode, size at or above the committed offset, but the file's first bytes
+differ from what was read: reason `prefix_changed`. It happens when a writer
+rewrites the file in place, or deletes the log and creates it again on an inode
+number the filesystem reuses. Under `refuse` the source pauses as for
+truncation, and `status` shows `(ResumeLost: prefix_changed)`. Under `restart` the source resumes at offset 0 and records a
+continuity-loss event with reason `replaced`, because the bytes that were read
+are no longer in the file.
 
 ## Missing file
 
@@ -59,6 +71,39 @@ the jail and path (JSON `missing_sources`), and the
 `fail2zig_jail_source_state` metric reports value `2`. A missing log is not an
 error.
 
+## Refused paths
+
+A watched log must not be a symbolic link at its last component, and neither
+the file nor its directory may be writable by every user; group write is allowed,
+and a sticky `/tmp`-style directory is refused. A refused log pauses with cause
+`LogPathSymlink` or `LogPathWritableByOthers`, the daemon log names the path and
+a link's target, which you configure instead, and other jails keep enforcing.
+Whoever may write a watched log decides what it says, so give write access only
+to the program that writes it. A path that names something other than a regular
+file, such as a directory or a FIFO, pauses with cause `NotRegularFile`.
+
+The check runs each time the source opens the path, so a log replaced by a
+symbolic link while the daemon runs is refused at reopen with the same cause. A
+refused source shows `paused` in `jails` and `status`, and `status` prints
+`Repair: no offline repair applies to this cause; see the daemon log.` instead
+of a `repair-source` command. At startup the daemon log carries two lines:
+
+```text
+native: log path=/var/log/app.log refused: it is a symbolic link to /srv/app/app.log; configure the target path instead
+native: jail=app source=file paused at startup: LogPathSymlink; other jails enforce; no offline repair applies to this cause; see fail2zig status
+```
+
+To recover:
+
+1. Fix the path. For a symbolic link, set `logpath` to the target the log names.
+   For a writable path, remove the write permission for other users, for
+   example `sudo chmod o-w /var/log/app.log`, or on its directory.
+2. Restart the daemon: `sudo systemctl restart fail2zig`.
+3. Run `fail2zig jails` and confirm the jail's SOURCE HEALTH is `ok`.
+
+`repair-source` does not apply to these causes. Restart the daemon rather than
+relying on `reload`, which is not a confirmed way to clear the pause.
+
 ## What the views show
 
 `jails` reports SOURCE HEALTH per jail:
@@ -68,25 +113,50 @@ error.
 | `ok`              | Reading at the committed offset.                                               |
 | `missing (cause)` | No file at the path; healthy, resumes when one appears. JSON `source_missing`. |
 | `waiting (cause)` | Waiting for room, for example `RetryCapacity` when the tracking pool is full or `StorageCapacity` when the state file is at its page capacity; resumes by itself. |
-| `paused (cause)`  | A continuity loss under `refuse`; `repair-source` acknowledges it.             |
+| `paused (cause)`  | A continuity loss under `refuse`, which `repair-source` acknowledges; `status` names its reason (`truncated`, `prefix_changed` or `replaced`); or a [refused path](#refused-paths) (`NotRegularFile`, `LogPathSymlink`, `LogPathWritableByOthers`), which you clear by fixing the path and restarting the daemon. |
 | `broken (cause)`  | The source failed; the cause in parentheses names why.                         |
 
 `status` adds `Sources: N unhealthy`, one `Paused:` block per paused source with
 its `Repair:` command, a `Waiting:` or `Broken:` row with the cause for a jail whose
 source is unhealthy but not paused, a `Missing:` row per configured path with no file, and a
 `Loss events:` row for every source that resumed
-under `restart`. `--details` lists each retained event, newest first, up to 256
+under `restart`, including after a changed prefix. `--details` lists each retained event, newest first, up to 256
 per source. In JSON, `paused_sources` counts the paused sources and `sources[]`
-carries, per source, `state`, `cause`, `inode`, `committed_offset`,
+carries, per source, `state`, `cause`, `loss_reason`, `inode`, `committed_offset`,
 `observed_size`, `repair`, `loss_events` and `last_loss`. Use
 `status --output json`; there is no `--json` flag.
+
+A continuity pause keeps the cause `ResumeLost`; the reason the daemon detected
+is a separate detail. `loss_reason` is `truncated`, `prefix_changed` or
+`replaced`, and `null` for any other pause, including a rotated file removed
+with unread bytes and a pending record that no longer matches the file. For a
+log rewritten in place under `refuse`, `status --output json` reports a row like
+this one:
+
+```json
+{"jail":"sshd","kind":"file","path":"/var/log/auth.log","on_truncation":"refuse","state":"paused","cause":"ResumeLost","loss_reason":"prefix_changed","inode":1835021,"committed_offset":4096,"observed_size":4210,"repair":"fail2zig repair-source --jail sshd --source /var/log/auth.log --token ack-1835021-4096-1796203200 --acknowledge-truncation","loss_events":0,"last_loss":null}
+```
+
+Plain output ends the `source` line with the reason, or `-`:
+
+```text
+source	sshd	file	/var/log/auth.log	paused	ResumeLost	refuse	0	-	-	prefix_changed
+```
+
+At startup the daemon log names it after the size:
+
+```text
+native: jail=sshd source=file path=/var/log/auth.log paused at startup: ResumeLost (inode=1835021 committed_offset=4096 size=4210 reason=prefix_changed); other jails enforce; to repair, stop fail2zig and run: fail2zig repair-source --jail sshd --source /var/log/auth.log --token ack-1835021-4096-1796203200 --acknowledge-truncation
+```
 
 ## `on_truncation` rules
 
 The key is per jail only and is rejected in `[defaults]`, so accepting loss is
 chosen for each source and never inherited. It applies to file sources only and
-covers every `logpath` of the jail. `"refuse"` is the default; `"restart"`
-accepts the loss, resumes and records a continuity-loss event. The diagnostics
+covers every `logpath` of the jail. `"refuse"` is the default and pauses the
+source. `"restart"` accepts the loss on truncation, a changed prefix,
+replacement or a rotated file removed with unread bytes, resumes and records a
+continuity-loss event. The diagnostics
 are `InvalidTruncationPolicy`, `TruncationPolicyNotFileSource` and
 `TruncationPolicyNotAllowedInDefaults`. A change is restart-only; `reload`
 reports `restart_required` naming the key. Neither value recovers lost records.

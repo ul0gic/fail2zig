@@ -24,9 +24,12 @@ Startup builds a resource plan and refuses configurations that cannot fit their
 native memory or descriptor budgets. The default plan admits at most 64 enabled
 jails and eight file incarnations per jail. All jails share one tracking pool of
 65,536 tracked addresses and 65,536 live bans; a live ban holds no tracking entry.
-When the pool is full the oldest idle tracked address makes room; live bans are
-never evicted, and a jail that reaches a limit reports `waiting (RetryCapacity)`
-and resumes as room frees. Rule programs also have explicit input and work limits.
+When the pool is full the oldest idle tracked address whose firewall rule is
+confirmed removed makes room, chosen from the 16 oldest; live bans are never
+evicted, and a jail that reaches a limit reports `waiting (RetryCapacity)` and
+resumes as room frees. The tracked figure is checked when an address is added, so
+bans that expire can take it above 65,536 for a while
+([resource boundaries](../architecture.md#resource-boundaries)). Rule programs also have explicit input and work limits.
 
 | Configuration              | Default | Boundary                                                                                |
 | -------------------------- | ------- | --------------------------------------------------------------------------------------- |
@@ -64,7 +67,9 @@ waits while settlement, expiry, unban and cleanup keep writing. SQLite's own lim
 is 16,384 pages higher, so the file can reach 1 GiB plus 64 MiB; a file past that
 is refused at start. It never shrinks: rows removed by cleanup and retention free
 pages for reuse inside it. Records are kept only while something needs them, and
-the two per-address memory tables are capped at 65,536 rows each. `status` shows
+the two per-address memory tables are trimmed back toward 65,536 rows each, a
+threshold rather than a strict maximum, since rows whose address is still in use are
+kept. `status` shows
 allocated and used pages. The
 [resource boundaries](../architecture.md#resource-boundaries) give the details.
 

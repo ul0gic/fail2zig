@@ -94,6 +94,11 @@ new one:
 - A journal source starts at the time its session starts and reads nothing
   written before it. The plan's `replay_window_s` is not applied.
 
+A failure inside `findtime` before cutover can therefore count twice, once in
+fail2ban and once after cutover, and push an address to a ban. Cut over during a
+quiet period; after the first start, check `fail2zig list` and unban any address
+banned only for activity from before cutover.
+
 From then on the daemon's own committed source checkpoint is the only record of
 what has been read: a record, its receipt and the source position commit in one
 transaction, and a restart resumes after the last committed record. The daemon

@@ -84,13 +84,16 @@ pub const required_socket_mode: u32 = 0o660;
 // Why: sockaddr_un.sun_path holds 108 bytes including the terminating NUL (unix(7)).
 const max_path: usize = 108;
 
+// Why: Like lstat(2), never mount an automount point at the last component; statx(2) does unless AT_NO_AUTOMOUNT is passed.
+const lstat_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
+
 fn lstatPath(path: []const u8) error{ PathTooLong, StatFailed }!linux.Statx {
     if (path.len >= max_path) return error.PathTooLong;
     var z: [max_path]u8 = undefined;
     @memcpy(z[0..path.len], path);
     z[path.len] = 0;
     var st: linux.Statx = undefined;
-    const rc = linux.statx(linux.AT.FDCWD, @ptrCast(&z[0]), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
+    const rc = linux.statx(linux.AT.FDCWD, @ptrCast(&z[0]), lstat_flags, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
     switch (sys.linuxErrno(rc)) {
         .SUCCESS => return st,
         else => return error.StatFailed,
@@ -141,7 +144,7 @@ pub fn inspectBindPath(path: []const u8) BindPathError!BindPathState {
     @memcpy(z[0..path.len], path);
     z[path.len] = 0;
     var st: linux.Statx = undefined;
-    switch (sys.linuxErrno(linux.statx(linux.AT.FDCWD, @ptrCast(&z[0]), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true }, &st))) {
+    switch (sys.linuxErrno(linux.statx(linux.AT.FDCWD, @ptrCast(&z[0]), lstat_flags, .{ .TYPE = true, .MODE = true }, &st))) {
         .SUCCESS => {},
         .NOENT => return .absent,
         else => return error.StatFailed,

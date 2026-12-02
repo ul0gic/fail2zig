@@ -317,7 +317,11 @@ pub const Journal = struct {
             owned[i] = .{ .seq = row.seq, .step = row.step, .outcome = row.outcome, .started_us = row.started_us, .finished_us = row.finished_us };
             overall = row.outcome;
         }
+        const buffer = try allocator.alloc(u8, max_steps * max_detail_bytes);
+        errdefer allocator.free(buffer);
+        const details = try self.store.migrationStepDetail(self.run.run_id, .activate_owners, buffer);
         return .{
+            .exclusions = .{ .buffer = buffer, .text = details },
             .run_id_hex = std.fmt.bytesToHex(self.run.run_id, .lower),
             .state = self.run.state,
             .steps = owned,
@@ -361,6 +365,52 @@ pub const ReportStep = struct {
 
 pub const ObservedProtection = struct { destination: Protection, source: Protection };
 
+// Does:  Reads the activation's exclusion record: one line per imported ban skipped because this host excludes its address.
+pub const Exclusions = struct {
+    buffer: []u8,
+    text: []const u8,
+
+    pub const Entry = struct { jail: []const u8, address: []const u8, reason: []const u8 };
+
+    pub fn iterator(self: *const Exclusions) Iterator {
+        return .{ .lines = std.mem.splitScalar(u8, self.text, '\n') };
+    }
+
+    // Holds: The total counts every skipped owner, the listed lines plus those the bounded record could only count.
+    pub fn total(self: *const Exclusions) u64 {
+        var sum: u64 = 0;
+        var it = self.iterator();
+        while (it.next()) |_| sum += 1;
+        return sum + self.unlisted();
+    }
+
+    pub fn unlisted(self: *const Exclusions) u64 {
+        var sum: u64 = 0;
+        var lines = std.mem.splitScalar(u8, self.text, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "omitted\t")) continue;
+            sum +|= std.fmt.parseInt(u64, line["omitted\t".len..], 10) catch continue;
+        }
+        return sum;
+    }
+
+    pub const Iterator = struct {
+        lines: std.mem.SplitIterator(u8, .scalar),
+
+        pub fn next(self: *Iterator) ?Entry {
+            while (self.lines.next()) |line| {
+                var fields = std.mem.splitScalar(u8, line, '\t');
+                if (!std.mem.eql(u8, fields.next() orelse continue, "excluded")) continue;
+                const jail = fields.next() orelse continue;
+                const address = fields.next() orelse continue;
+                const reason = fields.next() orelse continue;
+                return .{ .jail = jail, .address = address, .reason = reason };
+            }
+            return null;
+        }
+    };
+};
+
 pub const Report = struct {
     report_version: u32 = report_version,
     run_id_hex: [64]u8,
@@ -372,9 +422,11 @@ pub const Report = struct {
     blockers: []const []const u8,
     created_us: i64,
     updated_us: i64,
+    exclusions: Exclusions,
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         allocator.free(self.steps);
+        allocator.free(self.exclusions.buffer);
         self.* = undefined;
     }
 
@@ -423,6 +475,18 @@ pub const Report = struct {
         try out.beginArray();
         for (self.blockers) |blocker| try out.write(blocker);
         try out.endArray();
+        try out.objectField("skipped_excluded");
+        try out.beginObject();
+        try out.objectField("total");
+        try out.write(self.exclusions.total());
+        try out.objectField("entries");
+        try out.beginArray();
+        var it = self.exclusions.iterator();
+        while (it.next()) |entry| try out.write(entry);
+        try out.endArray();
+        try out.objectField("not_listed");
+        try out.write(self.exclusions.unlisted());
+        try out.endObject();
         try out.endObject();
     }
 };

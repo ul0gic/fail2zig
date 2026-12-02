@@ -6,6 +6,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
+const consumer_runtime = @import("../runtime/consumer_runtime.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const pipeline = @import("../source/record_pipeline.zig");
 const native_banip = @import("../config/banip.zig");
@@ -168,11 +169,13 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                 }
             }
+            publishDnsHolds(self);
             if (try self.retireRemovedJail()) return;
             try self.advanceDisabledJails();
             try applyBanLists(self);
             const now_ms = monotonic(self);
             try self.expireIgnoreEntries(now_ms);
+            self.retrySelfAddresses(now_ms);
             const committed = self.gate.snapshot().committed_records;
             const quiet = view_idle and !self.effect_backlog and self.history_caught_up and !self.maintenance_progress and committed == self.last_committed_records;
             const slow_due = self.published_pool.pending or !quiet or now_ms -| (self.last_slow_tick_ms orelse 0) >= quiet_interval_ms;
@@ -267,6 +270,37 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             if (comptime build_options.diag) diag_mod.ingestBacklog(self.jails);
             if (comptime build_options.diag) self.store.diagSweep(self.clock.wallUs());
+        }
+
+        // Holds: A jail's dns_hold changes only under the coordinator mutex, so a status capture never reads a half-copied path.
+        fn publishDnsHolds(self: *Coordinator) void {
+            var found: [daemon.max_jails * daemon.max_sources_per_jail]consumer_runtime.Hold = undefined;
+            const count = if (self.dns) |resolver| resolver.holds(&found) else 0;
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
+            for (self.jails) |*jail| {
+                const hold = for (found[0..count]) |candidate| {
+                    if (std.mem.eql(u8, candidate.jail, jail.name)) break candidate;
+                } else {
+                    jail.dns_hold = null;
+                    continue;
+                };
+                const path: ?[]const u8 = if (jail.session) |session| switch (session) {
+                    .file => |file| file.sourcePath(hold.source),
+                    else => null,
+                } else null;
+                if (jail.dns_hold) |*prior| {
+                    const prior_path: ?[]const u8 = if (prior.path_len) |len| prior.path[0..len] else null;
+                    const same_path = if (path) |text| prior_path != null and std.mem.eql(u8, prior_path.?, text) else prior_path == null;
+                    if (prior.since_ms == hold.since_ms and std.mem.eql(u8, prior.cause, hold.cause) and same_path) continue;
+                }
+                jail.dns_hold = .{ .cause = hold.cause, .since_ms = hold.since_ms, .path_len = null, .path = undefined };
+                // Why: A path longer than PATH_MAX cannot be opened (open(2) ENAMETOOLONG), so a held source never has one.
+                if (path) |text| if (text.len <= jail.dns_hold.?.path.len) {
+                    @memcpy(jail.dns_hold.?.path[0..text.len], text);
+                    jail.dns_hold.?.path_len = text.len;
+                };
+            }
         }
 
         fn applyBanLists(self: *Coordinator) !void {

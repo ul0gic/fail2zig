@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Lists this host's own IPv4 and IPv6 addresses through one rtnetlink RTM_GETADDR dump.
-// Holds: Only kernel replies are parsed, every netlink length is checked against the bytes received, and at most 256 addresses are kept.
+// Holds: Only kernel replies are parsed, every netlink length is checked, and a list cut at 256 addresses or by NLM_F_DUMP_INTR says so.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -20,14 +20,16 @@ const request_sequence: u32 = 1;
 
 pub const Error = error{ KernelUnavailable, OutOfMemory };
 
+pub const Incomplete = enum { address_cap, dump_interrupted };
+
 pub const SelfAddresses = struct {
     addresses: []const IpAddress,
     count: u16,
-    truncated: bool,
+    incomplete: ?Incomplete,
 
     pub fn deinit(self: *SelfAddresses, allocator: mem.Allocator) void {
         allocator.free(self.addresses);
-        self.* = .{ .addresses = &.{}, .count = 0, .truncated = false };
+        self.* = .{ .addresses = &.{}, .count = 0, .incomplete = null };
     }
 };
 
@@ -75,7 +77,7 @@ pub fn read(allocator: mem.Allocator) Error!SelfAddresses {
 
     var list: std.ArrayListUnmanaged(IpAddress) = .empty;
     errdefer list.deinit(allocator);
-    var truncated = false;
+    var incomplete: ?Incomplete = null;
 
     while (true) {
         const received = try receive(fd, buffer);
@@ -88,17 +90,19 @@ pub fn read(allocator: mem.Allocator) Error!SelfAddresses {
             if (length < header_bytes or length > tail.len) return error.KernelUnavailable;
             offset += @min(alignMessage(length), tail.len);
             if (header.seq != request_sequence) continue;
+            // Why: NLM_F_DUMP_INTR marks a dump whose address list changed while it ran (include/uapi/linux/netlink.h): it may omit some.
+            if (header.flags & linux.NLM_F_DUMP_INTR != 0) incomplete = .dump_interrupted;
             switch (header.type) {
                 .DONE => {
                     const count: u16 = @intCast(list.items.len);
-                    return .{ .addresses = try list.toOwnedSlice(allocator), .count = count, .truncated = truncated };
+                    return .{ .addresses = try list.toOwnedSlice(allocator), .count = count, .incomplete = incomplete };
                 },
                 .ERROR => return error.KernelUnavailable,
                 .RTM_NEWADDR => {
                     const address = (try hostAddress(tail[header_bytes..length])) orelse continue;
                     if (contains(list.items, address)) continue;
                     if (list.items.len >= max_self_addresses) {
-                        truncated = true;
+                        if (incomplete == null) incomplete = .address_cap;
                         continue;
                     }
                     try list.append(allocator, address);
