@@ -1,4 +1,4 @@
-/* Does:  Styles the home page: the hero and its ban example, coverage, the stages, security facts, questions and the closing call to action. */
+/* Does:  Styles the home page: the hero and its ban example, coverage, the stages, security facts and questions. */
 /* Holds: Sections share the page width, the section rhythm and the section-head grid; hover styles apply only where the pointer can hover. */
 
 .hero {
@@ -272,23 +272,6 @@
   max-width: 68ch;
   color: var(--fg-body);
   line-height: 1.65;
-}
-
-.cta-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-4);
-  margin-top: var(--space-8);
-}
-
-.cta-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-2);
-  margin-top: var(--space-6);
-  color: var(--fg-dim);
-  font-size: var(--text-sm);
 }
 
 @media (max-width: 1100px) {

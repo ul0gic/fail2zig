@@ -9,8 +9,6 @@ const groups = [
     title: 'Product',
     links: [
       { label: 'Overview', href: '/' },
-      { label: 'Features', href: '/features/' },
-      { label: 'Integrations', href: '/integrations/' },
       { label: 'Why fail2zig', href: '/why/' },
       { label: 'Changelog', href: '/changelog/' },
     ],

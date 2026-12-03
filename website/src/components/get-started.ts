@@ -1,10 +1,10 @@
-// Does:  Closes the home page with the two ways to start, a new installation or a migration from fail2ban, each leading into its guide.
+// Does:  Closes a page with the two ways to start, a new installation or a migration from fail2ban, each leading into its guide.
 // Holds: The installer and inspect behavior stated here matches the installation and migration guides.
 
 import { html } from '@lightstart/light/html/core';
-import { releaseUrl, version } from '../../site.ts';
+import { releaseUrl, version } from '../site.ts';
 
-export function setup() {
+export function getStarted() {
   return html`
     <section class="section section-band" id="install" aria-labelledby="install-title">
       <div class="wrap">

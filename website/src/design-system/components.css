@@ -1,4 +1,4 @@
-/* Does:  Styles the shared pieces pages compose: buttons, eyebrow labels, the lede, text links and terminal panels. */
+/* Does:  Styles the shared pieces pages compose: buttons, eyebrow labels, the lede, text links, terminal panels and the closing call to action. */
 /* Holds: Hover styles apply only where the pointer can hover; keyboard focus always keeps the global focus ring. */
 
 .btn {
@@ -100,6 +100,23 @@
 .command-prompt {
   color: var(--fg-dim);
   user-select: none;
+}
+
+.cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-8);
+}
+
+.cta-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-top: var(--space-6);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
 }
 
 @media (hover: hover) and (pointer: fine) {

@@ -54,7 +54,6 @@ export function coverage() {
           <p class="section-links">
             <a class="text-link" href="/docs/reference/filters/">Filter reference <span aria-hidden="true">→</span></a>
             <a class="text-link" href="/docs/reference/custom-rules/">Custom rule files <span aria-hidden="true">→</span></a>
-            <a class="text-link" href="/integrations/">Integration guides <span aria-hidden="true">→</span></a>
           </p>
       </div>
     </section>

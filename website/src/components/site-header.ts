@@ -5,11 +5,9 @@ import { html, nothing } from '@lightstart/light/html/core';
 import { releaseUrl, site, version } from '../site.ts';
 
 const destinations = [
-  { href: '/features/', label: 'Features' },
-  { href: '/integrations/', label: 'Integrations' },
-  { href: '/security/', label: 'Security' },
-  { href: '/why/', label: 'Why fail2zig' },
   { href: '/docs/', label: 'Docs' },
+  { href: '/why/', label: 'Why fail2zig' },
+  { href: '/security/', label: 'Security' },
 ] as const;
 
 const changelog = { href: '/changelog/', label: 'Changelog' } as const;

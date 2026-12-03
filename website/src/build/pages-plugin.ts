@@ -7,10 +7,12 @@ import { renderToString } from '@lightstart/light/markup/core';
 import type { Plugin } from 'vite';
 import { homePage } from '../pages/home/page.ts';
 import { notFoundPage } from '../pages/not-found/page.ts';
+import { whyPage } from '../pages/why/page.ts';
 import { withMetadata } from './metadata.ts';
 
 const pages = [
   { name: 'home', url: '/', render: homePage },
+  { name: 'why', url: '/why/', render: whyPage },
   { name: 'not-found', url: '/404.html', render: notFoundPage },
 ].map((page) => ({
   ...page,
