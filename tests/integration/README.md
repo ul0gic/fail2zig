@@ -72,12 +72,8 @@ environment trick (ipset/iptables are probed by `PATH` lookup, so an empty
   `http=off`, `connect()` to the metrics port is refused before and after an
   IPC `status` round-trip that still answers.
 
-`config_diag_test.zig` covers the matching `--validate-config` diagnostics:
-`metrics_port = 0` → `InvalidValue` at `line:col` plus the
-`set metrics_enabled = false` hint; `firewall = "bogus"` in `[global]` →
-`InvalidValue (key 'firewall' in [global])` at `line:col` with no hint; a
-forced `firewall = "ipset"` + `metrics_enabled = false` validates and echoes
-`config: firewall=ipset`.
+Configuration diagnostics for `--validate-config` are contract tests in
+`tests/contract/configuration/`.
 
 ## Skip semantics
 

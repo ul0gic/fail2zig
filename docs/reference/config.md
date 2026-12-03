@@ -612,7 +612,9 @@ described under [log watching](../architecture/log-watching.md#malformed-file-en
 `backend` is a deprecated source alias accepted in defaults/jails: `systemd`
 maps to `journald`; `auto`, `polling`, `pyinotify` and `gamin` map to `auto`.
 Using both `source` and `backend` in one section is an error. It never chooses
-the firewall backend.
+the firewall backend. Each section that uses `backend` logs one warning, at
+`--validate-config` and at start: `config: [<section>] 'backend' is a deprecated
+fail2ban compatibility alias; use source = "<source>"`.
 
 `native_ingestion` defaults to true; `false` fails validation with
 `NativeIngestionRequired`. `compatibility_manifest` (`[global]`, a string) and

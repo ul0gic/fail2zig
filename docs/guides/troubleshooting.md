@@ -101,9 +101,12 @@ file**. Deleting it discards every ban, every read position and the history.
 | `RestoreRequired` | A record commit was rolled back and the pipeline could not resume. | Restart once. If it repeats, collect a support bundle and report it. |
 | `Interrupted` | A storage step at start exceeded its work limit. v0.4.11 did this when it put thousands of bans back into the kernel. | On v0.4.11, install 0.4.12 or later and start the service; it resumes from the same state. On a later release, restart once; if it repeats, collect a support bundle and report it. |
 
-A `state_file` on tmpfs or under `/run` logs
-`state will not survive restart; use /var/lib/fail2zig` as a warning. The daemon
-starts, and every reboot then begins from empty state.
+A `state_file` under `/run/` or in a tmpfs directory logs
+`persist: state_file '<path>' is on volatile storage (tmpfs or /run): state will
+not survive restart; use /var/lib/fail2zig` as a warning, both at
+`--validate-config` and at start. Validation still exits 0, the daemon starts,
+and every reboot then begins from empty state. A `state_file` on persistent
+storage logs no such warning.
 
 ### Sockets
 

@@ -134,6 +134,14 @@ states. Inspect storage and enforcement causes when the daemon is degraded.
 Check protection knowledge age, pending bans and overdue removals. A stale or
 degraded status is not confirmation of current kernel protection.
 
+`config --output json` returns an object with `jails` and `global`. Each `jails`
+entry is the jail's effective policy after defaults and overrides: `name`,
+`enabled`, `filter`, `source`, `logpath`, `maxretry`, `findtime` and `bantime`,
+`bantime_permanent`, `banaction`, `ignoreip`, `history_max_matches` and
+`history_max_matches_inherited`. `findtime` and `bantime` are whole seconds, so
+`bantime = "1h30m"` reads `5400`; a permanent ban time reads `bantime` `0` with
+`bantime_permanent` `true`. `banaction` is the enforcing backend or `log-only`.
+
 `status` table output adds `State file: <bytes> (<pages> pages of <max_pages>)`,
 where `<max_pages>` is SQLite's limit of 278,528 pages, `Used pages: <used_pages> of
 <pages> allocated` (pages in use, excluding the free pages the file keeps for reuse;

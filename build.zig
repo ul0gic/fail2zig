@@ -202,7 +202,6 @@ pub fn build(b: *std.Build) void {
     const integration_files = [_]IntegrationFile{
         .{ .name = "startup_failclosed", .path = "tests/integration/startup_failclosed_test.zig", .release_local = true },
         .{ .name = "native_daemon", .path = "tests/integration/native_daemon_test.zig", .release_local = true },
-        .{ .name = "config_diag", .path = "tests/integration/config_diag_test.zig", .release_local = false },
         .{ .name = "no_backend", .path = "tests/integration/no_backend_test.zig", .release_local = true },
         .{ .name = "cli_entry", .path = "tests/integration/cli_entry_test.zig", .release_local = true },
         .{ .name = "reload", .path = "tests/integration/reload_test.zig", .release_local = true },
@@ -239,8 +238,6 @@ pub fn build(b: *std.Build) void {
             const smoke_install = b.addInstallArtifact(smoke, .{ .dest_sub_path = "smoke-tests" });
             b.step("build-smoke-tests", "Build the smoke check without executing it").dependOn(&smoke_install.step);
         }
-        if (std.mem.eql(u8, f.name, "config_diag"))
-            b.step("test-config-diag", "Run configuration diagnostic entry-point tests").dependOn(&run.step);
         if (std.mem.eql(u8, f.name, "no_backend"))
             b.step("test-no-backend", "Run native backend selection and fail-closed integration tests").dependOn(&run.step);
         if (std.mem.eql(u8, f.name, "admin")) {
