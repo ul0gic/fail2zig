@@ -102,4 +102,33 @@ Proof.run "CTL-120" do
       end
     end
   end
+
+  holds "refused: with 210 offenders arriving at 4 per second, a ban takes over 10 seconds to reach the kernel or health drops" do
+    fixture = firewall_fixture("nftables", name: "steady")
+    require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start steady fixture")
+    offenders = Array.new(210) { |n| "198.18.0.#{n + 1}" }
+    appended = {}
+    seen = {}
+    unhealthy = []
+    clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+    observe = lambda do
+      now = clock.call
+      (firewall_peers(fixture) & offenders).each { |peer| seen[peer] ||= now }
+      state = firewall_status(fixture)
+      unhealthy << state.values_at("storage", "knowledge") unless state.values_at("storage", "knowledge") == %w[healthy fresh]
+    end
+    offenders.each do |peer|
+      firewall_failures fixture.fetch(:live), [peer]
+      appended[peer] = clock.call
+      observe.call if appended.size % 4 == 0
+      sleep 0.25
+    end
+    wait_until(15, "every steady-arrival ban in the kernel") do
+      observe.call
+      seen.size == offenders.size
+    end
+    worst = offenders.map { |peer| seen.fetch(peer) - appended.fetch(peer) }.max
+    [worst <= 10 && unhealthy.empty?, format("%d of 210 installed; slowest observed %.2f s after its log line; unhealthy samples %s",
+                                             seen.size, worst, unhealthy.first(3).inspect)]
+  end
 end

@@ -64,8 +64,7 @@ jobs:
         run: bash .github/scripts/release_test.sh
       - name: Lint scripts
         run: |
-          shellcheck -S warning tests/tools/*.sh tests/qualification/*.sh tests/qualification/acceptance/*/*.sh \
-            .github/scripts/*.sh scripts/install.sh
+          shellcheck -S warning .github/scripts/*.sh scripts/install.sh
       - name: Check Ruby syntax
         run: |
           status=0

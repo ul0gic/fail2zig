@@ -56,6 +56,6 @@ clean:
 	rm -rf zig-out .zig-cache
 
 lint: fmt-check
-	shellcheck -S warning tests/tools/*.sh tests/qualification/*.sh tests/qualification/acceptance/*/*.sh scripts/install.sh .github/scripts/*.sh
+	shellcheck -S warning scripts/install.sh .github/scripts/*.sh
 	yamllint -c .yamllint .github/workflows/
 	yamllint -d '{extends: .yamllint, rules: {line-length: disable}}' .github/ISSUE_TEMPLATE/

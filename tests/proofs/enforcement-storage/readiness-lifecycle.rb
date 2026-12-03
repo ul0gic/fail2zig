@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves READY follows admission and recovery, reload and stop are announced, and a start that fails admission never claims READY.
+# Does:  Proves READY follows admission and recovery with bounded extensions, announced reload and stop, and no READY from a failed start.
 # Holds: Every daemon is a log-only transient unit in its own network namespace with a proof-owned notification socket.
 
 require "json"
@@ -81,15 +81,26 @@ Proof.run "CTL-066" do
     [state["state"] == "log-only" && state["storage"] == "healthy", "state #{state["state"]}, storage #{state["storage"]}"]
   end
 
-  holds "accepted: after a restart on a state with a decision, READY=1 comes with the decision recovered" do
-    File.write log, failure * 3, mode: "a"
-    wait_until(10, "the decision") { status_json(socket).fetch("decisions_total", 0) >= 1 }
-    command "systemctl", "stop", unit
+  restart_sent = []
+  holds "accepted: after a restart on a state with 400 decisions, READY=1 comes once with every decision recovered" do
+    peers = Array.new(400) { |n| "198.18.#{n / 250}.#{n % 250 + 1}" }
+    File.write log, peers.map { |peer| "Failed password for root from #{peer} port 50022 ssh2\n" * 3 }.join, mode: "a"
+    wait_until(30, "400 decisions") { status_json(socket).fetch("decisions_total", 0) >= 400 }
+    command "systemctl", "stop", unit, seconds: 20
     before = messages.call.size
     unit = launch.call("restarted", config)
-    wait_until(15, "READY=1 after the restart") { messages.call.drop(before).any? { |m| m.include?("READY=1") } }
+    wait_until(30, "READY=1 after the restart") { messages.call.drop(before).any? { |m| m.include?("READY=1") } }
     decisions = status_json(socket).fetch("decisions_total", 0)
-    [decisions == 1, "decisions #{decisions} at READY"]
+    restart_sent = messages.call.drop(before)
+    ready = restart_sent.count { |m| m.include?("READY=1") }
+    [decisions == 400 && ready == 1, "decisions #{decisions} at READY; READY=1 sent #{ready} times"]
+  end
+
+  holds "refused: a restart reaches READY without a startup extension and its step, or extends past 30 seconds" do
+    first_ready = restart_sent.index { |m| m.include?("READY=1") }.to_i
+    extensions = restart_sent.first(first_ready).filter_map { |m| m[/EXTEND_TIMEOUT_USEC=(\d+) STATUS=(\S.*)/] && [$1.to_i, $2] }
+    bounded = extensions.all? { |usec, _| usec.between?(1, 30_000_000) }
+    [!extensions.empty? && bounded, "extensions before READY #{extensions.inspect[0, 160]}"]
   end
 
   holds "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1" do

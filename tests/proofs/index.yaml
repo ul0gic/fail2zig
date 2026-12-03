@@ -554,7 +554,8 @@ proofs:
     cases:
       - "refused: a start that fails admission claiming READY"
       - "accepted: READY=1 is sent once admission completes, and status answers at that moment"
-      - "accepted: after a restart on a state with a decision, READY=1 comes with the decision recovered"
+      - "accepted: after a restart on a state with 400 decisions, READY=1 comes once with every decision recovered"
+      - "refused: a restart reaches READY without a startup extension and its step, or extends past 30 seconds"
       - "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1"
       - "refused: an invalid configuration on SIGHUP announcing a reload"
       - "accepted: SIGTERM sends STOPPING=1, exits 0 and removes the control socket"
@@ -1567,4 +1568,5 @@ proofs:
       - "refused: a confirmed iptables ban lets the banned IPv6 source connect"
       - "accepted: while 2001:db8::142 is banned on iptables, 2001:db8::143 still connects"
       - "accepted: unban on iptables lets the IPv6 source connect again"
+      - "refused: with 210 offenders arriving at 4 per second, a ban takes over 10 seconds to reach the kernel or health drops"
     also_proven_by: null

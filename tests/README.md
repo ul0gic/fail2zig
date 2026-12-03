@@ -13,8 +13,8 @@ Each folder answers one question:
 - `proofs/`: each threat-model control holds, including against the attacks it must refuse. Runs on the lab target; see its README.
 - `fuzz/`: the parsers of untrusted bytes survive hostile input. Runs on a development host.
 - `dast/`: the running daemon survives hostile use of its interfaces. Runs on the lab target.
-- `qualification/`: release gate, sustained load and the largest supported state. Runs on the lab target.
-- `tools/`: developer tooling, not tests: `local-ci` (the local CI run), `diag/` (diagnostic runs), the state fixture generator, the effect recovery verifier, the system-call probe and the manual `ssh_brute.sh`.
+- `qualification/`: the release gate and the sustained-load run. Runs on a disposable lab host.
+- `tools/`: the state fixture generator, a Zig tool built against the engine's store.
 
 Proofs, fuzzing, hostile-use runs, qualification and load run on purpose, on the
 host each names; they are not part of hosted CI.
