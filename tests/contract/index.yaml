@@ -1,0 +1,26 @@
+contracts:
+  - id: configuration-diagnostics
+    name: Configuration diagnostics
+    script: configuration/diagnostics.rb
+    docs:
+      - docs/reference/config.md#file-format-and-permissions
+      - docs/reference/config.md#validation-errors
+      - docs/guides/troubleshooting.md#configuration
+      - docs/man/fail2zig.1#L1699
+
+  - id: configuration-compatibility
+    name: Configuration compatibility
+    script: configuration/compatibility.rb
+    docs:
+      - docs/reference/config.md#backend-deprecated
+      - docs/reference/config.md#state-and-resource-limits
+      - docs/reference/config.md#firewall
+      - docs/reference/cli-fail2zig.md#run-the-daemon
+
+  - id: configuration-durations
+    name: Configuration durations
+    script: configuration/durations.rb
+    docs:
+      - docs/reference/config.md#duration-strings
+      - docs/reference/cli-fail2zig-client.md#status-and-inspection
+      - docs/reference/api.md#apistatus
