@@ -32,12 +32,12 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: bash .github/scripts/ci-select.sh
+        run: python3 .github/scripts/ci.py select
 
   lint:
-    name: Source and workflow checks
+    name: Source checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -47,42 +47,26 @@ jobs:
         id: zig
         with:
           cache: "false"
-      - name: Check formatting
+      - name: Lint
         env:
           F2Z_ZIG: ${{ steps.zig.outputs.executable }}
-        run: '"$F2Z_ZIG" fmt --check build.zig build.zig.zon engine/ client/ shared/ tests/'
-      - name: Install lint tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck yamllint ruby
-      - name: Check whitespace and YAML
-        run: |
-          git diff --check HEAD^1 HEAD --
-          yamllint -c .yamllint .github/workflows/ .github/actions/
-          yamllint -d '{extends: .yamllint, rules: {line-length: disable}}' .github/ISSUE_TEMPLATE/
-      - name: Test release failure handling
-        run: bash .github/scripts/release_test.sh
-      - name: Lint scripts
-        run: |
-          shellcheck -S warning .github/scripts/*.sh scripts/install.sh
-      - name: Check Ruby syntax
-        run: |
-          status=0
-          while IFS= read -r -d '' file; do
-            ruby -c "$file" > /dev/null || status=1
-          done < <(find tests -name '*.rb' -print0)
-          exit "$status"
-      - name: Workflow security analysis
+        run: python3 .github/scripts/ci.py lint --base HEAD^1
+
+  workflows:
+    name: Workflow security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: actionlint and zizmor
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/workflow-lint.sh
-      - name: Verify source license headers
-        run: |
-          missing=$(find engine client shared tests build.zig -type f -name '*.zig' -exec grep -L 'SPDX-License-Identifier' {} +)
-          if [ -n "$missing" ]; then printf '%s\n' "$missing"; exit 1; fi
+        run: python3 .github/scripts/ci.py workflows
 
-  test:
-    name: Product qualification
+  build:
+    name: Build (${{ matrix.target }})
     needs: select
     if: needs.select.outputs.full == 'true'
     runs-on: ubuntu-24.04
@@ -90,99 +74,69 @@ jobs:
     env:
       # Why: Zig keeps its build runner, libc and compiler_rt builds in the global cache, so it lives inside the cached .zig-cache.
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache/global
-    outputs:
-      source_tree: ${{ steps.candidate.outputs.source_tree }}
-      binary_sha256: ${{ steps.candidate.outputs.binary_sha256 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-linux-musl, aarch64-linux-musl]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-zig
         id: zig
-      - name: Build candidate
+        with:
+          target: ${{ matrix.target }}
+      - name: Build and check the executable
         env:
           F2Z_ZIG: ${{ steps.zig.outputs.executable }}
-        run: |
-          "$F2Z_ZIG" build install -Dtarget=x86_64-linux-musl -Dcpu=baseline -Doptimize=ReleaseSafe -Dstrip=true -j2 --summary all
-          sha256sum zig-out/bin/fail2zig > "$RUNNER_TEMP/tested-binary.sha256"
-      - name: Install Ruby
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ruby
-      - name: Contract tests
-        env:
-          F2Z_BIN: ${{ github.workspace }}/zig-out/bin/fail2zig
-        run: ruby tests/contract/run.rb
-      - name: Record tested candidate
-        id: candidate
-        run: |
-          sha256sum --check --strict "$RUNNER_TEMP/tested-binary.sha256"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir ci-candidate
-          cp zig-out/bin/fail2zig ci-candidate/fail2zig
-          (cd ci-candidate && sha256sum fail2zig > SHA256SUMS)
-          digest=$(cut -d ' ' -f 1 ci-candidate/SHA256SUMS)
-          printf 'source_tree=%s\nbinary_sha256=%s\n' "$(git rev-parse 'HEAD^{tree}')" "$digest" >> "$GITHUB_OUTPUT"
-          printf 'Tested x86_64 SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+          TARGET: ${{ matrix.target }}
+        run: python3 .github/scripts/ci.py build --target "$TARGET" --out zig-out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tested-x86_64-${{ github.run_attempt }}
-          path: ci-candidate/
+          name: fail2zig-${{ matrix.target }}
+          path: zig-out/bin/fail2zig
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 30
+          overwrite: true
+
+  contract:
+    name: Contract tests
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fail2zig-x86_64-linux-musl
+          path: candidate
+      - name: Run the contract tests against the built executable
+        run: |
+          chmod 0755 candidate/fail2zig
+          python3 .github/scripts/ci.py contract --binary candidate/fail2zig
 
   ci-result:
     name: CI result
     if: always()
-    needs: [select, lint, test]
+    needs: [select, lint, workflows, build, contract]
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
       - name: Require every selected check to pass
         env:
           SELECT: ${{ needs.select.result }}
           LINT: ${{ needs.lint.result }}
+          WORKFLOWS: ${{ needs.workflows.result }}
           FULL: ${{ needs.select.outputs.full }}
-          TEST: ${{ needs.test.result }}
+          BUILD: ${{ needs.build.result }}
+          CONTRACT: ${{ needs.contract.result }}
         run: |
           test "$SELECT" = success
           test "$LINT" = success
-          case "$FULL:$TEST" in true:success|false:skipped) ;; *) exit 1 ;; esac
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Record qualification
-        env:
-          FULL: ${{ needs.select.outputs.full }}
-          TESTED_TREE: ${{ needs.test.outputs.source_tree }}
-          BINARY_SHA256: ${{ needs.test.outputs.binary_sha256 }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          actual=$(git rev-parse HEAD)
-          tree=$(git rev-parse 'HEAD^{tree}')
-          test "$actual" = "$GITHUB_SHA"
-          route=docs
-          if [ "$FULL" = true ]; then
-            route=full
-            test "$TESTED_TREE" = "$tree"
-            [[ $BINARY_SHA256 =~ ^[0-9a-f]{64}$ ]]
-          fi
-          jq -n --arg repository "$GITHUB_REPOSITORY" --arg source "$actual" --arg tree "$tree" \
-            --arg event "$GITHUB_EVENT_NAME" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
-            --arg pr "$PR_NUMBER" --arg head "$PR_HEAD" --arg base "$PR_BASE" --arg route "$route" \
-            --arg binary "$BINARY_SHA256" \
-            '{schema:2, repository:$repository, workflow:".github/workflows/ci.yml", source_commit:$source,
-              source_tree:$tree, event:$event, run_id:$run, run_attempt:$attempt, pull_request:$pr,
-              head_commit:$head, base_commit:$base, route:$route, binary_sha256:$binary}' > qualification.json
-          sha256sum qualification.json > qualification.sha256
-          cat qualification.sha256 >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ci-qualification-${{ github.run_attempt }}
-          path: |
-            qualification.json
-            qualification.sha256
-          if-no-files-found: error
-          retention-days: 90
+          test "$WORKFLOWS" = success
+          case "$FULL:$BUILD:$CONTRACT" in
+            true:success:success|false:skipped:skipped) ;;
+            *) echo "full=$FULL build=$BUILD contract=$CONTRACT"; exit 1 ;;
+          esac

@@ -57,11 +57,11 @@ your PR's verification notes; a hosted test pass does not prove live firewall
 enforcement on every supported architecture.
 
 Local checks are optional conveniences, not substitutes for required CI.
-PR CI owns source, security and product qualification; ordinary merges do not
-repeat it. Full PR runs publish a tested x86_64 candidate and SHA-256. Release
-workflows build the five targets in GitHub and publish the verified package after
-approval. See [CI and releases](docs/operations/releases.md) for selection, kernel
-coverage, hashes and the release procedure.
+PR CI is the gate: it checks the source and workflows, builds the x86_64 and
+aarch64 executables and runs the contract tests against the x86_64 one. A merge
+that sets a new version publishes the release. See
+[CI and releases](docs/operations/releases.md) for what each job checks and how a
+release is made.
 
 ## Filing an issue
 
