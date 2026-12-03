@@ -58,7 +58,7 @@ export function pagesPlugin(): Plugin {
         if (page === undefined) {
           return document;
         }
-        const markup = renderToString(page.render(), { markers: false });
+        const markup = renderToString(page.render());
         return withMetadata(
           document.replace('<!-- page -->', () => markup),
           page.url,
