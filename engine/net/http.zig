@@ -7,6 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const sys = @import("shared").sys;
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const posix = std.posix;
 const linux = std.os.linux;
 
@@ -15,7 +16,8 @@ const EventLoop = event_loop_mod.EventLoop;
 
 pub const max_clients: usize = 16;
 pub const max_request_bytes: usize = 8 * 1024;
-pub const max_response_bytes: usize = 64 * 1024;
+// Why: A diag build adds about 40 KiB of f2z_diag series to /metrics, which a 64 KiB body cannot hold beside the product metrics.
+pub const max_response_bytes: usize = if (build_options.diag) 256 * 1024 else 64 * 1024;
 
 pub const client_read_deadline_ms: i64 = 5_000;
 
