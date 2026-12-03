@@ -1,0 +1,860 @@
+---
+import BaseLayout from '@/layouts/BaseLayout.astro';
+import { pageSchema } from '@/lib/page-schema';
+import { ENGINE_VERSION } from '@/lib/version';
+
+const title = 'fail2zig · features';
+const description =
+  'Configure log filters, ban thresholds and repeat-offender rules. Enforce IPv4 and IPv6 bans, retain state across restarts, and inspect bans from the command line.';
+const pageUrl = new URL('/features/', Astro.site ?? Astro.url);
+const sections = [
+  { id: 'detect-title', label: 'Detection' },
+  { id: 'policy-title', label: 'Ban policy' },
+  { id: 'enforce-title', label: 'Firewall & recovery' },
+  { id: 'inspect-title', label: 'Daily commands' },
+];
+const { page, breadcrumbs } = pageSchema(pageUrl, title, description);
+const featuresPage = {
+  ...page,
+  hasPart: sections.map(({ id, label }) => ({
+    '@type': 'WebPageElement',
+    '@id': `${pageUrl.href}#${id}`,
+    url: `${pageUrl.href}#${id}`,
+    name: label,
+    isPartOf: { '@id': page['@id'] },
+  })),
+};
+const commands = [
+  {
+    task: 'Check daemon health',
+    detail: 'Protection, storage, backend status and missing configured log paths.',
+    command: 'fail2zig status --details',
+  },
+  {
+    task: 'Check log sources',
+    detail: 'Jail state, source health and configured mode.',
+    command: 'fail2zig jails --details',
+  },
+  {
+    task: 'List active bans',
+    detail: 'Addresses, ban origins and retained log lines that triggered detection.',
+    command: 'sudo fail2zig list --details',
+  },
+  {
+    task: 'Review recent history',
+    detail: 'The latest 20 retained events for the SSH jail, including matched lines when retained.',
+    command: 'sudo fail2zig history --jail sshd --limit 20 --details',
+  },
+  {
+    task: 'Inspect firewall entries',
+    detail: 'The latest stored inspection of rules owned by fail2zig.',
+    command: 'sudo fail2zig firewall show --details',
+  },
+  {
+    task: 'Use JSON in scripts',
+    detail: 'Read status as structured data.',
+    command: 'fail2zig status --output json',
+  },
+];
+const installationUrl = `https://github.com/ul0gic/fail2zig/blob/v${ENGINE_VERSION}/docs/operations/installation.md`;
+---
+
+<BaseLayout title={title} description={description} activeNav="/features" jsonLd={[featuresPage, breadcrumbs]}>
+  <div class="features-page">
+    <header class="feature-hero">
+      <div class="feature-wrap">
+        <p class="eyebrow-label">Features</p>
+        <h1>Detection, ban rules,<br><span>and firewall control.</span></h1>
+        <p class="intro">
+          Choose which logs to watch, when to ban an address, and how long the ban lasts. Review matches before enabling
+          enforcement and inspect the results from the command line.
+        </p>
+        <nav class="section-nav" aria-label="Feature sections">
+          {sections.map(({ id, label }) => (
+            <a href={`#${id}`}>
+              {label}
+              <span aria-hidden="true">↓</span>
+            </a>
+          ))}
+        </nav>
+      </div>
+    </header>
+
+    <section class="feature-section" aria-labelledby="detect-title">
+      <div class="feature-wrap detection-layout">
+        <div>
+          <p class="eyebrow-label">Detection</p>
+          <h2 id="detect-title">Match failures in your service logs.</h2>
+          <p class="section-lede">
+            Built-in filters extract client addresses from supported authentication failures, web probes and mail
+            rejections.
+          </p>
+          <a class="feature-link" href="/integrations">Find supported services <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="capability-list">
+          <article>
+            <h3>File and journal input</h3>
+            <p>
+              Read service log files, or use SSH journal input with configured executable paths to identify trusted log
+              sources.
+            </p>
+            <a class="feature-link" href="/docs/architecture/log-watching"
+              >Log sources and rotation <span aria-hidden="true">→</span></a
+            >
+          </article>
+          <article>
+            <h3>Custom rules and offline testing</h3>
+            <p>
+              Define supported matching patterns in JSON. Use <code>fail2zig rule-test</code> to check sample log lines
+              before enabling a rule.
+            </p>
+            <a class="feature-link" href="/docs/reference/filters"
+              >Filters and custom rules <span aria-hidden="true">→</span></a
+            >
+          </article>
+          <article>
+            <h3>Port-scan events</h3>
+            <p>Use PortSentry as a sensor and let fail2zig apply ban policy to its recorded scan events.</p>
+            <a class="feature-link" href="/docs/guides/portsentry"
+              >Set up PortSentry <span aria-hidden="true">→</span></a
+            >
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="feature-section raised-section" aria-labelledby="policy-title">
+      <div class="feature-wrap">
+        <div class="section-heading">
+          <p class="eyebrow-label">Ban policy</p>
+          <h2 id="policy-title">Set the threshold for each jail.</h2>
+          <p class="section-lede">
+            A jail connects a log source and filter to a ban policy. Give SSH, web and mail services their own
+            thresholds and durations.
+          </p>
+        </div>
+        <div class="policy-example">
+          <div class="code-panel">
+            <div class="panel-caption">SSH policy excerpt</div>
+            <pre><code><span class="code-key">[jails.sshd]</span>
+maxretry = <span class="code-value">3</span>
+findtime = <span class="code-value">"10m"</span>
+bantime  = <span class="code-value">"1h"</span></code></pre>
+            <p class="code-note">
+              Policy settings for a configured SSH jail. The complete example includes the log source and filter.
+            </p>
+            <a class="feature-link" href="/docs/guides/example-jail-config"
+              >See the complete configuration <span aria-hidden="true">→</span></a
+            >
+          </div>
+          <div class="policy-explanation">
+            <p class="example-label">With this policy</p>
+            <p class="policy-summary">Three failures within ten minutes trigger a one-hour ban.</p>
+            <dl class="policy-values">
+              <div>
+                <dt><code>maxretry</code></dt>
+                <dd>Matches from an address needed to trigger a ban.</dd>
+              </div>
+              <div>
+                <dt><code>findtime</code></dt>
+                <dd>The time window used to count those matches.</dd>
+              </div>
+              <div>
+                <dt><code>bantime</code></dt>
+                <dd>How long the address stays banned.</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+        <div class="policy-options">
+          <article>
+            <h3>Exclude trusted addresses</h3>
+            <p>
+              Use <code>ignoreip</code> to exclude addresses and networks from bans. Keep loopback entries when setting
+              your own list.
+            </p>
+          </article>
+          <article>
+            <h3>Review before enforcing</h3>
+            <p>
+              Set <code>enforce = false</code> for log-only operation. Review matches before allowing the jail to change
+              firewall rules.
+            </p>
+          </article>
+          <article>
+            <h3>Track repeat offenders across services</h3>
+            <p>
+              The <code>recidive</code> filter counts confirmed bans from other jails, so repeated bans across services
+              can trigger a longer ban.
+            </p>
+          </article>
+        </div>
+        <details class="escalation">
+          <summary>Increase ban durations for repeat offenses <span aria-hidden="true">+</span></summary>
+          <div class="escalation-content">
+            <div>
+              <p>
+                This example doubles repeat-offense ban durations, up to one week. Add these settings to the jail
+                policy.
+              </p>
+              <a class="feature-link" href="/docs/reference/config#defaults"
+                >All escalation settings <span aria-hidden="true">→</span></a
+              >
+            </div>
+            <pre><code>bantime_increment_enabled = true
+bantime_increment_multiplier = 1
+bantime_increment_factor = 2
+bantime_increment_formula = "exponential"
+bantime_increment_max_bantime = "1w"
+bantime_increment_jitter = "0s"</code></pre>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="feature-section" aria-labelledby="enforce-title">
+      <div class="feature-wrap">
+        <div class="section-heading">
+          <p class="eyebrow-label">Firewall &amp; recovery</p>
+          <h2 id="enforce-title">Apply bans. Keep their state across restarts.</h2>
+        </div>
+        <div class="enforcement-grid">
+          <article>
+            <h3>IPv4 and IPv6 bans</h3>
+            <p>
+              Choose nftables, iptables or ipset. The nftables backend communicates directly with the kernel without the
+              <code>nft</code> command.
+            </p>
+            <a class="feature-link" href="/docs/architecture/netlink-interop"
+              >Firewall backends <span aria-hidden="true">→</span></a
+            >
+          </article>
+          <article>
+            <h3>Check firewall changes</h3>
+            <p>
+              fail2zig records planned changes, applies them and checks the result. Failed or uncertain changes remain
+              visible in its status.
+            </p>
+            <a class="feature-link" href="/docs/reference/cli-fail2zig-client#status-and-inspection"
+              >Inspect enforcement status <span aria-hidden="true">→</span></a
+            >
+          </article>
+          <article>
+            <h3>Resume after restart</h3>
+            <p>
+              SQLite retains log positions, pending work, ban expiry times and history. Restarting restores unexpired
+              bans with their original deadlines.
+            </p>
+            <a class="feature-link" href="/docs/architecture/memory-model"
+              >Stored state and recovery <span aria-hidden="true">→</span></a
+            >
+          </article>
+          <article>
+            <h3>Pause when storage fails</h3>
+            <p>
+              If required storage fails, affected log processing pauses while existing bans are retained. Status reports
+              the problem so you can address it.
+            </p>
+            <a class="feature-link" href="/docs/architecture/memory-model#exhaustion-and-recovery"
+              >Resource limits and failures <span aria-hidden="true">→</span></a
+            >
+          </article>
+        </div>
+        <aside class="scope-note">
+          <strong>Host firewall scope</strong>
+          <p>
+            Automatic bans cover the source address across host ports and protocols in the daemon’s network namespace.
+            Blocking host INPUT traffic does not also protect Docker’s forwarded traffic.
+          </p>
+        </aside>
+      </div>
+    </section>
+
+    <section class="feature-section raised-section" aria-labelledby="inspect-title">
+      <div class="feature-wrap">
+        <div class="section-heading">
+          <p class="eyebrow-label">Daily commands</p>
+          <h2 id="inspect-title">Check health, bans and history.</h2>
+          <p class="section-lede">
+            Administration uses the same <code>fail2zig</code> binary. These commands query a running daemon; commands
+            shown with <code>sudo</code> read administrative data.
+          </p>
+        </div>
+        <div class="command-list">
+          {commands.map(({ task, detail, command }, index) => (
+            <div class="command-row">
+              <div class="command-description">
+                <h3>{task}</h3>
+                <p>{detail}</p>
+              </div>
+              <div class="command-action">
+                <div class="command-field">
+                  <code>{command}</code>
+                  <button
+                    type="button"
+                    class="copy-command"
+                    data-copy={command}
+                    aria-label={`Copy command: ${task.toLowerCase()}`}
+                    aria-describedby={`copy-status-${index}`}
+                  >
+                    Copy
+                  </button>
+                </div>
+                <p class="copy-status" id={`copy-status-${index}`} role="status" aria-live="polite"></p>
+              </div>
+            </div>
+          ))}
+        </div>
+        <p class="inspection-note">
+          Matched lines depend on
+          <a href="/docs/reference/config#matched-lines-in-history"><code>history_max_matches</code></a>. Configured
+          bans and entries whose text was pruned have no matched line; setting retention to zero hides the lines.
+        </p>
+        <p class="inspection-note">
+          <code>firewall show</code> reports the latest stored inspection; it does not request a fresh check. Check its
+          age and status. The output does not prove that packets are blocked across the full network path.
+        </p>
+        <div class="operations-links">
+          <a class="feature-link" href="/docs/reference/cli-fail2zig-client"
+            >Command reference <span aria-hidden="true">→</span></a
+          >
+        </div>
+      </div>
+    </section>
+
+    <section class="feature-close" aria-labelledby="next-title">
+      <div class="feature-wrap close-layout">
+        <div>
+          <p class="eyebrow-label">Get started</p>
+          <h2 id="next-title">Configure your first jail.</h2>
+          <p>Use the complete example to set log sources, filters and ban rules for your server.</p>
+        </div>
+        <div class="close-actions">
+          <a class="feature-button primary" href="/docs/guides/example-jail-config"
+            >Configuration example <span aria-hidden="true">→</span></a
+          ><a class="feature-button" href={installationUrl}>Installation guide <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+  </div>
+</BaseLayout>
+
+<style>
+.features-page {
+  font-size: var(--text-base);
+  line-height: 1.65;
+}
+.feature-wrap {
+  max-width: 1280px;
+  padding-inline: var(--space-8);
+  margin-inline: auto;
+}
+.features-page :is(h1, h2, h3, p, dl, dd) {
+  margin: 0;
+}
+.features-page p {
+  color: var(--fg-body);
+}
+.features-page :is(a, button, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}
+.features-page h2 {
+  font-size: var(--text-display-3);
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+  max-width: 30ch;
+  scroll-margin-top: 96px;
+}
+.features-page h3 {
+  font-size: var(--text-xl);
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+}
+.features-page .eyebrow-label {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  margin-bottom: var(--space-4);
+}
+.feature-hero {
+  padding: var(--space-16) 0 0;
+  border-bottom: 1px solid var(--line-strong);
+}
+.feature-hero h1 {
+  font-size: var(--text-display-1);
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+.feature-hero h1 span {
+  color: var(--accent);
+}
+.intro {
+  margin-top: var(--space-6) !important;
+  max-width: 65ch;
+  font-size: var(--text-lg);
+}
+.section-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-8);
+  margin-top: var(--space-10);
+  padding-block: var(--space-5);
+  border-top: 1px solid var(--line);
+}
+.section-nav a {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding-block: var(--space-2);
+  font-size: var(--text-base);
+}
+.section-nav span {
+  color: var(--accent);
+}
+.section-nav a:hover {
+  color: var(--accent);
+}
+.feature-section {
+  padding-block: var(--space-20);
+}
+.raised-section {
+  background: var(--bg-elev);
+  border-block: 1px solid var(--line);
+}
+.section-heading {
+  margin-bottom: var(--space-10);
+}
+.section-lede {
+  margin-top: var(--space-5) !important;
+  max-width: 66ch;
+}
+.feature-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+  font-size: var(--text-base);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 5px;
+}
+.feature-link span {
+  color: var(--accent);
+}
+.feature-link:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+.detection-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-16);
+}
+.capability-list article {
+  border-top: 1px solid var(--line-strong);
+  padding-block: var(--space-6);
+}
+.capability-list article:first-child {
+  border-top: 2px solid var(--accent);
+}
+.capability-list article:last-child {
+  padding-bottom: 0;
+}
+.capability-list p {
+  margin-top: var(--space-3);
+}
+.policy-example {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border: 1px solid var(--line-strong);
+  border-top: 3px solid var(--accent);
+}
+.code-panel {
+  min-width: 0;
+  background: var(--bg-band);
+  padding: var(--space-8);
+  border-right: 1px solid var(--line-strong);
+}
+.panel-caption {
+  color: var(--fg-body);
+  font-size: var(--text-xs);
+  margin-bottom: var(--space-6);
+}
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: var(--text-sm) / 1.9 var(--mono);
+  color: var(--fg-strong);
+}
+.code-key {
+  color: var(--accent);
+}
+.code-value {
+  color: var(--fg);
+}
+.code-note {
+  font-size: var(--text-sm);
+  margin-top: var(--space-6) !important;
+  max-width: 48ch;
+}
+.policy-explanation {
+  min-width: 0;
+  padding: var(--space-8);
+}
+.features-page .example-label {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.features-page .policy-summary {
+  font-size: var(--text-3xl);
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  margin-top: var(--space-3);
+  max-width: 27ch;
+}
+.policy-values {
+  margin-top: var(--space-6) !important;
+}
+.policy-values div {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: var(--space-3);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--line);
+  font-size: var(--text-sm);
+}
+.policy-values dt {
+  color: var(--accent);
+}
+.policy-values dd {
+  color: var(--fg-body);
+}
+.policy-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-8);
+  margin-top: var(--space-10);
+}
+.policy-options p {
+  margin-top: var(--space-3);
+}
+.escalation {
+  margin-top: var(--space-8);
+  border-block: 1px solid var(--line-strong);
+}
+summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding-block: var(--space-5);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary span {
+  color: var(--accent);
+  font: var(--text-2xl) var(--mono);
+}
+details[open] summary span {
+  transform: rotate(45deg);
+}
+.escalation-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-8);
+  padding-bottom: var(--space-6);
+}
+.escalation-content pre {
+  padding: var(--space-5);
+  background: var(--bg-band);
+  font-size: var(--text-xs);
+}
+.enforcement-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-8) var(--space-16);
+}
+.enforcement-grid article {
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--line-strong);
+}
+.enforcement-grid p {
+  margin-top: var(--space-3);
+  max-width: 56ch;
+}
+.scope-note {
+  margin-top: var(--space-10);
+  padding: var(--space-5) var(--space-6);
+  background: var(--bg-elev);
+  border-left: 3px solid var(--accent);
+}
+.scope-note strong {
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.scope-note p {
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
+  max-width: 100ch;
+}
+.command-list {
+  border-top: 1px solid var(--line-strong);
+}
+.command-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  gap: var(--space-8);
+  align-items: center;
+  padding-block: var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+.command-description h3 {
+  font-size: var(--text-lg);
+}
+.command-description p {
+  font-size: var(--text-sm);
+  margin-top: var(--space-1-5);
+  max-width: 50ch;
+}
+.command-action {
+  min-width: 0;
+}
+.command-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  background: var(--bg-band);
+  border: 1px solid var(--line-strong);
+}
+.command-field code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+  color: var(--accent);
+}
+.copy-command {
+  flex: none;
+  min-width: 56px;
+  min-height: 44px;
+  padding: var(--space-2);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--fg);
+  border-radius: 2px;
+  font: var(--text-sm) var(--sans);
+  cursor: pointer;
+}
+.copy-command:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.copy-status {
+  font-size: var(--text-xs);
+  padding-top: var(--space-1-5);
+}
+.copy-status:empty {
+  display: none;
+}
+.inspection-note {
+  max-width: 90ch;
+  font-size: var(--text-sm);
+  margin-top: var(--space-6) !important;
+}
+.operations-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-8);
+}
+.feature-close {
+  padding-block: var(--space-16);
+  background: var(--bg-band);
+}
+.close-layout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10);
+}
+.close-layout p:not(.eyebrow-label) {
+  margin-top: var(--space-4);
+  max-width: 56ch;
+}
+.close-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+.feature-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  min-height: 48px;
+  padding: var(--space-3) var(--space-5);
+  font-size: var(--text-base);
+  font-weight: 500;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+}
+.feature-button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--nav-bg);
+  font-weight: 600;
+}
+.feature-button:hover {
+  border-color: var(--fg);
+}
+.feature-button.primary:hover {
+  background: var(--fg);
+}
+@media (max-width: 1100px) {
+  .detection-layout {
+    gap: var(--space-10);
+  }
+  .close-layout {
+    align-items: start;
+    flex-direction: column;
+    gap: var(--space-8);
+  }
+  .command-row {
+    grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr);
+    gap: var(--space-6);
+  }
+}
+@media (max-width: 800px) {
+  .feature-hero {
+    padding-top: var(--space-12);
+  }
+  .feature-section {
+    padding-block: var(--space-12);
+  }
+  .detection-layout,
+  .policy-example,
+  .escalation-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .code-panel {
+    border-right: 0;
+    border-bottom: 1px solid var(--line-strong);
+  }
+  .policy-options {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-6);
+  }
+  .policy-options article {
+    border-top: 1px solid var(--line);
+    padding-top: var(--space-5);
+  }
+  .enforcement-grid {
+    gap: var(--space-8);
+  }
+  .command-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+}
+@media (max-width: 540px) {
+  .feature-wrap {
+    padding-inline: var(--space-5);
+  }
+  .feature-hero h1 {
+    font-size: var(--text-display-2);
+  }
+  .intro {
+    font-size: var(--text-lg);
+  }
+  .section-nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-1) var(--space-5);
+  }
+  .section-nav a {
+    justify-content: space-between;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+  }
+  .enforcement-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .code-panel,
+  .policy-explanation {
+    padding: var(--space-6) var(--space-5);
+  }
+  .policy-values div {
+    grid-template-columns: 85px minmax(0, 1fr);
+  }
+  .features-page .policy-summary {
+    font-size: var(--text-2xl);
+  }
+  .command-field {
+    gap: var(--space-3);
+    padding: var(--space-3);
+  }
+  .scope-note {
+    padding: var(--space-4) var(--space-5);
+  }
+  .close-actions {
+    width: 100%;
+  }
+  .feature-button {
+    width: 100%;
+  }
+  .feature-close {
+    padding-block: var(--space-12);
+  }
+}
+</style>
+
+<script>
+document.querySelectorAll<HTMLButtonElement>('.features-page .copy-command').forEach((button) => {
+  button.addEventListener('click', async () => {
+    const command = button.dataset.copy;
+    const row = button.closest('.command-row');
+    const status = row?.querySelector<HTMLParagraphElement>('.copy-status');
+    const code = row?.querySelector<HTMLElement>('.command-field code');
+    if (!command || !status || !code) return;
+    let copied = false;
+    try {
+      if (window.isSecureContext && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(command);
+        copied = true;
+      }
+    } catch {
+      // Use selection-based copying when clipboard permissions are unavailable.
+    }
+    if (!copied) {
+      const selection = window.getSelection();
+      if (selection) {
+        const ranges = Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange());
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          /* Keep the command selected for manual copying. */
+        }
+        if (copied) {
+          selection.removeAllRanges();
+          ranges.forEach((previous) => selection.addRange(previous));
+        }
+      }
+    }
+    status.textContent = copied ? 'Command copied.' : 'Select the command and press Ctrl+C or ⌘C to copy.';
+  });
+});
+</script>

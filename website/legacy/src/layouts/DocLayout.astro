@@ -1,0 +1,738 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from './BaseLayout.astro';
+import DocNavigation from '@/components/DocNavigation.astro';
+import DocsSearch from '@/components/DocsSearch.astro';
+import { docsNavigation } from '@/lib/docs-navigation';
+import { DOCS_GITHUB } from '@/lib/docs-source';
+interface TocHeading {
+  depth: number;
+  slug: string;
+  text: string;
+}
+interface Props {
+  title: string;
+  description?: string | undefined;
+  activeSlug?: string | undefined;
+  tocHeadings?: TocHeading[] | undefined;
+  lastVerified?: string | undefined;
+  sourcePath?: string | undefined;
+  revision?: string | undefined;
+  jsonLd?: readonly Record<string, unknown>[];
+}
+const { title, description, activeSlug, tocHeadings, lastVerified, sourcePath, revision, jsonLd = [] } = Astro.props;
+const allDocs = await getCollection('docs');
+const navigation = docsNavigation(allDocs);
+const category = navigation.find((section) => section.items.some((item) => item.id === activeSlug))?.label;
+const ordered = navigation.flatMap((section) => section.items);
+const index = ordered.findIndex((item) => item.id === activeSlug);
+const previous = index > 0 ? ordered.at(index - 1) : undefined;
+const next = index >= 0 ? ordered.at(index + 1) : undefined;
+const showToc = Boolean(tocHeadings?.length);
+const currentRevision = revision ?? allDocs.at(0)?.data.revision;
+---
+
+<BaseLayout
+  title={title}
+  description={description}
+  activeNav={activeSlug === 'changelog' ? '/changelog' : '/docs'}
+  jsonLd={jsonLd}
+>
+  <div class:list={['doc-layout', { 'no-toc': !showToc }]}>
+    <a class="docs-skip" href="#doc-reading">Skip to documentation content</a>
+    <div class="docs-toolbar">
+      <a class="docs-brand" href="/docs/">Documentation <span>fail2zig</span></a>
+      <div class="docs-search"><DocsSearch /></div>
+    </div>
+    <details class="mobile-doc-nav">
+      <summary>Browse documentation <span aria-hidden="true">+</span></summary>
+      <div class="mobile-nav-body"><DocNavigation activeSlug={activeSlug} /></div>
+    </details>
+    <aside class="sidebar">
+      <DocNavigation activeSlug={activeSlug} />
+      {currentRevision && (
+        <a class="sidebar-source" href={`${DOCS_GITHUB}/tree/${currentRevision}/docs`}>
+          Repository docs <span aria-hidden="true">↗</span>
+        </a>
+      )}
+    </aside>
+    <article class="doc-main" id="doc-reading" tabindex="-1">
+      {activeSlug && (
+        <nav class="breadcrumb" aria-label="Breadcrumb">
+          <a href="/docs/">Docs</a>
+          <span aria-hidden="true">/</span>
+          <span>{category}</span>
+        </nav>
+      )}
+      {sourcePath && currentRevision && (
+        <div class="doc-source-meta">
+          <a href={`${DOCS_GITHUB}/blob/${currentRevision}/${sourcePath}`}>
+            Source on GitHub <span aria-hidden="true">↗</span>
+          </a>
+          <span class="source-revision">Revision {currentRevision.slice(0, 7)}</span>
+        </div>
+      )}
+      {showToc && tocHeadings && (
+        <details class="mobile-toc">
+          <summary>
+            On this page <span aria-hidden="true">+</span>
+          </summary>
+          <nav aria-label="On this page">
+            {tocHeadings.map((h) => (
+              <a href={`#${h.slug}`} class={`depth-${String(h.depth)}`}>
+                {h.text}
+              </a>
+            ))}
+          </nav>
+        </details>
+      )}
+      <div class="doc-content"><slot /></div>
+      {Astro.slots.has('actions') && (
+        <div class="doc-actions">
+          <slot name="actions" />
+        </div>
+      )}
+      {(previous ?? next) && (
+        <nav class="doc-pagination" aria-label="Adjacent documentation">
+          {previous ? (
+            <a href={previous.href}>
+              <span>← Previous</span>
+              <strong>{previous.title}</strong>
+            </a>
+          ) : (
+            <span />
+          )}
+          {next && (
+            <a href={next.href}>
+              <span>Next →</span>
+              <strong>{next.title}</strong>
+            </a>
+          )}
+        </nav>
+      )}
+      {lastVerified && (
+        <p class="doc-reviewed">
+          Source last verified: <time datetime={lastVerified}>{lastVerified}</time>
+        </p>
+      )}
+    </article>
+    {showToc && (
+      <aside class="toc">
+        <nav aria-label="On this page">
+          <h2>On this page</h2>
+          {tocHeadings?.map((h) => (
+            <a href={`#${h.slug}`} class={`depth-${String(h.depth)}`}>
+              {h.text}
+            </a>
+          ))}
+        </nav>
+      </aside>
+    )}
+  </div>
+</BaseLayout>
+<style>
+.docs-skip {
+  position: absolute;
+  left: 32px;
+  top: -100px;
+  z-index: 60;
+  padding: var(--space-3) var(--space-5);
+  background: var(--bg-elev);
+  color: var(--fg);
+  border: 1px solid var(--accent);
+}
+.docs-skip:focus {
+  top: 64px;
+}
+.doc-main {
+  scroll-margin-top: 80px;
+}
+:global(.doc-copy-buffer) {
+  position: fixed;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.doc-layout {
+  --doc-text: var(--fg-strong);
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr) 200px;
+  gap: var(--space-10);
+  max-width: 1560px;
+  margin-inline: auto;
+  padding: var(--space-8) var(--space-8) var(--space-20);
+  min-height: calc(100vh - 60px);
+}
+.doc-layout.no-toc {
+  grid-template-columns: 232px minmax(0, 960px);
+}
+.doc-main {
+  min-width: 0;
+}
+.doc-layout :global(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+.sidebar,
+.toc {
+  position: sticky;
+  top: 88px;
+  align-self: start;
+  max-height: calc(100dvh - 112px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+.sidebar {
+  padding-right: var(--space-4);
+  font-size: var(--text-sm);
+}
+.breadcrumb {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+  font: var(--text-2xs) / 1.65 var(--mono);
+  color: var(--fg-dim);
+  margin-bottom: var(--space-6);
+  overflow-wrap: anywhere;
+}
+.breadcrumb a {
+  color: var(--accent);
+}
+.doc-content {
+  font-size: var(--text-lg);
+  line-height: 1.75;
+  color: var(--doc-text);
+  overflow-wrap: break-word;
+}
+.doc-content :global(h1) {
+  font-size: var(--text-display-3);
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+  color: var(--fg);
+  margin: 0 0 var(--space-6);
+}
+.doc-content :global(h2) {
+  font-size: var(--text-3xl);
+  line-height: 1.25;
+  color: var(--fg);
+  letter-spacing: -0.025em;
+  margin: var(--space-12) 0 var(--space-5);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--line);
+}
+.doc-content :global(h3) {
+  font: var(--heading-weight) var(--text-xl) / 1.4 var(--sans);
+  color: var(--fg);
+  letter-spacing: -0.015em;
+  margin: var(--space-10) 0 var(--space-4);
+}
+.doc-content :global(.release-heading) {
+  border-left: 2px solid currentColor;
+  padding-left: var(--space-4);
+}
+.doc-content :global(.release-feat) {
+  color: var(--safe);
+}
+.doc-content :global(.release-perf) {
+  color: var(--accent);
+}
+.doc-content :global(.release-fix) {
+  color: var(--fg-strong);
+}
+.doc-content :global(.release-sec) {
+  color: var(--accent);
+}
+.doc-content :global(.release-anchor) {
+  display: block;
+  scroll-margin-top: 100px;
+}
+.doc-content :global(h4) {
+  font-size: var(--text-lg);
+  line-height: 1.4;
+  margin: var(--space-8) 0 var(--space-3);
+}
+.doc-content :global(:is(h1, h2, h3, h4, [id])) {
+  scroll-margin-top: 100px;
+}
+.doc-content :global(:is(p, ul, ol)) {
+  max-width: 74ch;
+  margin: 0 0 var(--space-5);
+}
+.doc-content :global(.doc-lede) {
+  color: var(--fg-body);
+  font-size: var(--text-lg);
+  line-height: 1.65;
+  margin-bottom: var(--space-8);
+}
+.doc-content :global(:is(ul, ol)) {
+  padding-left: var(--space-6);
+}
+.doc-content :global(li) {
+  margin-block: var(--space-2);
+}
+.doc-content :global(li > :is(ul, ol)) {
+  margin-block: var(--space-3);
+}
+.doc-content :global(strong) {
+  color: var(--fg);
+  font-weight: 600;
+}
+.doc-content :global(hr) {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin-block: var(--space-10);
+}
+.doc-content :global(hr + h2) {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+.doc-content :global(code:not(pre code)) {
+  background: var(--bg-elev);
+  border: 1px solid var(--line-hairline);
+  border-radius: 2px;
+  padding: 1px var(--space-1);
+  font-size: 0.88em;
+  color: var(--fg-strong);
+  overflow-wrap: anywhere;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.doc-content :global(:is(h2, h3, h4) code) {
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 0.9em;
+}
+.doc-content :global(figure[data-rehype-pretty-code-figure]) {
+  margin: var(--space-6) 0;
+  position: relative;
+  min-width: 0;
+}
+.doc-content :global(pre) {
+  background: var(--nav-bg);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font: var(--text-sm) / 1.75 var(--mono);
+  padding: var(--space-12) var(--space-5) var(--space-5);
+  color: var(--fg-strong);
+  overflow-x: auto;
+  max-width: 100%;
+  margin: var(--space-6) 0;
+  tab-size: 2;
+}
+.doc-content :global(figure pre) {
+  margin: 0;
+}
+.doc-content :global(pre code) {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+}
+.doc-content :global(blockquote) {
+  border-left: 2px solid var(--accent);
+  background: var(--bg-band);
+  padding: var(--space-5) var(--space-6);
+  margin: var(--space-6) 0;
+  color: var(--doc-text);
+  font-size: var(--text-base);
+}
+.doc-content :global(blockquote > :last-child) {
+  margin-bottom: 0;
+}
+.doc-content :global(.doc-table-scroll) {
+  overflow-x: auto;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  margin: var(--space-6) 0;
+}
+.doc-content :global(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-base);
+  line-height: 1.6;
+  margin: 0;
+}
+.doc-content :global(th),
+.doc-content :global(td) {
+  text-align: left;
+  padding: var(--space-4) var(--space-4);
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  min-width: 120px;
+}
+.doc-content :global(th) {
+  font: 500 var(--text-xs) / 1.6 var(--sans);
+  color: var(--fg-strong);
+  background: var(--bg-band);
+  letter-spacing: 0;
+  text-transform: none;
+}
+.doc-content :global(td) {
+  color: var(--doc-text);
+}
+.doc-content :global(tbody tr:last-child td) {
+  border-bottom: 0;
+}
+.doc-content :global(td:first-child) {
+  color: var(--fg-strong);
+}
+.doc-content :global(td code) {
+  white-space: normal;
+}
+.doc-content :global(a) {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--accent) 45%, transparent);
+  text-underline-offset: 4px;
+}
+.doc-content :global(a:hover) {
+  color: var(--fg);
+  text-decoration-color: currentColor;
+}
+.doc-content :global(.heading-anchor) {
+  color: var(--fg-dim);
+  margin-left: var(--space-2);
+  text-decoration: none;
+  opacity: 0.6;
+}
+.doc-content :global(:is(h2, h3, h4):hover .heading-anchor),
+.doc-content :global(.heading-anchor:focus-visible) {
+  opacity: 1;
+}
+.doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-12);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--line);
+}
+.doc-actions :global(.copy-status) {
+  width: 100%;
+  font-size: var(--text-xs);
+  color: var(--fg-body);
+}
+.doc-actions :global(.btn) {
+  font-size: var(--text-sm);
+  padding: var(--space-3) var(--space-4);
+}
+.doc-layout :global(.copy-page-btn) {
+  min-width: 160px;
+}
+.doc-layout :global(.code-copy-btn) {
+  min-width: 68px;
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  background: var(--nav-bg);
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  color: var(--fg-body);
+  font: var(--text-2xs) / 1.5 var(--mono);
+  padding: var(--space-1) var(--space-3);
+  cursor: pointer;
+}
+.doc-layout :global(.code-copy-btn:hover) {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.toc {
+  padding-left: var(--space-5);
+  border-left: 1px solid var(--line);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.toc h2 {
+  font: 500 var(--text-2xs) / 1.5 var(--mono);
+  color: var(--fg-strong);
+  margin: 0 0 var(--space-4);
+}
+.toc :global(a) {
+  display: block;
+  padding: var(--space-1-5) 0 var(--space-1-5) var(--space-3);
+  color: var(--fg-body);
+  border-left: 2px solid transparent;
+  margin-left: calc(-1 * var(--space-3));
+  overflow-wrap: anywhere;
+}
+.toc :global(a:hover) {
+  color: var(--fg);
+}
+.toc :global(a.depth-3) {
+  padding-left: var(--space-5);
+  font: var(--text-2xs) / 1.6 var(--mono);
+}
+.toc :global(a.active) {
+  color: var(--accent);
+  border-left-color: var(--accent);
+}
+.mobile-doc-nav,
+.mobile-toc {
+  display: none;
+}
+.docs-toolbar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding-bottom: var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+.docs-brand {
+  color: var(--fg);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  text-decoration: none;
+}
+.docs-brand span {
+  margin-left: var(--space-4);
+  font: var(--text-2xs) / 1.5 var(--mono);
+  color: var(--accent);
+}
+.docs-search {
+  width: min(360px, 45%);
+}
+.sidebar-source {
+  display: flex;
+  justify-content: space-between;
+  margin: var(--space-8) var(--space-3) 0;
+  padding-block: var(--space-4);
+  border-top: 1px solid var(--line);
+  color: var(--fg-body);
+  font-size: var(--text-xs);
+}
+.sidebar-source:hover {
+  color: var(--accent);
+}
+.doc-source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-5);
+  font-size: var(--text-xs);
+  color: var(--fg-body);
+  margin: calc(-1 * var(--space-2)) 0 var(--space-8);
+}
+.doc-source-meta a {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.source-revision {
+  font: var(--text-2xs) / 1.5 var(--mono);
+  color: var(--fg-body);
+}
+.doc-pagination {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-5);
+  margin-top: var(--space-10);
+}
+.doc-pagination a {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-soft);
+  text-decoration: none;
+}
+.doc-pagination a:hover {
+  border-color: var(--accent);
+}
+.doc-pagination span {
+  font-size: var(--text-xs);
+  color: var(--accent);
+}
+.doc-pagination strong {
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: var(--fg);
+}
+.doc-reviewed {
+  margin-top: var(--space-6);
+  font: var(--text-2xs) / 1.5 var(--mono);
+  color: var(--fg-body);
+}
+.mobile-nav-body {
+  padding-block: var(--space-4);
+  max-height: 60dvh;
+  overflow-y: auto;
+}
+.mobile-toc nav {
+  padding-bottom: var(--space-4);
+  max-height: 45dvh;
+  overflow-y: auto;
+}
+.mobile-toc a {
+  display: block;
+  padding: var(--space-2) 0;
+  color: var(--fg-body);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.mobile-toc .depth-3 {
+  padding-left: var(--space-4);
+  font-size: var(--text-xs);
+}
+@media (max-width: 1240px) {
+  .doc-layout,
+  .doc-layout.no-toc {
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: var(--space-8);
+    max-width: 1180px;
+  }
+  .toc {
+    display: none;
+  }
+  .mobile-toc {
+    display: block;
+    margin: 0 0 var(--space-8);
+    border-block: 1px solid var(--line);
+  }
+}
+@media (max-width: 800px) {
+  .doc-layout,
+  .doc-layout.no-toc {
+    grid-template-columns: minmax(0, 1fr);
+    padding: var(--space-6) var(--space-5) var(--space-16);
+    gap: var(--space-6);
+  }
+  .sidebar {
+    display: none;
+  }
+  .mobile-doc-nav {
+    display: block;
+    border-bottom: 1px solid var(--line);
+  }
+  .docs-toolbar {
+    flex-wrap: wrap;
+    gap: var(--space-5);
+  }
+  .docs-search {
+    width: 100%;
+  }
+  .doc-content {
+    font-size: var(--text-base);
+  }
+  .doc-content :global(h2) {
+    font-size: var(--text-2xl);
+  }
+  .doc-content :global(h3) {
+    font-size: var(--text-xl);
+  }
+  .doc-content :global(pre) {
+    font-size: var(--text-xs);
+    padding-inline: var(--space-4);
+  }
+  .doc-content :global(th),
+  .doc-content :global(td) {
+    padding: var(--space-3);
+  }
+  .breadcrumb {
+    margin-bottom: var(--space-5);
+  }
+}
+@media (max-width: 540px) {
+  .doc-pagination {
+    grid-template-columns: 1fr;
+  }
+  .doc-actions :global(.btn) {
+    width: 100%;
+    justify-content: center;
+  }
+  .doc-pagination > span {
+    display: none;
+  }
+}
+.mobile-doc-nav summary,
+.mobile-toc summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-4);
+  padding-block: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--fg);
+  list-style: none;
+  cursor: pointer;
+}
+.mobile-doc-nav summary::-webkit-details-marker,
+.mobile-toc summary::-webkit-details-marker {
+  display: none;
+}
+.mobile-doc-nav summary span,
+.mobile-toc summary span {
+  font: var(--text-lg) / 1 var(--mono);
+  color: var(--accent);
+}
+.mobile-doc-nav[open] summary span,
+.mobile-toc[open] summary span {
+  transform: rotate(45deg);
+}
+</style>
+<script is:inline>
+// Scroll-spy for the right-hand TOC: highlight the section the reader is viewing.
+(() => {
+  var toc = document.querySelector('.toc');
+  if (!toc) return;
+  var links = Array.from(toc.querySelectorAll('a[href^="#"]'));
+  if (links.length === 0) return;
+
+  var targets = links
+    .map((link) => {
+      var href = link.getAttribute('href') || '';
+      var id = href.slice(1);
+      var el = id ? document.getElementById(id) : null;
+      return el ? { link: link, el: el } : null;
+    })
+    .filter(Boolean);
+
+  if (targets.length === 0) return;
+
+  var setActive = (link) => {
+    links.forEach((l) => {
+      l.classList.remove('active');
+    });
+    link.classList.add('active');
+  };
+
+  // Initial: if hash in URL, sync to it; otherwise mark first link.
+  var initial = targets.find((t) => window.location.hash && t.link.getAttribute('href') === window.location.hash);
+  setActive(initial ? initial.link : targets[0].link);
+
+  var observer = new IntersectionObserver(
+    (entries) => {
+      // Pick the topmost visible section among those currently intersecting.
+      var visible = entries
+        .filter((e) => e.isIntersecting)
+        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (visible.length === 0) return;
+      var target = targets.find((t) => t.el === visible[0].target);
+      if (target) setActive(target.link);
+    },
+    {
+      rootMargin: '-80px 0px -60% 0px',
+      threshold: [0, 0.1],
+    },
+  );
+
+  targets.forEach((t) => {
+    observer.observe(t.el);
+  });
+})();
+</script>
+
+<script>
+import { findDocBlocks, installMermaidModal, renderMermaidTargets } from '@/lib/render-mermaid';
+
+installMermaidModal();
+void renderMermaidTargets(findDocBlocks());
+</script>

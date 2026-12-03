@@ -1,0 +1,12 @@
+/* Does:  Assembles the site stylesheet from the tokens, the base and one file per part. */
+/* Holds: Every page loads all authored styles through this one entry, in this order. */
+
+@import "./tokens.css";
+@import "./fonts.css";
+@import "./base.css";
+@import "./components.css";
+@import "./layout.css";
+@import "./header.css";
+@import "./footer.css";
+@import "./home.css";
+@import "./not-found.css";

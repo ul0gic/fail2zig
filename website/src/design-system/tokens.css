@@ -1,0 +1,92 @@
+/* Does:  Defines the palette, typefaces, type scale, spacing scale and radius every style uses. */
+/* Holds: Components use these roles only; no style writes a raw color, size or spacing value. */
+
+:root {
+  color-scheme: dark;
+
+  --bg: rgb(31, 31, 30);
+  --bg-elev: rgb(40, 40, 38);
+  --bg-soft: rgb(37, 37, 35);
+  --bg-band: rgb(24, 24, 23);
+
+  --line-hairline: oklch(0.28 0.008 80);
+  --line: oklch(0.35 0.008 80);
+  --line-strong: oklch(0.48 0.01 80);
+  --line-soft: var(--line-hairline);
+
+  --fg: oklch(0.96 0.005 80);
+  --fg-strong: oklch(0.88 0.005 80);
+  --fg-body: oklch(0.78 0.005 80);
+  --fg-dim: oklch(0.62 0.008 80);
+  --fg-faint: oklch(0.48 0.008 80);
+  --fg-mute: var(--fg-faint);
+
+  --accent: oklch(0.74 0.17 60);
+  --accent-dim: oklch(0.6 0.14 60);
+  --accent-ghost: oklch(0.32 0.08 60);
+
+  --surface-ink: oklch(0.09 0.005 80);
+  --diagram-surface: rgb(44, 44, 43);
+
+  --nav-bg: #0a0a0a;
+  --nav-bg-soft: #1a1a18;
+  --nav-line: #2a2926;
+  --nav-fg: #ece7de;
+  --nav-fg-dim: #b5b0a6;
+  --nav-fg-mute: #7a746c;
+
+  --safe: oklch(0.7 0.14 155);
+  --safe-dim: oklch(0.55 0.1 155);
+  --danger: oklch(0.68 0.22 25);
+  --release: oklch(0.78 0.12 150);
+  --release-line: oklch(0.56 0.12 150);
+
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --heading-weight: 600;
+
+  --text-2xs: 12px;
+  --text-xs: 13px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 28px;
+  --text-display-4: clamp(24px, 2.4vw, 32px);
+  --text-display-3: clamp(28px, 3vw, 40px);
+  --text-display-2: clamp(34px, 4vw, 48px);
+  --text-display-1: clamp(38px, 4.5vw, 60px);
+  --text-hero: clamp(40px, 5.5vw, 72px);
+
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-1-5: 6px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-20: 80px;
+  --space-24: 96px;
+  --space-32: 128px;
+
+  --radius: 2px;
+  --page-width: 1280px;
+  --chrome-width: 1440px;
+  --gutter: var(--space-8);
+  --header-height: 56px;
+  --duration-quick: 150ms;
+  --duration-enter: 200ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (max-width: 720px) {
+  :root {
+    --gutter: var(--space-5);
+  }
+}

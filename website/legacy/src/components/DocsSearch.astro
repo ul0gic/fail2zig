@@ -1,0 +1,284 @@
+<button class="docs-search-trigger" type="button" hidden>
+  <span>Search documentation</span><kbd>⌘ K</kbd>
+</button>
+<dialog class="docs-search-dialog" aria-labelledby="docs-search-title">
+  <header>
+    <h2 id="docs-search-title">Search documentation</h2>
+    <button class="search-close" type="button" aria-label="Close search">Esc <span aria-hidden="true">×</span></button>
+  </header>
+  <form method="dialog" class="search-form">
+    <label for="docs-query">Find a command, setting or guide</label>
+    <div class="search-field">
+      <input
+        id="docs-query"
+        type="search"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="Try history_max_matches"
+      ><button class="search-clear" type="button" hidden>Clear</button>
+    </div>
+  </form>
+  <p class="search-status" role="status" aria-live="polite">Search the documentation.</p>
+  <button class="search-retry" type="button" hidden>Try again</button>
+  <ul class="search-results" aria-label="Search results"></ul>
+</dialog>
+<style>
+.docs-search-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--fg-body);
+  padding: var(--space-3) var(--space-4);
+  font: var(--text-sm) / 1.5 var(--sans);
+  cursor: pointer;
+  width: 100%;
+}
+.docs-search-trigger[hidden] {
+  display: none;
+}
+.docs-search-trigger:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+kbd {
+  font: var(--text-2xs) / 1.5 var(--mono);
+  white-space: nowrap;
+  color: var(--fg-body);
+}
+.docs-search-dialog {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  border-top: 2px solid var(--accent);
+  border-radius: 4px;
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(760px, 85dvh);
+  margin: 10dvh auto auto;
+  padding: var(--space-6);
+  overflow-y: auto;
+}
+.docs-search-dialog::backdrop {
+  background: rgb(0 0 0 / 75%);
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+h2 {
+  font-size: var(--text-xl);
+}
+.search-close,
+.search-clear,
+.search-retry {
+  color: var(--fg-strong);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+label {
+  display: block;
+  margin: var(--space-6) 0 var(--space-3);
+  color: var(--fg-body);
+  font-size: var(--text-sm);
+}
+.search-field {
+  display: flex;
+  gap: var(--space-2);
+}
+input {
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-band);
+  border: 1px solid var(--line-strong);
+  color: var(--fg);
+  font: var(--text-base) / 1.5 var(--sans);
+  padding: var(--space-3);
+  border-radius: 2px;
+}
+input::-webkit-search-cancel-button {
+  display: none;
+}
+.search-status {
+  color: var(--fg-body);
+  margin: var(--space-4) 0;
+  font-size: var(--text-sm);
+}
+.search-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.search-results :global(a) {
+  display: block;
+  border-top: 1px solid var(--line);
+  padding: var(--space-4) var(--space-2);
+  text-decoration: none;
+}
+.search-results :global(a:hover) {
+  background: var(--bg-elev);
+}
+.search-results :global(strong) {
+  display: block;
+  color: var(--fg);
+  font-weight: 500;
+}
+.search-results :global(span) {
+  display: block;
+  color: var(--fg-body);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  margin-top: var(--space-1-5);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+  .docs-search-dialog {
+    padding: var(--space-5) var(--space-4);
+    margin-top: 4dvh;
+    max-height: 92dvh;
+  }
+}
+</style>
+<script>
+interface SearchDocument {
+  title: string;
+  url: string;
+  text: string;
+}
+const dialog = document.querySelector<HTMLDialogElement>('.docs-search-dialog');
+const trigger = document.querySelector<HTMLButtonElement>('.docs-search-trigger');
+const input = document.querySelector<HTMLInputElement>('#docs-query');
+const list = document.querySelector<HTMLUListElement>('.search-results');
+const status = document.querySelector<HTMLParagraphElement>('.search-status');
+const clear = document.querySelector<HTMLButtonElement>('.search-clear');
+const retry = document.querySelector<HTMLButtonElement>('.search-retry');
+if (dialog && trigger && input && list && status && clear && retry) {
+  let documents: SearchDocument[] | undefined;
+  let loading = false;
+  let returnFocus: HTMLElement | null = null;
+  const showResults = () => {
+    list.replaceChildren();
+    const query = input.value.trim().toLocaleLowerCase();
+    clear.hidden = !input.value;
+    if (!documents) return;
+    if (!query) {
+      status.textContent = 'Search by command, configuration key or topic.';
+      return;
+    }
+    const terms = query.split(/\s+/);
+    const rank = (doc: SearchDocument) =>
+      (doc.title.toLocaleLowerCase().includes(query) ? 100 : 0) +
+      (doc.url.includes('/reference/config/')
+        ? 4
+        : doc.url.includes('/reference/')
+          ? 3
+          : doc.url.includes('/guides/')
+            ? 2
+            : 0);
+    const matches = documents
+      .filter((doc) => terms.every((term) => `${doc.title} ${doc.text}`.toLocaleLowerCase().includes(term)))
+      .sort((a, b) => rank(b) - rank(a));
+    status.textContent = matches.length
+      ? `${matches.length} matching pages${matches.length > 10 ? '; showing the first 10' : ''}.`
+      : 'No matching pages. Try a command name or a shorter phrase.';
+    for (const doc of matches.slice(0, 10)) {
+      const item = document.createElement('li');
+      const link = document.createElement('a');
+      link.href = doc.url;
+      const title = document.createElement('strong');
+      title.textContent = doc.title;
+      const excerpt = document.createElement('span');
+      const index = doc.text.toLocaleLowerCase().indexOf(terms[0] ?? query);
+      const start = Math.max(0, index - 60);
+      excerpt.textContent = `${start ? '…' : ''}${doc.text.slice(start, start + 180)}${doc.text.length > start + 180 ? '…' : ''}`;
+      link.append(title, excerpt);
+      item.append(link);
+      list.append(item);
+    }
+  };
+  const load = async () => {
+    if (documents || loading) return;
+    loading = true;
+    retry.hidden = true;
+    status.textContent = 'Loading documentation search…';
+    try {
+      const response = await fetch('/docs/search.json', { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error('Search unavailable');
+      const data: unknown = await response.json();
+      if (
+        !Array.isArray(data) ||
+        !data.every(
+          (item: unknown) =>
+            typeof item === 'object' &&
+            item !== null &&
+            'title' in item &&
+            typeof item.title === 'string' &&
+            'url' in item &&
+            typeof item.url === 'string' &&
+            item.url.startsWith('/') &&
+            !item.url.startsWith('//') &&
+            'text' in item &&
+            typeof item.text === 'string',
+        )
+      )
+        throw new Error('Invalid search index');
+      documents = data as SearchDocument[];
+      showResults();
+    } catch {
+      status.textContent = 'Search could not load. Try again, or browse the documentation navigation.';
+      retry.hidden = false;
+    } finally {
+      loading = false;
+    }
+  };
+  const open = () => {
+    if (dialog.open) return;
+    returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : trigger;
+    dialog.showModal();
+    input.focus();
+    void load();
+  };
+  trigger.hidden = false;
+  const shortcut = trigger.querySelector('kbd');
+  if (shortcut) shortcut.textContent = navigator.userAgent.includes('Mac') ? '⌘ K' : 'Ctrl K';
+  trigger.addEventListener('click', open);
+  dialog.querySelector('.search-close')?.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => returnFocus?.focus());
+  dialog.addEventListener('keydown', (event) => {
+    // Search inputs can consume Escape to clear themselves before the dialog sees it.
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      dialog.close();
+    }
+  });
+  dialog.querySelector('form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    list.querySelector('a')?.click();
+  });
+  input.addEventListener('input', showResults);
+  clear.addEventListener('click', () => {
+    input.value = '';
+    showResults();
+    input.focus();
+  });
+  retry.addEventListener('click', () => {
+    void load();
+  });
+  document.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      open();
+    }
+  });
+}
+</script>

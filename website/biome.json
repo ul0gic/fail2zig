@@ -7,7 +7,7 @@
     "root": ".."
   },
   "files": {
-    "includes": ["**", "!!**/node_modules", "!!**/dist", "!!**/.astro", "!!**/.wrangler"]
+    "includes": ["**", "!!**/node_modules", "!!**/dist", "!!**/.wrangler", "!!legacy"]
   },
   "formatter": {
     "enabled": true,
@@ -25,17 +25,6 @@
       "trailingCommas": "all",
       "arrowParentheses": "always",
       "quoteProperties": "asNeeded"
-    }
-  },
-  "html": {
-    "formatter": {
-      "enabled": true
-    },
-    "experimentalFullSupportEnabled": true
-  },
-  "css": {
-    "parser": {
-      "tailwindDirectives": true
     }
   },
   "assist": {
@@ -223,29 +212,13 @@
   },
   "overrides": [
     {
-      "includes": ["tests/**"],
-      "linter": {
-        "rules": {
-          "performance": {
-            "noNamespaceImport": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": ["astro.config.ts"],
+      "includes": ["vite.config.ts"],
       "linter": {
         "rules": {
           "style": {
             "noDefaultExport": "off"
           }
         }
-      }
-    },
-    {
-      "includes": ["src/styles/theme.css"],
-      "formatter": {
-        "enabled": false
       }
     }
   ]
