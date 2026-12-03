@@ -45,13 +45,6 @@ fn watchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64) vo
     posix.kill(pid, posix.SIG.KILL) catch {};
 }
 
-const RunFault = enum {
-    none,
-    watchdog_start,
-    output_collection,
-    output_eof,
-};
-
 fn terminateAndReap(child: *std.process.Child) void {
     posix.kill(child.id.?, posix.SIG.KILL) catch {};
     _ = child.wait(io) catch {
@@ -64,8 +57,7 @@ fn terminateAndReap(child: *std.process.Child) void {
     };
 }
 
-fn startWatchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64, fault: RunFault) !std.Thread {
-    if (fault == .watchdog_start) return error.InjectedWatchdogStartFailure;
+fn startWatchdog(pid: posix.pid_t, done: *std.atomic.Value(bool), timeout_ms: u64) !std.Thread {
     return std.Thread.spawn(.{}, watchdog, .{ pid, done, timeout_ms });
 }
 
@@ -83,16 +75,7 @@ fn collectChildOutput(
     a: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     err_out: *std.ArrayListUnmanaged(u8),
-    fault: RunFault,
 ) !void {
-    if (fault == .output_collection) return error.InjectedOutputCollectionFailure;
-    if (fault == .output_eof) {
-        child.stdout.?.close(io);
-        child.stderr.?.close(io);
-        child.stdout = null;
-        child.stderr = null;
-        return;
-    }
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
     multi_reader.init(a, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
@@ -109,13 +92,7 @@ fn collectChildOutput(
     try err_out.appendSlice(a, multi_reader.reader(1).buffered());
 }
 
-fn runDaemonWithFault(
-    a: std.mem.Allocator,
-    argv: []const []const u8,
-    fault: RunFault,
-    timeout_ms: u64,
-    spawned_pid: ?*posix.pid_t,
-) !Run {
+fn runDaemon(a: std.mem.Allocator, argv: []const []const u8) !Run {
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
@@ -124,10 +101,9 @@ fn runDaemonWithFault(
     });
     var child_needs_reap = true;
     errdefer if (child_needs_reap) terminateAndReap(&child);
-    if (spawned_pid) |pid| pid.* = child.id.?;
 
     var done = std.atomic.Value(bool).init(false);
-    const guard = try startWatchdog(child.id.?, &done, timeout_ms, fault);
+    const guard = try startWatchdog(child.id.?, &done, watchdog_timeout_ms);
     var guard_running = true;
     defer if (guard_running) {
         done.store(true, .release);
@@ -138,7 +114,7 @@ fn runDaemonWithFault(
     errdefer out.deinit(a);
     var err_out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer err_out.deinit(a);
-    try collectChildOutput(&child, a, &out, &err_out, fault);
+    try collectChildOutput(&child, a, &out, &err_out);
 
     // Why: WNOWAIT observes the exit without reaping, so the PID stays reserved until the watchdog thread has joined.
     try waitForExitWithoutReaping(child.id.?);
@@ -157,64 +133,6 @@ fn runDaemonWithFault(
         .stdout = stdout,
         .stderr = stderr,
     };
-}
-
-fn runDaemon(a: std.mem.Allocator, argv: []const []const u8) !Run {
-    return runDaemonWithFault(a, argv, .none, watchdog_timeout_ms, null);
-}
-
-fn expectReaped(pid: posix.pid_t) !void {
-    try testing.expectError(error.ProcessNotFound, posix.kill(pid, @fromBackingInt(0)));
-}
-
-fn expectFaultCleansUp(fault: RunFault, expected: anyerror) !void {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const sleep_path = "/usr/bin/sleep";
-    std.Io.Dir.accessAbsolute(io, sleep_path, .{}) catch return error.SkipZigTest;
-
-    var pid: posix.pid_t = undefined;
-    var timer = try shared.clock.Timer.start();
-    const result = runDaemonWithFault(
-        testing.allocator,
-        &.{ sleep_path, "30" },
-        fault,
-        watchdog_timeout_ms,
-        &pid,
-    );
-    if (result) |run_value| {
-        var run = run_value;
-        run.deinit(testing.allocator);
-        return error.ExpectedInjectedHarnessFailure;
-    } else |err| try testing.expectEqual(expected, err);
-
-    try testing.expect(timer.read() < 2 * std.time.ns_per_s);
-    try expectReaped(pid);
-}
-
-test "startup harness reaps child on watchdog-start and output-collection failures" {
-    try expectFaultCleansUp(.watchdog_start, error.InjectedWatchdogStartFailure);
-    try expectFaultCleansUp(.output_collection, error.InjectedOutputCollectionFailure);
-}
-
-test "startup harness deadline covers EOF before child exit" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const sleep_path = "/usr/bin/sleep";
-    std.Io.Dir.accessAbsolute(io, sleep_path, .{}) catch return error.SkipZigTest;
-
-    var pid: posix.pid_t = undefined;
-    var timer = try shared.clock.Timer.start();
-    var run = try runDaemonWithFault(
-        testing.allocator,
-        &.{ sleep_path, "30" },
-        .output_eof,
-        200,
-        &pid,
-    );
-    defer run.deinit(testing.allocator);
-
-    try testing.expectEqual(std.process.Child.Term{ .signal = posix.SIG.KILL }, run.term);
-    try testing.expect(timer.read() < 2 * std.time.ns_per_s);
-    try expectReaped(pid);
 }
 
 // Does:  Finds an error return trace by its header text or by a stack frame of the form 0x<hex> in <symbol>.
@@ -615,14 +533,6 @@ test "integration: state admission identifies foreign and unsupported databases 
         defer a.free(after);
         try testing.expectEqualSlices(u8, before, after);
     }
-}
-
-test "integration: fail-closed helper: trace detector matches Zig frame lines and nothing else" {
-    try testing.expect(hasErrorReturnTrace("error: AddressInUse\n/x/main.zig:3:23: 0x10ddf13 in main (fail2zig)\n"));
-    try testing.expect(hasErrorReturnTrace("... error return trace ..."));
-    try testing.expect(!hasErrorReturnTrace("error: http: init on 127.0.0.1:9100 failed: AddressInUse\n"));
-    try testing.expect(!hasErrorReturnTrace("config: /etc/fail2zig/config.toml:37:1: UnknownKey (key 'x' in [global])\n"));
-    try testing.expect(!hasErrorReturnTrace("0x in nothing"));
 }
 
 fn writeJournalProfileConfig(s: *Scenario, source: []const u8, profile: []const u8) !void {

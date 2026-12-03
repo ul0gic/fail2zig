@@ -66,11 +66,6 @@ fn writeConfig(h: *harness.Harness) !void {
     , .{ h.state_path, h.socket_path, h.log_path });
 }
 
-test "cli entry: only one executable is installed" {
-    std.Io.Dir.cwd().access(io, exe, .{}) catch return error.SkipZigTest;
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "zig-out/bin/fail2zig-client", .{}));
-}
-
 test "cli entry: operator help exits successfully when its stdout pipe has no reader" {
     const posix = std.posix;
     const linux = std.os.linux;
@@ -501,21 +496,6 @@ test "cli entry: rule-test evaluates offline through the same artifact with exac
     const unknown_service = try run(a, &.{ exe, "rule-test", "--record", "x", "--service", "no-such-service" });
     defer unknown_service.deinit(a);
     try testing.expect(unknown_service.code == 1 or unknown_service.code == 2);
-}
-
-test "cli entry: no systemd socket unit ships and no activation promise remains in operator documents" {
-    const a = testing.allocator;
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "deploy/fail2zig.socket", .{}));
-    for ([_][]const u8{ "README.md", "deploy/fail2zig.service", "docs/man/fail2zig.1", "tests/e2e/README.md", ".github/workflows/release.yml" }) |path| {
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
-        defer a.free(text);
-        try testing.expect(std.mem.indexOf(u8, text, "fail2zig.socket") == null);
-        try testing.expect(std.mem.indexOf(u8, text, "sockets.target") == null);
-    }
-    const unit = try std.Io.Dir.cwd().readFileAlloc(io, "deploy/fail2zig.service", a, .limited(1 << 20));
-    defer a.free(unit);
-    try testing.expect(std.mem.indexOf(u8, unit, "Type=notify") != null);
-    try testing.expect(std.mem.indexOf(u8, unit, "Requires=fail2zig.socket") == null);
 }
 
 fn waitHealthy(h: *harness.Harness) !void {

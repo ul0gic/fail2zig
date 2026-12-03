@@ -26,7 +26,7 @@ help:
 		release 'Build a stripped ReleaseSafe executable (RELEASE_TARGET)' \
 		release-all 'Build both release architectures into separate prefixes' \
 		test 'Run one delivered daemon/client smoke check' \
-		test-full 'Run the firewall parser suites and the assembled daemon suites'
+		test-full 'Run the assembled daemon suites'
 
 build:
 	zig build
@@ -35,7 +35,6 @@ test:
 	zig build test-smoke -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
 
 test-full:
-	zig build test-firewall -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
 	zig build test-ci-assembled -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
 
 fmt:
@@ -61,6 +60,6 @@ clean:
 	rm -rf zig-out .zig-cache
 
 lint: fmt-check
-	shellcheck -S warning tests/harness/*.sh tests/harness/acceptance/*/*.sh tests/e2e/*.sh scripts/install.sh .github/scripts/*.sh
+	shellcheck -S warning tests/tools/*.sh tests/qualification/*.sh tests/qualification/acceptance/*/*.sh tests/e2e/*.sh scripts/install.sh .github/scripts/*.sh
 	yamllint -c .yamllint .github/workflows/
 	yamllint -d '{extends: .yamllint, rules: {line-length: disable}}' .github/ISSUE_TEMPLATE/

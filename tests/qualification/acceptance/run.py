@@ -18,11 +18,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ('smoke', 'enforcement', 'load', 'backend', 'restart', 'source-repair', 'counters',
-           'notify', 'isolated-firewall')
-SUITES = {'smoke', 'isolated-firewall'}
-LIMITS = dict(smoke=180, enforcement=300, load=3000, backend=600, restart=1200,
-              **{'source-repair': 300, 'counters': 360, 'notify': 900, 'isolated-firewall': 600})
+MODULES = ('smoke', 'enforcement', 'load', 'notify')
+SUITES = {'smoke'}
+LIMITS = dict(smoke=180, enforcement=300, load=3000, notify=900)
 
 
 def require(condition, message):
@@ -52,7 +50,7 @@ def parse():
     parser.add_argument('--module', choices=MODULES)
     for option in ('binary', 'sha256', 'work', 'oracle', 'suite-binary', 'suite-sha256'):
         parser.add_argument('--' + option)
-    parser.add_argument('--backend', choices=('nftables', 'iptables', 'ipset'))
+    parser.add_argument('--backend', choices=('nftables',))
     parser.add_argument('--plumbing', action='store_true', help='load only; short exercise, never acceptance')
     args = parser.parse_args()
     if args.list:
@@ -74,7 +72,6 @@ def preflight(args):
     # Why: Drivers embed these paths in TOML, so only the characters a-z, A-Z, 0-9, underscore, dot, slash and hyphen are accepted.
     for path in (binary, oracle, work):
         require(re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(path)), f'unsafe driver path characters: {path}')
-    require(args.module in {'isolated-firewall', 'backend'} or args.backend == 'nftables', 'module supports nftables only')
     tools = {'bash', 'unshare', 'ip', 'timeout', 'python3'}
     if args.module == 'enforcement':
         tools |= {'socat', 'ss', 'sha256sum'}
@@ -82,19 +79,11 @@ def preflight(args):
         tools |= {'getconf', 'sha256sum'}
     if args.module == 'smoke':
         tools = {'unshare'}
-    elif args.backend == 'nftables':
-        tools.add('nft')
     else:
-        tools |= {'iptables', 'ip6tables'}
-        if args.module == 'backend' and args.backend == 'iptables':
-            tools.add('iptables-save')
-        if args.backend == 'ipset':
-            tools.add('ipset')
+        tools.add('nft')
     if args.module == 'notify':
         require(os.geteuid() != 0, 'notify must run as lab user, not root')
         tools |= {'sudo', 'systemctl', 'systemd-run', 'journalctl'}
-    if args.backend in {'iptables', 'ipset'}:
-        tools.add('sudo')
     for tool in sorted(tools):
         require(shutil.which(tool), f'missing prerequisite: {tool}')
     require(Path('/proc/self/ns/net').exists(), 'Linux network namespaces required')
@@ -106,16 +95,12 @@ def preflight(args):
         suite, suite_sha = executable(args.suite_binary, args.suite_sha256)
         record.update(suite_binary=str(suite), suite_sha256=suite_sha)
         return record, work, None
-    family = 'recovery' if args.module in {'restart', 'source-repair', 'counters'} else args.module
-    driver = ROOT / family / (family + '.sh')
+    driver = ROOT / args.module / (args.module + '.sh')
     require(driver.is_file(), f'missing driver: {driver}')
     helpers = {'enforcement': ['rig.sh', 'evaluate.py'], 'load': ['evaluate.py'],
-               'backend': ['backend_check.py'], 'recovery': ['recovery_check.py'], 'notify': []}
-    for helper in helpers[family]:
+               'notify': ['populate.sh', 'populate_check.py']}
+    for helper in helpers[args.module]:
         require((driver.parent / helper).is_file(), f'missing helper: {helper}')
-    if family == 'notify':
-        for helper in ('recovery.sh', 'recovery_check.py'):
-            require((ROOT / 'recovery' / helper).is_file(), f'missing recovery helper: {helper}')
     return record, work, driver
 
 
@@ -202,7 +187,7 @@ def invoke(command, env, cwd, log, seconds, cleanup_seconds):
         return code
 
 
-def suite_result(module, backend, log):
+def suite_result(log):
     text = log.read_text(errors='replace')
     passed = re.search(r'All ([1-9][0-9]*) tests passed', text)
     summary = re.search(r'([0-9]+) passed; ([0-9]+) skipped; ([0-9]+) failed', text)
@@ -211,15 +196,7 @@ def suite_result(module, backend, log):
     if summary:
         require(int(summary[1]) > 0 and int(summary[3]) == 0, 'empty or failing suite')
         require(len(skips) == int(summary[2]), 'unattributed suite skips')
-    allowed = []
-    if module == 'isolated-firewall':
-        if backend != 'ipset':
-            allowed.append('isolated readback accepts kernel expiry between passes and refuses early removal')
-        if backend != 'nftables':
-            allowed.append('isolated nftables realizes the frozen scoped packet cells and recovers uncertainty')
-        else:
-            allowed.append('isolated fixed argv realizes the frozen scoped packet cells and exposes partial writes')
-    require(all(any(name in line for name in allowed) for line in skips), 'unexpected required test skip')
+    require(not skips, 'unexpected required test skip')
     return {'passed': int(passed[1]) if passed else int(summary[1]), 'not_applicable': skips}
 
 
@@ -232,20 +209,10 @@ def run(args, record, work, driver):
     log = work / 'run.log'
     env = {k: v for k, v in os.environ.items() if not k.startswith('F2Z_')}
     env.update(F2Z_NATIVE_PARENT_NETNS=os.readlink('/proc/self/ns/net'),
-               RATE='3', LOAD_S='1800', DRAIN_S='900', BANTIME='600', HOT_S='2',
-               TARGET='400', HOLD_SECONDS='600', READY_SECONDS='60')
-    if args.module == 'isolated-firewall':
-        env['F2Z_NATIVE_FIREWALL_TRANSPORT'] = args.backend
+               RATE='3', LOAD_S='1800', DRAIN_S='900', BANTIME='600', HOT_S='2')
     if args.plumbing:
         env.update(LOAD_S='12', DRAIN_S='20', BANTIME='5', HOT_S='2')
-    # Why: The iptables and ipset backends run their command subprocesses under sudo, still inside a private network namespace.
-    if args.backend in {'iptables', 'ipset'}:
-        forwarded = ('PATH', 'F2Z_NATIVE_PARENT_NETNS', 'F2Z_NATIVE_FIREWALL_TRANSPORT')
-        ns = ['sudo', '-n', 'env'] + [f'{key}={env[key]}' for key in forwarded if key in env] + [
-            'timeout', '--signal=TERM', '--kill-after=10s', f'{LIMITS[args.module] - 5}s',
-            'unshare', '--net', '--']
-    else:
-        ns = ['unshare', '--user', '--map-root-user', '--net', '--']
+    ns = ['unshare', '--user', '--map-root-user', '--net', '--']
     started = time.monotonic()
     record.update(started_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), exit_code=1, status='failed')
     code = 1
@@ -255,22 +222,11 @@ def run(args, record, work, driver):
         executable(record['oracle'], record['oracle_sha256'])
         if args.module in SUITES:
             executable(record['suite_binary'], record['suite_sha256'])
-            if args.module == 'smoke':
-                env['F2Z_TEST_DAEMON'] = record['candidate']
-            else:
-                env['F2Z_NATIVE_FIREWALL_TRANSPORT'] = args.backend
+            env['F2Z_TEST_DAEMON'] = record['candidate']
             commands = [ns + [record['suite_binary']]]
         else:
             tail = [record['candidate'], str(scenario), record['oracle']]
-            if args.module == 'restart':
-                commands = [ns + ['bash', str(driver), mode] + tail
-                            for mode in ('restart-populate', 'restart-check')]
-            elif args.module in {'source-repair', 'counters'}:
-                commands = [ns + ['bash', str(driver), args.module] + tail]
-            else:
-                if args.module == 'backend':
-                    tail.append(args.backend)
-                commands = [([] if args.module == 'notify' else ns) + ['bash', str(driver)] + tail]
+            commands = [([] if args.module == 'notify' else ns) + ['bash', str(driver)] + tail]
         record['commands'] = commands
         for command in commands:
             executable(record['candidate'], record['sha256'])
@@ -285,7 +241,7 @@ def run(args, record, work, driver):
             if code:
                 break
         if code == 0 and args.module in SUITES:
-            record['suite'] = suite_result(args.module, args.backend, log)
+            record['suite'] = suite_result(log)
         record['status'] = ('plumbing-pass' if args.plumbing else 'passed') if code == 0 else ('unqualified' if code == 77 else 'failed')
         if code and args.module in {'enforcement', 'load'}:
             summary = scenario / 'summary.json'

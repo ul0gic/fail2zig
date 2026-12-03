@@ -49,12 +49,11 @@ those host tools. nftables enforcement uses kernel netlink directly.
 While editing, run the relevant named suite, for example:
 
 ```bash
-zig build test-firewall -Doptimize=ReleaseSafe
 zig build test-ci-assembled -Doptimize=ReleaseSafe
 ```
 
 `make test` runs the delivered daemon/client smoke check. `make test-full` runs
-the firewall parser suites and the assembled daemon suites in sequence. Local
+the assembled daemon suites. Local
 test builds use two compile jobs by default; override this with
 `make test-full ZIG_JOBS=4` when resources allow. Suite definitions live in
 [build.zig](build.zig).

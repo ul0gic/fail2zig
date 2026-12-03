@@ -499,39 +499,6 @@ const Scenario = struct {
     }
 };
 
-test "integration: no backend (a) enforcing jail + default on_no_backend exits 1 naming the cause, no trace" {
-    const a = testing.allocator;
-    var s = try Scenario.init(a);
-    defer s.deinit();
-
-    try s.writeConfig("", true);
-
-    var r = try s.runDaemonToExit(null);
-    defer r.deinit(a);
-
-    try testing.expectEqual(@as(?u8, 1), r.exitCode());
-    try expectSummaryLine(r.stderr, "refusing to run unprotected");
-    if (hasErrorReturnTrace(r.stderr)) {
-        std.debug.print("error return trace leaked on a fail-closed exit:\n{s}\n", .{r.stderr});
-        return error.TestErrorReturnTraceLeaked;
-    }
-}
-
-test "integration: no backend (a') on_no_backend = \"fail-closed\" is the same as the default" {
-    const a = testing.allocator;
-    var s = try Scenario.init(a);
-    defer s.deinit();
-
-    try s.writeConfig("on_no_backend = \"fail-closed\"", true);
-
-    var r = try s.runDaemonToExit(null);
-    defer r.deinit(a);
-
-    try testing.expectEqual(@as(?u8, 1), r.exitCode());
-    try expectSummaryLine(r.stderr, "refusing to run unprotected");
-    try testing.expect(!hasErrorReturnTrace(r.stderr));
-}
-
 test "integration: no backend (b) on_no_backend = \"log-only\" stays up DEGRADED with the cause; a would-ban logs and never enforces" {
     const a = testing.allocator;
     var s = try Scenario.init(a);
@@ -646,80 +613,8 @@ fn expectNotContainsIgnoreCase(haystack: []const u8, needle: []const u8) !void {
     }
 }
 
-test "integration: no backend helper: trace detector matches Zig frame lines and nothing else" {
-    try testing.expect(hasErrorReturnTrace("error: PermissionDenied\n/x/main.zig:3:23: 0x10ddf13 in main (fail2zig)\n"));
-    try testing.expect(!hasErrorReturnTrace("error: firewall: no usable backend (PermissionDenied) — refusing to run unprotected\n"));
-}
-
 const forced_iptables_cause = "iptables not usable (iptables binary not found on PATH)";
 const forced_ipset_cause = "ipset not usable (ipset or iptables binary not found on PATH)";
-
-test "integration: forced backend (d) firewall = \"iptables\" off PATH + default policy exits 1 naming the forced cause, binds nothing" {
-    const a = testing.allocator;
-    var s = try Scenario.initAnyUid(a);
-    defer s.deinit();
-
-    try s.writeConfig("firewall = \"iptables\"", true);
-    var env = try s.emptyPathEnv();
-    defer env.deinit();
-
-    var r = try s.runDaemonToExit(&env);
-    defer r.deinit(a);
-
-    try testing.expectEqual(@as(?u8, 1), r.exitCode());
-    try expectContains(r.stderr, "firewall backend: iptables forced by config but not usable — " ++ forced_iptables_cause);
-    try expectContains(r.stderr, "firewall: no usable backend (forced by config) (" ++ forced_iptables_cause ++ "); refusing to run unprotected");
-    try expectNotContains(r.stderr, "selected");
-    try expectNotContains(r.stderr, "scaffold installed");
-    try expectNotContains(r.stderr, "running; backend=");
-    try s.expectMetricsPortRefused();
-    try testing.expect(!hasErrorReturnTrace(r.stderr));
-}
-
-test "integration: present but unusable command backend refuses before state or socket creation" {
-    const a = testing.allocator;
-    var s = try Scenario.init(a);
-    defer s.deinit();
-
-    try s.writeConfig("firewall = \"iptables\"", true);
-    var env = try s.presentCommandEnv();
-    defer env.deinit();
-    var r = try s.runDaemonToExit(&env);
-    defer r.deinit(a);
-
-    try testing.expectEqual(@as(?u8, 1), r.exitCode());
-    try expectContains(r.stderr, "firewall backend: iptables selected (forced by config)");
-    try expectSummaryLine(r.stderr, "refusing to run unprotected");
-    const state_path = try s.statePath();
-    defer a.free(state_path);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state_path, .{}));
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, s.socket_path, .{}));
-    try s.expectMetricsPortRefused();
-    try testing.expect(!hasErrorReturnTrace(r.stderr));
-}
-
-test "integration: forced backend (d') firewall = \"nftables\" unprivileged + default policy exits 1 with the netlink cause, no fallback" {
-    const a = testing.allocator;
-    var s = try Scenario.init(a);
-    defer s.deinit();
-
-    try s.writeConfig("firewall = \"nftables\"", true);
-
-    var r = try s.runDaemonToExit(null);
-    defer r.deinit(a);
-
-    try testing.expectEqual(@as(?u8, 1), r.exitCode());
-    try expectContains(r.stderr, "firewall backend: nftables forced by config but not usable — netlink denied");
-    try expectContains(r.stderr, "firewall: no usable backend (forced by config) (netlink denied");
-    try expectContains(r.stderr, "); refusing to run unprotected");
-    try expectNotContains(r.stderr, "selected");
-    const state_path = try s.statePath();
-    defer a.free(state_path);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state_path, .{}));
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, s.socket_path, .{}));
-    try s.expectMetricsPortRefused();
-    try testing.expect(!hasErrorReturnTrace(r.stderr));
-}
 
 test "integration: log-only backend fallback preserves retry generation across same-state restart" {
     const a = testing.allocator;

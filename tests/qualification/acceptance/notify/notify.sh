@@ -9,13 +9,12 @@ umask 077
 [[ $# == 3 ]] || { echo 'usage: notify.sh BIN WORK ORACLE' >&2; exit 64; }
 BIN=$1 W=$2 ORACLE=$3
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-RECOVERY_DIR="$HERE/../recovery"
 [[ $EUID != 0 && -x $BIN && -x $ORACLE && -d $W ]] || exit 64
 for path in "$BIN" "$W" "$ORACLE"; do
     [[ $path =~ ^/[a-zA-Z0-9_./-]+$ ]] || { echo 'unsupported path characters' >&2; exit 64; }
 done
 [[ -z $(find "$W" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'WORK must be empty' >&2; exit 64; }
-[[ -f $RECOVERY_DIR/recovery.sh && -f $RECOVERY_DIR/recovery_check.py ]] || { echo 'missing sibling recovery helpers' >&2; exit 64; }
+[[ -f $HERE/populate.sh && -f $HERE/populate_check.py ]] || { echo 'missing sibling population helpers' >&2; exit 64; }
 sudo -n true
 LAB_UID=$(id -u)
 SOCKDIR=$(mktemp -d /tmp/f2z-notify.XXXXXXXX)
@@ -58,7 +57,7 @@ trap 'exit 143' TERM
 
 # Why: The population run uses a rootless user and network namespace, so the files it generates stay owned by the lab user.
 TARGET=400 READY_SECONDS=120 timeout --signal=TERM --kill-after=15 480 \
-    unshare --user --map-root-user --net -- bash "$RECOVERY_DIR/recovery.sh" restart-populate "$BIN" "$W" "$ORACLE"
+    unshare --user --map-root-user --net -- bash "$HERE/populate.sh" "$BIN" "$W" "$ORACLE"
 [[ $(cat "$W/target-count") == 400 ]] || fail 'population did not retain 400 subjects'
 
 make_run() {
@@ -76,7 +75,7 @@ make_run() {
         /^socket_path = / { print "socket_path = \"" socket "\""; next }
         /^log_target = / { print "log_target = \"" log_path "\""; next }
         { print }
-    ' "$W/config-restart-populate.toml" > "$CFG"
+    ' "$W/config-populate.toml" > "$CFG"
     : > "$LOG"
     START=$SECONDS
     UNITS+=("$UNIT")
@@ -105,7 +104,7 @@ done
 ELAPSED=$((SECONDS-START))
 [[ $(property "$UNIT" SubState) == running ]] || fail 'unit did not reach running'
 timeout 10 sudo -n ip netns exec "$NS" "$ORACLE" > "$W/notify-kernel.txt"
-python3 -B "$RECOVERY_DIR/recovery_check.py" "$W/state/fail2zig.sqlite" count "$W/notify-kernel.txt" 400
+python3 -B "$HERE/populate_check.py" count "$W/notify-kernel.txt" 400
 journal "$UNIT" progress
 printf 'notify: progressing READY=%ss kernel=400\n' "$ELAPSED" | tee "$W/notify-progress-result.txt"
 timeout 20 sudo -n systemctl stop "$UNIT"

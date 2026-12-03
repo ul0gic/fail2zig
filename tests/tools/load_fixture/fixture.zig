@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds daemon state files and records Store observations through the production Store, for the load rig and its verifiers.
+// Does:  Builds daemon state files and records Store observations through the production Store, for scale scenarios and their verifiers.
 // Holds: Generated states and result files are never overwritten: an existing one is refused, and new ones are created owner-only.
 
 const std = @import("std");
@@ -2500,7 +2500,7 @@ pub fn main(init: std.process.Init) !u8 {
     try ws.objectField("shape");
     try ws.write(@tagName(shape));
     try ws.objectField("generator");
-    try ws.write("tests/harness/load_repro/fixture.zig");
+    try ws.write("tests/tools/load_fixture/fixture.zig");
     try ws.objectField("generator_sha256");
     try ws.write(exe_hash[0..]);
     try ws.objectField("build_mode");

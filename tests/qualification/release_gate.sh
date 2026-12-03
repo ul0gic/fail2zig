@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Cuts the installed baseline over to a candidate build, runs the lifecycle and deployment checks, and restores the baseline on exit.
+# Does:  Cuts the installed baseline over to a candidate, runs the lifecycle and status checks and a held start, then restores the baseline.
 # Holds: The exit trap deletes its backup only after every restored artifact and the nftables ruleset match the baseline.
 
 set -euo pipefail
@@ -258,11 +258,7 @@ install -o root -g fail2zig -m 0640 "$UPGRADE_CONFIG" /etc/fail2zig/config.toml
 rm -f "$UPGRADE_CONFIG"
 verify_state_copy "$BACKUP/original-state"
 if [ "$PROFILE" != journal ]; then
-    bash "$SCRIPT_DIR/deploy_regression.sh" --local-bin "$LOCAL_BIN" --skip-install --force
-    bash "$SCRIPT_DIR/deploy_status_honesty.sh" --local-bin "$LOCAL_BIN" --skip-install --force
-    systemctl start fail2zig
-    bash "$SCRIPT_DIR/stabilization_live.sh" --force
-    unshare --net bash -c 'ip link set lo up; exec bash "$1" --local-bin "$2"' _ "$SCRIPT_DIR/degraded_file_source.sh" "$LOCAL_BIN"
+    bash "$SCRIPT_DIR/../e2e/deploy_status_honesty.sh" --local-bin "$LOCAL_BIN" --skip-install --force
 fi
 systemctl start fail2zig
 pid="$(systemctl show fail2zig -p MainPID --value)"

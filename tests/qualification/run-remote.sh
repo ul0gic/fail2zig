@@ -29,6 +29,6 @@ BUILD_DIR="$(mktemp -d /tmp/fail2zig-gate-build.XXXXXX)"
 REMOTE_DIR="$(ssh "${SSH_OPTS[@]}" "$TARGET" 'mktemp -d /tmp/fail2zig-e2e.XXXXXX')"
 [[ "$REMOTE_DIR" =~ ^/tmp/fail2zig-e2e\.[a-zA-Z0-9]+$ ]] || exit 1
 printf 'run-remote: artifacts=%s target=%s:%s\n' "$BUILD_DIR" "$TARGET" "$REMOTE_DIR"
-tar -C "$REPO_ROOT" -czf - deploy scripts tests/e2e -C "$BUILD_DIR" bin |
+tar -C "$REPO_ROOT" -czf - deploy scripts tests/qualification/release_gate.sh tests/e2e/deploy_status_honesty.sh -C "$BUILD_DIR" bin |
     ssh "${SSH_OPTS[@]}" "$TARGET" "tar -xzf - -C '$REMOTE_DIR'"
-ssh "${SSH_OPTS[@]}" "$TARGET" "sudo bash '$REMOTE_DIR/tests/e2e/release_gate.sh' '$REMOTE_DIR/bin' '$HOLD_SECONDS'"
+ssh "${SSH_OPTS[@]}" "$TARGET" "sudo bash '$REMOTE_DIR/tests/qualification/release_gate.sh' '$REMOTE_DIR/bin' '$HOLD_SECONDS'"

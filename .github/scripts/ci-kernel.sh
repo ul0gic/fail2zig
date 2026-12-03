@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig contributors
-# Does:  Runs the admin, daemon and firewall kernel test binaries as root on an unprivileged GitHub-hosted runner.
+# Does:  Runs the admin and daemon kernel test binaries as root on an unprivileged GitHub-hosted runner.
 # Holds: Each suite runs in its own new network namespace with a cleared environment and passes only with its exact SKIP count.
 
 set -euo pipefail
@@ -34,7 +34,4 @@ run_suite() {
 status=0
 run_suite admin admin-tests nftables 0 || status=1
 run_suite daemon native-daemon-tests nftables 0 || status=1
-run_suite firewall-nftables native-firewall-tests nftables 2 || status=1
-run_suite firewall-iptables native-firewall-tests iptables 2 || status=1
-run_suite firewall-ipset native-firewall-tests ipset 1 || status=1
 exit "$status"

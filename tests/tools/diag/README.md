@@ -41,10 +41,10 @@ Starts the binary in private user, network, PID and mount namespaces with two fi
 
 ```bash
 B=.zig-cache/t6/out/bin/fail2zig      # zig build -Ddiag=true -Doptimize=ReleaseSafe --prefix .zig-cache/t6/out
-tests/harness/diag/diag-run --rig --scenario empty --check idle --minutes 2 --binary $B --sha256 $(sha256sum $B | cut -d' ' -f1)
+tests/tools/diag/diag-run --rig --scenario empty --check idle --minutes 2 --binary $B --sha256 $(sha256sum $B | cut -d' ' -f1)
 # diag-run: result: info: cpu 1.08% over 119 s; 23 readbacks (every 5.1 s); ...
 
-tests/harness/diag/diag-run --scenario v047-idle-2k-ram --mode candidate --check idle --minutes 3 \
+tests/tools/diag/diag-run --scenario v047-idle-2k-ram --mode candidate --check idle --minutes 3 \
   --binary .zig-cache/t6/fail2zig-0.4.7 --sha256 01a6e60ba0b5adda9b4ee13ff79f7010375edc63ff8804dbc04cae682fe822c3
 ```
 
@@ -94,7 +94,7 @@ Run as root inside the daemon's namespace (prefix `$F2Z_NS_EXEC`).
 
 ## Reading the diagnostic evidence
 
-Build with `-Ddiag=true`. Normal builds compile out these measurement hooks. Release signals reject diagnostics; CI and the release workflow independently run `check-no-diag` on the produced binaries. Existing ordinary status and monitoring interfaces remain available.
+Build with `-Ddiag=true`. Normal builds compile out these measurement hooks. Release signals reject diagnostics; the release workflow runs `check-no-diag` on every release binary, and `tests/tools/local-ci` runs it on its plain and diag builds. Existing ordinary status and monitoring interfaces remain available.
 
 | Signal | Meaning and limits |
 |---|---|
@@ -124,4 +124,4 @@ Start with one bounded run at clock rate 1, its local evidence bundle, and ordin
 
 Use a short symbolized `perf` capture on the candidate when CPU is unexplained; retain the unstripped binary and its hash. Add each observer separately when comparing costs.
 
-For enforcement latency, reuse `tests/harness/acceptance/enforcement/` and its independent kernel/packet observations. Section percentiles cannot be added into an end-to-end percentile. Validate ordinary builds too: diagnostic clocks and observer work can change scheduling and hide races. No cost budget or ceiling-overhead claim follows from an empty local rig.
+For enforcement latency, reuse `tests/qualification/acceptance/enforcement/` and its independent kernel/packet observations. Section percentiles cannot be added into an end-to-end percentile. Validate ordinary builds too: diagnostic clocks and observer work can change scheduling and hide races. No cost budget or ceiling-overhead claim follows from an empty local rig.

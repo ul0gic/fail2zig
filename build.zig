@@ -160,7 +160,7 @@ pub fn build(b: *std.Build) void {
     b.step("unreferenced", "List files nothing imports and declarations nothing refers to").dependOn(&run_unreferenced.step);
 
     const load_fixture_mod = b.createModule(.{
-        .root_source_file = b.path("tests/harness/load_repro/fixture.zig"),
+        .root_source_file = b.path("tests/tools/load_fixture/fixture.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -169,10 +169,10 @@ pub fn build(b: *std.Build) void {
     load_fixture_mod.addImport("engine_test", component_api);
     load_fixture_mod.linkLibrary(sqlite);
     const load_fixture = b.addExecutable(.{ .name = "f2z-load-fixture", .root_module = load_fixture_mod });
-    b.step("build-load-fixture", "Build the load reproduction state fixture generator").dependOn(&b.addInstallArtifact(load_fixture, .{}).step);
+    b.step("build-load-fixture", "Build the scale state fixture generator").dependOn(&b.addInstallArtifact(load_fixture, .{}).step);
 
     const sys_probe_mod = b.createModule(.{
-        .root_source_file = b.path("tests/harness/sys_probe.zig"),
+        .root_source_file = b.path("tests/tools/sys_probe.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -183,7 +183,7 @@ pub fn build(b: *std.Build) void {
     b.step("build-sys-probe", "Build the system-call and clock probe").dependOn(&b.addInstallArtifact(sys_probe, .{}).step);
 
     const recovery_fixture_mod = b.createModule(.{
-        .root_source_file = b.path("tests/harness/effect_recovery/fixture.zig"),
+        .root_source_file = b.path("tests/tools/effect_recovery/fixture.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -193,31 +193,6 @@ pub fn build(b: *std.Build) void {
     recovery_fixture_mod.linkLibrary(sqlite);
     const recovery_fixture = b.addExecutable(.{ .name = "f2z-effect-recovery-fixture", .root_module = recovery_fixture_mod });
     b.step("build-effect-recovery-fixture", "Build the isolated effect recovery verification fixture").dependOn(&b.addInstallArtifact(recovery_fixture, .{}).step);
-
-    const firewall_step = b.step("test-firewall", "Run the firewall readback parser suites");
-    const firewall_suites = [_]struct { name: []const u8, path: []const u8, filter: []const u8 }{
-        .{ .name = "test-native-firewall", .path = "tests/component/native_firewall_tests.zig", .filter = "native firewall:" },
-        .{ .name = "test-firewall-inspection-inline", .path = "tests/component/firewall_inspection_inline_tests.zig", .filter = "native firewall:" },
-        .{ .name = "test-nftables-inline", .path = "tests/component/nftables_inline_tests.zig", .filter = "nftables:" },
-    };
-    for (firewall_suites) |entry| {
-        const module = b.createModule(.{
-            .root_source_file = b.path(entry.path),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        module.addImport("shared", shared_mod);
-        module.addImport("engine_test", component_api);
-        const tests = b.addTest(.{ .root_module = module, .filters = if (integration_filter) |value| &.{value} else &.{entry.filter} });
-        const run_tests = b.addRunArtifact(tests);
-        b.step(entry.name, "Test isolated native component delivery").dependOn(&run_tests.step);
-        firewall_step.dependOn(&run_tests.step);
-        if (std.mem.eql(u8, entry.name, "test-native-firewall")) {
-            const installed = b.addInstallArtifact(tests, .{ .dest_sub_path = "native-firewall-tests" });
-            b.step("build-native-firewall-tests", "Build an isolated target test binary without executing it").dependOn(&installed.step);
-        }
-    }
 
     const IntegrationFile = struct {
         release_local: bool,

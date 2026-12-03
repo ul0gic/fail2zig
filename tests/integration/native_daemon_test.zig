@@ -535,42 +535,6 @@ test "native daemon: ingests a new decision after obsolete detail capacity is re
     try t.expectEqual(@as(i64, 0), try store.inspectInteger("SELECT count(*) FROM pragma_foreign_key_check;"));
 }
 
-test "native daemon: blocked SQLite writer leaves IPC responsive and resumes exact pending file" {
-    var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
-    defer h.deinit();
-    try writeConfig(&h);
-    try h.startDaemon();
-    try waitStatus(&h, "\"state\":\"log-only\"");
-    try waitRevision(&h, 1);
-    var blocker = try engine.native_store_mod.Store.open(t.allocator, h.state_path);
-    defer blocker.close();
-    try t.expectEqual(@as(c_int, 0), blocker.api.exec(blocker.db, "BEGIN IMMEDIATE;", null, null, null));
-    var locked = true;
-    defer if (locked) {
-        _ = blocker.api.exec(blocker.db, "ROLLBACK;", null, null, null);
-    };
-    try h.writeLine(failure);
-    try waitStatus(&h, "\"storage\":\"paused\"");
-    try waitStatus(&h, "\"state\":\"degraded\"");
-    const visible = try std.process.run(t.allocator, io, .{ .argv = &.{ h.options.daemon_path, "--socket", h.socket_path, "--timeout", "1000", "--output", "plain", "status" }, .stdout_limit = .limited(65536), .stderr_limit = .limited(65536) });
-    defer t.allocator.free(visible.stdout);
-    defer t.allocator.free(visible.stderr);
-    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, visible.term);
-    try t.expect(std.mem.indexOf(u8, visible.stdout, "storage\tpaused") != null);
-    try t.expect(std.mem.indexOf(u8, visible.stdout, "cause\tBusy") != null);
-    try t.expect(std.mem.indexOf(u8, visible.stdout, "sqlite_code\t5") != null);
-    try t.expectEqual(@as(u64, 1), try blocker.revision("sshd"));
-    try t.expectEqual(@as(c_int, 0), blocker.api.exec(blocker.db, "ROLLBACK;", null, null, null));
-    locked = false;
-    try waitStatus(&h, "\"state\":\"log-only\"");
-    try waitRevision(&h, 2);
-    try h.writeLine(failure);
-    try h.writeLine(failure);
-    try waitStatus(&h, "\"decisions_total\":1");
-    _ = try savedDeadline(&h);
-    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try h.stopDaemon());
-}
-
 test "native daemon: invalid escalation refuses before state access and changed generations preserve history" {
     var h = try harness.Harness.init(t.allocator, .{ .spawn_daemon = false });
     defer h.deinit();

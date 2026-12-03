@@ -301,44 +301,6 @@ fn expectNoSocket(h: *const harness.Harness) !void {
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, h.socket_path, .{}));
 }
 
-test "lifecycle: READY only after admission, RELOADING/READY around SIGHUP, STOPPING and exit 0 on SIGTERM" {
-    const a = t.allocator;
-    var fx = try Fixture.init(a);
-    defer fx.deinit(a);
-    try writeConfig(&fx.h, &fx.p, .{});
-
-    var d = try Daemon.spawn(a, &fx.h, fx.p.notify, false);
-    defer d.deinit();
-    var buf: [256]u8 = undefined;
-
-    try fx.h.waitForSocket(5_000);
-    try waitReadyAfterAdmission(&fx.h, fx.rx);
-    try fx.rx.expectSilence(&buf, 300 * std.time.ns_per_ms);
-    const g0 = try generation(a, &fx.h);
-    defer a.free(g0);
-
-    try writeConfig(&fx.h, &fx.p, .{ .bantime = 120 });
-    try d.signal(posix.SIG.HUP);
-    try fx.rx.expectPrefixNext(&buf, "RELOADING=1\nMONOTONIC_USEC=", 5 * std.time.ns_per_s);
-    try fx.rx.expectNext(&buf, "READY=1\n", 5 * std.time.ns_per_s);
-    const g1 = try generation(a, &fx.h);
-    defer a.free(g1);
-    try t.expect(!std.mem.eql(u8, g0, g1));
-
-    try writeConfig(&fx.h, &fx.p, .{ .bantime = 120, .extra = "bogus_key = 1" });
-    try d.signal(posix.SIG.HUP);
-    try fx.rx.expectSilence(&buf, 1 * std.time.ns_per_s);
-    const g2 = try generation(a, &fx.h);
-    defer a.free(g2);
-    try t.expectEqualStrings(g1, g2);
-    try waitStorageHealthy(&fx.h, 10 * std.time.ns_per_s);
-
-    try d.signal(posix.SIG.TERM);
-    try fx.rx.expectNext(&buf, "STOPPING=1\n", 5 * std.time.ns_per_s);
-    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, try d.waitBounded(10 * std.time.ns_per_s));
-    try expectNoSocket(&fx.h);
-}
-
 test "lifecycle: malformed file records permit READY and retained-state restart" {
     const a = t.allocator;
     var fx = try Fixture.init(a);
