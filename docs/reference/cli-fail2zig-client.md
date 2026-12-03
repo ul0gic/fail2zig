@@ -250,24 +250,27 @@ counts retained confirmations, not every ban ever issued.
 
 ### JSON items
 
-With `--output json`, `list` and `history` return their rows in `items`. Both
-name the banned address in a `scope` object:
+`list --output json` prints one array with an object per ban:
 
-| `scope` field | Meaning |
-| ------------- | ------- |
-| `address` | The banned address, or the network address of a CIDR ban. |
-| `prefix` | The prefix length: 32 or 128 for one host, shorter for a network. |
-| `family` | `v4` or `v6`. |
-| `subject_kind` | `host` or `network`. |
+| Field | Meaning |
+| ----- | ------- |
+| `ip` | The banned address, or `address/prefix` for a network ban. |
+| `jail` | The jail that owns the ban. |
+| `origin` | `detection`, `manual` or `config`. |
+| `permanent` | `true` for a ban with no expiry. |
+| `expiry_us`, `ban_expiry` | The expiry in microseconds and in seconds since the epoch; `null` when permanent. |
+| `expired` | `true` for a `config` ban whose configured expiry has passed. |
+| `ban_count` | How many times the address was banned, when known. |
+| `confirmed`, `enforced` | `true` once the kernel rule is confirmed installed. |
 
-A `list` item also carries `jail`, `lease` (`finite` or `permanent`),
-`deadline_us` (the expiry in microseconds since the epoch, `null` when
-permanent), `confirmed` (the kernel rule is confirmed installed), `origin`
-(`detection`, `manual`, `config`, or `null` when unknown) and `expired` (`true`
-for a `config` ban whose configured expiry has passed). A `history` item carries
-`sequence`, `jail`, `confirmed_us` (when the ban was confirmed), `scope` and
-`origin`. `--details` adds `matches`, which holds the matched line when one is
-retained.
+`--details` adds `matches`, which holds the matched line when one is retained.
+
+`history --output json` prints a page: `schema_version`, `generation`, `items`
+and `next_cursor` ([pagination](api.md#pagination)). Each item carries
+`sequence`, `jail`, `confirmed_us` (when the ban was confirmed), `origin` and a
+`scope` object whose `address` is the banned address, with `prefix` (32 or 128
+for one host), `family` (`v4` or `v6`) and `subject_kind` (`host` or
+`network`). `--details` adds `matches`.
 
 ### Matched lines
 
