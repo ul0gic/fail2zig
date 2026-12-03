@@ -36,7 +36,15 @@ restart, an unfinished line is read again from the saved checkpoint.
 The reader expects the writer to append to an unfinished line. A rewrite that
 keeps the saved prefix and regrows between reads can look like ordinary growth.
 
-Journal sources apply the same 2,048-byte limit to `MESSAGE`. For a JSON line
+Decoded text has its own 2,048-byte limit. A line whose text is longer after
+decoding, including any replacement of invalid encoding, is not matched: the
+daemon commits it with the disposition `time-rejected-malformed` and the offset
+just past it, and counts it as `malformed` in the warning about rejected
+records, logged at most once a minute.
+
+Journal sources apply the same 2,048-byte limit to `MESSAGE`, before and after
+decoding; a `MESSAGE` that is not valid text is rejected as malformed and its
+cursor saved. For a JSON line
 over 64 KiB, the reader streams the entry in bounded chunks and checks the
 whole object through its newline. The top-level `__CURSOR` can follow the
 message. Once the reader verifies the entry and its single cursor, the daemon
@@ -46,9 +54,10 @@ source at the previous checkpoint.
 
 ## Rotation
 
-A rotated-out file that was read to its end is retired when the writer moves on,
-and the current file resumes at its committed offset. A rotated file that still
-exists in the directory is followed, never skipped. A rotated file removed while
+A rotated-out file stays attached while it exists in its directory and is read to
+its end, never skipped. Once it is removed and was read to its end, it is retired,
+and the current file resumes at its committed offset. While both exist, each takes
+one of the jail's 8 file places ([globs and the file limit](#globs-and-the-file-limit)). A rotated file removed while
 it still held unread bytes is a continuity loss with reason
 `rotated_unread_removed`, recorded as an event and shown by `status`. Under
 `on_truncation = "restart"` the jail no longer pauses on rotation.
@@ -101,6 +110,35 @@ the jail and path (JSON `missing_sources`), and the
 `fail2zig_jail_source_state` metric reports value `2`. A missing log is not an
 error.
 
+## Globs and the file limit
+
+A `logpath` entry can be a glob such as `/var/log/nginx/*.access.log`. A jail
+reads at most 8 files across all its entries. A file the jail reads keeps its
+place, with its checkpoint, when discovery runs again and across restarts; a newly
+matched file never takes over another file's position. Free places go to new
+matches in the order of the `logpath` entries, then in byte order of path.
+
+When the matches exceed the free places, the jail keeps reading the files it has
+and the others wait unread. `status` shows a `Limited:` row with the jail,
+pattern and number of unread files, for example
+`Limited: nginx /var/log/nginx/*.access.log (SourceLimit: 3 unread)`, and the
+daemon logs a warning, at most once a minute, when the number changes. The source
+stays `ok` in `jails` and protection is not degraded. A waiting file is read from
+its start once a place frees up.
+
+While files wait, a file read to its end that has not grown for 5 minutes gives
+up its place, renamed or not, and the next waiting file takes it. The daemon logs
+each release and remembers where the file stopped: if it grows again it waits for
+a place and is read from there. After a rotation, a glob over more than four logs
+rotated by renaming leaves some successors waiting for up to 5 minutes, until the
+rotated copies have been quiet that long. The full rule is in
+[glob limits](../reference/config.md#glob-limits).
+
+Discovery visits at most 65,536 directory entries per pass across a jail's
+patterns and follows a pattern at most 16 path components deep. A pattern that
+exceeds either limit pauses the source with cause `DiscoveryEntryLimit` or
+`DiscoveryDepthLimit`; narrow the pattern and restart the daemon.
+
 ## Refused paths
 
 A watched log must not be a symbolic link at its last component, and neither
@@ -148,7 +186,8 @@ relying on `reload`, which is not a confirmed way to clear the pause.
 
 `status` adds `Sources: N unhealthy`, one `Paused:` block per paused source with
 its repair command or an explanation, a `Waiting:` or `Broken:` row with the cause for a jail whose
-source is unhealthy but not paused, a `Missing:` row per configured path with no file, and a
+source is unhealthy but not paused, a `Missing:` row per configured path with no file, a
+`Limited:` row per glob with files left unread, and a
 `Loss events:` row for every source that resumed
 under `restart`, including after a changed prefix. `--details` lists each retained event, newest first, up to 256
 per source. In JSON, `paused_sources` counts the paused sources and `sources[]`

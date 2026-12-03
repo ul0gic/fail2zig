@@ -188,6 +188,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .decisions = jail.summary.decisions,
                     .cause = jail.source_error,
                     .diagnostic = jail.source_diagnostic,
+                    .stderr = jail.source_stderr,
                 };
                 for (self.jails, 0..) |*jail, i| holds[i] = if (jail.dns_hold) |*hold| .{ .cause = hold.cause, .held_ms = effect_ms -| hold.since_ms } else null;
                 break :capture self.jails.len;
@@ -225,7 +226,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         .cause = if (row.cause) |cause| @errorName(cause) else "none",
                         .source_exit_code = if (row.diagnostic) |detail| detail.exit_code else null,
                         .source_signal = if (row.diagnostic) |detail| detail.signal else null,
-                        .source_stderr_present = if (row.diagnostic) |detail| @as(?bool, detail.stderr_present) else null,
+                        .source_stderr_present = if (row.diagnostic) |detail| @as(?bool, detail.stderr_present) else if (row.stderr) @as(?bool, true) else null,
                         .dns_held = holds[i] != null,
                         .dns_cause = if (holds[i]) |hold| @as(?[]const u8, hold.cause) else null,
                         .dns_held_ms = if (holds[i]) |hold| @as(?u64, hold.held_ms) else null,

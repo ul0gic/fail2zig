@@ -13,6 +13,73 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## Unreleased
+
+### Security {sec}
+
+- `dns` **A host name captured from a log line no longer holds its jail.** A jail
+  whose custom rule has `"subject_kind": "hostname"` held each line until the
+  resolver gave an address list or said the name does not exist, and read nothing
+  else meanwhile, with no deadline. Anyone who could write a log line with a name
+  that never resolves could stop that jail. Now a lookup that fails for any reason
+  ends at once: the line produces no ban from that name, its position is saved,
+  the failure is remembered for 300 s and a warning names the jail, the name and
+  the cause; the line is stored as one with no match.
+  While the resolver is down, such lines produce no ban, and each distinct name
+  that cannot be resolved can still delay its jail by up to the 4-second lookup
+  limit.
+
+### Fixed {fix}
+
+- `dns` **An allowlist host name with an answer that can never be used no longer
+  holds its jail.** An answer over a bound (`capacity`), a malformed or oversized
+  reply (`invalid`) or a record with a zero TTL (`zero_ttl`) repeats on every ask.
+  Such an exclusion now leaves the line without a ban instead of holding it. A
+  network or resolver failure still holds the line until a definite answer, as
+  before. A TCP connection the resolver closes is now reported as `unavailable`,
+  not `invalid`, and a UDP datagram too short to carry the query's id is ignored
+  instead of ending the lookup.
+- `journal` **A `journalctl` run that exits 0 is a success even when it writes to
+  stderr.** Any stderr output paused the jail's journal source. The exit status now
+  decides: the run's entries are processed and its cursor saved, the stderr text is
+  discarded unread, `fail2zig jails --output json` reports `source_stderr_present`,
+  and the daemon logs the byte count at most once a minute. A non-zero exit, a
+  signal or the 5-second deadline is still a failure, retried and then paused.
+- `admin` **A manual ban in a log-only jail is refused when another jail enforces.**
+  `fail2zig ban` refused a log-only jail only when no jail enforced, so in a mixed
+  configuration it installed the ban. It now checks the selected jail: the request
+  is `rejected` with exit 1, the audit records the refusal, and nothing is stored or
+  sent to the firewall, for an address and a network alike.
+- `sources` **A glob that matches more than 8 files no longer pauses the jail.** A
+  jail still reads at most 8 files. Files it already reads keep their places and
+  checkpoints, free places go to new matches in path order, and `fail2zig status`
+  shows the rest in a `Limited:` row with the number of unread files. While files
+  wait, a file read to its end that has not grown for 5 minutes gives up its place
+  but keeps its saved position, also across restarts, and is read from where it
+  stopped if it grows again, so rotated copies no longer keep new logs unread. The entry and depth limits of discovery still pause the
+  source.
+- `sources` **A rename-rotated copy that still matches the glob is not read again
+  from its start.** After a restart, a rotated copy such as `auth.log.1` whose old
+  path held a new file lost its saved position and was attached as a new match,
+  read from byte zero in dated logs, which counted its failures a second time. It
+  now keeps its saved position and is recognised by device and inode under its new
+  name; it is read again only from where it stopped, if it grows.
+- `socket` **One control connection is kept for administrators, and a refused
+  connection says why.** Members of the service group could hold all 8 socket
+  connections and refuse `fail2zig` commands from root. The last free connection
+  is now kept for root and the daemon's uid. A connection without a slot gets
+  `daemon busy: all control connections in use; retry` and `fail2zig` exits 3 with
+  that message; it used to report a malformed response.
+
+### Changed {feat}
+
+- `docs` **Source limits are documented.** The configuration reference now states
+  the journal reader's 5-second deadline, retries and pause, the 1-second wait
+  after an empty read, the 2,048-byte limit on decoded text, the 8-file and
+  discovery limits for globs, and each DNS reply bound with its cause. A lookup has
+  one repeated question in total within its 4 seconds, not two attempts of 2 s
+  each.
+
 ## 0.4.12 — 2026-12-01
 
 **A start-up fix for thousands of bans; built with Zig 0.17.1 for x86_64 and aarch64**

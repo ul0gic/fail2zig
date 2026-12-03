@@ -263,21 +263,64 @@ When that trust is unsuitable, keep rule subjects as addresses
 (`"subject_kind": "ip"`, the default), write exclusions as addresses or networks,
 and leave `dns_server` unset. Then no name leaves the host.
 
-When a log line needs a hostname answer, the jail holds that line until the
-resolver gives a definite answer: an address list or a name that does not exist.
-No reply within the lookup's 4-second limit (two attempts of 2 s each), a server
-failure, or an answer that cannot be cached is not an answer. The daemon
-asks again about once a second and keeps the line, its receipt and the source's
-position; it does not ban an address that a pending hostname exclusion might cover,
-and it does not skip the line. While the line is held, the jail reads nothing
-else from its files, so its backlog grows; other jails keep reading. The hold has
-no deadline and clears by itself on the first definite answer.
+A lookup asks one question at a time: A, then AAAA, and once more for each alias
+the answer names, up to 8 aliases and 20 questions. Each question waits up to 2
+seconds for its reply. A lookup may ask one unanswered question a second time,
+once in total across all its questions, and the whole lookup has 4 seconds. The
+answer is definite when it is an address list or says the name does not exist.
+Any other outcome is a failed lookup with one of these causes:
 
-`fail2zig status` shows a held source as a `Waiting:` row, for example
-`Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held 2m)`, and
+| Cause         | Kind      | Meaning                                                                                                   |
+| ------------- | --------- | --------------------------------------------------------------------------------------------------------- |
+| `capacity`    | unusable  | The answer exceeds a bound: more than 16 addresses, 8 aliases, 128 records in one reply, 20 questions, or 64 KiB of name-parsing work. |
+| `invalid`     | unusable  | The reply is malformed, its aliases loop, or a UDP reply is larger than 4,096 bytes. An oversized UDP reply is refused, not asked again over TCP. |
+| `zero_ttl`    | unusable  | A record in the answer has a TTL of 0, so the answer expires before the lookup can use it.                 |
+| `expired`     | transient | No usable reply within the lookup's 4-second limit, which is how a resolver that does not reply shows, or a record's TTL ran out before the lookup finished. |
+| `timeout`     | transient | A question went unanswered after the lookup's one repeat was used, before the 4-second limit.             |
+| `unavailable` | transient | A socket could not be opened, a query could not be sent, the TCP connection was refused or closed, or another network error occurred. |
+| `server`      | transient | The resolver answered with an error code other than "no error" or "name does not exist", such as SERVFAIL or REFUSED. |
+| `incomplete`  | transient | The reply has neither the records asked for nor a denial with an SOA record, or the resolver did not recurse. |
+| `truncated`   | transient | The reply over TCP was still marked truncated.                                                            |
+
+An unusable cause comes from the content of the answer, so asking the same
+resolver again gives the same result. A transient cause comes from the network or
+the resolver's state and can clear on the next ask.
+
+A failed lookup for a host-name subject ends at once, whatever its cause. The name
+yields no address, as a name that does not exist does: the line produces no ban
+from it, and its receipt and the source's position advance in the same
+transaction as any other line without a match. The daemon remembers the failure
+for 300 s and does not ask about that name again until then. A lookup of the same
+name for an exclusion that gets a definite answer replaces the failure earlier.
+The skip shows only in the daemon log: the line's record is stored as a line with
+no match, with no separate disposition. The warning names the jail, the host name
+and the cause, at most once a minute per source, with the number of failed
+lookups since the last warning:
+
+```text
+jail sshd: log subject mail.example.net gave no usable answer (expired); 3 host-name lookups failed since the last notice; lines that need one produce no ban for 300 s
+```
+
+Two consequences follow. While the resolver is down or unreachable, lines with
+host-name subjects produce no ban. And each distinct name that cannot be resolved
+can delay its jail by up to the 4-second lookup limit, because the jail reads
+nothing else from its files while the lookup runs.
+
+A host name in `ignoreip` or `ignore_file` is handled by kind. An unusable answer
+can neither clear nor condemn an address, so a line whose address that exclusion
+would have to clear produces no ban and is not held; the failure is remembered
+for 300 s and logged like a subject's. A transient failure holds the line instead: the
+daemon asks again about once a second and keeps the line, its receipt and the
+source's position; it does not ban an address that the pending exclusion might
+cover, and it does not skip the line. While the line is held, the jail reads
+nothing else from its files, so its backlog grows; other jails keep reading. The
+hold has no deadline and clears by itself on the first definite or unusable
+answer.
+
+`fail2zig status` shows a source held for an exclusion as a `Waiting:` row, for
+example `Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held 2m)`, and
 `fail2zig jails` shows `waiting (DnsUnresolved: expired, held 2m)` as the jail's
-source health. A resolver that does not reply shows as `expired`: the lookup's
-4-second limit has passed. A hold does not change the protection state. See the
+source health. A hold does not change the protection state. See the
 [client reference](cli-fail2zig-client.md) for the JSON fields.
 
 `timezone_root` defaults to
@@ -418,7 +461,7 @@ protection; unknown built-in filters without native rule files fail validation.
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | <span id="enabled"></span>`enabled`             | `true`; disabled jails are not started.                                                                                       |
 | <span id="filter"></span>`filter`               | Built-in service name, or the service name for a custom rule-file jail. Built-ins accept hyphen/underscore forms.             |
-| <span id="logpath"></span>`logpath`             | Array of file paths, default empty. Write absolute paths that the service can read: unlike `rule_files`, `journal_executables` and `ignore_file`, entries are not checked for being absolute. A symbolic link, or a file or directory any user can write, is refused when the source opens it ([refused paths](../guides/log-lifecycle.md#refused-paths)). |
+| <span id="logpath"></span>`logpath`             | Array of up to 8 file paths or glob patterns, default empty. Write absolute paths that the service can read: unlike `rule_files`, `journal_executables` and `ignore_file`, entries are not checked for being absolute. A pattern may use `*`, `?` and `[...]` in any path component; a name that starts with `.` matches only a pattern that starts with `.`. A jail reads at most 8 files across all its entries ([glob limits](#glob-limits)). A symbolic link, or a file or directory any user can write, is refused when the source opens it ([refused paths](../guides/log-lifecycle.md#refused-paths)). |
 | `source`                                        | Inherits defaults. Prefer explicit source selection for reviewed configurations.                                              |
 | `maxretry`, `findtime`, `bantime`, `enforce`    | Override the corresponding default. `banaction` remains a deprecated compatibility input.                                     |
 | `ignoreip`, `banip`                             | Each replaces, rather than appends to, the defaults list. Repeat loopback entries when overriding `ignoreip`.                 |
@@ -437,6 +480,40 @@ records a continuity-loss event. The diagnostics are `InvalidTruncationPolicy`,
 `TruncationPolicyNotFileSource` and `TruncationPolicyNotAllowedInDefaults`. A
 change is restart-only. Neither value recovers records that were never read.
 
+### Glob limits
+
+A jail reads at most 8 log files across all its `logpath` entries. A file it
+already reads keeps its place when discovery runs again and across restarts, so a
+newly matched file never takes over another file's saved position. Free places go
+to new matches in the order of the `logpath` entries, then in byte order of path.
+When the matches exceed the free places, the jail keeps reading the files it has
+and the others wait unread: `fail2zig status` shows a `Limited:` row with the
+pattern and the number of unread files, and the daemon logs a warning, at most
+once a minute, when that number changes. The source stays healthy and the
+protection state does not change.
+
+While files wait, a file the jail has read to its end and that has not grown for
+5 minutes gives up its place, whether it was renamed, removed or neither. The
+daemon logs the release and keeps the file's position in memory, and the freed
+place goes to the next waiting match in path order. A released file keeps its
+saved position, also across restarts, and is never read again from its start. One
+that has not grown does not count as waiting; one that grows again waits for a
+place like any other match and is then read from where it stopped. A released
+file is recognised by device and inode, so a rotated copy is found under its new
+name, and a renamed copy read to its end is released the same way when a restart
+finds a new file at its old path. When a full discovery pass no longer finds a
+released file, its saved position is deleted; if it was not read to its end, a
+`rotated_unread_removed` loss is recorded, as for a removed file.
+At start, saved positions beyond the 8 places are placed by state: a file still at
+its path and read to its end is released again, a file with unread data takes the
+place of one that is read to its end, and the rest wait to be read from their
+saved positions. A rotated log therefore needs places for its successor and its
+rotated copy only until the copy has been quiet for 5 minutes.
+
+Discovery visits at most 65,536 directory entries per pass across all of a jail's
+patterns and follows a pattern at most 16 path components deep. Exceeding either
+limit pauses the source with cause `DiscoveryEntryLimit` or `DiscoveryDepthLimit`.
+
 <span id="source-1"></span>
 
 ### Source and time contracts
@@ -452,6 +529,15 @@ The daemon skips a complete oversized record without matching it. It commits
 `rejected-oversized` and advances to the next record in the same transaction.
 An unfinished file line waits for its newline.
 
+Decoded text has its own 2,048-byte limit. A record whose text is longer after
+decoding, including any replacement of invalid file encoding, is rejected as
+malformed: the daemon commits it with the disposition `time-rejected-malformed`
+and advances the checkpoint past it in the same transaction, without matching
+it. A journal `MESSAGE` that is not valid text, or that decodes to a NUL,
+carriage return or line feed, is rejected the same way. Each rejection counts as
+`malformed` in the warning about rejected records, logged at most once a minute
+per jail.
+
 The daemon buffers up to 64 KiB of each journal JSON line. For a longer line
 it validates the whole object in bounded chunks through the terminating newline.
 The top-level `__CURSOR` field may appear anywhere in the object. It must occur
@@ -464,6 +550,22 @@ at its previous checkpoint. The journal format allows fields in any order.
 A valid smaller envelope that exceeds the 256-field limit or the 512 KiB
 parsing workspace is also rejected with its envelope byte count. The per-source
 count in `status --output json` is `oversized_rejections`.
+
+The journal reader runs `journalctl` once per read, and each run has a 5-second
+deadline. After a read that found no new
+entries, the next run waits at least 1 second. A run that exits 0 succeeds even if
+it wrote to standard error: its entries are processed and its cursor is saved,
+the error text is read and discarded without being stored or shown, and the source
+stays healthy. `fail2zig jails --output json` then reports
+`source_stderr_present: true`, and the daemon logs a warning with the byte count,
+at most once a minute per jail. A run that exits with a non-zero status, is killed
+by a signal or misses its deadline fails with `JournalChildFailed` or
+`JournalTimeout`. The daemon reads again after 1, 2, 4, 8 and 16 seconds and then
+every 30 seconds; after 12 failed retries it pauses the source with that cause
+while other jails keep enforcing, and a daemon restart tries again. While it
+retries, `fail2zig jails` shows `broken (<cause>; exit=<code>)` or
+`broken (<cause>; signal=<number>)`, with `; stderr` when the failed run wrote
+to standard error.
 
 | Key                       | Contract                                                                                                                                   |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |

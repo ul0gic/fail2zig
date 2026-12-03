@@ -179,6 +179,11 @@ pub const Session = struct {
     expected_durable: bool = false,
     last_failure_domain: ?repair.Domain = null,
     empty_poll_at_ms: ?u64 = null,
+    // Does:  Records whether the latest journalctl run that exited 0 wrote to stderr; status reports it.
+    stderr_present: bool = false,
+    stderr_runs_since_notice: u64 = 0,
+    stderr_bytes_since_notice: u64 = 0,
+    last_stderr_notice_ms: ?u64 = null,
 
     fn validateOptions(options: Options) !void {
         if (options.staged_detection != null and (options.detection != null or options.consumer_sources == null)) return error.ConsumerManifestRequired;
@@ -264,6 +269,10 @@ pub const Session = struct {
         self.expected_durable = false;
         self.last_failure_domain = null;
         self.empty_poll_at_ms = null;
+        self.stderr_present = false;
+        self.stderr_runs_since_notice = 0;
+        self.stderr_bytes_since_notice = 0;
+        self.last_stderr_notice_ms = null;
         if (options.consumer_sources) |binding| try binding.admit(options.source_id, self.processor.generation, binding.context);
         try self.pipe.restore(a);
         if (!deferred) while (!try self.admissionTurn()) {};
@@ -361,6 +370,9 @@ pub const Session = struct {
     }
     pub fn failureDiagnostic(self: *const Session) ?FailureDiagnostic {
         return self.failure_diagnostic;
+    }
+    pub fn stderrPresent(self: *const Session) bool {
+        return self.stderr_present;
     }
     fn storageFailure(self: *Session, cause: anyerror) anyerror {
         self.last_failure_domain = .storage;
@@ -647,6 +659,7 @@ pub const Session = struct {
             if (self.options.executor.run != &transport.execute) {
                 const result = self.options.executor.run(self.allocator, args, self.output, &self.diagnostic, self.options.journal.timeout_ms, self.options.executor.context) catch |failure| return self.queryFailed(failure);
                 if (result.len > self.output.len) return error.JournalOutputLimit;
+                self.noteStderr();
                 try self.batch.feed(result);
                 return self.batch.lines();
             }
@@ -663,11 +676,19 @@ pub const Session = struct {
             if (!self.synchronous_query) return error.JournalQueryInProgress;
         }
         self.closeChild();
+        self.noteStderr();
         return self.batch.lines();
     }
 
+    fn noteStderr(self: *Session) void {
+        self.stderr_present = self.diagnostic.stderr_bytes != 0;
+        if (!self.stderr_present) return;
+        self.stderr_runs_since_notice +|= 1;
+        self.stderr_bytes_since_notice +|= self.diagnostic.stderr_bytes;
+    }
+
     fn queryFailed(self: *Session, failure: anyerror) anyerror {
-        self.query_failure = .{ .cause = failure, .exit_code = self.diagnostic.exit_code, .signal = self.diagnostic.signal, .stderr_present = self.diagnostic.stderr_len != 0 };
+        self.query_failure = .{ .cause = failure, .exit_code = self.diagnostic.exit_code, .signal = self.diagnostic.signal, .stderr_present = self.diagnostic.stderr_bytes != 0 };
         return failure;
     }
     fn fetch(self: *Session, budget: usize) !transport.Lines {
@@ -697,39 +718,6 @@ pub const Session = struct {
             .journal_fields = entry.fields,
         };
     }
-    pub fn poll(self: *Session, budget: usize) !usize {
-        self.synchronous_query = true;
-        defer self.synchronous_query = false;
-        if (self.admission_phase != .ready) {
-            _ = try self.admissionTurn();
-            return 0;
-        }
-        defer self.reportNotices();
-        self.query_failure = null;
-        var committing = false;
-        const count = self.pollAdmitted(budget, &committing) catch |err| {
-            if (err == error.JournalQueryInProgress) return 0;
-            self.captureFailure(err, err);
-            self.last_error = err;
-            self.source_health = switch (err) {
-                error.ResumeLost, error.PendingRecordMismatch, error.PendingRecordUnavailable => .resume_lost,
-                error.AccessDenied => .permission_denied,
-                error.FileNotFound => .missing,
-                error.JournalRecordLimit, error.JournalOutputLimit, error.JournalParseLimit => .record_too_long,
-                error.JournalChildFailed, error.JournalTimeout, error.JournalDiagnostic, error.JournalDiagnosticLimit => .child_failed,
-                error.MalformedJournalRecord, error.IncompleteJournalRecord, error.MissingJournalCursor, error.MissingJournalMessage, error.UnsupportedJournalField, error.RepeatedJournalCursor, error.InvalidJournalArgument => .malformed_record,
-                error.StoragePaused, error.RestoreRequired => .commit_failed,
-                error.ReceiptClockReversed => .clock_failed,
-                else => if (committing) .commit_failed else .read_failed,
-            };
-            return err;
-        };
-        self.query_failure = null;
-        self.last_error = null;
-        self.source_health = .healthy;
-        if (self.source_repair.state.phase == .healthy) self.failure_diagnostic = null;
-        return count;
-    }
     fn monotonic(context: ?*anyopaque) u64 {
         const self: *Session = @ptrCast(@alignCast(context.?));
         return self.nowMs();
@@ -738,10 +726,20 @@ pub const Session = struct {
         return self.position.oversized_rejections;
     }
     fn reportNotices(self: *Session) void {
-        if (self.processor.timeNotice(self.nowMs())) |notice| std.log.scoped(.source_time).warn(
+        const now = self.nowMs();
+        if (self.processor.timeNotice(now)) |notice| std.log.scoped(.source_time).warn(
             "jail {s}: rejected journal timestamps: missing={d}, malformed={d}, future={d}",
             .{ self.pipe.jail, notice.missing_since_notice, notice.malformed_since_notice, notice.future_since_notice },
         );
+        if (self.stderr_runs_since_notice == 0) return;
+        if (self.last_stderr_notice_ms) |last| if (now < last or now - last < std.time.ms_per_min) return;
+        self.last_stderr_notice_ms = now;
+        std.log.warn(
+            "jail {s}: journalctl exited 0 but wrote {d} bytes to stderr in {d} runs since the last notice; their records were read, stderr is not shown",
+            .{ self.pipe.jail, self.stderr_bytes_since_notice, self.stderr_runs_since_notice },
+        );
+        self.stderr_runs_since_notice = 0;
+        self.stderr_bytes_since_notice = 0;
     }
     fn pollAdmitted(self: *Session, budget: usize, committing: *bool) !usize {
         if (budget == 0 or budget > self.options.journal.batch_records) return error.InvalidPollBudget;

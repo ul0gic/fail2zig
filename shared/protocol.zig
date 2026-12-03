@@ -13,6 +13,9 @@ pub const Duration = types.Duration;
 pub const max_payload_size: u32 = 1 << 20;
 pub const max_request_body: u32 = 16 * 1024;
 pub const request_id_bytes = 32;
+// Why: No other reply uses 429, so a client tells a connection refused for want of a slot from a refused request by the code alone.
+pub const busy_code: u16 = 429;
+pub const busy_message = "daemon busy: all control connections in use; retry";
 
 // Why: Each value is the tag byte on the wire and ipc_auth.classifyTag authorizes by that number, so a value is never renumbered.
 pub const CommandId = enum(u8) {

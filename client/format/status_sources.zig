@@ -112,6 +112,7 @@ pub const SourceEntry = struct {
     oversized_rejections: ?u64 = null,
     resolver_cause: ?[]const u8 = null,
     held_ms: ?u64 = null,
+    unread_files: ?u64 = null,
 };
 
 pub const LossReport = union(enum) {
@@ -164,6 +165,13 @@ pub fn writeSourcePlain(writer: *std.Io.Writer, source: SourceEntry) !void {
         try writer.writeByte('\t');
         try writeOptInt(writer, source.held_ms, "-");
         try writer.writeByte('\n');
+    }
+    if (source.unread_files) |count| {
+        try writer.writeAll("source_limited\t");
+        try writeEscaped(writer, source.jail orelse "-");
+        try writer.writeByte('\t');
+        try writeEscaped(writer, source.path orelse "-");
+        try writer.print("\t{d}\n", .{count});
     }
     if (source.repair) |repair| {
         try writer.writeAll("source_repair\t");
@@ -230,6 +238,11 @@ fn isMissing(source: SourceEntry) bool {
     return std.mem.eql(u8, state, "missing");
 }
 
+fn isLimited(source: SourceEntry) bool {
+    const state = source.state orelse return false;
+    return std.mem.eql(u8, state, "limited");
+}
+
 fn hasLossEvents(source: SourceEntry) bool {
     return (source.loss_events orelse 0) > 0;
 }
@@ -266,6 +279,15 @@ fn pausedValue(buffer: []u8, source: SourceEntry) []const u8 {
 
 fn missingValue(buffer: []u8, source: SourceEntry) []const u8 {
     return sourceLocation(buffer, source);
+}
+
+fn limitedValue(buffer: []u8, source: SourceEntry) []const u8 {
+    var location_buffer: [2 * diagnostic_max_bytes + 1]u8 = undefined;
+    var cause_buffer: [diagnostic_max_bytes]u8 = undefined;
+    const location = sourceLocation(&location_buffer, source);
+    const cause = renderDiagnostic(&cause_buffer, source.cause orelse "SourceLimit");
+    if (source.unread_files) |count| return std.fmt.bufPrint(buffer, "{s} ({s}: {d} unread)", .{ location, cause, count }) catch "limited source";
+    return std.fmt.bufPrint(buffer, "{s} ({s})", .{ location, cause }) catch "limited source";
 }
 
 fn oversizedValue(buffer: *[512]u8, source: SourceEntry) ?[]const u8 {
@@ -332,6 +354,15 @@ pub fn writeSourcesNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color
         try writer.writeByte('\n');
     }
     for (s.sources orelse &.{}) |source| {
+        if (!isLimited(source)) continue;
+        var value_buffer: [512]u8 = undefined;
+        try writer.writeAll("Limited: ");
+        try color.on(writer, Color.yellow);
+        try writeCell(writer, limitedValue(&value_buffer, source), @max(@as(usize, 4), columns -| "Limited: ".len));
+        try color.off(writer);
+        try writer.writeByte('\n');
+    }
+    for (s.sources orelse &.{}) |source| {
         if (!isPaused(source)) continue;
         var value_buffer: [512]u8 = undefined;
         try writer.writeAll("Paused: ");
@@ -371,6 +402,11 @@ pub fn writeSourcesBoxed(writer: *std.Io.Writer, s: StatusPayload, color: Color,
         try rowLabelStyled(writer, color, Color.yellow, "Missing:", missingValue(&value_buffer, source), width, false);
     }
     for (s.sources orelse &.{}) |source| {
+        if (!isLimited(source)) continue;
+        var value_buffer: [512]u8 = undefined;
+        try rowLabelStyled(writer, color, Color.yellow, "Limited:", limitedValue(&value_buffer, source), width, false);
+    }
+    for (s.sources orelse &.{}) |source| {
         if (!isPaused(source)) continue;
         var value_buffer: [512]u8 = undefined;
         try rowLabelStyled(writer, color, Color.yellow, "Paused:", pausedValue(&value_buffer, source), width, false);
@@ -399,6 +435,7 @@ pub fn sourcesWidth(s: StatusPayload) usize {
     for (s.sources orelse &.{}) |source| {
         var value_buffer: [512]u8 = undefined;
         if (isMissing(source)) used = @max(used, rowUsed(missingValue(&value_buffer, source)));
+        if (isLimited(source)) used = @max(used, rowUsed(limitedValue(&value_buffer, source)));
         if (stuckLabel(source) != null) used = @max(used, rowUsed(pausedValue(&value_buffer, source)));
         if (isPaused(source)) {
             used = @max(used, rowUsed(pausedValue(&value_buffer, source)));

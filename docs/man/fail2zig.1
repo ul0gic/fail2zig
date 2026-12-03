@@ -179,6 +179,12 @@ require uid 0 or the daemon uid, verified with
 .BR SO_PEERCRED .
 The read-only commands include
 .BR "ignore list" .
+The daemon serves at most 8 socket connections at once and keeps the last for uid 0
+and the daemon uid, so group members can hold at most 7. A connection without a
+slot gets
+.B "daemon busy: all control connections in use; retry"
+and the command exits 3. The frame size and the connection deadlines are listed
+under socket limits in the administration reference.
 .PP
 Every mutation request, including the online form of
 .BR repair-source ,
@@ -338,7 +344,7 @@ array carries it with state
 .B waiting
 or
 .BR broken .
-A jail that holds a log line until a DNS lookup for a hostname rule or exclusion is
+A jail that holds a log line until a DNS lookup for a hostname exclusion is
 answered also shows a
 .B Waiting:
 row, with the cause
@@ -347,9 +353,12 @@ the resolver's cause and how long the line has been held, for example
 .BR "Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held 2m)" ;
 .B expired
 means the resolver did not reply within the lookup's 4-second limit.
-The jail reads nothing else until the resolver gives a definite answer; the hold
-keeps the line and its receipt, bans nothing a pending exclusion might cover, does
-not change protection, and clears by itself on that answer. Its
+Only a transient failure holds a line. The jail reads nothing else until the
+resolver gives a definite or unusable answer; the hold keeps the line and its
+receipt, bans nothing a pending exclusion might cover, does not change protection,
+and clears by itself on that answer. A hostname rule subject is never held: a
+lookup that fails ends at once, the line produces no ban from that name, and the
+failure is remembered for 300 s. Its
 .B sources
 entry adds
 .B resolver_cause
@@ -381,6 +390,31 @@ or
 for example
 .BR "Paused: sshd /var/log/auth.log (ResumeLost: prefix_changed)" ;
 any other pause shows no reason.
+.PP
+Limited sources. A jail reads at most 8 log files. When a glob matches more files
+than the jail has places for, table output shows a yellow
+.B Limited:
+row with the jail, pattern and number of unread files, for example
+.BR "Limited: nginx /var/log/nginx/*.access.log (SourceLimit: 3 unread)" .
+The jail keeps reading the files it has and a file it reads keeps its place across
+discovery and restart; free places go to new matches in path order. While files
+wait, a file read to its end that has not grown for 5 minutes gives up its place
+and is read from where it stopped if it grows again. The
+.B sources
+entry has state
+.BR limited ,
+cause
+.B SourceLimit
+and
+.BR unread_files ;
+plain output adds a
+.B source_limited
+line. The source stays healthy and protection does not change. Discovery visits at
+most 65,536 directory entries per pass and follows a pattern at most 16 components
+deep; exceeding either pauses the source with cause
+.B DiscoveryEntryLimit
+or
+.BR DiscoveryDepthLimit .
 .PP
 Missing sources. A configured file path or glob with no discovered file is shown as
 a yellow
@@ -547,7 +581,15 @@ counts are unknown. A pending sample retains the last completed counts.
 One row per configured jail: enabled, paused, health, active bans, thresholds,
 effective action, configured mode, observed protection, and source. Table output includes the
 source failure cause and captured journalctl exit/signal metadata. Raw child stderr
-is not displayed. Plain output retains its 11-column layout.
+is never displayed. Each journalctl run has a 5-second deadline, and after a run
+that found no new entries the next waits at least 1 second. A run that exits 0
+succeeds even when it writes to stderr: its entries are processed, the source stays
+healthy, JSON
+.B source_stderr_present
+is true and the daemon logs the byte count at most once a minute. A run that exits
+non-zero, is killed by a signal or misses its deadline is retried after 1, 2, 4, 8
+and 16 s and then every 30 s; after 12 failed retries the source pauses with its
+cause. Plain output retains its 11-column layout.
 Table output distinguishes MODE (enforce, log-only or unknown) from PROTECTION
 (active, unconfirmed, log-only or unknown).
 Active means the daemon's existing protection criteria are met; it is not an
@@ -561,7 +603,8 @@ The additive Boolean \fBsource_missing\fR is true while a source waits for its l
 under \fBon_truncation = "restart"\fR; the source stays healthy and table output shows \fBmissing (FileNotFound)\fR.
 While the jail holds a log line until a DNS lookup is answered, table output shows
 \fBwaiting (DnsUnresolved: \fIcause\fB, held \fIage\fB)\fR and JSON adds \fBdns_held\fR,
-\fBdns_cause\fR and \fBdns_held_ms\fR; the hold clears on the resolver's first definite answer.
+\fBdns_cause\fR and \fBdns_held_ms\fR; only an exclusion lookup holds a line, and the hold
+clears on the resolver's first definite or unusable answer.
 Plain output retains its 11 columns and enforcing Boolean position; an unknown ban
 count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement and bans; add
 .B --details

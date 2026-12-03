@@ -176,6 +176,8 @@ pub const Session = struct {
     candidate_source: ?[]const u8 = null,
     recorded_loss: ?files.LossEvent = null,
     recorded_loss_text: ?[]u8 = null,
+    limit_notice_ms: ?u64 = null,
+    limit_notified: usize = 0,
 
     fn validateOptions(options: Options, specs: []const Spec) !void {
         if (options.staged_detection != null and (options.detection != null or options.consumer_sources == null)) return error.ConsumerManifestRequired;
@@ -660,6 +662,16 @@ pub const Session = struct {
         const successor = self.sources.removedSuccessor(index);
         const unread = verdict != .drained;
         if (unread and self.sources.policy == .refuse) return error.RotatedIncarnationLost;
+        // Why: A drained rotated copy can still match under a new name, so it keeps its row and is found again by device and inode.
+        if (!unread and failure.kind == .replaced) {
+            try self.sources.addReleased(source.source_id, source.path, saved);
+            std.log.info("native: jail={f} source=file path={f} released rotated incarnation inode={d}: read to its end; its saved position stays while a matching file has that inode", .{
+                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), failure.committed_inode,
+            });
+            self.dropSource(index);
+            self.awaiting_discovery = self.sources.sources.items.len == 0;
+            return;
+        }
         var event = files.LossEvent{
             .sequence = 0,
             .jail = self.pipe.jail,
@@ -674,15 +686,11 @@ pub const Session = struct {
         if (unread) event.sequence = self.pipe.store.recordContinuityLoss(event, null) catch |err| return self.lossFailure(index, err);
         self.pipe.store.retireSourceCheckpoint(self.pipe.jail, source.source_id) catch |err| return self.storageFailure(err);
         if (unread) {
-            const current = self.sources.sources.items[successor.?].committed.?;
+            const current_offset: ?u64 = if (successor) |position| self.sources.sources.items[position].committed.?.offset else null;
             try self.rememberLoss(event);
-            std.log.warn("native: jail={f} source=file path={f} continuity loss recorded: rotated incarnation inode={d} was removed with unread bytes (committed_offset={d} last_size={f}) under on_truncation=restart; current inode={d} resumes at offset {d}", .{
-                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), event.inode, event.committed_offset, SizeText{ .size = event.observed_size }, current.inode, current.offset,
-            });
-        } else if (successor) |position| {
-            const current = self.sources.sources.items[position].committed.?;
-            std.log.info("native: jail={f} source=file path={f} retired rotated incarnation inode={d}: read to its end and removed; current inode={d} resumes at offset {d}", .{
-                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), failure.committed_inode, current.inode, current.offset,
+            std.log.warn("native: jail={f} source=file path={f} continuity loss recorded: rotated incarnation inode={d} was removed with unread bytes (committed_offset={d} last_size={f}) under on_truncation=restart; current inode={f} resumes at offset {f}", .{
+                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path),       event.inode,                        event.committed_offset,
+                SizeText{ .size = event.observed_size }, SizeText{ .size = failure.observed_inode }, SizeText{ .size = current_offset },
             });
         } else std.log.info("native: jail={f} source=file path={f} released removed file inode={d}: read to its end, so nothing was lost; no file has appeared at the path; reading resumes when the path reappears", .{
             shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), failure.committed_inode,
@@ -700,6 +708,82 @@ pub const Session = struct {
         }
         source.continuity_failure = null;
         return false;
+    }
+    // Does:  Frees the slot of a file read to its end and unchanged for five minutes while matches wait; its stored position stays.
+    fn releaseQuiet(self: *Session, index: usize) !bool {
+        const source = &self.sources.sources.items[index];
+        if (!try source.drainedAndQuiet(self.nowMs()) or !self.sources.waiting()) return false;
+        if (try self.hasPendingReceipt(source)) return false;
+        const saved = source.committed.?;
+        try self.sources.addReleased(source.source_id, source.path, saved);
+        std.log.info("native: jail={f} source=file path={f} released its source slot: inode={d} read to offset {d} and unchanged for 5 minutes while other matching files wait; it resumes from that offset if it grows", .{
+            shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(source.path), saved.inode, saved.offset,
+        });
+        self.dropSource(index);
+        return true;
+    }
+    // Does:  Places a stored position when every slot is taken: one read to its end is released, others take a drained one's slot or wait.
+    // Holds: Every stored position is attached or released with its row; only one with a pending receipt can still refuse the start.
+    fn placeOverflow(self: *Session, path: []const u8, source_id: []const u8, checkpoint: files.Resume) !void {
+        const pending = self.pipe.store.readPendingSource(self.allocator, self.pipe.jail, source_id) catch |err| return self.storageFailure(err);
+        defer if (pending) |saved| saved.deinit(self.allocator);
+        if (pending == null) {
+            // Why: A file that is not at its stored path may match under another name, so discovery finds it by device and inode instead.
+            const size = try sizeAt(path, checkpoint) orelse return self.sources.addReleased(source_id, path, checkpoint);
+            if (size == checkpoint.offset) return self.sources.addReleased(source_id, path, checkpoint);
+        }
+        for (self.sources.sources.items, 0..) |*source, index| {
+            const saved = source.committed orelse continue;
+            const size = try sizeAt(source.path, saved) orelse continue;
+            if (size != saved.offset or try self.hasPendingReceipt(source)) continue;
+            try self.sources.addReleased(source.source_id, source.path, saved);
+            self.dropSource(index);
+            return self.sources.addResume(path, source_id, checkpoint);
+        }
+        if (pending != null) return error.SourceLimit;
+        try self.sources.addReleased(source_id, path, checkpoint);
+    }
+    // Does:  Gives the size of the file at path when it is the checkpoint's regular file by device and inode, else null.
+    fn sizeAt(path: []const u8, checkpoint: files.Resume) !?u64 {
+        const stat = sys.fstatat(std.posix.AT.FDCWD, path, 0) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (!std.posix.S.ISREG(stat.mode) or stat.dev != checkpoint.device or stat.ino != checkpoint.inode) return null;
+        return @intCast(stat.size);
+    }
+    // Does:  Deletes the stored positions of released files a whole discovery pass no longer found, recording a loss for unread bytes.
+    // Holds: A loss is recorded at most once per row: its last size drops to the offset once the event is stored.
+    fn retireReleasedRows(self: *Session) !void {
+        while (self.sources.retired.items.len != 0) {
+            const entry = &self.sources.retired.items[self.sources.retired.items.len - 1];
+            const last_size = entry.last_size orelse entry.checkpoint.observed_size;
+            // Why: An unknown last size counts as unread, as it does for a removed source, so a loss is never dropped unseen.
+            if (if (last_size) |size| size > entry.checkpoint.offset else true) {
+                var event = files.LossEvent{
+                    .sequence = 0,
+                    .jail = self.pipe.jail,
+                    .path = entry.path,
+                    .source_id = entry.source_id,
+                    .wall_us = self.sources.wall_clock.us(),
+                    .reason = .rotated_unread_removed,
+                    .inode = entry.inode,
+                    .committed_offset = entry.checkpoint.offset,
+                    .observed_size = last_size,
+                };
+                event.sequence = self.pipe.store.recordContinuityLoss(event, null) catch |err| return self.storageFailure(err);
+                entry.last_size = entry.checkpoint.offset;
+                try self.rememberLoss(event);
+                std.log.warn("native: jail={f} source=file path={f} continuity loss recorded: released file inode={d} is no longer found with unread bytes (committed_offset={d} last_size={f})", .{
+                    shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(entry.path), entry.inode, entry.checkpoint.offset, SizeText{ .size = last_size },
+                });
+            }
+            self.pipe.store.retireSourceCheckpoint(self.pipe.jail, entry.source_id) catch |err| return self.storageFailure(err);
+            std.log.info("native: jail={f} source=file path={f} released file inode={d} is no longer found; its saved position is removed", .{
+                shared.types.fmtEscapes(self.pipe.jail), shared.types.fmtEscapes(entry.path), entry.inode,
+            });
+            if (self.sources.retired.pop()) |done| self.sources.freeReleased(done);
+        }
     }
     fn dropSource(self: *Session, index: usize) void {
         self.voidCandidate(self.sources.sources.items[index].source_id);
@@ -819,20 +903,18 @@ pub const Session = struct {
                     const parsed = try std.json.parseFromSlice(files.Resume, self.allocator, saved.cursor, .{});
                     defer parsed.deinit();
                     if (saved.path.len == 0) return error.InvalidFileCursor;
-                    try self.sources.addResume(saved.path, saved.source, parsed.value);
+                    if (self.sources.sources.items.len < self.sources.max_sources)
+                        try self.sources.addResume(saved.path, saved.source, parsed.value)
+                    else
+                        try self.placeOverflow(saved.path, saved.source, parsed.value);
                     try self.initializeRepairs();
-                    self.restore_after = self.sources.sources.items[self.sources.sources.items.len - 1].source_id;
+                    self.restore_after = self.sources.knownId(saved.source) orelse return error.InvalidFileCursor;
                 } else self.admission_phase = .proposals;
             },
             .proposals => {
                 if (self.retained_index < self.retained.items.len) {
                     const previous = &self.retained.items[self.retained_index];
-                    var exists = false;
-                    for (self.sources.sources.items) |source| if (std.mem.eql(u8, source.source_id, previous.source)) {
-                        exists = true;
-                        break;
-                    };
-                    if (!exists) {
+                    if (self.sources.knownId(previous.source) == null) {
                         if (previous.expected_durable) return error.MissingFileCheckpoint;
                         const proposal = previous.proposal orelse return error.MissingFileCheckpoint;
                         try self.sources.addProposal(previous.path, previous.source, proposal);
@@ -906,6 +988,7 @@ pub const Session = struct {
             if (self.last_failure_domain == .storage) return err;
             return self.sourceFailure(state, err);
         };
+        try self.retireReleasedRows();
         try self.initializeRepairs();
         if (result != .complete) return false;
         self.awaiting_discovery = self.sources.sources.items.len == 0;
@@ -1060,6 +1143,7 @@ pub const Session = struct {
         }
         if (!delivered and source.health == .healthy and state.state.phase == .healthy) {
             if (self.retireUnlinked(index) catch |err| return self.sourceFailure(state, err)) return 0;
+            if (self.releaseQuiet(index) catch |err| return self.sourceFailure(state, err)) return 0;
         }
         if (source.health == .healthy) {
             self.blocked_cause = null;
@@ -1099,6 +1183,26 @@ pub const Session = struct {
             "jail {s}: rejected source records: missing timestamp={d}, malformed text/timestamp={d}, future timestamp={d}; records excluded from detection evidence",
             .{ self.pipe.jail, notice.missing_since_notice, notice.malformed_since_notice, notice.future_since_notice },
         );
+        self.limitNotice();
+    }
+    fn limitNotice(self: *Session) void {
+        var unread: usize = 0;
+        for (self.sources.specs.items) |spec| unread +|= spec.unread;
+        if (unread == self.limit_notified) return;
+        if (unread == 0) {
+            self.limit_notified = 0;
+            return;
+        }
+        const now = self.nowMs();
+        if (self.limit_notice_ms) |last| if (now < last or now - last < std.time.ms_per_min) return;
+        self.limit_notice_ms = now;
+        self.limit_notified = unread;
+        for (self.sources.specs.items) |spec| {
+            if (spec.unread != 0) std.log.warn(
+                "jail {s}: logpath {f} matches {d} files beyond the jail's {d} sources; each waits for a source unchanged at its end for 5 minutes",
+                .{ self.pipe.jail, shared.types.fmtEscapes(spec.pattern), spec.unread, self.sources.max_sources },
+            );
+        }
     }
     pub fn poll(self: *Session, budget: usize) !usize {
         defer self.logNotices();

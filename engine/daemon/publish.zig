@@ -364,6 +364,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     null,
                 else => null,
             };
+            const stderr_present = source == .journal and source.journal.stderrPresent();
             self.mutex.lockUncancelable(shared.runtime.io());
             const previous_cause = jail.source_error;
             const previous_diagnostic = jail.source_diagnostic;
@@ -372,6 +373,7 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.source_missing = missing;
             jail.source_error = cause;
             jail.source_diagnostic = diagnostic;
+            jail.source_stderr = stderr_present;
             self.mutex.unlock(shared.runtime.io());
             if (source == .file) for (0..2 * source.file.sources.max_sources) |_| {
                 const report = source.file.nextUnreportedContinuityFailure() orelse break;
@@ -606,6 +608,24 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                     for (0..session.sources.configuredCount()) |i| {
                         const configured = session.sources.configuredStatus(i).?;
+                        if (configured.presence == .present and configured.unread != 0) {
+                            try list.append(arena, .{
+                                .jail = jail.name,
+                                .kind = .file,
+                                .path = try arena.dupe(u8, configured.pattern),
+                                .on_truncation = jail.on_truncation,
+                                .state = .limited,
+                                .cause = "SourceLimit",
+                                .inode = null,
+                                .committed_offset = null,
+                                .observed_size = null,
+                                .repair = null,
+                                .loss_events = 0,
+                                .last_loss = null,
+                                .unread_files = configured.unread,
+                            });
+                            continue;
+                        }
                         if (configured.presence != .missing) continue;
                         var paused = false;
                         for (list.items) |entry| if (entry.state == .paused and entry.path != null and std.mem.eql(u8, entry.path.?, configured.pattern)) {

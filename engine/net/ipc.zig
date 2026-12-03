@@ -335,7 +335,7 @@ pub const IpcServer = struct {
             };
 
             self.admitClient(client_fd, cred) catch |err| {
-                std.log.warn("ipc: admit failed (fd={d} uid={d}): {s}", .{ client_fd, cred.uid, @errorName(err) });
+                if (err != error.TooManyClients) std.log.warn("ipc: admit failed (fd={d} uid={d}): {s}", .{ client_fd, cred.uid, @errorName(err) });
                 sys.close(client_fd);
                 continue;
             };
@@ -359,15 +359,20 @@ pub const IpcServer = struct {
     fn admitClient(self: *IpcServer, fd: posix.fd_t, cred: auth.PeerCred) !void {
         // Why: Expired clients are closed first, so stalled peers holding every slot cannot refuse a new one.
         self.checkDeadlines(self.clock());
+        const class = auth.classifyPeer(cred, self.self_uid);
         var idx: ?usize = null;
+        var free: usize = 0;
         for (self.clients, 0..) |slot, i| {
-            if (slot == null) {
-                idx = i;
-                break;
-            }
+            if (slot != null) continue;
+            if (idx == null) idx = i;
+            free += 1;
         }
-        if (idx == null) {
-            std.log.warn("ipc: max_clients={d} reached; dropping", .{max_clients});
+        // Why: The last free slot is kept for root and the daemon uid, so group members holding connections cannot lock out administration.
+        if (idx == null or (free == 1 and class != .admin)) {
+            std.log.warn("ipc: no connection slot for pid={d} uid={d} class={s}: {d} of {d} in use, the last kept for root and the daemon uid; refusing", .{
+                cred.pid, cred.uid, @tagName(class), max_clients - free, max_clients,
+            });
+            refuseBusy(fd);
             return error.TooManyClients;
         }
 
@@ -377,7 +382,7 @@ pub const IpcServer = struct {
             .server = self,
             .fd = fd,
             .cred = cred,
-            .class = auth.classifyPeer(cred, self.self_uid),
+            .class = class,
             .buf = self.pool[i * client_buffer_size ..][0..client_buffer_size],
             .idle_deadline_ms = self.clock() +| self.idle_deadline_ms,
             .slot = @intCast(i),
@@ -388,6 +393,22 @@ pub const IpcServer = struct {
         try self.loop.addFd(fd, linux.EPOLL.IN, onClientEvent, @ptrCast(cli));
         self.clients[i] = cli;
         std.log.debug("ipc: admitted pid={d} uid={d} gid={d} class={s}", .{ cred.pid, cred.uid, cred.gid, @tagName(cli.class) });
+    }
+
+    // Does:  Writes the busy reply to a connection that gets no slot, so its client can say why it is closed.
+    fn refuseBusy(fd: posix.fd_t) void {
+        var buffer: [16 + protocol.busy_message.len]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        protocol.serializeResponse(.{ .err = .{ .code = protocol.busy_code, .message = protocol.busy_message } }, &writer) catch |err| {
+            std.log.warn("ipc: busy reply for fd={d} not built: {s}", .{ fd, @errorName(err) });
+            return;
+        };
+        const frame = writer.buffered();
+        const sent = sys.write(fd, frame) catch |err| {
+            std.log.info("ipc: busy reply to fd={d} not sent: {s}", .{ fd, @errorName(err) });
+            return;
+        };
+        if (sent != frame.len) std.log.info("ipc: busy reply to fd={d} cut short at {d} of {d} bytes", .{ fd, sent, frame.len });
     }
 
     fn onClientEvent(

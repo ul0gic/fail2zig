@@ -64,6 +64,41 @@ Every command has a help page: `fail2zig help <command>` or `<command> --help`,
 the offline tools included. `fail2zig <typo>` exits 2 and suggests the nearest
 command when one is close; `help <typo>` exits 2 and points to `fail2zig help`. The daemon's `--help` and the client's `help` list the same commands.
 
+### Socket limits
+
+Each message on the socket is a frame: a 4-byte little-endian length, then a body
+of at most 1 MiB (1,048,576 bytes). The daemon serves at most 8 connections at
+once, each with one request and one reply in flight, and keeps the last free one
+for uid 0 and the daemon's uid: a member of the service group gets at most 7.
+`fail2zig` opens one connection per request and sends it at once, so only a
+connection without a slot or a reply that never comes can reach it. The limits
+are fixed:
+
+| Case | Limit | What the peer gets | Daemon log (warning, after `ipc:`) |
+| ---- | ----- | ------------------ | ---------------------------------- |
+| Frame too large | Declared length over 1 MiB | The connection closes without a reply. | `client fd=<n> sent oversize frame <length>; closing` |
+| Command body too large | A query or mutation body over 16 KiB | Error 400 `bad command`. | `bad command from fd=<n>: RequestBodyTooLarge` |
+| No free slot | All 8 in use, or 7 for a group member, after expired connections are closed | Error 429 `daemon busy: all control connections in use; retry`, then the connection closes. `fail2zig` prints `error: Daemon busy: all control connections in use; retry.` and exits 3. | `no connection slot for pid=<p> uid=<u> class=<admin or monitor>: <n> of 8 in use, the last kept for root and the daemon uid; refusing` |
+| Frame not finished | 5 s from the first byte of a frame | The connection closes; the request never runs. | `client fd=<n> uid=<u> did not complete frame within 5000 ms; closing` |
+| No request | 30 s after connecting, or after the last reply was written | The connection closes. | `client fd=<n> uid=<u> stayed idle for 30000 ms; closing` |
+| Reply not taken | 5 s after the reply is queued while the client does not read | The connection closes and the rest of the reply is dropped. | `client fd=<n> uid=<u> did not drain response within 5000 ms; closing` |
+| Reply that never comes | 30 s after a mutation or `reload` is accepted | The connection closes; `fail2zig` exits 3, and the daemon log's `audit` line keeps the outcome. | `client fd=<n> uid=<u> got no reply within 30000 ms; closing` |
+| A second request too early | Data sent before the first reply is written | The connection closes. | `client fd=<n> uid=<u> sent a request before draining the previous response; closing` |
+
+A mutation or `reload` is normally answered well before 30 s: the daemon replies
+`pending` when its own wait ends. Deadlines are checked once a second and on
+every new connection, so a stalled connection can outlive its deadline by up to a
+second, or longer while the daemon's event loop is busy. Group members can keep 7
+connections busy, which refuses other group members until one closes; root and
+the daemon's uid can still connect through the eighth. Keep the service group to
+people trusted with the whole configuration.
+
+`fail2zig` accepts a reply frame of at most 1 MiB. It reads each declared length
+first and refuses one over 1 MiB before reading or allocating the body:
+`error: Malformed response from daemon (PayloadTooLarge).`, exit class 3. The
+daemon never builds a larger reply; a query whose answer would exceed 1 MiB
+returns code 413 instead ([errors](api.md#errors)).
+
 ## Status and inspection
 
 ```bash
@@ -122,16 +157,17 @@ under `on_truncation = "restart"` shows a `Loss events:` row, and `--details`
 lists each retained event. A source that is unhealthy but not paused appears as a
 `Waiting:` or `Broken:` row with the jail, source kind and cause, and `Cause:`
 names that error instead of `unknown`. A jail that holds a log line until a DNS
-lookup is answered shows a `Waiting:` row with the jail, path, `DnsUnresolved`, the
-resolver's cause and how long the line has been held, for example `Waiting: sshd
-/var/log/auth.log (DnsUnresolved: expired, held 2m)`, where `expired` means the
-resolver did not reply within the lookup's 4-second limit; it clears on the first
-definite answer and does not change `Cause:` or the protection state. In JSON this is
-a `sources` entry with `state` `waiting`, `cause` `DnsUnresolved`, `resolver_cause`
-(`server`, `unavailable`, `truncated`, `invalid`, `incomplete`,
-`capacity`, `cancelled`, `expired`, `alias`, `unknown` or `zero_ttl`) and `held_ms`; plain
-output adds a `source_dns_hold` line with the jail, path, resolver cause and
-`held_ms` ([DNS and timezone data](config.md#dns-and-timezone-data)). JSON adds `state_file_bytes`, `state_file_pages`,
+lookup for a host name in its allowlist is answered shows a `Waiting:` row with the
+jail, path, `DnsUnresolved`, the resolver's cause and how long the line has been
+held, for example `Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held
+2m)`, where `expired` means the resolver did not reply within the lookup's
+4-second limit; it clears on the first definite or unusable answer and does not
+change `Cause:` or the protection state. A host-name subject is never held, so it
+never shows this row. In JSON this is a `sources` entry with `state` `waiting`,
+`cause` `DnsUnresolved`, `resolver_cause` (`expired`, `timeout`, `unavailable`,
+`server`, `incomplete` or `truncated`) and `held_ms`; plain output adds a
+`source_dns_hold` line with the jail, path, resolver cause and `held_ms`
+([DNS and timezone data](config.md#dns-and-timezone-data)). JSON adds `state_file_bytes`, `state_file_pages`,
 `state_file_max_pages`, `state_file_used_pages`, `pool_tracked`, `pool_banned`, `pool_tracking_limit`,
 `pool_ban_limit`, `paused_sources` and a `sources` array. Use
 `status --output json`; there is no `--json` flag.
@@ -146,6 +182,16 @@ A configured log path or glob with no file shows as a `Missing:` row with its ja
 and path; JSON and plain output add `missing_sources`. It is an availability
 notice, not a paused source, and the row clears when a matching file appears.
 
+A glob that matches more files than the jail has places for (8 per jail) shows as
+a `Limited:` row with its jail, pattern and the number of matching files left
+unread, for example `Limited: nginx /var/log/nginx/*.access.log (SourceLimit: 3
+unread)`. The jail keeps reading the files it has, its source health stays `ok`
+and the protection state does not change; the row clears when places free up or
+the matches fall back within the limit. In JSON this is a `sources` entry with
+`state` `limited`, `cause` `SourceLimit` and `unread_files`; plain output prints
+it as a `source` line with state `limited` and adds a `source_limited` line with
+the jail, pattern and unread count ([glob limits](config.md#glob-limits)).
+
 `jails` shows SOURCE HEALTH per jail: `ok`, `missing (FileNotFound)`,
 `waiting (<cause>)`, `paused (<cause>)` or `broken (<cause>)`. `missing` is a
 healthy state: the log is absent and reading resumes when it appears. `waiting
@@ -154,8 +200,14 @@ resumes as room frees. `waiting (StorageCapacity)` means the state file has reac
 its page capacity: the source keeps its position without pausing, rules stay
 enforced, and reading resumes by itself when room returns. `waiting
 (DnsUnresolved: <resolver cause>, held <age>)` means the jail holds a log line until
-a DNS lookup is answered; JSON adds `dns_held`, `dns_cause` and `dns_held_ms`, and
-plain output keeps its 11 columns. In `jails`, MODE is configured enforcement and PROTECTION
+a DNS lookup for an allowlist host name is answered; JSON adds `dns_held`,
+`dns_cause` and `dns_held_ms`, and plain output keeps its 11 columns. For a
+journal source, `broken (<cause>; exit=<code>)` or `broken (<cause>; signal=<number>)`
+names how `journalctl` failed, with `; stderr` when it wrote to standard error;
+JSON carries `source_exit_code`, `source_signal` and `source_stderr_present`. A
+healthy journal source whose latest `journalctl` run exited 0 but wrote to
+standard error stays `ok` with `source_stderr_present` `true`; the text itself is
+never shown ([journal reader](config.md#source-and-time-contracts)). In `jails`, MODE is configured enforcement and PROTECTION
 is observed protection. A plain-output ban count of `-` is unknown; `0` means
 known empty. See the [log file lifecycle](../guides/log-lifecycle.md) for the
 source states.

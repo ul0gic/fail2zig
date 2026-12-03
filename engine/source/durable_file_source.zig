@@ -42,6 +42,8 @@ pub const discovery_entries_per_episode: usize = 65_536;
 pub const discovery_max_depth: usize = 16;
 // Holds: An unlinked file with nothing at its path is released only after five minutes at its committed end with no growth.
 const unlinked_retire_ms: u64 = 5 * std.time.ms_per_min;
+// Why: Five minutes is the wait a removed file gets before retirement, so a rotated file's late writes land before its slot is freed.
+const quiet_release_ms: u64 = 5 * std.time.ms_per_min;
 pub const DiscoveryStatus = enum { pending, complete };
 pub const Presence = enum { unknown, present, missing, failed };
 pub const Framing = enum {
@@ -289,6 +291,7 @@ pub const FileSource = struct {
     named_path: NamedPath = .present,
     named_checked_s: i64 = 0,
     unlinked_idle: ?struct { size: u64, since_ms: u64 } = null,
+    drained_idle: ?struct { size: u64, since_ms: u64 } = null,
     pending_loss: ?PendingLoss = null,
     detected_s: i64 = 0,
     wall_clock: WallClock = .{},
@@ -769,6 +772,24 @@ pub const FileSource = struct {
             .observed_inode = observed.inode,
         };
         return true;
+    }
+
+    // Does:  Reports a held file read to its committed end whose size has not changed for quiet_release_ms.
+    pub fn drainedAndQuiet(self: *FileSource, now_ms: u64) !bool {
+        const f = self.file orelse return false;
+        const r = self.committed orelse return false;
+        if (!self.baseline_committed or self.pending_loss != null) return false;
+        const held = try sys.fstat(f.handle);
+        const size: u64 = @intCast(held.size);
+        const idle = self.drained_idle orelse {
+            if (size == r.offset) self.drained_idle = .{ .size = size, .since_ms = now_ms };
+            return false;
+        };
+        if (size != r.offset or idle.size != size) {
+            self.drained_idle = if (size == r.offset) .{ .size = size, .since_ms = now_ms } else null;
+            return false;
+        }
+        return now_ms -| idle.since_ms >= quiet_release_ms;
     }
 
     fn startUnlinkedIdle(self: *FileSource, size: u64, now_ms: u64) bool {

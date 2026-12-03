@@ -278,6 +278,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     );
                     if (kind == .ban and jail.retiring) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail retirement in progress; retry after completion", .{}), null);
                     if (kind == .ban and !jail.admin_enabled) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail is disabled; enable it before adding a ban", .{}), null);
+                    // Why: Enforcement is chosen per jail, so a log-only jail refuses a ban while another jail keeps the backend running.
+                    if (kind == .ban and !self.jailEnforces(jail)) return self.adminDetail(
+                        request,
+                        (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("jail is log-only; manual bans require an enforcing backend", .{}),
+                        null,
+                    );
                     const manager = self.effects orelse return self.adminDetail(
                         request,
                         (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("jail is log-only; manual bans require an enforcing backend", .{}),

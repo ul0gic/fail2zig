@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Builds, encodes and restores the native allowlist of networks, self addresses and hostnames, and checks addresses against it.
-// Holds: Only a literal, self, host or cached hostname match ignores an address; an uncached hostname yields pending, never not_ignored.
+// Holds: Only a literal, self, host or cached hostname match ignores an address; an uncached name is pending or unusable, not not_ignored.
 
 const std = @import("std");
 const dns = @import("dns.zig");
@@ -25,7 +25,7 @@ pub const Options = struct {
 };
 pub const Dependency = struct { request: dns.Request, revision: u64, valid_until_us: i64 };
 pub const Decision = struct {
-    kind: enum { ignored, not_ignored, pending },
+    kind: enum { ignored, not_ignored, pending, unusable },
     origin: enum { literal, self, hostname, no_match, unavailable },
     dependencies: [max_hostnames]Dependency = undefined,
     count: u8 = 0,
@@ -180,6 +180,13 @@ pub const Snapshot = struct {
                 decision.dependencies[decision.count] = dependency;
                 decision.count += 1;
             } else {
+                const failure = if (cache) |owner| try owner.failed(request, now_us) else null;
+                // Why: Only a lookup that can never succeed settles the name; a transient failure leaves it pending for another ask.
+                if (failure) |value| if (value.definite) {
+                    decision.kind = .unusable;
+                    decision.origin = .unavailable;
+                };
+                if (decision.kind == .unusable) continue;
                 decision.kind = .pending;
                 decision.origin = .unavailable;
                 if (decision.request == null) decision.request = request;

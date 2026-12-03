@@ -63,6 +63,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .loss_events = entry.loss_events,
                     .last_loss = if (entry.last_loss) |event| lossJson(event) else null,
                     .oversized_rejections = entry.oversized_rejections,
+                    .unread_files = entry.unread_files,
                 };
                 offset += 1;
             };

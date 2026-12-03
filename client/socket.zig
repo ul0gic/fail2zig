@@ -13,6 +13,7 @@ pub const default_socket_path: []const u8 = "/run/fail2zig/fail2zig.sock";
 
 pub const ClientError = error{
     DaemonUnreachable,
+    DaemonBusy,
     PermissionDenied,
     Timeout,
     ProtocolError,
@@ -60,14 +61,32 @@ pub const SocketClient = struct {
         };
         const written = stream.buffered();
 
-        writeAll(self.fd, &self.deadline, written) catch |e| return self.mapSendErr(e);
+        writeAll(self.fd, &self.deadline, written) catch |e| {
+            // Why: The daemon answers a connection it has no slot for with the busy reply and closes it, which can fail this write first.
+            if (e == error.BrokenPipe or e == error.ConnectionResetByPeer) {
+                if (self.receive()) |resp| resp.deinit(self.allocator) else |failure| if (failure == error.DaemonBusy) return failure;
+            }
+            return self.mapSendErr(e);
+        };
+        return self.receive();
+    }
 
+    fn receive(self: *SocketClient) ClientError!shared.Response {
         var rx_buf: [4096]u8 = undefined;
         var sock_reader: SocketReader = .{ .fd = self.fd, .deadline = &self.deadline, .interface = .{ .vtable = &.{ .stream = SocketReader.stream }, .buffer = &rx_buf, .seek = 0, .end = 0 } };
         const resp = shared.deserializeResponse(&sock_reader.interface, self.allocator) catch |e| {
-            if (e == error.ReadFailed and sock_reader.err != null and sock_reader.err.? == error.WouldBlock) return self.mapDeserializeErr(error.WouldBlock);
+            if (e == error.ReadFailed) if (sock_reader.err) |cause| switch (cause) {
+                error.WouldBlock => return self.mapDeserializeErr(error.WouldBlock),
+                error.ConnectionResetByPeer => return self.mapDeserializeErr(error.EndOfStream),
+                else => {},
+            };
             return self.mapDeserializeErr(e);
         };
+        if (resp == .err and resp.err.code == shared.protocol.busy_code) {
+            resp.deinit(self.allocator);
+            self.setErr("Daemon busy: all control connections in use; retry.", .{});
+            return error.DaemonBusy;
+        }
         return resp;
     }
 

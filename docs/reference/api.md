@@ -220,6 +220,11 @@ A refused or failed query prints one object and exits non-zero:
 | 500  | `query source failed`: the daemon could not read what the query needs.                   |
 | 503  | `query source is not available`: the daemon has not published that view yet.             |
 
+A connection the daemon has no slot for gets code 429, `daemon busy: all control
+connections in use; retry`, and `fail2zig` exits 3. An oversized frame or a stalled
+request or reply is closed without an error. The limits are in
+[socket limits](cli-fail2zig-client.md#socket-limits).
+
 The command's exit status follows the
 [exit classes](cli-fail2zig-client.md#exit-classes): a mutation that was applied
 without full confirmation exits 4, one whose outcome is unknown exits 5, and every

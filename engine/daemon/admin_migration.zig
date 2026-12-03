@@ -138,7 +138,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 const decision = live.check(ban.network(), runtime.dns_runtime.cacheForConsumers(), self.clock.wallUs()) catch return "ignore-check-failed";
                 return switch (decision.kind) {
                     .ignored => if (decision.origin == .self) "ignoreself" else "ignoreip",
-                    .pending => "ignore-hostname-unresolved",
+                    .pending, .unusable => "ignore-hostname-unresolved",
                     .not_ignored => null,
                 };
             }

@@ -204,6 +204,8 @@ pub const Jail = struct {
     source_error: ?anyerror = null,
     source_missing: bool = false,
     source_diagnostic: ?journal_sessions.FailureDiagnostic = null,
+    // Does:  Records that the jail's latest journalctl run exited 0 but wrote to stderr; written only under the mutex.
+    source_stderr: bool = false,
     // Does:  The source whose held record waits on unanswered DNS lookups; written only under the mutex, with the path copied in.
     dns_hold: ?struct { cause: []const u8, since_ms: u64, path_len: ?usize, path: [std.fs.max_path_bytes]u8 } = null,
     last_journal_notice: ?journal_sessions.FailureDiagnostic = null,
@@ -244,7 +246,7 @@ pub const SourceStatus = struct {
     kind: enum { file, journal },
     path: ?[]const u8,
     on_truncation: ?config.TruncationPolicy,
-    state: enum { paused, reading, missing, waiting, broken },
+    state: enum { paused, reading, missing, waiting, broken, limited },
     cause: ?[]const u8,
     loss_reason: ?files.Discontinuity = null,
     inode: ?u64,
@@ -255,6 +257,8 @@ pub const SourceStatus = struct {
     last_loss: ?files.LossEvent,
     oversized_rejections: ?u64 = null,
     file_slot: ?usize = null,
+    // Does:  Counts the files a limited pattern matches that no source slot is left to read.
+    unread_files: ?u64 = null,
 };
 
 pub const SourceSignature = struct {
@@ -1555,6 +1559,7 @@ pub const Coordinator = struct {
         decisions: u64,
         cause: ?anyerror,
         diagnostic: ?journal_sessions.FailureDiagnostic,
+        stderr: bool,
     };
     const StartupMethods = @import("startup.zig").Methods(@This());
     pub const reportStartup = StartupMethods.reportStartup;

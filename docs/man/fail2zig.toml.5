@@ -796,7 +796,15 @@ than deleting state. Use
 to evaluate one rule without starting the daemon.
 .TP
 .B logpath
-String array of log file paths. Write absolute paths: unlike
+String array of up to 8 log file paths or glob patterns
+.RB ( * ,
+.B ?
+and
+.B [...]
+in any component). A jail reads at most 8 files across all entries; matches beyond
+that are reported as limited in
+.B fail2zig status
+and left unread. Write absolute paths: unlike
 .BR rule_files ,
 .B journal_executables
 and

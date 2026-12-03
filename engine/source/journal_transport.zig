@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Builds the journalctl argument list, runs it with capped output and a deadline, and decodes its JSON entries.
-// Holds: Each turn caps stdout, each child has one deadline and 4 KiB of stderr, and teardown kills and reaps a running child.
+// Holds: Each turn caps stdout, each child has one deadline, stderr is counted and discarded, and teardown kills and reaps a running child.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -26,11 +26,7 @@ pub const Query = union(enum) { tail, cursor: []const u8, since_us: i64 };
 pub const Diagnostic = struct {
     exit_code: ?u8 = null,
     signal: ?u32 = null,
-    stderr: [4096]u8 = undefined,
-    stderr_len: usize = 0,
-    pub fn message(self: *const Diagnostic) []const u8 {
-        return self.stderr[0..self.stderr_len];
-    }
+    stderr_bytes: u64 = 0,
 };
 pub const Executor = struct {
     context: ?*anyopaque = null,
@@ -163,10 +159,8 @@ pub const Child = struct {
                     used += n;
                     try sink.feed(chunk[0..n]);
                 } else {
-                    const take = @min(n, diagnostic.stderr.len - diagnostic.stderr_len);
-                    @memcpy(diagnostic.stderr[diagnostic.stderr_len..][0..take], chunk[0..take]);
-                    diagnostic.stderr_len += take;
-                    if (take < n) return error.JournalDiagnosticLimit;
+                    // Why: journalctl(1) reports failure only by a non-zero exit status, so stderr is counted, never kept or shown.
+                    diagnostic.stderr_bytes +|= n;
                 }
             }
             if (!self.reaped) {
@@ -182,7 +176,6 @@ pub const Child = struct {
                     return error.JournalChildFailed;
                 }
                 if (diagnostic.exit_code.? != 0) return error.JournalChildFailed;
-                if (diagnostic.stderr_len != 0) return error.JournalDiagnostic;
                 return true;
             }
             if (!progress) {

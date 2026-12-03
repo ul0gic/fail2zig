@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Resolves hostnames with A and AAAA queries over UDP and TCP, parses replies, and keeps checked answers in a checkpointed cache.
-// Holds: A reply counts only if its id, question name and type match the query; answers are cached at most 300 s, or 30 s if negative.
+// Does:  Resolves hostnames with A and AAAA queries over UDP and TCP, parses replies, and caches checked answers and failed lookups.
+// Holds: A reply counts only if its id, question name and type match; answers live at most 300 s (30 s negative), failures 300 s.
 
 const std = @import("std");
 const sys = @import("shared").sys;
@@ -15,7 +15,16 @@ pub const max_packet = 65535;
 pub const max_udp = 4096;
 pub const Family = enum { v4, v6, both };
 pub const Question = enum(u16) { a = 1, aaaa = 28 };
-pub const Reason = enum { none, timeout, truncated, invalid, unavailable, server, incomplete, capacity, cancelled, expired };
+pub const Reason = enum { none, timeout, truncated, invalid, unavailable, server, incomplete, capacity, cancelled, expired, zero_ttl };
+// Does:  Names why a lookup gave no usable answer, and whether asking again would give the same answer.
+pub const Failure = struct { cause: []const u8, definite: bool };
+// Holds: Only a cause taken from the reply's own content is definite; transport and resolver-state causes may clear on the next ask.
+pub fn definite(reason: Reason) bool {
+    return switch (reason) {
+        .capacity, .invalid, .zero_ttl => true,
+        .none, .timeout, .truncated, .unavailable, .server, .incomplete, .cancelled, .expired => false,
+    };
+}
 pub const Answer = struct {
     kind: enum { positive, negative, alias, unknown },
     reason: Reason = .none,
@@ -374,7 +383,7 @@ pub const Client = struct {
                 var server: std.Io.Threaded.PosixAddress = undefined;
                 const server_len = std.Io.Threaded.addressToPosix(&self.server, &server);
                 const sent = try sys.sendto(fd, self.tx[2 .. 2 + self.tx_len], 0, &server.any, server_len);
-                if (sent != self.tx_len) return error.InvalidDnsPacket;
+                if (sent != self.tx_len) return error.DnsShortSend;
                 self.phase = .udp_receive;
             },
             .udp_receive => {
@@ -385,6 +394,8 @@ pub const Client = struct {
                 // Why: With MSG_TRUNC recvfrom returns the datagram's real length (recv(2)), so an oversized reply is refused.
                 const count = try sys.recvfrom(fd, self.rx[0..max_udp], std.posix.MSG.TRUNC, &sender.any, &length);
                 if (length != server_len or sender.any.family != server.any.family or !std.mem.eql(u8, std.mem.asBytes(&sender)[0..length], std.mem.asBytes(&server)[0..server_len])) return error.DnsRequestMismatch;
+                // Why: A datagram too short for a header or carrying another id is not a reply to this query (RFC 1035 section 4.1.1).
+                if (count < 12 or std.mem.readInt(u16, self.rx[0..2], .big) != self.query_id) return error.DnsRequestMismatch;
                 if (count > max_udp) return error.InvalidDnsPacket;
                 const answer = try parseReply(self.rx[0..count], self.query_name, self.question, self.query_id);
                 // Why: TC marks a truncated reply (RFC 1035 section 4.1.1), so the same query is repeated over TCP.
@@ -409,7 +420,7 @@ pub const Client = struct {
             .tcp_receive => {
                 const wanted = self.tcp_expected orelse 2;
                 const count = try sys.recv(fd, self.rx[self.rx_len..wanted], 0);
-                if (count == 0) return error.InvalidDnsPacket;
+                if (count == 0) return error.DnsConnectionClosed;
                 self.rx_len += count;
                 if (self.tcp_expected == null and self.rx_len == 2) {
                     const length = try u16be(&self.rx, 0);
@@ -446,7 +457,8 @@ pub const Client = struct {
         self.aggregate.kind = if (self.aggregate.count == 0) .negative else .positive;
         self.aggregate.reason = .none;
         if (self.aggregate_expiry_us.? < now_us) {
-            self.unknown(.expired, now_us);
+            // Why: A zero TTL record expires before any later question of the same lookup completes, so every ask ends the same way.
+            self.unknown(if (self.aggregate.ttl_seconds == 0) .zero_ttl else .expired, now_us);
             return;
         }
         self.finish(self.aggregate, now_us);
@@ -455,10 +467,16 @@ pub const Client = struct {
 
 pub const cache_entry_bytes = 600;
 pub const CacheEntry = struct { result: Result, revision: u64 };
+// Why: A failed lookup is remembered as long as the longest cached answer lives, so one name costs at most one lookup per 300 s.
+const failure_us: i64 = 300 * std.time.us_per_s;
+const Remembered = struct { key: [32]u8, since_us: i64, until_us: i64, failure: Failure };
+pub const failure_entry_bytes = @sizeOf(?Remembered);
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     generation: [32]u8,
     entries: []?[cache_entry_bytes]u8,
+    // Does:  Remembers lookups that gave no usable answer; kept in memory only, one slot per answer slot.
+    failures: []?Remembered,
     in_flight: bool = false,
     pub const Stage = struct {
         owner: *Cache,
@@ -471,6 +489,7 @@ pub const Cache = struct {
         }
         pub fn publish(self: *const Stage) void {
             self.owner.entries[self.index] = self.bytes;
+            self.owner.forget(self.entry.result.request);
         }
         pub fn release(self: *const Stage) void {
             self.owner.in_flight = false;
@@ -492,11 +511,64 @@ pub const Cache = struct {
     pub fn init(allocator: std.mem.Allocator, generation: [32]u8, capacity: usize) !Cache {
         if (capacity == 0 or capacity > 1024 or capacity * @sizeOf(?[cache_entry_bytes]u8) > 1024 * 1024) return error.DnsCacheLimit;
         const entries = try allocator.alloc(?[cache_entry_bytes]u8, capacity);
+        errdefer allocator.free(entries);
         @memset(entries, null);
-        return .{ .allocator = allocator, .generation = generation, .entries = entries };
+        const failures = try allocator.alloc(?Remembered, capacity);
+        @memset(failures, null);
+        return .{ .allocator = allocator, .generation = generation, .entries = entries, .failures = failures };
     }
     pub fn deinit(self: *Cache) void {
+        self.allocator.free(self.failures);
         self.allocator.free(self.entries);
+    }
+    fn failureKey(request: Request) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("fail2zig-dns-failure-v1\x00");
+        hash.update(&.{@backingInt(request.family)});
+        hash.update(request.name.slice());
+        return hash.finalResult();
+    }
+    // Does:  Returns the remembered failure for a request until it expires; a clock that went backwards forgets it.
+    pub fn failed(self: *const Cache, request: Request, now_us: i64) !?Failure {
+        try request.name.validate();
+        if (!std.mem.eql(u8, &request.generation, &self.generation)) return error.DnsGenerationMismatch;
+        const key = failureKey(request);
+        for (self.failures) |slot| if (slot) |entry| if (std.mem.eql(u8, &entry.key, &key)) {
+            if (now_us < entry.since_us or now_us >= entry.until_us) return null;
+            return entry.failure;
+        };
+        return null;
+    }
+    // Holds: A full table drops the entry closest to expiry, so remembering never fails for lack of room.
+    pub fn remember(self: *Cache, request: Request, failure: Failure, now_us: i64) !void {
+        try request.name.validate();
+        if (!std.mem.eql(u8, &request.generation, &self.generation)) return error.DnsGenerationMismatch;
+        const key = failureKey(request);
+        var match: ?usize = null;
+        var empty: ?usize = null;
+        var oldest: usize = 0;
+        var oldest_until: i64 = std.math.maxInt(i64);
+        for (self.failures, 0..) |slot, index| {
+            const entry = slot orelse {
+                if (empty == null) empty = index;
+                continue;
+            };
+            if (std.mem.eql(u8, &entry.key, &key)) {
+                match = index;
+                break;
+            }
+            if (entry.until_us < oldest_until) {
+                oldest = index;
+                oldest_until = entry.until_us;
+            }
+        }
+        self.failures[match orelse empty orelse oldest] = .{ .key = key, .since_us = now_us, .until_us = std.math.add(i64, now_us, failure_us) catch return error.DnsClockOverflow, .failure = failure };
+    }
+    fn forget(self: *Cache, request: Request) void {
+        const key = failureKey(request);
+        for (self.failures) |*slot| if (slot.*) |entry| if (std.mem.eql(u8, &entry.key, &key)) {
+            slot.* = null;
+        };
     }
     fn indexOf(self: *const Cache, request: Request) ?usize {
         const family: u8 = switch (request.family) {

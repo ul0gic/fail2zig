@@ -200,7 +200,17 @@ it, so a resolver that answers with an unrelated address can have that address
 banned. The daemon checks only that the reply comes from the configured endpoint
 and matches the query; it does not validate DNSSEC. If you cannot trust the
 resolver and the path to it that far, capture an address instead (`"subject_kind":
-"ip"`); a rule with an address subject never makes a lookup. See
+"ip"`); a rule with an address subject never makes a lookup.
+
+A line waits for its lookup, which has 4 seconds, and the jail reads nothing else
+from its files meanwhile. When the lookup gives no address list and no answer
+that the name does not exist, the name yields no address: the line produces no
+ban from it and its position is saved as for a line that does not match. The
+daemon remembers the failure for 300 s, so the same name is not asked about again
+until then, and logs a warning naming the jail, the host name and the resolver's
+cause; the line is stored as one with no match, so the log is where the skip shows. While the
+resolver is down, lines with host-name subjects therefore produce no ban, and each
+distinct name that cannot be resolved can delay the jail by up to 4 seconds. See
 [DNS and timezone data](config.md#dns-and-timezone-data) for the full contract.
 
 ## Limits
