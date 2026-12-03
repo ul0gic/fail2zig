@@ -114,7 +114,17 @@ storage logs no such warning.
 | --- | --- | --- |
 | `ipc: '<path>' is served by another process` | A daemon is already serving `socket_path`. | Stop it, or give this installation its own `socket_path`. |
 | `ipc: refusing to serve '<path>': <reason>` | The socket directory is not owned by root or the service user, or is open to others. | Restore the directory's owner and mode. The shipped unit creates `/run/fail2zig` with mode `0710`. |
+| `ipc: socket path '<path>' no longer trustworthy (<reason>); refusing new connections` | The daemon is running and a new connection found the socket directory or the socket file changed, for example `ParentTooPermissive` after a `chmod` that opened the directory to others. | Restore the directory's owner and mode. No restart is needed. |
 | `config: cannot prepare socket directory: <Error>` | The directory above `socket_path` cannot be created. | Create it, or grant it in the unit as for a custom state directory. |
+
+While a running daemon refuses new connections, open connections stay served,
+commands from a new connection fail, and `/api/health` answers 503 with the
+`admin` component `degraded`. The daemon checks the path again every second.
+Within a second of the owner and mode being restored it logs
+`ipc: socket path '<path>' verified again; accepting connections`, accepts
+commands, and the `admin` component returns to `ok`. If the socket file itself was removed or
+replaced while the directory was open, the check keeps failing; restart the
+service to create a new socket.
 
 ### Limits and jail definitions
 
@@ -304,3 +314,7 @@ including `log_format`, `log_target`, `firewall` and paths, needs
 means the cursor no longer points at a stored record: the configuration changed,
 or `history_retention` removed the record. Run the command again without
 `--cursor`.
+
+`ban set or configuration changed during the query; run it again` answers a
+query sent without `--cursor`: the daemon published a change while it built the
+reply. Run the command again.

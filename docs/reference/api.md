@@ -215,7 +215,7 @@ A refused or failed query prints one object and exits non-zero:
 | 400  | The request is malformed: an unknown kind, a bad `--limit`, a malformed cursor.          |
 | 403  | The caller is not an administrator, or a mutation came from a uid that may not mutate.   |
 | 404  | `unknown jail`.                                                                          |
-| 409  | The cursor expired, or the configuration changed during the query.                       |
+| 409  | The cursor expired, or the ban set or configuration changed during the query. Without `--cursor` the message is `ban set or configuration changed during the query; run it again`. |
 | 413  | The response would exceed 1 MiB.                                                         |
 | 500  | `query source failed`: the daemon could not read what the query needs.                   |
 | 503  | `query source is not available`: the daemon has not published that view yet.             |

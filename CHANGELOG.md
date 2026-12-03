@@ -70,6 +70,19 @@ Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
   is now kept for root and the daemon's uid. A connection without a slot gets
   `daemon busy: all control connections in use; retry` and `fail2zig` exits 3 with
   that message; it used to report a malformed response.
+- `socket` **Restoring the socket directory's mode restores admin access without a
+  restart.** A running daemon whose socket directory is opened to others refuses
+  new connections and reports the `admin` component `degraded`. After the owner
+  and mode were restored it stayed refused until some command connected, so
+  `/api/health` kept answering 503. The daemon now checks the path every second
+  while it refuses, and resumes on the same socket within a second of the repair.
+- `admin` **`list` no longer fails on its first page while bans change.** A ban
+  added or released while the daemon copied the first page made it answer 409,
+  `cursor expired or observation changed; restart pagination without a cursor`,
+  though no cursor was sent. The daemon now copies a page sent without a cursor
+  again from the new ban set, up to 3 attempts. If the bans keep changing past
+  that, it answers 409, `ban set or configuration changed during the query; run it
+  again`. Only a query that sent a cursor is told to drop it.
 
 ### Changed {feat}
 

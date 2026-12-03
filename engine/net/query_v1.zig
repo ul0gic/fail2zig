@@ -429,7 +429,7 @@ pub fn handle(allocator: std.mem.Allocator, body: []const u8, peer_class: PeerCl
             },
             error.InvalidatedCursor => {
                 out.deinit();
-                return fail(409, "cursor expired or observation changed; restart pagination without a cursor");
+                return fail(409, conflictMessage(parsed.cursor != null));
             },
             error.SourceFailed => {
                 out.deinit();
@@ -482,6 +482,18 @@ pub const Cursor = union(enum) {
         }
     }
 };
+
+// Does:  Words a 409 failure so only a request that sent a cursor is told to drop it.
+pub fn conflictMessage(sent_cursor: bool) []const u8 {
+    if (sent_cursor) return "cursor expired or observation changed; restart pagination without a cursor";
+    return "ban set or configuration changed during the query; run it again";
+}
+
+pub fn requestedCursor(arena: std.mem.Allocator, body: []const u8) bool {
+    if (body.len > shared.protocol.max_request_body) return false;
+    const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch return false;
+    return parsed.cursor != null;
+}
 
 pub fn requestedDetails(arena: std.mem.Allocator, body: []const u8) bool {
     if (body.len > shared.protocol.max_request_body) return false;

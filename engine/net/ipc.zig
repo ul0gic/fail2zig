@@ -281,6 +281,8 @@ pub const IpcServer = struct {
     fn onDeadlineTick(expirations: u64, userdata: ?*anyopaque) void {
         _ = expirations;
         const self: *IpcServer = @ptrCast(@alignCast(userdata.?));
+        // Why: Readiness reads the serving flag without connecting, so a refusing server rechecks its path each tick to recover unprompted.
+        if (!self.isServing()) _ = self.verifyServing();
         self.checkDeadlines(self.clock());
     }
 
@@ -342,7 +344,7 @@ pub const IpcServer = struct {
         }
     }
 
-    // Does:  Rechecks the socket path on each accept and refuses new peers while it fails; admission resumes once it verifies again.
+    // Does:  Rechecks the socket path on each accept, and on each deadline tick while refusing; admission resumes once it verifies again.
     fn verifyServing(self: *IpcServer) bool {
         auth.verifySocketPath(self.socket_path, self.self_uid) catch |err| {
             if (self.isServing()) std.log.warn("ipc: socket path '{s}' no longer trustworthy ({s}); refusing new connections", .{ self.socket_path, @errorName(err) });

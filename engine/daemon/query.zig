@@ -67,6 +67,8 @@ const match_capture_bytes = query_v1.max_items_per_page * retry.max_evidence_tex
 const history_capture_bytes = match_capture_bytes + query_v1.max_items_per_page * 64 + capture_padding;
 const scopes_capture_bytes = max_jails * 64 + max_jails * @sizeOf(query_v1.JailScopes) + query_v1.max_items_per_page * @sizeOf(query_v1.ScopeItem) + max_jails * native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
 const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
+// Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
+const scopes_page_attempts: usize = 3;
 pub const ignore_string_bytes = max_jails * (custom_ignore.max_entries * 254 + 4096 + 64) + custom_ignore.max_hostnames * 254;
 const ignore_builtin_workspace: usize = custom_ignore.max_entries * (3 * @sizeOf([]const u8) + 3 * @sizeOf(?i64) + @sizeOf(shared.types.TimedEntry)) +
     2 * (2 * ignore_set.max_entries_per_part + shared.self_addresses.max_self_addresses) * @sizeOf(ignore_set.Item) + @sizeOf(ignore_set.EffectiveIgnore);
@@ -106,6 +108,10 @@ pub const CaptureMemory = struct {
     }
     pub fn deinit(self: *CaptureMemory, a: std.mem.Allocator) void {
         a.free(self.backing);
+    }
+    pub fn reset(self: *CaptureMemory) void {
+        self.fixed.reset();
+        self.strings = 0;
     }
     pub fn text(self: *CaptureMemory, value: []const u8) ![]const u8 {
         if (value.len > self.string_limit - self.strings) return error.ResponseTooLarge;
@@ -457,10 +463,31 @@ pub fn Methods(comptime Coordinator: type) type {
             if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
             return .{ .jails = jails };
         }
+        // Does:  Copies a scopes page; a cursorless request whose publication moved mid-copy is recopied from a fresh fence.
+        // Holds: Each attempt starts from an empty capture and a fence taken under the mutex, so a page holds one publication's rows.
+        fn copyScopesPage(self: *Coordinator, memory: *CaptureMemory, body: []const u8, parse_arena: std.mem.Allocator, fence: *CaptureFence, generation: *[32]u8) !query_v1.ScopesView {
+            var attempt: usize = 1;
+            while (true) : (attempt += 1) {
+                return copyScopes(self, memory, body, parse_arena, fence) catch |err| {
+                    if (err != error.InvalidatedCursor or attempt == scopes_page_attempts or query_v1.requestedCursor(parse_arena, body)) return err;
+                    memory.reset();
+                    self.mutex.lockUncancelable(shared.runtime.io());
+                    defer self.mutex.unlock(shared.runtime.io());
+                    generation.* = self.published_generation;
+                    fence.* = try captureFence(self);
+                    continue;
+                };
+            }
+        }
         pub fn queryResponse(self: *Coordinator, a: std.mem.Allocator, body: []const u8, peer_class: query_v1.PeerClass) !shared.Response {
             return queryResponseInner(self, a, body, peer_class) catch |failure| switch (failure) {
                 error.ResponseTooLarge => .{ .err = .{ .code = 413, .message = try a.dupe(u8, "response exceeds 1 MiB") } },
-                error.InvalidatedCursor => .{ .err = .{ .code = 409, .message = try a.dupe(u8, "cursor expired or observation changed; restart pagination without a cursor") } },
+                error.InvalidatedCursor => conflict: {
+                    var arena_state = std.heap.ArenaAllocator.init(a);
+                    defer arena_state.deinit();
+                    const message = query_v1.conflictMessage(query_v1.requestedCursor(arena_state.allocator(), body));
+                    break :conflict .{ .err = .{ .code = 409, .message = try a.dupe(u8, message) } };
+                },
                 error.HistoryUnavailable => .{ .err = .{ .code = 503, .message = try a.dupe(u8, "query source is not available") } },
                 else => return failure,
             };
@@ -535,7 +562,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     } } else .{ .unavailable = self.firewall_observation_unavailable };
                 } else if (requested_kind == .config) config_view = try copyConfig(self, &memory.?, peer_class == .monitor);
             }
-            if (requested_kind == .scopes) scopes_view = try copyScopes(self, &memory.?, body, arena, &fence.?);
+            if (requested_kind == .scopes) scopes_view = try copyScopesPage(self, &memory.?, body, arena, &fence.?, &generation);
             var status_query = StatusQuery{ .coordinator = self, .redact = peer_class == .monitor };
             var history_query = HistoryQuery{ .coordinator = self, .generation = generation, .details = history_details, .memory = if (history_details) &memory.? else null };
             const result = try query_v1.handle(
