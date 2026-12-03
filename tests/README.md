@@ -13,7 +13,7 @@ Each folder answers one question:
 - `proofs/`: each threat-model control holds, including against the attacks it must refuse. Runs on the lab target; see its README.
 - `fuzz/`: the parsers of untrusted bytes survive hostile input. Runs on a development host.
 - `dast/`: the running daemon survives hostile use of its interfaces. Runs on the lab target.
-- `qualification/`: the release gate and the sustained-load run. Runs on a disposable lab host.
+- `qualification/`: the sustained-load run. Runs on a lab host.
 - `tools/`: the state fixture generator, a Zig tool built against the engine's store.
 
 Proofs, fuzzing, hostile-use runs, qualification and load run on purpose, on the
