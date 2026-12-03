@@ -67,9 +67,9 @@ release is made.
 
 Choose the form that fits:
 
-- [Bug report](https://github.com/ul0gic/fail2zig/issues/new?template=bug_report.yml): what happened, what you expected and how to reproduce it.
-- [Feature request](https://github.com/ul0gic/fail2zig/issues/new?template=feature_request.yml): the problem you want to solve and what would help. Examples and interest in submitting a PR are optional.
-- [Filter contribution](https://github.com/ul0gic/fail2zig/issues/new?template=filter_contribution.yml): a service filter and representative input.
+- [Bug report](https://github.com/ul0gic/fail2zig/issues/new?template=bug_report.yml): what happened, how to reproduce it, and the output of `fail2zig support-bundle`.
+- [Feature request](https://github.com/ul0gic/fail2zig/issues/new?template=feature_request.yml): the problem you want to solve and what would help. Examples are optional.
+- [Filter request](https://github.com/ul0gic/fail2zig/issues/new?template=filter_contribution.yml): the service and sample attack log lines.
 
 Use [Discussions](https://github.com/ul0gic/fail2zig/discussions) for setup questions
 or ideas that are not yet actionable.
