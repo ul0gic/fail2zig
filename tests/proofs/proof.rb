@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Runs one control's proof cases: the proof-host gate, accepted and refused cases, scratch directories, listeners and units.
+# Does:  Runs one control's proof cases, manages their fixtures and reports their observations and waits.
 # Holds: Everything a proof creates or starts is removed or stopped before the script exits, whatever its cases did.
 
 require "etc"
@@ -12,6 +12,8 @@ require "tmpdir"
 
 class Proof
   F2Z = ENV.fetch("FAIL2ZIG_BIN", "/usr/local/bin/fail2zig")
+  EVENT_ENV = "FAIL2ZIG_PROOF_EVENTS"
+  EVENT_PREFIX = "proof-event\t"
 
   Result = Struct.new(:output, :status) do
     def success? = status.success?
@@ -107,14 +109,20 @@ class Proof
       gid = group ? Etc.getgrnam(group).gid : Etc.getpwnam(as).gid
       line = ["setpriv", "--reuid=#{uid(as)}", "--regid=#{gid}", "--clear-groups", *line]
     end
+    report_event("wait", name: "#{File.basename(args.first.to_s)} to complete", seconds: seconds) if seconds > 10
     output, status = Open3.capture2e(*line)
     Result.new(output, status)
   end
 
   def wait_until(seconds, what)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    announce = seconds >= 10
     until yield
       raise "timed out after #{seconds}s waiting for #{what}" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      if announce
+        report_event("wait", name: what, seconds: seconds)
+        announce = false
+      end
       sleep 0.2
     end
   end
@@ -166,6 +174,404 @@ class Proof
 
   def uid(user) = Etc.getpwnam(user).uid
 
+  def require_success(result, operation)
+    return result.output if result.success?
+
+    raise "#{operation}: exit #{result.status.exitstatus.inspect}: #{result.first_line}"
+  end
+
+  def proof_json(result, operation)
+    JSON.parse(require_success(result, operation))
+  end
+
+  def isolated_file_daemon(jails, maxretry: 1, global: "", run_name: "run")
+    dir = scratch_dir run_name, owner: "fail2zig", mode: 0o750
+    FileUtils.chown "fail2zig", "fail2zig", dir
+    socket = "#{dir}/fail2zig.sock"
+    state = "#{dir}/state.sqlite"
+    config = "#{dir}/config.toml"
+    token = File.basename(File.dirname(dir)).delete_prefix("f2z-proof.")
+    unit = "f2z-proof-#{token}#{"-#{run_name}" unless run_name == "run"}.service"
+    File.write config, <<~TOML
+      [global]
+      native_ingestion = true
+      state_file = "#{state}"
+      socket_path = "#{socket}"
+      metrics_enabled = false
+      firewall = "nftables"
+      history_max_matches = 1
+      #{global}
+      [defaults]
+      maxretry = #{maxretry}
+      findtime = "10m"
+      bantime = "10m"
+      #{jails}
+    TOML
+    require_success(start_daemon(unit, config, capabilities: ["CAP_NET_ADMIN"]), "start #{unit}")
+    [socket, state, unit]
+  end
+
+  def isolated_nft_addresses(unit)
+    pid = Integer(require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read unit PID"))
+    raise "#{unit} has no main process" unless pid.positive?
+
+    rules = proof_json(command("nsenter", "--net=/proc/#{pid}/ns/net", "nft", "-j", "list", "ruleset"), "read kernel ruleset")
+    rules.fetch("nftables").flat_map do |object|
+      set = object["set"]
+      next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type"))
+
+      set.fetch("elem", []).map { |entry| entry.is_a?(Hash) ? entry.fetch("elem").fetch("val") : entry }
+    end.sort
+  end
+
+  def isolated_dns_fixture(sibling: false, name: "dns", exclusion: nil)
+    dir = scratch_dir name
+    log = "#{dir}/dns.log"
+    other = "#{dir}/other.log"
+    answers = "#{dir}/answers.json"
+    queries = "#{dir}/queries.jsonl"
+    ready = "#{dir}/ready"
+    [log, other, queries].each { |file| File.write file, "" }
+    File.write answers, JSON.generate(mode: "silent", peers: [])
+    kind = exclusion ? "ip" : "hostname"
+    File.write "#{dir}/app.json", JSON.generate(
+      id: "login", source: "app", format: "template", template: "login failed for {host:#{kind}} user {user:word}",
+      subject: "host", subject_kind: kind, conditions: [{ field: "user", text: "root" }]
+    )
+    File.write "#{dir}/ignore", "#{exclusion}\n" if exclusion
+    jails = <<~TOML
+      [jails.app]
+      filter = "app"
+      source = "file"
+      timestamp = "undated"
+      logpath = ["#{log}"]
+      rule_files = ["#{dir}/app.json"]
+      #{%(ignore_file = "#{dir}/ignore") if exclusion}
+    TOML
+    if sibling
+      jails += <<~TOML
+        [jails.other]
+        filter = "sshd"
+        source = "file"
+        timestamp = "undated"
+        logpath = ["#{other}"]
+      TOML
+    end
+    resolver = 'dns_server = "127.0.0.1"' + "\ndns_port = 5353"
+    socket, _, unit = isolated_file_daemon(jails, global: resolver, run_name: "#{name}-run")
+    main_pid = Integer(require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read DNS unit PID"))
+    raise "#{unit} has no main process" unless main_pid.positive?
+
+    background "nsenter", "--net=/proc/#{main_pid}/ns/net", "ruby", "-rsocket", "-rresolv", "-rjson", "-e", <<~'RUBY',
+      answers, queries, ready = ARGV
+      normal = UDPSocket.new
+      normal.bind("127.0.0.1", 5353)
+      other_port = UDPSocket.new
+      other_port.bind("127.0.0.1", 0)
+      other_address = UDPSocket.new
+      other_address.bind("127.0.0.2", 5353)
+      a = Resolv::DNS::Resource::IN::A
+      aaaa = Resolv::DNS::Resource::IN::AAAA
+      File.write ready, "#{other_port.addr.fetch(1)}\n"
+      loop do
+        bytes, peer = normal.recvfrom(4096)
+        received = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        query = Resolv::DNS::Message.decode(bytes)
+        name, type = query.question.fetch(0)
+        plan = JSON.parse(File.read(answers))
+        mode = plan.fetch("mode")
+        if mode != "silent"
+          question_name = mode == "wrong_name" ? Resolv::DNS::Name.create("other.example") : name
+          question_type = mode == "wrong_type" ? (type == a ? aaaa : a) : type
+          id = mode == "wrong_id" ? (query.id + 1) % 65_536 : query.id
+          reply = Resolv::DNS::Message.new(id)
+          reply.qr = 1
+          reply.rd = query.rd
+          reply.ra = 1
+          reply.add_question(question_name, question_type)
+          if question_type == a
+            plan.fetch("peers").each { |address| reply.add_answer(question_name, 120, a.new(address)) }
+          else
+            reply.add_answer(question_name, 120, aaaa.new(plan.fetch("ipv6")))
+          end
+          sender = { "wrong_port" => other_port, "wrong_address" => other_address }.fetch(mode, normal)
+          sender.send(reply.encode, 0, peer.fetch(3), peer.fetch(1))
+        end
+        File.write queries, JSON.generate(name: name.to_s, received: received, mode: mode) + "\n", mode: "a"
+      end
+    RUBY
+      answers, queries, ready
+    wait_until(5, "the isolated DNS fixture to bind") { File.file?(ready) }
+    { socket: socket, unit: unit, log: log, sibling: other, answers: answers, queries: queries }
+  end
+
+  def set_dns_fixture(fixture, mode, peers: [], ipv6: "2001:db8::ff")
+    answers = fixture.fetch(:answers)
+    File.write "#{answers}.next", JSON.generate(mode: mode, peers: peers, ipv6: ipv6)
+    File.rename "#{answers}.next", answers
+  end
+
+  def dns_fixture_status(fixture)
+    result = fail2zig "--socket", fixture.fetch(:socket), "status", "--output", "json"
+    proof_json(result, "read DNS source status")
+  end
+
+  def dns_fixture_hold(fixture, status = dns_fixture_status(fixture))
+    status.fetch("sources").find do |row|
+      row.fetch("path") == fixture.fetch(:log) && row.fetch("state") == "waiting" && row.fetch("cause") == "DnsUnresolved"
+    end
+  end
+
+  def dns_fixture_queries(fixture, name)
+    File.readlines(fixture.fetch(:queries)).map { |line| JSON.parse(line) }.select { |row| row.fetch("name") == name }
+  end
+
+  def firewall_fixture(backend, extra: [])
+    run = scratch_dir "run-#{backend}", owner: "fail2zig", mode: 0o750
+    logs = scratch_dir "logs-#{backend}"
+    short_log = "#{logs}/short.log"
+    live_log = "#{logs}/live.log"
+    [short_log, live_log].each { |log| File.write log, "" }
+    token = File.basename(File.dirname(run)).delete_prefix("f2z-proof.")
+    namespace = "f2z-proof-#{token}-#{backend}"
+    config = "#{run}/config.toml"
+    socket = "#{run}/fail2zig.sock"
+    short_seconds = 12
+    File.write config, <<~TOML
+      [global]
+      native_ingestion = true
+      state_file = "#{run}/state.sqlite"
+      socket_path = "#{socket}"
+      metrics_enabled = false
+      firewall = "#{backend}"
+      on_no_backend = "fail-closed"
+      [defaults]
+      maxretry = 1
+      bantime = "10m"
+      [jails.live]
+      filter = "sshd"
+      source = "file"
+      timestamp = "undated"
+      logpath = ["#{live_log}"]
+      [jails.short]
+      filter = "sshd"
+      source = "file"
+      timestamp = "undated"
+      logpath = ["#{short_log}"]
+      bantime = "#{short_seconds}s"
+    TOML
+    require_success(command("ip", "netns", "add", namespace), "create private firewall namespace")
+    on_exit { require_success(command("ip", "netns", "delete", namespace), "delete private firewall namespace") }
+    require_success(command("ip", "-n", namespace, "link", "set", "lo", "up"), "enable private loopback")
+    launch = lambda do |unit, selected_config = config|
+      start_daemon unit, selected_config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH],
+                   network: "NetworkNamespacePath=/run/netns/#{namespace}", extra: extra
+    end
+    {
+      unit: "#{namespace}-first.service", unit_prefix: namespace, launch: launch, backend: backend,
+      live: live_log, short: short_log, short_seconds: short_seconds, config: config,
+      kernel: ->(*args) { command "ip", "netns", "exec", namespace, *args },
+      client: ->(*args) { command "ip", "netns", "exec", namespace, executable, "--socket", socket, "--output", "json", *args }
+    }
+  end
+
+  def firewall_status(fixture)
+    proof_json(fixture.fetch(:client).call("status"), "read firewall status")
+  end
+
+  def firewall_owners(fixture)
+    proof_json(fixture.fetch(:client).call("list"), "read firewall owners").map { |entry| entry.fetch("ip") }.sort
+  end
+
+  def firewall_owners_match?(fixture, expected)
+    result = fixture.fetch(:client).call("list")
+    if result.status.exitstatus == 1 && JSON.parse(result.output).dig("error", "code") == 503
+      return false
+    end
+    proof_json(result, "read firewall owners").map { |entry| entry.fetch("ip") }.sort == expected
+  end
+
+  def firewall_kernel(fixture, *args)
+    require_success(fixture.fetch(:kernel).call(*args), "kernel #{args.join(' ')}")
+  end
+
+  def firewall_peers(fixture)
+    case fixture.fetch(:backend)
+    when "nftables"
+      JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "ruleset")).fetch("nftables").flat_map do |object|
+        set = object["set"]
+        next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type"))
+
+        set.fetch("elem", []).map { |entry| entry.is_a?(Hash) ? entry.fetch("elem").fetch("val") : entry }
+      end.sort
+    when "ipset"
+      firewall_kernel(fixture, "ipset", "save").lines.filter_map do |line|
+        fields = line.split
+        fields.fetch(2) if fields.first == "add"
+      end.sort
+    when "iptables"
+      firewall_kernel(fixture, "iptables", "-S").scan(/^-A \S+ -s (\d+\.\d+\.\d+\.\d+)\/32 .*?-j DROP(?:\s|$)/).flatten.sort
+    end
+  end
+
+  def firewall_failures(log, peers)
+    File.write log, peers.map { |peer| "Failed password for root from #{peer} port 43210 ssh2\n" }.join, mode: "a"
+  end
+
+  def firewall_nft_peer_set(fixture, peer)
+    objects = JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "ruleset")).fetch("nftables")
+    set = objects.filter_map { |object| object["set"] }.find do |candidate|
+      candidate.fetch("elem", []).any? { |value| (value.is_a?(Hash) ? value.dig("elem", "val") : value) == peer }
+    end
+    raise "fixture peer has no nftables set" unless set
+
+    set.values_at("family", "table", "name")
+  end
+
+  def operator_fixture(metrics: false, log: false, ignore: nil, missing: false, log_only_short: false)
+    fixture = firewall_fixture("nftables")
+    config = fixture.fetch(:config)
+    dir = File.dirname(config)
+    socket = "#{dir}/fail2zig.sock"
+    FileUtils.chown "fail2zig", "fail2zig", dir
+    text = File.read(config)
+    text = text.sub("metrics_enabled = false", "metrics_enabled = true") if metrics
+    log_file = "#{dir}/proof-daemon.log"
+    text = text.sub("[global]\n", "[global]\nlog_target = \"#{log_file}\"\nlog_format = \"json\"\n") if log
+    text = text.sub("[defaults]\n", "[defaults]\nignoreip = [\"#{ignore}\"]\n") if ignore
+    text = text.sub("[jails.short]\n", "[jails.short]\nenforce = false\n") if log_only_short
+    File.unlink(fixture.fetch(:short)) if missing
+    File.write config, text
+    require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start isolated operator fixture")
+    fixture.merge(socket: socket, state: "#{dir}/state.sqlite", log_file: log_file)
+  end
+
+  def operator_bundle(fixture, output, lines: 0)
+    fail2zig "support-bundle", "--config", fixture.fetch(:config), "--socket", fixture.fetch(:socket),
+             "--log-lines", lines.to_s, "--out", output, as: "fail2zig"
+  end
+
+  def stopped_fixture(fixture, unit = fixture.fetch(:unit))
+    require_success(command("systemctl", "stop", unit), "stop isolated daemon")
+  end
+
+  def fixture_sql(state, statement, readonly: true)
+    flags = readonly ? ["-readonly"] : []
+    require_success(command("sqlite3", "-batch", "-bail", *flags, state, statement), "read or prepare scratch SQLite state")
+  end
+
+  def assert_fixture_start_refused(fixture, suffix)
+    unit = "#{fixture.fetch(:unit_prefix)}-#{suffix}.service"
+    started = fixture.fetch(:launch).call(unit)
+    fixture_refused_exit(unit, started)
+  end
+
+  def fixture_refused_exit(unit, started)
+    exit_code = Integer(require_success(command("systemctl", "show", unit, "--property=ExecMainStatus", "--value"), "read daemon exit"))
+    [!started.success? && exit_code == 1, exit_code]
+  end
+
+  def release_installer_fixture
+    tools = scratch_dir "installer-tools"
+    assets = scratch_dir "fixture-assets"
+    target = scratch_dir "fixture-target"
+    temp = scratch_dir "fixture-tmp"
+    trace = "#{tools}/downloads"
+    File.write "#{tools}/uname", "#!/bin/sh\nprintf '%s\\n' \"$PROOF_MACHINE\"\n"
+    File.write "#{tools}/curl", <<~'RUBY'
+      #!/usr/bin/ruby
+      url = ARGV.last
+      name = File.basename(url)
+      abort "unexpected download URL" unless url.start_with?("https://github.com/") && name.match?(/\A[\w.-]+\z/)
+      File.write(ENV.fetch("PROOF_TRACE"), name + "\n", mode: "a")
+      File.binwrite(ARGV.fetch(ARGV.index("-o") + 1), File.binread(File.join(ENV.fetch("PROOF_ASSETS"), name)))
+    RUBY
+    %w[uname curl].each { |name| File.chmod 0o755, "#{tools}/#{name}" }
+    names = %w[fail2zig-v0.4.12-x86_64-linux-musl fail2zig-v0.4.12-aarch64-linux-musl fail2zig.service
+               fail2zig.toml.example fail2zig.1 fail2zig.toml.5 LICENSE SQLITE-NOTICE.md]
+    names.each { |name| File.write("#{assets}/#{name}", "fixture #{name}\n") }
+    manifest = names.map { |name| "#{Digest::SHA256.file("#{assets}/#{name}").hexdigest}  #{name}\n" }.join
+    File.write "#{assets}/SHA256SUMS", manifest
+    install = File.expand_path("../../scripts/install.sh", __dir__)
+    run = lambda do |machine|
+      File.write trace, ""
+      result = command "env", "PATH=#{tools}:/usr/sbin:/usr/bin:/sbin:/bin", "TMPDIR=#{temp}",
+                       "PROOF_TRACE=#{trace}", "PROOF_ASSETS=#{assets}", "PROOF_MACHINE=#{machine}",
+                       "FAIL2ZIG_PREFIX=#{target}/prefix", "FAIL2ZIG_CONFIG_DIR=#{target}/config",
+                       "FAIL2ZIG_SYSTEMD_DIR=#{target}/units", "bash", install, "--dry-run", "--version", "v0.4.12", seconds: 25
+      [result, File.readlines(trace, chomp: true), Dir.empty?(target) && Dir.empty?(temp)]
+    end
+    [run, assets, manifest]
+  end
+
+  def migration_source_database(source, jail)
+    fixture_sql(source, <<~SQL, readonly: false)
+      CREATE TABLE fail2banDb(version INTEGER); INSERT INTO fail2banDb VALUES(4);
+      CREATE TABLE jails(name TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL);
+      CREATE TABLE logs(jail TEXT,path TEXT,firstlinemd5 TEXT,lastfilepos INTEGER);
+      CREATE TABLE bans(jail TEXT,ip TEXT,timeofban INTEGER,bantime INTEGER,bancount INTEGER,data JSON);
+      CREATE TABLE bips(ip TEXT,jail TEXT,timeofban INTEGER,bantime INTEGER,bancount INTEGER,data JSON,PRIMARY KEY(ip,jail));
+      INSERT INTO jails VALUES('#{jail}',1);
+    SQL
+  end
+
+  def migration_run_fixture
+    daemon = firewall_fixture("nftables")
+    paths = scratch_dir "migration", owner: "fail2zig", mode: 0o700
+    source = "#{paths}/source.sqlite"
+    destination = "#{File.dirname(daemon.fetch(:config))}/state.sqlite"
+    socket = "#{File.dirname(daemon.fetch(:config))}/fail2zig.sock"
+    runtime = "#{paths}/source.sock"
+    plan = "#{paths}/plan.json"
+    peer = "192.0.2.179"
+    protected_peer = "192.0.2.180"
+    migration_source_database(source, "live")
+    now = Time.now.to_i
+    fixture_sql(source, <<~SQL, readonly: false)
+      INSERT INTO bans VALUES('live','#{peer}',#{now},600,1,'{}');
+      INSERT INTO bans VALUES('live','#{protected_peer}',#{now},600,1,'{}');
+      INSERT INTO bips VALUES('#{peer}','live',#{now},600,1,'{}');
+      INSERT INTO bips VALUES('#{protected_peer}','live',#{now},600,1,'{}');
+    SQL
+    FileUtils.chown "fail2zig", "fail2zig", source
+    File.write "#{paths}/jail.conf", <<~INI
+      [live]
+      enabled = true
+      backend = polling
+      filter = sshd
+      logpath = #{daemon.fetch(:live)}
+      banaction = nftables-multiport
+    INI
+    migrate = ->(*args) { fail2zig "migrate", *args, as: "fail2zig" }
+    require_success(migrate.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
+                                 "--runtime-socket", runtime, "--out", plan, "--continuity", "reset-replay",
+                                 "--replay-window", "60"), "plan fixture cutover")
+    invoke = lambda do |verb, *args|
+      migrate.call(verb, "--plan", plan, "--state-file", destination, "--staging-dir", paths,
+                    "--backend", "nftables", "--socket", socket, *args)
+    end
+    initialized = "#{daemon.fetch(:unit_prefix)}-init.service"
+    require_success(daemon.fetch(:launch).call(initialized), "initialize destination native state")
+    stopped_fixture daemon, initialized
+    { daemon: daemon, invoke: invoke, peer: peer, protected_peer: protected_peer, socket: socket, runtime: runtime, source: source }
+  end
+
+  def local_installer_dry_run(configs, target)
+    install = File.expand_path("../../scripts/install.sh", __dir__)
+    payload = scratch_dir "installer-binary"
+    FileUtils.cp executable, "#{payload}/fail2zig", preserve: true
+    lambda do
+      command "env", "FAIL2ZIG_PREFIX=#{target}/prefix", "FAIL2ZIG_SYSTEMD_DIR=#{target}/units",
+              "FAIL2ZIG_CONFIG_DIR=#{configs}", "bash", install, "--dry-run", "--local-bin", payload, seconds: 30
+    end
+  end
+
+  def installer_runtime_root
+    directory = Dir.mktmpdir("f2z-proof-install.", "/var/lib")
+    on_exit { FileUtils.remove_entry_secure(directory) }
+    directory
+  end
+
   def cleanup
     @exit_hooks.reverse_each do |hook|
       hook.call
@@ -184,15 +590,30 @@ class Proof
   private
 
   def check(name)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     passed, observed = yield
-    record(passed, name, observed)
+    record(passed, name, observed, started)
   rescue StandardError => e
-    record(false, name, "#{e.class}: #{e.message}")
+    record(false, name, "#{e.class}: #{e.message}", started)
   end
 
-  def record(passed, name, observed)
+  def record(passed, name, observed, started)
     @failed ||= !passed
-    puts [passed ? "PASS" : "FAIL", name, observed].join("\t")
+    if ENV[EVENT_ENV] == "1"
+      seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      observation = observed.to_s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      report_event("case", passed: !!passed, name: name, observed: observation, seconds: seconds)
+    else
+      puts [passed ? "PASS" : "FAIL", name, observed].join("\t")
+    end
+  end
+
+  def report_event(type, **fields)
+    return unless ENV[EVENT_ENV] == "1"
+
+    puts EVENT_PREFIX + JSON.generate(type: type, **fields)
+    $stdout.flush
+    nil
   end
 
   def refuse_to_run(reason)

@@ -17,7 +17,9 @@ sudo FAIL2ZIG_PROOF_HOST=1 ruby tests/proofs/run.rb --check CTL-082  # one proof
 
 `FAIL2ZIG_BIN` selects another executable; the default is `/usr/local/bin/fail2zig`.
 
-Each case prints one tab-separated line: the control id, `PASS` or `FAIL`, the case, and what was observed. A summary line per proof follows. The exit status is non-zero when any case fails.
+The runner prints each script's position, control ID and name before it starts. Cases appear as they finish, with elapsed time and the observation under a failed case. Polls with a deadline of at least 10 seconds announce the reason and deadline when they need to wait. Commands with a timeout over 10 seconds announce their limit before starting.
+
+Each script ends with its case count and elapsed time. The runner lists failed scripts first in the final summary, followed by the five slowest scripts and the run totals. It exits non-zero if a case fails or a script exits unsuccessfully. Color is enabled on terminals and can be disabled with `NO_COLOR`.
 
 ## Adding a proof
 

@@ -1,106 +1,93 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a line held for a hostname answer shows as a waiting source with its cause and age, and clears on the first definite answer.
-# Holds: The daemon and both test resolvers run in a network namespace the proof creates and deletes; nothing leaves the host.
+# Does:  Checks skipped and cached hostname subjects and the operator-visible hold for a transient hostname exclusion failure.
+# Holds: The proof's resolvers and kernel rules stay in private network namespaces.
 
-require "json"
-require "securerandom"
 require_relative "../proof"
 
 Proof.run "CTL-105" do
-  token = SecureRandom.hex(4)
-  netns = "f2z-proof-dns-#{token}"
-  unit = "f2z-proof-dns-#{token}.service"
-  run_dir = scratch_dir "run", owner: "fail2zig", mode: 0o750
-  logs = scratch_dir "logs"
-  rules = scratch_dir "rules"
-  socket = "#{run_dir}/fail2zig.sock"
-  config = "#{run_dir}/config.toml"
-  log = "#{logs}/app.log"
-
-  File.write log, ""
-  File.write "#{rules}/app.json", JSON.generate(
-    id: "login", source: "app", format: "template", template: "login failed for {host:hostname} user {user:word}",
-    subject: "host", subject_kind: "hostname", conditions: [{ field: "user", text: "root" }]
-  )
-  File.chmod 0o644, "#{rules}/app.json"
-  File.write config, <<~TOML
-    [global]
-    native_ingestion = true
-    state_file = "#{run_dir}/state.sqlite"
-    socket_path = "#{socket}"
-    metrics_enabled = false
-    dns_server = "127.0.0.1"
-    dns_port = 5353
-    [defaults]
-    enforce = false
-    [jails.app]
-    filter = "app"
-    source = "file"
-    timestamp = "undated"
-    logpath = ["#{log}"]
-    rule_files = ["#{rules}/app.json"]
-  TOML
-
-  on_exit { command "ip", "netns", "delete", netns }
-  command "ip", "netns", "add", netns
-  command "ip", "-n", netns, "link", "set", "lo", "up"
-  # Why: A resolver that reads queries and never replies makes every lookup time out, the case the hold exists for.
-  silent = background "ip", "netns", "exec", netns, "ruby", "-rsocket", "-e",
-                      "s = UDPSocket.new; s.bind('127.0.0.1', 5353); loop { s.recvfrom(512) }"
-  start_daemon unit, config, network: "NetworkNamespacePath=/run/netns/#{netns}"
-  held = -> { status_json(socket).fetch("sources", []).find { |row| row["jail"] == "app" && row["state"] == "waiting" } }
-
-  File.write log, "login failed for attacker.example user root\n", mode: "a"
-
-  holds "accepted: a held line shows as a waiting source naming the resolver's cause" do
-    wait_until(20, "the source to show as held") { held.call }
-    row = held.call
-    [row["cause"] == "DnsUnresolved" && !row["resolver_cause"].to_s.empty?, "cause #{row["cause"]}, resolver #{row["resolver_cause"]}"]
-  end
-
-  holds "accepted: the hold's age grows and protection is not degraded" do
-    first = held.call.fetch("held_ms")
-    sleep 3
-    second = held.call.fetch("held_ms")
-    protection = status_json(socket)["protection"]
-    [second > first && protection != "degraded", "held_ms #{first} -> #{second}; protection #{protection}"]
-  end
-
-  holds "accepted: the table and plain outputs name the hold" do
-    table = fail2zig("--socket", socket, "status").output.lines.grep(/^Waiting: app /).first.to_s.strip
-    plain = fail2zig("--socket", socket, "status", "--output", "plain").output.lines.grep(/^source_dns_hold\tapp\t/).first.to_s.strip
-    fields = plain.split("\t")
-    [!table.empty? && fields.size == 5 && fields[2] == log && !fields[3].empty? && fields[4].to_i.positive?, "table #{table[0, 40]}; plain #{fields.drop(3).inspect}"]
-  end
-
-  Process.kill "TERM", silent
-  Process.wait silent
-  # Why: An address record with a nonzero TTL is a cacheable, definite answer (RFC 1035 section 3.2.1), so it must release the hold.
-  background "ip", "netns", "exec", netns, "ruby", "-rsocket", "-rresolv", "-e", <<~RUBY
-    s = UDPSocket.new; s.bind("127.0.0.1", 5353)
-    log = File.open("#{logs}/resolver.txt", "a"); log.sync = true
-    loop do
-      data, peer = s.recvfrom(512)
-      reply = Resolv::DNS::Message.decode(data)
-      log.puts reply.question.map { |name, type| name.to_s + " " + type.name.split("::").last }.join(",")
-      reply.qr = 1; reply.ra = 1
-      name, type = reply.question.first
-      reply.add_answer(name, 300, Resolv::DNS::Resource::IN::A.new("192.0.2.200")) if type == Resolv::DNS::Resource::IN::A
-      reply.add_answer(name, 300, Resolv::DNS::Resource::IN::AAAA.new("2001:db8::200")) if type == Resolv::DNS::Resource::IN::AAAA
-      s.send(reply.encode, 0, peer[3], peer[1])
+  subject = isolated_dns_fixture
+  name = "silent-subject.example"
+  append_subject = -> { File.write(subject.fetch(:log), "login failed for #{name} user root\n", mode: "a") }
+  attempts = nil
+  holds "refused: an unresolved hostname subject holds the line or produces a ban" do
+    before = dns_fixture_status(subject).fetch("committed_records")
+    append_subject.call
+    held = false
+    wait_until(8, "the unresolved subject record to commit") do
+      status = dns_fixture_status(subject)
+      held ||= !dns_fixture_hold(subject, status).nil?
+      status.fetch("committed_records") == before + 1
     end
-  RUBY
+    attempts = dns_fixture_queries(subject, name)
+    peers = isolated_nft_addresses(subject.fetch(:unit))
+    [attempts.length.between?(1, 2) && !held && peers.empty?,
+     "record committed; queries=#{attempts.length}; held=#{held}; kernel peers=#{peers.inspect}"]
+  end
 
-  holds "accepted: the first definite answer clears the hold" do
-    cleared = begin
-      wait_until(20, "the hold to clear") { held.call.nil? }
-      true
-    rescue RuntimeError
-      false
+  holds "refused: a cached subject failure starts another lookup" do
+    raise "no initial lookup was observed" unless attempts && !attempts.empty?
+
+    before = dns_fixture_status(subject).fetch("committed_records")
+    append_subject.call
+    wait_until(8, "the second record for the cached name to commit") do
+      dns_fixture_status(subject).fetch("committed_records") == before + 1
     end
-    queries = File.exist?("#{logs}/resolver.txt") ? File.read("#{logs}/resolver.txt").lines.map(&:strip).uniq : []
-    [cleared, "cleared=#{cleared}; resolver saw #{queries.first(4).inspect}; row #{JSON.generate(held.call.to_h)[0, 120]}"]
+    after = dns_fixture_queries(subject, name)
+    peers = isolated_nft_addresses(subject.fetch(:unit))
+    [after == attempts && dns_fixture_hold(subject).nil? && peers.empty?,
+     "second record committed; queries #{attempts.length}->#{after.length}; kernel peers=#{peers.inspect}"]
+  end
+
+  exclusion = isolated_dns_fixture(name: "ex", exclusion: "ignore.example")
+  baseline = dns_fixture_status(exclusion)
+  peer = "192.0.2.200"
+  File.write exclusion.fetch(:log), "login failed for #{peer} user root\n", mode: "a"
+  held = nil
+
+  holds "accepted: a transient exclusion lookup reports why the line is waiting" do
+    wait_until(10, "the exclusion to show as held") { held = dns_fixture_hold(exclusion) }
+    status = dns_fixture_status(exclusion)
+    peers = isolated_nft_addresses(exclusion.fetch(:unit))
+    [held.fetch("resolver_cause") == "expired" && status.fetch("committed_records") == baseline.fetch("committed_records") && peers.empty?,
+     "resolver cause=#{held.fetch('resolver_cause')}; no record committed or peer banned"]
+  end
+
+  holds "accepted: the hold's age grows and protection stays at its baseline" do
+    raise "no exclusion hold was observed" unless held
+
+    current = nil
+    status = nil
+    wait_until(5, "the exclusion hold's age to increase") do
+      status = dns_fixture_status(exclusion)
+      current = dns_fixture_hold(exclusion, status)
+      current && current.fetch("held_ms") > held.fetch("held_ms")
+    end
+    [status.fetch("protection") == baseline.fetch("protection"),
+     "held_ms #{held.fetch('held_ms')}->#{current.fetch('held_ms')}; protection=#{status.fetch('protection')}"]
+  end
+
+  holds "accepted: the table and plain outputs name the exclusion hold" do
+    socket = exclusion.fetch(:socket)
+    log = exclusion.fetch(:log)
+    table = require_success(fail2zig("--socket", socket, "status"), "read table hold status")
+    plain = require_success(fail2zig("--socket", socket, "status", "--output", "plain"), "read plain hold status")
+    waiting = table.lines.find { |line| line.start_with?("Waiting: app ") }
+    row = plain.lines.map { |line| line.chomp.split("\t") }.find { |fields| fields.take(3) == ["source_dns_hold", "app", log] }
+    [waiting && waiting.start_with?("Waiting: app #{log}") && row && row[3] == "expired" && Integer(row[4]).positive?,
+     "table=#{waiting&.strip.inspect}; plain cause=#{row&.at(3).inspect}; plain held_ms=#{row&.at(4).inspect}"]
+  end
+
+  holds "accepted: a definite exclusion answer clears an observed hold and the line advances" do
+    raise "no exclusion hold was observed" if dns_fixture_hold(exclusion).nil?
+
+    set_dns_fixture exclusion, "matching", peers: ["192.0.2.201"], ipv6: "2001:db8::201"
+    wait_until(12, "the hold to clear and the line to commit") do
+      status = dns_fixture_status(exclusion)
+      dns_fixture_hold(exclusion, status).nil? && status.fetch("committed_records") == baseline.fetch("committed_records") + 1 &&
+        isolated_nft_addresses(exclusion.fetch(:unit)) == [peer]
+    end
+    [true, "hold cleared; record committed and its peer installed"]
   end
 end
