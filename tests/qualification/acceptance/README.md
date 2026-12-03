@@ -16,17 +16,14 @@ From the repository root (Zig 0.17.1):
 
 ```bash
 zig build -Doptimize=ReleaseSafe --prefix .zig-cache/acceptance-bin
-zig build build-smoke-tests \
-  -Doptimize=ReleaseSafe --prefix .zig-cache/acceptance-bin
 cc -O2 -Wall -Wextra tests/qualification/acceptance/kernel_oracle.c \
   -o .zig-cache/acceptance-bin/bin/kernel_oracle
 sha256sum .zig-cache/acceptance-bin/bin/*
 ```
 
-The `build-*-tests` steps compile and install into the given prefix **without
-executing**. Use `-Dtarget=x86_64-linux-musl` for the target binaries when needed.
-Build the oracle for the target too. Record candidate and suite hashes from the
-same source; hashes establish artifact identity, not matching-source provenance.
+Use `-Dtarget=x86_64-linux-musl` for the target binaries when needed. Build the
+oracle for the target too. Record candidate and oracle hashes from the same
+source; hashes establish artifact identity, not matching-source provenance.
 Do not rebuild or overwrite artifacts during a run.
 
 ## Select one module
@@ -45,11 +42,10 @@ its network namespaces, sockets and child processes. Drivers reject paths that
 cannot safely be embedded in their generated configuration. Every run records
 command, artifact identity, exit status and elapsed time in `result.json`, with
 output in `run.log` and scenario data in `scenario/`. Missing tools, unexpected
-skips, empty suites and incomplete evidence are not passes.
+skips and incomplete evidence are not passes.
 
 | Module | Independent behavior | Approximate fixed workload |
 |---|---|---|
-| `smoke` | Delivered daemon/client status, jails, version and deadlines | One existing integration case |
 | `enforcement` | 210 bans, kernel membership, banned/reachable TCP controls, clean stop | 4/s, 60s settle, 120s hold |
 | `notify` | A populated 400-subject restart reaches READY under Type=notify with the startup timeout extended; a stalled start times out without READY | 20s systemd timeout, own 400-ban population |
 | `load` | Sustained arrivals, hot/permanent owners, expiry/retirement, drain, resource and latency evidence | 30min load + 15min drain |
@@ -58,10 +54,6 @@ Every module uses nftables; `--backend nftables` is required. Per-backend
 lifecycle on nftables, iptables and ipset is in the release gate
 (`../release_gate.sh`). Ban deadlines across restart, source repair and the
 live-counter recount are proven in `../../proofs/`.
-
-`smoke` additionally requires `--suite-binary /absolute/path/smoke-tests` and
-`--suite-sha256 EXPECTED_HASH`. `F2Z_TEST_DAEMON` binds the smoke harness to the
-verified candidate, including its client subprocesses.
 
 Nftables work runs in disposable user/network namespaces. `notify` alone creates
 uniquely named systemd units and named namespaces through `sudo -n`; it stops and

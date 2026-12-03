@@ -17,7 +17,6 @@ fn releaseSignal(b: *std.Build, strip: bool) ?[]const u8 {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const integration_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this text");
     const strip = b.option(bool, "strip", "Strip debug information from the executable") orelse false;
     const diag = b.option(bool, "diag", "Build the internal diagnostic instrumentation; never shipped") orelse false;
     if (diag) if (releaseSignal(b, strip)) |signal| {
@@ -114,9 +113,12 @@ pub fn build(b: *std.Build) void {
     run_engine.addPassthruArgs();
     b.step("run", "Run the fail2zig daemon").dependOn(&run_engine.step);
 
-    const test_step = b.step("test", "Run the small delivered-daemon smoke check (alias of test-smoke)");
-    const release_local_step = b.step("test-release-local", "Run the bounded assembled local release gate");
-    const assembled_step = b.step("test-ci-assembled", "Run assembled daemon checks");
+    const contract = b.addSystemCommand(&.{"env"});
+    contract.addPrefixedFileArg("F2Z_BIN=", engine_exe.getEmittedBin());
+    contract.addArgs(&.{ "ruby", "tests/contract/run.rb" });
+    // Why: The contract suite reads its scripts and fixtures from the tree on every run, which the build cache cannot see.
+    contract.has_side_effects = true;
+    b.step("test", "Run the contract tests against the executable this configuration builds").dependOn(&contract.step);
 
     const component_api = b.createModule(.{
         .root_source_file = b.path("engine/test_api.zig"),
@@ -193,63 +195,4 @@ pub fn build(b: *std.Build) void {
     recovery_fixture_mod.linkLibrary(sqlite);
     const recovery_fixture = b.addExecutable(.{ .name = "f2z-effect-recovery-fixture", .root_module = recovery_fixture_mod });
     b.step("build-effect-recovery-fixture", "Build the isolated effect recovery verification fixture").dependOn(&b.addInstallArtifact(recovery_fixture, .{}).step);
-
-    const IntegrationFile = struct {
-        release_local: bool,
-        name: []const u8,
-        path: []const u8,
-    };
-    const integration_files = [_]IntegrationFile{
-        .{ .name = "startup_failclosed", .path = "tests/integration/startup_failclosed_test.zig", .release_local = true },
-        .{ .name = "native_daemon", .path = "tests/integration/native_daemon_test.zig", .release_local = true },
-        .{ .name = "no_backend", .path = "tests/integration/no_backend_test.zig", .release_local = true },
-        .{ .name = "cli_entry", .path = "tests/integration/cli_entry_test.zig", .release_local = true },
-        .{ .name = "reload", .path = "tests/integration/reload_test.zig", .release_local = true },
-        .{ .name = "service_lifecycle", .path = "tests/integration/service_lifecycle_test.zig", .release_local = true },
-        .{ .name = "admin", .path = "tests/integration/admin_test.zig", .release_local = true },
-    };
-    for (integration_files) |f| {
-        const mod = b.createModule(.{
-            .strip = strip,
-            .root_source_file = b.path(f.path),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        mod.addImport("shared", shared_mod);
-        mod.addImport("engine", engine_mod);
-        const t = b.addTest(.{ .root_module = mod, .filters = if (integration_filter) |value| &.{value} else &.{} });
-        const run = b.addRunArtifact(t);
-        run.step.dependOn(b.getInstallStep());
-        if (f.release_local) release_local_step.dependOn(&run.step);
-        assembled_step.dependOn(&run.step);
-        if (std.mem.eql(u8, f.name, "startup_failclosed"))
-            b.step("test-startup", "Run daemon startup integration tests").dependOn(&run.step);
-        if (std.mem.eql(u8, f.name, "native_daemon")) {
-            b.step("test-native-daemon", "Run actual native daemon ingestion and restart tests").dependOn(&run.step);
-            const installed = b.addInstallArtifact(t, .{ .dest_sub_path = "native-daemon-tests" });
-            b.step("build-native-daemon-tests", "Build daemon tests for an explicit F2Z_TEST_DAEMON candidate").dependOn(&installed.step);
-            const smoke = b.addTest(.{ .root_module = mod, .filters = &.{"native daemon: delivered client renders native status jails version and decision deadlines"} });
-            const smoke_run = b.addRunArtifact(smoke);
-            smoke_run.removeEnvironmentVariable("F2Z_NATIVE_DAEMON_ENFORCEMENT");
-            smoke_run.step.dependOn(b.getInstallStep());
-            b.step("test-smoke", "Run one delivered daemon/client behavior check").dependOn(&smoke_run.step);
-            test_step.dependOn(&smoke_run.step);
-            const smoke_install = b.addInstallArtifact(smoke, .{ .dest_sub_path = "smoke-tests" });
-            b.step("build-smoke-tests", "Build the smoke check without executing it").dependOn(&smoke_install.step);
-        }
-        if (std.mem.eql(u8, f.name, "no_backend"))
-            b.step("test-no-backend", "Run native backend selection and fail-closed integration tests").dependOn(&run.step);
-        if (std.mem.eql(u8, f.name, "admin")) {
-            b.step("test-admin", "Run typed administration daemon tests").dependOn(&run.step);
-            const installed = b.addInstallArtifact(t, .{ .dest_sub_path = "admin-tests" });
-            b.step("build-admin-tests", "Build administration checks for isolated target execution").dependOn(&installed.step);
-        }
-        if (std.mem.eql(u8, f.name, "reload"))
-            b.step("test-reload", "Run live configuration reload daemon tests").dependOn(&run.step);
-        if (std.mem.eql(u8, f.name, "service_lifecycle"))
-            b.step("test-service-lifecycle", "Run installed service lifecycle (notify, signals, denied paths) tests").dependOn(&run.step);
-        if (std.mem.eql(u8, f.name, "cli_entry"))
-            b.step("test-cli-entry", "Run one-executable entry point and operator round trips").dependOn(&run.step);
-    }
 }

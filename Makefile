@@ -12,7 +12,7 @@ INSTALL ?= install
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-full fmt fmt-check release release-all install clean lint
+.PHONY: help build test fmt fmt-check release release-all install clean lint
 
 help:
 	@printf '  \033[36m%-14s\033[0m %s\n' \
@@ -25,17 +25,13 @@ help:
 		lint 'Static analysis: zig fmt --check, shellcheck, yamllint' \
 		release 'Build a stripped ReleaseSafe executable (RELEASE_TARGET)' \
 		release-all 'Build both release architectures into separate prefixes' \
-		test 'Run one delivered daemon/client smoke check' \
-		test-full 'Run the assembled daemon suites'
+		test 'Run the contract tests against a fresh build'
 
 build:
 	zig build
 
 test:
-	zig build test-smoke -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
-
-test-full:
-	zig build test-ci-assembled -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
+	zig build test -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
 
 fmt:
 	zig fmt build.zig build.zig.zon engine/ client/ shared/ tests/

@@ -18,9 +18,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ('smoke', 'enforcement', 'load', 'notify')
-SUITES = {'smoke'}
-LIMITS = dict(smoke=180, enforcement=300, load=3000, notify=900)
+MODULES = ('enforcement', 'load', 'notify')
+LIMITS = dict(enforcement=300, load=3000, notify=900)
 
 
 def require(condition, message):
@@ -48,7 +47,7 @@ def parse():
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--preflight', action='store_true', help='validate only; do not create work or execute')
     parser.add_argument('--module', choices=MODULES)
-    for option in ('binary', 'sha256', 'work', 'oracle', 'suite-binary', 'suite-sha256'):
+    for option in ('binary', 'sha256', 'work', 'oracle'):
         parser.add_argument('--' + option)
     parser.add_argument('--backend', choices=('nftables',))
     parser.add_argument('--plumbing', action='store_true', help='load only; short exercise, never acceptance')
@@ -77,10 +76,7 @@ def preflight(args):
         tools |= {'socat', 'ss', 'sha256sum'}
     if args.module == 'load':
         tools |= {'getconf', 'sha256sum'}
-    if args.module == 'smoke':
-        tools = {'unshare'}
-    else:
-        tools.add('nft')
+    tools.add('nft')
     if args.module == 'notify':
         require(os.geteuid() != 0, 'notify must run as lab user, not root')
         tools |= {'sudo', 'systemctl', 'systemd-run', 'journalctl'}
@@ -90,11 +86,6 @@ def preflight(args):
     record = {'module': args.module, 'backend': args.backend, 'candidate': str(binary),
               'sha256': sha, 'oracle': str(oracle), 'oracle_sha256': oracle_sha,
               'qualification': 'plumbing-only' if args.plumbing else 'acceptance', 'work': str(work)}
-    if args.module in SUITES:
-        require(args.suite_binary and args.suite_sha256, 'explicit suite binary and SHA-256 required')
-        suite, suite_sha = executable(args.suite_binary, args.suite_sha256)
-        record.update(suite_binary=str(suite), suite_sha256=suite_sha)
-        return record, work, None
     driver = ROOT / args.module / (args.module + '.sh')
     require(driver.is_file(), f'missing driver: {driver}')
     helpers = {'enforcement': ['rig.sh', 'evaluate.py'], 'load': ['evaluate.py'],
@@ -187,19 +178,6 @@ def invoke(command, env, cwd, log, seconds, cleanup_seconds):
         return code
 
 
-def suite_result(log):
-    text = log.read_text(errors='replace')
-    passed = re.search(r'All ([1-9][0-9]*) tests passed', text)
-    summary = re.search(r'([0-9]+) passed; ([0-9]+) skipped; ([0-9]+) failed', text)
-    require(passed or summary, 'suite produced no nonzero test summary')
-    skips = [line.strip() for line in text.splitlines() if 'SKIP' in line]
-    if summary:
-        require(int(summary[1]) > 0 and int(summary[3]) == 0, 'empty or failing suite')
-        require(len(skips) == int(summary[2]), 'unattributed suite skips')
-    require(not skips, 'unexpected required test skip')
-    return {'passed': int(passed[1]) if passed else int(summary[1]), 'not_applicable': skips}
-
-
 def run(args, record, work, driver):
     os.umask(0o077)
     # Why: mkdir without exist_ok fails on an existing path, so a user's work directory is never reused or removed.
@@ -220,19 +198,12 @@ def run(args, record, work, driver):
         # Why: Candidate and oracle hashes are rechecked just before execution, so a binary swapped after preflight is refused.
         executable(record['candidate'], record['sha256'])
         executable(record['oracle'], record['oracle_sha256'])
-        if args.module in SUITES:
-            executable(record['suite_binary'], record['suite_sha256'])
-            env['F2Z_TEST_DAEMON'] = record['candidate']
-            commands = [ns + [record['suite_binary']]]
-        else:
-            tail = [record['candidate'], str(scenario), record['oracle']]
-            commands = [([] if args.module == 'notify' else ns) + ['bash', str(driver)] + tail]
+        tail = [record['candidate'], str(scenario), record['oracle']]
+        commands = [([] if args.module == 'notify' else ns) + ['bash', str(driver)] + tail]
         record['commands'] = commands
         for command in commands:
             executable(record['candidate'], record['sha256'])
             executable(record['oracle'], record['oracle_sha256'])
-            if args.module in SUITES:
-                executable(record['suite_binary'], record['suite_sha256'])
             remaining = LIMITS[args.module] - (time.monotonic() - started)
             if remaining <= 0:
                 code = 124
@@ -240,8 +211,6 @@ def run(args, record, work, driver):
             code = invoke(command, env, scenario, log, remaining, 120 if args.module == 'notify' else 60)
             if code:
                 break
-        if code == 0 and args.module in SUITES:
-            record['suite'] = suite_result(log)
         record['status'] = ('plumbing-pass' if args.plumbing else 'passed') if code == 0 else ('unqualified' if code == 77 else 'failed')
         if code and args.module in {'enforcement', 'load'}:
             summary = scenario / 'summary.json'

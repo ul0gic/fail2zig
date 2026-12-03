@@ -46,24 +46,15 @@ runtime needs neither Python nor a SQLite service, CLI or shared library.
 Journal ingestion uses the host's `journalctl`; iptables and ipset backends use
 those host tools. nftables enforcement uses kernel netlink directly.
 
-While editing, run the relevant named suite, for example:
+`make test` (or `zig build test -Doptimize=ReleaseSafe`) builds the executable
+and runs the contract tests against it. They need Ruby and no root; see
+[tests/README.md](tests/README.md). Local test builds use two compile jobs by
+default; override this with `make test ZIG_JOBS=4` when resources allow.
 
-```bash
-zig build test-ci-assembled -Doptimize=ReleaseSafe
-```
-
-`make test` runs the delivered daemon/client smoke check. `make test-full` runs
-the assembled daemon suites. Local
-test builds use two compile jobs by default; override this with
-`make test-full ZIG_JOBS=4` when resources allow. Suite definitions live in
-[build.zig](build.zig).
-
-Do not run daemon/startup test suites concurrently in the same checkout: they
-share `zig-out/bin/fail2zig`. Some integration tests need privileges, host tools
-or kernel features and may skip when those are absent. Include skips and the
-environment in your PR's verification notes; a hosted test pass does not prove
-live firewall enforcement on every supported architecture. Use an isolated test
-machine or namespace for tests that change firewall state.
+Behaviour that needs a firewall, the installed service or root is proven on an
+isolated test machine, not on a development host. Include the environment in
+your PR's verification notes; a hosted test pass does not prove live firewall
+enforcement on every supported architecture.
 
 Local checks are optional conveniences, not substitutes for required CI.
 PR CI owns source, security and product qualification; ordinary merges do not

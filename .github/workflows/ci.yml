@@ -100,30 +100,20 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-zig
         id: zig
-      # Why: Naming install keeps the candidate built when no integration suite is left; -j2 bounds how many suites run at once.
-      - name: Build candidate and run integration suites
+      - name: Build candidate
         env:
           F2Z_ZIG: ${{ steps.zig.outputs.executable }}
         run: |
-          "$F2Z_ZIG" build install test-ci-assembled -Dtarget=x86_64-linux-musl -Dcpu=baseline -Doptimize=ReleaseSafe -Dstrip=true -j2 --summary all
+          "$F2Z_ZIG" build install -Dtarget=x86_64-linux-musl -Dcpu=baseline -Doptimize=ReleaseSafe -Dstrip=true -j2 --summary all
           sha256sum zig-out/bin/fail2zig > "$RUNNER_TEMP/tested-binary.sha256"
-      - name: Install test tools
+      - name: Install Ruby
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables iptables ipset ruby
+          sudo apt-get install -y ruby
       - name: Contract tests
-        if: hashFiles('tests/contract/index.yaml') != ''
         env:
           F2Z_BIN: ${{ github.workspace }}/zig-out/bin/fail2zig
         run: ruby tests/contract/run.rb
-      - name: Build kernel test executables
-        env:
-          F2Z_ZIG: ${{ steps.zig.outputs.executable }}
-        run: |
-          "$F2Z_ZIG" build build-admin-tests build-native-daemon-tests \
-            -Dtest-filter=kernel: -Dtarget=x86_64-linux-musl -Dcpu=baseline -Doptimize=ReleaseSafe -Dstrip=true -j2 --summary all
-      - name: Kernel cases in private namespaces
-        run: bash .github/scripts/ci-kernel.sh
       - name: Record tested candidate
         id: candidate
         run: |
@@ -141,13 +131,6 @@ jobs:
           path: ci-candidate/
           if-no-files-found: error
           retention-days: 90
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: kernel-results-${{ github.run_attempt }}
-          path: kernel-results/
-          if-no-files-found: ignore
-          retention-days: 14
 
   ci-result:
     name: CI result

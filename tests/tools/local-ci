@@ -81,7 +81,7 @@ job diag diag &
 job debug debug &
 wait
 if [ "$TESTS" = 1 ]; then
-  job test-ci-assembled zig build test-ci-assembled -Doptimize=ReleaseSafe -j2 --summary all
+  job contract zig build test -Doptimize=ReleaseSafe -j2
 fi
 
 sort "$RESULTS"
