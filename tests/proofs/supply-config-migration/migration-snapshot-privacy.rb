@@ -61,4 +61,15 @@ Proof.run "CTL-077" do
        "committed WAL row captured; live source database and WAL unchanged"]
     end
   end
+
+  holds "refused: snapshot publishes an image of an unsupported source schema" do
+    older = File.join(File.dirname(source), "unsupported.sqlite")
+    migration_source_database(older, "sshd")
+    fixture_sql(older, "UPDATE fail2banDb SET version = 3;", readonly: false)
+    checksum = Digest::SHA256.file(older).hexdigest
+    before = Dir.children(stage).sort
+    result = fail2zig "migrate", "snapshot", "--source-db", older, "--staging-dir", stage
+    [result.status.exitstatus == 1 && Dir.children(stage).sort == before && Digest::SHA256.file(older).hexdigest == checksum,
+     "unsupported snapshot exit=#{result.status.exitstatus}; input and staging contents preserved"]
+  end
 end

@@ -28,4 +28,20 @@ Proof.run "CTL-079" do
     wait_until(15, "migrated kernel members") { firewall_peers(daemon) == expected && firewall_owners_match?(daemon, expected) }
     [true, "activated two fixture owners and verified both in the kernel"]
   end
+
+  holds "refused: a running log-only destination activates staged owners" do
+    disabled = migration_run_fixture(name: "log-only-destination", log_only: true)
+    target = disabled.fetch(:daemon)
+    invoke_log_only = disabled.fetch(:invoke)
+    staged = invoke_log_only.call("cutover")
+    document = staged.output.lines.find { |line| line.start_with?("{") }
+    run_id = JSON.parse(document).fetch("run_id")
+    raise "log-only fixture did not stage offline" unless staged.status.exitstatus == 3 && firewall_peers(target).empty?
+
+    require_success(target.fetch(:launch).call(target.fetch(:unit)), "start log-only destination")
+    wait_until(12, "healthy log-only destination with a live socket") { firewall_status(target).fetch("protection") == "log-only" }
+    result = invoke_log_only.call("cutover", "--run-id", run_id)
+    [result.status.exitstatus == 1 && firewall_peers(target).empty? && firewall_owners(target).empty?,
+     "activation exit=#{result.status.exitstatus}; log-only destination has no listed owner or installed rule"]
+  end
 end

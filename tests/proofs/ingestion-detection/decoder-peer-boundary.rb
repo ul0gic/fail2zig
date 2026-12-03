@@ -63,4 +63,51 @@ Proof.run "CTL-035" do
     inventory = addresses.call
     [inventory == %w[192.0.2.30 192.0.2.33 192.0.2.34], "kernel peers=#{inventory.inspect}"]
   end
+
+  holds "accepted: a damaged user token leaves three shared-source peers and checkpoints intact across restart" do
+    shared_log = "#{logs}/shared.log"
+    File.write shared_log, ""
+    names = %w[shared-a shared-b shared-c]
+    jails = names.map do |name|
+      <<~TOML
+        [jails.#{name}]
+        filter = "sshd"
+        source = "file"
+        timestamp = "undated"
+        logpath = ["#{shared_log}"]
+      TOML
+    end.join
+    shared_socket, state, shared_unit = isolated_file_daemon(jails, run_name: "shared-run")
+    query = ->(*args) { proof_json(fail2zig("--socket", shared_socket, "--output", "json", *args), "read shared-source #{args.first}") }
+    checkpoints = lambda do
+      snapshot = query.call("status")
+      rows = snapshot.fetch("sources").select { |row| row.fetch("path") == shared_log }
+      snapshot.fetch("unhealthy_sources").zero? && rows.map { |row| row.fetch("jail") }.sort == names &&
+        rows.all? { |row| row.fetch("committed_offset") == File.size(shared_log) && row.fetch("oversized_rejections") == 1 }
+    end
+    owners = -> { query.call("list").map { |row| row.values_at("jail", "ip") }.sort }
+    damaged = "192.0.2.35"
+    recovered = "192.0.2.36"
+    input = "Failed password for r\xFFot from #{damaged} port 43210 ssh2\n".b
+    File.write shared_log, input + ("x" * 2048) + "\n", mode: "a"
+    expected = names.product([damaged]).sort
+    wait_until(15, "one owner and end-of-file checkpoint per jail") do
+      checkpoints.call && owners.call == expected && isolated_nft_addresses(shared_unit).uniq == [damaged]
+    end
+    before = query.call("history", "--limit", "20").fetch("items").size
+    require_success(command("systemctl", "stop", shared_unit), "stop shared-source daemon")
+    resumed = shared_unit.sub(/\.service\z/, "-restart.service")
+    require_success(start_daemon(resumed, File.join(File.dirname(state), "config.toml"), capabilities: ["CAP_NET_ADMIN"]),
+                    "reopen shared source")
+    wait_until(15, "restored owners and checkpoints") { checkpoints.call && owners.call == expected }
+    kept = query.call("history", "--limit", "20").fetch("items").size
+    firewall_failures shared_log, [recovered]
+    wait_until(15, "one new confirmation per jail after restart") do
+      checkpoints.call && owners.call == names.product([damaged, recovered]).sort &&
+        isolated_nft_addresses(resumed).uniq == [damaged, recovered]
+    end
+    after = query.call("history", "--limit", "20").fetch("items").size
+    [before == names.size && kept == before && after == before + names.size,
+     "history #{before}->#{kept}->#{after}; all three checkpoints at byte #{File.size(shared_log)}"]
+  end
 end

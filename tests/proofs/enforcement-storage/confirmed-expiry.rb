@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks that confirmed host-ban expiry is reflected in both the kernel and the daemon on every backend.
+# Does:  Checks that expiry removes confirmed host and supported network bans from the daemon and kernel.
 # Holds: The independent clock brackets each fixture's short ban request.
 
 require_relative "../proof"
@@ -29,6 +29,45 @@ Proof.run "CTL-006" do
       end
       elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
       [elapsed >= duration - 1, format("expired peer absent and live peer retained at %.2f s for a %d s lease", elapsed, duration)]
+    end
+  end
+
+  %w[nftables ipset].each do |backend|
+    holds "refused: #{backend} retains any part of an expired network scope" do
+      fixture = firewall_fixture(backend, name: "scope-#{backend}")
+      require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start timed scope fixture")
+      snapshot = lambda do
+        if backend == "nftables"
+          { "nftables" => firewall_kernel(fixture, "nft", "-s", "list", "ruleset").lines.map(&:strip) }
+        else
+          { "ipset" => firewall_kernel(fixture, "ipset", "save").lines.map(&:strip),
+            "iptables" => firewall_kernel(fixture, "iptables-save").lines.reject { |line| line.start_with?("#") }.map(&:strip) }
+        end
+      end
+      baseline = snapshot.call
+      scope = "198.51.100.0/24"
+      peer = "198.51.100.17"
+      duration = fixture.fetch(:short_seconds)
+      reply = fixture.fetch(:client).call("ban", peer, "--jail", "short", "--scope", "net", scope, "--duration", "#{duration}s", "--force")
+      installed = snapshot.call
+      listed = firewall_owners(fixture)
+      added = installed.to_h { |name, lines| [name, lines - baseline.fetch(name)] }
+      outcome = JSON.parse(reply.output)["outcome"]
+      present = added.values.flatten.any? { |line| line.include?(scope) }
+      puts "#{backend} install: exit=#{reply.status.exitstatus}; outcome=#{outcome.inspect}; list=#{listed.inspect}; rules added=#{added.inspect}"
+
+      final = settled = nil
+      begin
+        wait_until(duration + 16, "the network scope to expire and settle in #{backend}") do
+          final = snapshot.call
+          settled = firewall_owners(fixture)
+          final == baseline && settled.empty?
+        end
+      ensure
+        puts "#{backend} expiry: kernel restored=#{final == baseline}; list=#{settled.inspect}"
+      end
+      checks = [reply.success?, outcome == "applied", listed == [scope], present]
+      [checks.all?, "listed scope=#{listed.inspect}; CIDR in installed rule group=#{present}; kernel returned to baseline=#{final == baseline}"]
     end
   end
 end

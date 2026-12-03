@@ -35,4 +35,33 @@ Proof.run "CTL-076" do
        "daemon exit=#{code}; state checksum preserved"]
     end
   end
+
+  [
+    ["state and socket", "socket_path", state],
+    ["sidecar and socket", "socket_path", "#{state}-wal"],
+    ["state and log target", "log_target", state],
+    ["sidecar and log target", "log_target", "#{state}-wal"],
+    ["socket and log target", "log_target", daemon.fetch(:socket)]
+  ].each_with_index do |(name, key, destination), index|
+    holds "refused: a symlink aliases #{name}" do
+      spare = "#{File.dirname(state)}/collision-symlink-#{index}"
+      File.write(destination, "proof placeholder\n") unless File.exist?(destination)
+      File.symlink destination, spare
+      candidate = if key == "socket_path"
+                    base.sub(/^socket_path = .+$/, %Q(socket_path = "#{spare}"))
+                  else
+                    base.sub("[global]\n", %Q([global]\nlog_target = "#{spare}"\n))
+                  end
+      File.write path, candidate
+      before = Digest::SHA256.file(destination).hexdigest
+      unit = "#{daemon.fetch(:unit_prefix)}-symlink-#{index}.service"
+      start = daemon.fetch(:launch).call(unit)
+      log = require_success(command("journalctl", "-u", unit, "--no-pager", "-o", "cat"), "read symlink collision diagnostic")
+      collision = log.lines.find { |line| line.include?("are the same file; refusing to start") }
+      named = collision && collision.include?(spare) && collision.include?(destination)
+      intact = File.file?(destination) && Digest::SHA256.file(destination).hexdigest == before && File.symlink?(spare)
+      checks = [!start.success?, named, intact]
+      [checks.all?, "start exit=#{start.status.exitstatus}; diagnostic=#{collision&.strip.inspect}; target and alias preserved=#{intact}"]
+    end
+  end
 end

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks one effective occurrence across a checkpointed restart.
+# Does:  Checks committed failures and confirmed decisions across clean and killed daemon restarts.
 # Holds: The transient daemon and all its file records stay in the fixture namespace.
 
 require_relative "../proof"
@@ -13,6 +13,22 @@ Proof.run "CTL-060" do
   log = daemon.fetch(:live)
   peer = "192.0.2.60"
   marker = "192.0.2.61"
+  unit = daemon.fetch(:unit)
+  launch = lambda do |suffix|
+    unit = "#{daemon.fetch(:unit_prefix)}-#{suffix}.service"
+    require_success(daemon.fetch(:launch).call(unit), "start #{suffix} receipt fixture")
+  end
+  kill = lambda do
+    require_success(command("systemctl", "kill", "--kill-who=main", "--signal=KILL", unit), "kill fixture daemon")
+    wait_until(8, "the fixture to exit after SIGKILL") do
+      require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read main PID").strip == "0"
+    end
+  end
+  history = -> { proof_json(daemon.fetch(:client).call("history", "--limit", "32"), "read confirmed history").fetch("items") }
+  owner_deadline = lambda do |address|
+    rows = proof_json(daemon.fetch(:client).call("list"), "read confirmed deadline")
+    rows.find { |row| row.fetch("ip") == address }&.fetch("expiry_us")
+  end
   holds "accepted: one committed failure stays below threshold" do
     firewall_failures log, [peer]
     wait_until(12, "the one retry slot") { firewall_status(daemon).fetch("pool_tracked") == 1 }
@@ -20,7 +36,7 @@ Proof.run "CTL-060" do
   end
   holds "refused: restart replays the committed failure as a new occurrence" do
     stopped_fixture daemon
-    require_success(daemon.fetch(:launch).call("#{daemon.fetch(:unit_prefix)}-reopen.service"), "reopen committed state")
+    launch.call("reopen")
     firewall_failures log, [marker, marker]
     wait_until(15, "the post-restart marker confirmation") do
       firewall_peers(daemon).include?(marker) && firewall_status(daemon).fetch("total_bans").positive?
@@ -35,5 +51,48 @@ Proof.run "CTL-060" do
     end
     [firewall_peers(daemon) == [peer, marker] && firewall_status(daemon).fetch("total_bans") == 2,
      "exactly one confirmation per peer"]
+  end
+
+  holds "refused: a confirmed decision repeats or disappears on restart" do
+    expected = [peer, marker].sort
+    before = history.call
+    raise "expected one confirmation per fixture peer" unless before.size == expected.size
+
+    stopped_fixture daemon, unit
+    launch.call("confirmed")
+    wait_until(15, "the confirmed decisions and owner view after restart") do
+      firewall_peers(daemon) == expected && firewall_owners_match?(daemon, expected)
+    end
+    after = history.call
+    active = firewall_status(daemon).fetch("active_bans")
+    [after == before && active == firewall_peers(daemon).size,
+     "confirmations=#{after.size}; active_bans=#{active}; independent kernel count=#{firewall_peers(daemon).size}"]
+  end
+
+  holds "refused: a SIGKILL restart gives a confirmed decision a new deadline" do
+    short = "192.0.2.62"
+    issued = Time.now.to_r
+    firewall_failures daemon.fetch(:short), [short, short]
+    deadline = nil
+    wait_until(8, "the short decision to be confirmed and listed") do
+      firewall_peers(daemon).include?(short) && (deadline = owner_deadline.call(short))
+    end
+    original_history = history.call
+    latest = Time.now.to_r + daemon.fetch(:short_seconds)
+    due = Rational(deadline, 1_000_000)
+    raise "deadline outside the configured lease" unless due.between?(issued + daemon.fetch(:short_seconds) - 1, latest)
+
+    kill.call
+    launch.call("killed")
+    recovered = nil
+    wait_until(8, "the same short owner after SIGKILL") do
+      firewall_peers(daemon).include?(short) && (recovered = owner_deadline.call(short))
+    end
+    persisted = history.call == original_history
+    wait_until(20, "expiry at the original deadline") { !firewall_peers(daemon).include?(short) }
+    expired = Time.now.to_r
+    [recovered == deadline && persisted && expired.between?(due - 1, due + 3),
+     format("deadline=%d after restart=%d; history preserved=%s; expiry observed %.2fs from the deadline",
+            deadline, recovered, persisted, expired - due)]
   end
 end

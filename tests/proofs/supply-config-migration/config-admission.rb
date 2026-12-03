@@ -58,6 +58,21 @@ Proof.run "CTL-095" do
   write_config.call body.call
   accepts("the daemon starts on the shipped root:fail2zig 0640 configuration") { start_daemon unit, config }
 
+  holds "refused: world-writable startup config with a named path and repair" do
+    open_config = "#{run_dir}/open.toml"
+    open_state = "#{run_dir}/open.sqlite"
+    open_socket = "#{run_dir}/open.sock"
+    File.write open_config, body.call.sub(state, open_state).sub(socket, open_socket)
+    File.chmod 0o666, open_config
+    other = "f2z-proof-config-#{token}-world.service"
+    started = start_daemon other, open_config
+    code = Integer(require_success(command("systemctl", "show", other, "--property=ExecMainStatus", "--value"), "read exit class"))
+    output = require_success(command("journalctl", "-u", other, "--no-pager", "-o", "cat"), "read configuration refusal")
+    diagnostic = output.lines.find { |line| line.include?("config: #{open_config}: world-writable (mode 0666); refusing to start") }
+    [!started.success? && code == 2 && diagnostic && diagnostic.include?("chmod 0640") &&
+       !File.exist?(open_state) && !File.socket?(open_socket), "exit=#{code}; #{diagnostic&.strip}"]
+  end
+
   holds "refused: a reload while the configuration is writable by a non-root group" do
     FileUtils.chown "root", "fail2zig", config
     File.chmod 0o660, config

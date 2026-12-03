@@ -53,8 +53,52 @@ Proof.run "CTL-059" do
   end
 
   holds "accepted: restored private state reopens" do
-    result = daemon.fetch(:launch).call("#{daemon.fetch(:unit_prefix)}-reopen.service")
+    reopened = "#{daemon.fetch(:unit_prefix)}-reopen.service"
+    result = daemon.fetch(:launch).call(reopened)
     require_success(result, "reopen restored state")
-    [firewall_status(daemon).fetch("storage") == "healthy", "restored state healthy"]
+    healthy = firewall_status(daemon).fetch("storage") == "healthy"
+    stopped_fixture daemon, reopened
+    [healthy, "restored state healthy"]
+  end
+
+  config = daemon.fetch(:config)
+  original = File.read(config).sub("[defaults]\n", "[defaults]\nenforce = false\n")
+  fixture_dir = scratch_dir "formats", owner: "fail2zig", mode: 0o700
+  fixtures = {
+    "legacy" => "NativeStateMigrationRequired", "foreign" => "ForeignDatabase", "newer" => "UnsupportedSchema"
+  }
+  fixtures.each do |label, diagnostic|
+    holds "refused: startup replaces the #{label} state file" do
+      path = "#{fixture_dir}/#{label}.db"
+      case label
+      when "legacy"
+        File.binwrite path, "F2ZS\x04retained fixture bytes"
+        File.write "#{path}.tmp", "sidecar sentinel"
+      when "foreign"
+        fixture_sql(path, "CREATE TABLE foreign_fixture(value TEXT); INSERT INTO foreign_fixture VALUES('retained');", readonly: false)
+      when "newer"
+        FileUtils.cp state, path
+        fixture_sql(path, "PRAGMA user_version = 2147483647;", readonly: false)
+      end
+      chown "fail2zig", path
+      File.chmod 0o600, path
+      checked = "#{dir}/#{label}.toml"
+      socket = "#{dir}/#{label}.sock"
+      File.write checked, original.sub(/^state_file = .+$/, %Q(state_file = "#{path}")).sub(/^socket_path = .+$/, %Q(socket_path = "#{socket}"))
+      before = File.stat(path)
+      served = "#{daemon.fetch(:unit_prefix)}-#{label}.service"
+      started = start_daemon(served, checked)
+      refused, code = fixture_refused_exit(served, started)
+      logs = require_success(command("journalctl", "-u", served, "--no-pager", "-o", "cat"), "read state-format refusal")
+      after = File.stat(path)
+      retained = case label
+                 when "legacy" then File.binread(path, 4) == "F2ZS" && File.file?("#{path}.tmp")
+                 when "foreign" then fixture_sql(path, "SELECT value FROM foreign_fixture;").strip == "retained"
+                 when "newer" then fixture_sql(path, "PRAGMA user_version;").strip == "2147483647"
+                 end
+      [refused && logs.match?(/\b#{Regexp.escape(diagnostic)}\b/) && !File.socket?(socket) &&
+        [before.dev, before.ino] == [after.dev, after.ino] && retained,
+       "exit=#{code}; #{diagnostic} reported=#{logs.include?(diagnostic)}; database identity and format retained=#{retained}"]
+    end
   end
 end

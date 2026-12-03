@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks the distinction between an owned nftables installation and an unmarked or damaged namesake.
+# Does:  Checks owned firewall admission and preservation of independently created namesakes.
 # Holds: The independently built namesake and all mutations exist only in the fixture namespace.
 
 require_relative "../proof"
@@ -55,5 +55,46 @@ Proof.run "CTL-062" do
     status = Integer(require_success(command("systemctl", "show", retry_unit, "--property=ExecMainStatus", "--value"), "read daemon exit class"))
     after = firewall_kernel(daemon, "nft", "-s", "list", "table", "inet", table)
     [!started.success? && status == 1 && before == after, "daemon exit=#{status}; namesake unchanged=#{before == after}"]
+  end
+
+  %w[ipset iptables].each do |backend|
+    holds "refused: #{backend} adopts or modifies a foreign namesake" do
+      fixture = firewall_fixture(backend)
+      original = fixture.fetch(:unit)
+      require_success(fixture.fetch(:launch).call(original), "learn the reserved #{backend} name")
+      names = firewall_kernel(fixture, "iptables", "-S").lines.filter_map { |line| line[/\A-N (f2z_\h+)\s*\z/, 1] }
+      raise "expected one reserved helper chain, saw #{names.inspect}" unless names.size == 1
+
+      chain = names.first
+      stopped_fixture fixture, original
+      %w[iptables ip6tables].each do |tool|
+        firewall_kernel fixture, tool, "-F"
+        firewall_kernel fixture, tool, "-X"
+      end
+      if backend == "ipset"
+        firewall_kernel fixture, "ipset", "destroy"
+        firewall_kernel fixture, "ipset", "create", "#{chain}_4", "hash:ip", "family", "inet"
+        firewall_kernel fixture, "ipset", "add", "#{chain}_4", "192.0.2.164"
+      else
+        firewall_kernel fixture, "iptables", "-N", chain
+        firewall_kernel fixture, "iptables", "-A", chain, "-s", "192.0.2.165", "-j", "RETURN"
+      end
+      snapshot = lambda do
+        ["iptables-save", "ip6tables-save", "ipset"].to_h do |tool|
+          args = tool == "ipset" ? [tool, "save"] : [tool]
+          [tool, firewall_kernel(fixture, *args).lines.reject { |line| line.start_with?("#") }]
+        end
+      end
+      before = snapshot.call
+      retry_unit = "#{fixture.fetch(:unit_prefix)}-foreign.service"
+      started = fixture.fetch(:launch).call(retry_unit)
+      after = snapshot.call
+      refused, code = fixture_refused_exit(retry_unit, started)
+      log = require_success(command("journalctl", "-u", retry_unit, "--no-pager", "-o", "cat"), "read foreign object refusal")
+      diagnosed = log.match?(/firewall: no usable backend[^\n]*\([^)\n]+\); refusing to run unprotected/)
+      inventory = before.keys.to_h { |tool| [tool, before.fetch(tool) == after.fetch(tool)] }
+      checks = [refused, diagnosed, inventory.values.all?]
+      [checks.all?, "exit=#{code}; generic backend refusal=#{diagnosed}; full kernel comparisons=#{inventory.inspect}"]
+    end
   end
 end

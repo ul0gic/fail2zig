@@ -326,14 +326,14 @@ class Proof
     File.readlines(fixture.fetch(:queries)).map { |line| JSON.parse(line) }.select { |row| row.fetch("name") == name }
   end
 
-  def firewall_fixture(backend, extra: [])
-    run = scratch_dir "run-#{backend}", owner: "fail2zig", mode: 0o750
-    logs = scratch_dir "logs-#{backend}"
+  def firewall_fixture(backend, extra: [], name: backend)
+    run = scratch_dir "run-#{name}", owner: "fail2zig", mode: 0o750
+    logs = scratch_dir "logs-#{name}"
     short_log = "#{logs}/short.log"
     live_log = "#{logs}/live.log"
     [short_log, live_log].each { |log| File.write log, "" }
     token = File.basename(File.dirname(run)).delete_prefix("f2z-proof.")
-    namespace = "f2z-proof-#{token}-#{backend}"
+    namespace = "f2z-proof-#{token}-#{name}"
     config = "#{run}/config.toml"
     socket = "#{run}/fail2zig.sock"
     short_seconds = 12
@@ -515,9 +515,10 @@ class Proof
     SQL
   end
 
-  def migration_run_fixture
-    daemon = firewall_fixture("nftables")
-    paths = scratch_dir "migration", owner: "fail2zig", mode: 0o700
+  def migration_run_fixture(backend: "nftables", name: backend, log_only: false)
+    daemon = firewall_fixture(backend, name: name)
+    directory = name == "nftables" ? "migration" : "migration-#{name}"
+    paths = scratch_dir directory, owner: "fail2zig", mode: 0o700
     source = "#{paths}/source.sqlite"
     destination = "#{File.dirname(daemon.fetch(:config))}/state.sqlite"
     socket = "#{File.dirname(daemon.fetch(:config))}/fail2zig.sock"
@@ -540,7 +541,7 @@ class Proof
       backend = polling
       filter = sshd
       logpath = #{daemon.fetch(:live)}
-      banaction = nftables-multiport
+      banaction = #{backend}-multiport
     INI
     migrate = ->(*args) { fail2zig "migrate", *args, as: "fail2zig" }
     require_success(migrate.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
@@ -548,12 +549,17 @@ class Proof
                                  "--replay-window", "60"), "plan fixture cutover")
     invoke = lambda do |verb, *args|
       migrate.call(verb, "--plan", plan, "--state-file", destination, "--staging-dir", paths,
-                    "--backend", "nftables", "--socket", socket, *args)
+                    "--backend", backend, "--socket", socket, *args)
+    end
+    if log_only
+      config = daemon.fetch(:config)
+      File.write config, File.read(config).sub("[defaults]\n", "[defaults]\nenforce = false\n")
     end
     initialized = "#{daemon.fetch(:unit_prefix)}-init.service"
     require_success(daemon.fetch(:launch).call(initialized), "initialize destination native state")
     stopped_fixture daemon, initialized
-    { daemon: daemon, invoke: invoke, peer: peer, protected_peer: protected_peer, socket: socket, runtime: runtime, source: source }
+    { daemon: daemon, invoke: invoke, peer: peer, protected_peer: protected_peer, socket: socket, runtime: runtime, source: source,
+      paths: paths, plan: plan, destination: destination, migrate: migrate }
   end
 
   def local_installer_dry_run(configs, target)
