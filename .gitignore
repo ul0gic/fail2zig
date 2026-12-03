@@ -2,6 +2,11 @@ zig-out/
 zig-cache/
 .zig-cache/
 
+/website/node_modules/
+/website/dist/
+/website/.astro/
+/website/.wrangler/
+
 *.log
 
 .DS_Store
@@ -21,3 +26,5 @@ Screenshot*.jpg
 Screenshot*.jpeg
 
 .env
+.env.*
+!.env.example

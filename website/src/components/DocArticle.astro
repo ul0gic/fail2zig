@@ -1,0 +1,179 @@
+---
+import type { CollectionEntry } from 'astro:content';
+import { render } from 'astro:content';
+import DocLayout from '@/layouts/DocLayout.astro';
+import { DOCS_GITHUB, docUrl } from '@/lib/docs-source';
+
+type DocEntry = CollectionEntry<'docs'>;
+
+interface Props {
+  entry: DocEntry;
+}
+
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+
+const currentSlug = entry.id;
+const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
+const hasTitle = headings.some((h) => h.depth === 1);
+const breadcrumbs = {
+  '@context': 'https://schema.org',
+  '@type': 'BreadcrumbList',
+  itemListElement: [
+    {
+      '@type': 'ListItem',
+      position: 1,
+      name: 'Documentation',
+      item: new URL('/docs/', Astro.site).href,
+    },
+    {
+      '@type': 'ListItem',
+      position: 2,
+      name: entry.data.title,
+      item: new URL(docUrl(currentSlug), Astro.site).href,
+    },
+  ],
+};
+---
+
+<DocLayout
+  title={`${entry.data.title} · fail2zig docs`}
+  description={entry.data.description}
+  activeSlug={currentSlug}
+  sourcePath={entry.data.source_path}
+  revision={entry.data.revision}
+  tocHeadings={tocHeadings}
+  lastVerified={entry.data.last_verified}
+  jsonLd={[breadcrumbs]}
+>
+  {!hasTitle && (
+    <header class="doc-header">
+      <h1>{entry.data.title}</h1>
+      {entry.data.description && <p class="doc-lede">{entry.data.description}</p>}
+    </header>
+  )}
+  <Content />
+
+  <Fragment slot="actions">
+    <button class="copy-page-btn btn ghost" data-source={`/docs-source/${currentSlug}.md`}>Copy Markdown</button>
+    <a href={`/docs-source/${currentSlug}.md`} class="btn ghost">View Markdown ↗</a>
+    <a href={`${DOCS_GITHUB}/edit/main/${entry.data.source_path}`} class="btn ghost" rel="noopener noreferrer"
+      >Edit on GitHub &rarr;</a
+    >
+    <span class="copy-status" role="status" aria-live="polite"></span>
+  </Fragment>
+</DocLayout>
+
+<script is:inline>
+(() => {
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+    } catch {
+      // Try selection-based copying if the Clipboard API is denied.
+    }
+    var previousFocus = document.activeElement;
+    var ta = document.createElement('textarea');
+    ta.className = 'doc-copy-buffer';
+    ta.value = text;
+    ta.readOnly = true;
+    ta.tabIndex = -1;
+    ta.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(ta);
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      if (!document.execCommand('copy')) throw new Error('Copy was blocked');
+    } finally {
+      ta.remove();
+      if (previousFocus && previousFocus.focus) previousFocus.focus({ preventScroll: true });
+    }
+  }
+
+  function flash(btn, label) {
+    var orig = btn.dataset.label || btn.textContent;
+    btn.dataset.label = orig;
+    btn.textContent = label;
+    var status = document.querySelector('.copy-status');
+    if (status) status.textContent = label;
+    setTimeout(() => {
+      btn.textContent = orig;
+    }, 1200);
+  }
+
+  function installCodeCopyButtons() {
+    // rehype-pretty-code wraps pre in a <figure data-rehype-pretty-code-figure>.
+    // Anchor the button on the wrapper when present so it doesn't scroll
+    // with long lines; fall back to the bare <pre> otherwise.
+    var blocks = document.querySelectorAll('.doc-content pre');
+    blocks.forEach((pre) => {
+      if (pre.classList.contains('mermaid')) return;
+      if (pre.querySelector('code[data-language="mermaid"]')) return;
+      var anchor = pre.closest('figure[data-rehype-pretty-code-figure]') || pre;
+      if (anchor.dataset.copyInstalled === '1') return;
+      anchor.dataset.copyInstalled = '1';
+
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-copy-btn';
+      btn.textContent = 'Copy';
+      btn.setAttribute('aria-label', 'Copy code');
+      anchor.appendChild(btn);
+    });
+  }
+
+  function onCopyClick(e) {
+    var btn = e.target.closest('.code-copy-btn, .copy-page-btn');
+    if (!btn) return;
+    e.preventDefault();
+
+    if (btn.classList.contains('copy-page-btn')) {
+      var source = btn.dataset.source;
+      if (!source) return;
+      btn.disabled = true;
+      fetch(source, { signal: AbortSignal.timeout(10000) })
+        .then((response) => {
+          if (!response.ok) throw new Error('Source unavailable');
+          return response.text();
+        })
+        .then(copyText)
+        .then(() => {
+          flash(btn, 'Copied');
+        })
+        .catch(() => {
+          flash(btn, 'Copy blocked');
+        })
+        .finally(() => {
+          btn.disabled = false;
+        });
+      return;
+    }
+
+    var anchor = btn.parentElement;
+    if (!anchor) return;
+    var code = anchor.querySelector('pre code') || anchor.querySelector('code');
+    if (!code) return;
+    copyText(code.textContent || '')
+      .then(() => {
+        flash(btn, 'Copied');
+      })
+      .catch(() => {
+        flash(btn, 'Copy blocked');
+      });
+  }
+
+  function init() {
+    installCodeCopyButtons();
+    document.addEventListener('click', onCopyClick);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+</script>

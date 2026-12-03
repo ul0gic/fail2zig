@@ -1,0 +1,104 @@
+---
+import '@fontsource/ibm-plex-sans/400.css';
+import '@fontsource/ibm-plex-sans/500.css';
+import '@fontsource/ibm-plex-sans/600.css';
+import '@fontsource/ibm-plex-serif/400.css';
+import '@fontsource/ibm-plex-serif/500.css';
+import '@fontsource/ibm-plex-serif/600.css';
+import '@fontsource/ibm-plex-serif/400-italic.css';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/600.css';
+import '@/styles/global.css';
+
+import SiteNav from '@/components/SiteNav.astro';
+import SiteFooter from '@/components/SiteFooter.astro';
+
+interface Props {
+  title: string;
+  description?: string | undefined;
+  activeNav?: string | undefined;
+  noindex?: boolean;
+  /** Optional page-specific JSON-LD schemas (e.g. SoftwareApplication on the home page). */
+  jsonLd?: readonly Record<string, unknown>[];
+}
+
+const siteDescription =
+  'A fail2ban replacement for Linux. One static executable, durable SQLite state, bounded native processing and verified firewall enforcement.';
+
+const { title, description = siteDescription, activeNav, noindex = false, jsonLd = [] } = Astro.props;
+
+const canonical = new URL(Astro.url.pathname, Astro.site ?? Astro.url).toString();
+const ogImage = new URL('/fail2zig-og-card.png', Astro.site ?? Astro.url).toString();
+const ogImageAlt = 'fail2zig — intrusion prevention, rebuilt. One executable, durable state and verified enforcement.';
+const siteUrl = (Astro.site ?? Astro.url).toString().replace(/\/$/, '');
+
+// Site-wide structured data. Present on every page so search engines +
+// LLM crawlers always get canonical identity + site context.
+const organization = {
+  '@context': 'https://schema.org',
+  '@type': 'Organization',
+  '@id': `${siteUrl}/#org`,
+  name: 'fail2zig',
+  url: `${siteUrl}/`,
+  logo: `${siteUrl}/f2z-fav.png`,
+  sameAs: ['https://github.com/ul0gic/fail2zig'],
+};
+
+const website = {
+  '@context': 'https://schema.org',
+  '@type': 'WebSite',
+  '@id': `${siteUrl}/#website`,
+  name: 'fail2zig',
+  url: `${siteUrl}/`,
+  description: siteDescription,
+  inLanguage: 'en',
+  publisher: { '@id': `${siteUrl}/#org` },
+};
+
+const alwaysJsonLd: readonly Record<string, unknown>[] = [organization, website];
+const allJsonLd: readonly Record<string, unknown>[] = [...alwaysJsonLd, ...jsonLd];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{title}</title>
+    <meta name="description" content={description}>
+    <meta name="generator" content={Astro.generator}>
+    <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96.png?v=2759beb5">
+    {noindex ? <meta name="robots" content="noindex" /> : <link rel="canonical" href={canonical} />}
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="fail2zig">
+    <meta property="og:title" content={title}>
+    <meta property="og:description" content={description}>
+    {!noindex && <meta property="og:url" content={canonical} />}
+    <meta property="og:image" content={ogImage}>
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image:width" content="1752">
+    <meta property="og:image:height" content="897">
+    <meta property="og:image:alt" content={ogImageAlt}>
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content={title}>
+    <meta name="twitter:description" content={description}>
+    <meta name="twitter:image" content={ogImage}>
+    <meta name="twitter:image:alt" content={ogImageAlt}>
+    <meta name="color-scheme" content="dark">
+    {allJsonLd.map((schema) => (
+      <script
+        is:inline
+        type="application/ld+json"
+        set:html={JSON.stringify(schema).replaceAll('<', '\\u003c')}
+      ></script>
+    ))}
+  </head>
+  <body>
+    <SiteNav active={activeNav} />
+    <main>
+      <slot />
+    </main>
+    <SiteFooter />
+  </body>
+</html>
