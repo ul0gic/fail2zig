@@ -443,7 +443,10 @@ sudo fail2zig history reset 203.0.113.7 --jail sshd
 ```
 
 Use pause/resume for processing control and enable/disable for jail state.
-Pausing keeps the jail's bans installed; disabling releases them. Inspect the
+Pausing keeps the jail's bans installed; disabling releases them. A paused jail
+keeps reading its sources and saving their positions but decides nothing from
+them, and it stays paused across a restart until `jail resume`. In a log-only
+jail, `list` shows each decision with `confirmed` `false`. Inspect the
 returned outcome and current owners.
 
 `jail disable` releases a jail's bans in bounded steps. On a jail holding many

@@ -156,7 +156,14 @@ for ownership, continuity, activation and rollback requirements.
 The unit uses `Type=notify`. `READY=1` follows admission of configuration, storage,
 every source that can resume and enforcing protection; `RELOADING=1` and
 `STOPPING=1` report transitions. A source that cannot resume is paused and does
-not hold back readiness. No socket-activation unit ships. See [reload boundaries](cli-fail2zig-client.md#reload).
+not hold back readiness. No socket-activation unit ships.
+
+Before readiness the daemon sends `EXTEND_TIMEOUT_USEC=` with a `STATUS=` line
+naming its startup phase (`admission`, `schema`, `migration`, `maintenance` or
+`recovery`) and its progress, when a phase begins and then at most every 10
+seconds while the phase advances. Each extension is at most 30 seconds from the
+last advance, so a start that stops advancing still meets the unit's start
+timeout. `READY=1` is sent once. See [reload boundaries](cli-fail2zig-client.md#reload).
 
 Readiness counts as delivered only when the `READY=1` send succeeds. If the
 first send fails, the daemon logs

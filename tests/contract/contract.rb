@@ -4,6 +4,7 @@
 # Holds: Each child and its scratch directory are cleaned up before the case result is reported.
 
 require "json"
+require "socket"
 require "tempfile"
 require "tmpdir"
 
@@ -105,10 +106,10 @@ class Contract
       TOML
     end
 
-    def command(*args, seconds: 5)
+    def command(*args, seconds: 5, env: {}, out_io: nil)
       Tempfile.create("stdout", root) do |out|
         Tempfile.create("stderr", root) do |err|
-          child = spawn_child(args, out, err)
+          child = spawn_child(args, out_io || out, err, env)
           unless child.join(seconds)
             terminate(child)
             raise "command exceeded #{seconds}s: #{args.first}"
@@ -128,12 +129,12 @@ class Contract
       command("--socket", socket_path, "--timeout", timeout_ms.to_s, "--output", "json", *args)
     end
 
-    def start(&ready)
+    def start(env: {}, healthy: true, &ready)
       raise "fixture daemon already started" if @daemon
 
       @daemon_stdout = File.join(root, "daemon.stdout")
       @daemon_stderr = File.join(root, "daemon.stderr")
-      @daemon = spawn_child(["--foreground", "--config", config_path], @daemon_stdout, @daemon_stderr)
+      @daemon = spawn_child(["--foreground", "--config", config_path], @daemon_stdout, @daemon_stderr, env)
       seconds = 10
       puts EVENT_PREFIX + JSON.generate(type: "wait", name: "the scratch daemon to report readiness", seconds: seconds)
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
@@ -148,6 +149,7 @@ class Contract
           result = query("status", timeout_ms: 500)
           if result.exit_code == 0
             observed_status = result.json
+            return observed_status unless healthy
             return observed_status if observed_status.fetch("storage") == "healthy" && (!ready || ready.call(observed_status))
           end
           raise result.describe unless [0, 3].include?(result.exit_code)
@@ -168,10 +170,78 @@ class Contract
       @daemon = nil
     end
 
+    # Does:  Starts the daemon in the foreground and waits for it to exit on its own, for a start the docs say is refused.
+    def refused_start(seconds: 10, env: {})
+      command("--foreground", "--config", config_path, seconds: seconds, env: env)
+    end
+
+    # Does:  Sends a signal to the running daemon and returns its exit result once it has exited.
+    def signal_and_wait(signal, seconds: 10)
+      raise "fixture daemon is not running" unless @daemon
+
+      Process.kill(signal, @daemon.pid)
+      unless @daemon.join(seconds)
+        terminate(@daemon)
+        @daemon = nil
+        raise "daemon did not exit within #{seconds}s after #{signal}"
+      end
+      status = @daemon.value
+      @daemon = nil
+      Result.new(status.exitstatus, File.read(@daemon_stdout), File.read(@daemon_stderr))
+    end
+
+    def signal(name)
+      Process.kill(name, @daemon.pid)
+    end
+
+    def daemon_log
+      File.read(@daemon_stderr)
+    end
+
+    def append(*lines)
+      File.open(log_path, "a") { |file| lines.each { |line| file.write(line, "\n") } }
+    end
+
+    def status
+      query("status").json
+    end
+
+    # Does:  Polls a condition until it holds or the deadline passes, and reports the wait while it runs.
+    def wait_for(what, seconds: 10)
+      puts EVENT_PREFIX + JSON.generate(type: "wait", name: what, seconds: seconds)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+      loop do
+        value = yield
+        return value if value
+        raise "timed out after #{seconds}s waiting for #{what}" if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        sleep 0.1
+      end
+    end
+
+    # Does:  Binds a datagram socket in the scratch directory that stands in for systemd's NOTIFY_SOCKET.
+    def notify_socket
+      path = File.join(root, "n.sock")
+      socket = Socket.new(:UNIX, :DGRAM)
+      socket.bind(Socket.pack_sockaddr_un(path))
+      @notify = socket
+      { "NOTIFY_SOCKET" => path }
+    end
+
+    def notify_messages
+      messages = []
+      loop do
+        messages << @notify.recv_nonblock(4096)
+      rescue IO::WaitReadable
+        break
+      end
+      messages
+    end
+
     private
 
-    def spawn_child(args, out, err)
-      Process.detach(Process.spawn(@binary, *args, chdir: root, in: File::NULL, out: out, err: err, pgroup: true))
+    def spawn_child(args, out, err, env = {})
+      Process.detach(Process.spawn(env, @binary, *args, chdir: root, in: File::NULL, out: out, err: err, pgroup: true))
     end
 
     def terminate(child)

@@ -24,3 +24,60 @@ contracts:
       - docs/reference/config.md#duration-strings
       - docs/reference/cli-fail2zig-client.md#status-and-inspection
       - docs/reference/api.md#apistatus
+
+  - id: cli-entry
+    name: Offline commands and exit classes
+    script: cli/entry.rb
+    docs:
+      - docs/reference/cli-fail2zig.md#configuration-inspection-and-projection
+      - docs/reference/cli-fail2zig.md#offline-rule-testing
+      - docs/reference/cli-fail2zig.md#exit-classes
+      - docs/reference/cli-fail2zig-client.md#exit-classes
+
+  - id: cli-daemon
+    name: One executable runs and answers
+    script: cli/daemon.rb
+    docs:
+      - docs/reference/cli-fail2zig-client.md#status-and-inspection
+      - docs/reference/cli-fail2zig-client.md#ban-and-unban
+      - docs/reference/config.md#metrics_enabled
+      - docs/operations/command-migration.md
+
+  - id: lifecycle-signals
+    name: Signals
+    script: lifecycle/signals.rb
+    docs:
+      - docs/reference/cli-fail2zig.md#signals-and-service-readiness
+      - docs/operations/installation.md
+
+  - id: lifecycle-startup
+    name: Startup refusal, progress and admission
+    script: lifecycle/startup.rb
+    docs:
+      - docs/guides/troubleshooting.md#state-file
+      - docs/reference/cli-fail2zig.md#signals-and-service-readiness
+      - docs/reference/config.md#source-and-time-contracts
+
+  - id: lifecycle-saved-state
+    name: Saved state across configuration changes
+    script: lifecycle/saved_state.rb
+    docs:
+      - docs/guides/troubleshooting.md#state-file
+      - docs/man/fail2zig.toml.5
+      - docs/reference/api.md#apistatus
+
+  - id: operations-protection
+    name: Protection without a usable backend
+    script: operations/protection.rb
+    docs:
+      - docs/reference/config.md#on_no_backend
+      - docs/reference/api.md#apistatus
+      - docs/man/fail2zig.toml.5
+
+  - id: operations-jail-controls
+    name: Jail controls
+    script: operations/jail_controls.rb
+    docs:
+      - docs/reference/cli-fail2zig-client.md#jail-controls-and-history
+      - docs/man/fail2zig.1
+      - docs/operations/command-migration.md
