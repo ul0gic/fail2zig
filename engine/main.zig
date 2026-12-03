@@ -21,16 +21,9 @@ fn configuredLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), 
 }
 
 pub const event_loop_mod = @import("platform/event_loop.zig");
-pub const native_store_mod = @import("store/store.zig");
-pub const firewall_scope_mod = @import("firewall/scope.zig");
-pub const native_action_outcome_mod = @import("effect/action_outcome.zig");
-pub const native_effect_mod = @import("effect/effect.zig");
 pub const firewall = @import("firewall/backend.zig");
 pub const config_mod = @import("config/config.zig");
-pub const migration_mod = @import("config/migration.zig");
-pub const migration_snapshot_mod = @import("migration/sqlite_snapshot.zig");
-pub const migration_fixture_mod = @import("migration/fail2ban_fixture.zig");
-pub const cli_mod = cli;
+const migration_mod = @import("config/migration.zig");
 
 pub const version = build_options.version;
 

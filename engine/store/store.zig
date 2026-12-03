@@ -851,15 +851,6 @@ pub const Store = struct {
     pub const diagSweep = DiagChecksMethods.diagSweep;
     pub const diagKernelCheck = DiagChecksMethods.diagKernelCheck;
 
-    pub fn inspectInteger(self: *Store, sql: [:0]const u8) Error!i64 {
-        if (!@import("builtin").is_test) @compileError("inspectInteger is test-only");
-        return self.integer(sql);
-    }
-    pub fn inspectExec(self: *Store, sql: [:0]const u8) Error!void {
-        if (!@import("builtin").is_test) @compileError("inspectExec is test-only");
-        return self.exec(sql);
-    }
-
     const MaintenanceMethods = @import("maintenance.zig").Methods(@This());
     pub const adminRevision = MaintenanceMethods.adminRevision;
     pub const maintenanceRevision = MaintenanceMethods.maintenanceRevision;

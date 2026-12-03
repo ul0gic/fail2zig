@@ -24,7 +24,6 @@ const SelfAddresses = shared.self_addresses.SelfAddresses;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
-        const ReloadKind = Coordinator.ReloadKind;
         const ReloadOutcome = Coordinator.ReloadOutcome;
         const ReloadRequest = Coordinator.ReloadRequest;
         const bindDecay = Coordinator.bindDecay;

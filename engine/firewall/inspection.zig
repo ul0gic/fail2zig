@@ -24,14 +24,9 @@ const Builder = @import("inspection_builder.zig").Builder;
 const AttrMap = @import("inspection_nft_read.zig").AttrMap;
 const netlinkError = @import("inspection_nft_read.zig").netlinkError;
 const dump = @import("inspection_nft_read.zig").dump;
-const nftSetAttrs = @import("inspection_nft_read.zig").nftSetAttrs;
 const readNft = @import("inspection_nft_read.zig").readNft;
 pub const decodeSetElement = @import("inspection_nft_read.zig").decodeSetElement;
-const Tokens = @import("inspection_tool_read.zig").Tokens;
 const scanSavedTables = @import("inspection_tool_read.zig").scanSavedTables;
-const buildFixedScopedArgv = @import("inspection_tool_read.zig").buildFixedScopedArgv;
-const parseIptables = @import("inspection_tool_read.zig").parseIptables;
-const parseIpset = @import("inspection_tool_read.zig").parseIpset;
 const readTools = @import("inspection_tool_read.zig").readTools;
 pub const setName = @import("inspection_tool_read.zig").setName;
 
@@ -140,13 +135,6 @@ pub const Scope = struct {
             self.verdict != .drop or self.interface != null) return error.UnsupportedScope;
     }
 };
-
-pub fn canonicalizeLegacyScope(scope: Scope) Error!CanonicalScope {
-    try scope.validate();
-    const result = CanonicalScope{ .subject = canonical_scope.Subject.host(scope.address) };
-    try validateCanonicalScope(.nftables, result);
-    return result;
-}
 
 pub const max_inventory_entries: usize = 131_072;
 const max_inventory_bytes: usize = 64 * 1024 * 1024;
@@ -407,16 +395,6 @@ pub const InstallResult = union(enum) {
     }
 };
 
-pub const ExactObservation = struct {
-    snapshot: Snapshot,
-    matches_desired: bool,
-    observed_wall_us: i64,
-    pub fn deinit(self: *ExactObservation) void {
-        self.snapshot.deinit();
-        self.* = undefined;
-    }
-};
-
 pub const Inspector = struct {
     allocator: mem.Allocator,
     installation: Installation,
@@ -539,26 +517,6 @@ pub const Inspector = struct {
             }
         }
         try self.checkTime(&timer);
-    }
-
-    pub fn observeExact(self: *Inspector, token: DispatchToken, clock: ClockSample) Error!ExactObservation {
-        try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
-        try validateRealizedScope(self.installation.transport, token.scope);
-        if (clock.wall_us < 0) return error.UnsupportedDeadline;
-        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
-        var snapshot = try self.inspect();
-        errdefer snapshot.deinit();
-        if (snapshot.state != .owned) return error.InvalidInstallation;
-        const end = try self.clockAt(clock, &elapsed);
-        return .{
-            .snapshot = snapshot,
-            .matches_desired = self.kernelMatches(token.operation, try findEntry(snapshot.entries, token.scope, token.effect_id), clock.wall_us, end),
-            .observed_wall_us = end,
-        };
-    }
-
-    pub fn matchesSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!bool {
-        return (try self.compareSnapshot(snapshot, token, wall_start_us, wall_end_us)).matches_desired;
     }
 
     pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!struct { present: bool, matches_desired: bool } {
@@ -912,22 +870,3 @@ fn copySnapshot(allocator: mem.Allocator, source: *const Snapshot) Error!Snapsho
     copy.capacity = copy.entries.len;
     return copy;
 }
-
-const Self = @This();
-pub const TestAccess = if (@import("builtin").is_test) struct {
-    pub const builderInit = Self.Builder.init;
-    pub const builderDeinit = Self.Builder.deinit;
-    pub const builderAdd = Self.Builder.add;
-    pub const builderFinish = Self.Builder.finish;
-    pub const tokensParse = Self.Tokens.parse;
-    pub const attrMapParse = Self.AttrMap.parse;
-    pub const nftSetAttrs = Self.nftSetAttrs;
-    pub const buildFixedScopedArgv = Self.buildFixedScopedArgv;
-    pub const parseIptables = Self.parseIptables;
-    pub const parseIpset = Self.parseIpset;
-    pub const deadlineUnits = Self.deadlineUnits;
-    pub const effectMatches = Self.effectMatches;
-    pub const scanSavedTables = Self.scanSavedTables;
-    pub const entryScope = Self.entryScope;
-    pub const findEntry = Self.findEntry;
-} else struct {};

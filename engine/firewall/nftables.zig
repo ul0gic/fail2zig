@@ -53,10 +53,6 @@ pub const buildScopedDropRulePayload = nft_message.buildScopedDropRulePayload;
 pub const buildRuleDeletePayload = nft_message.buildRuleDeletePayload;
 const NFTA_SET_ELEM_LIST = nft_message.NFTA_SET_ELEM_LIST;
 const NFTA_GEN = nft_message.NFTA_GEN;
-const nlaAlign = nft_message.nlaAlign;
-const appendAttr = nft_message.appendAttr;
-const appendU32BE = nft_message.appendU32BE;
-const appendStringNul = nft_message.appendStringNul;
 
 pub const NftablesBackend = struct {
     allocator: ?std.mem.Allocator = null,
@@ -655,13 +651,3 @@ fn mapNetlinkErr(err: netlink.Error) backend.BackendError {
         => backend.BackendError.SystemError,
     };
 }
-
-pub const TestAccess = if (@import("builtin").is_test) struct {
-    pub const backendModule = backend;
-    pub const alignAttribute = nlaAlign;
-    pub const appendAttribute = appendAttr;
-    pub const appendU32BigEndian = appendU32BE;
-    pub const appendNulString = appendStringNul;
-    pub const availableImpl = isAvailableImpl;
-    pub const mapNetlinkError = mapNetlinkErr;
-} else struct {};

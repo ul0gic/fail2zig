@@ -3,7 +3,6 @@
 // Does:  Applies kernel element, generation and table structure events to the held inventory between full readbacks.
 // Holds: A generation gap, a lost event or a foreign change to the owned table marks events unhealthy until the next readback.
 
-const std = @import("std");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const firewall = @import("../firewall/inspection.zig");

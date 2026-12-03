@@ -54,14 +54,6 @@ pub const ImportedDuration = union(enum) {
             else => error.InvalidDuration,
         };
     }
-
-    pub fn activate(self: ImportedDuration) Error!Duration {
-        return switch (self) {
-            .finite => |value| value,
-            .permanent => .permanent,
-            .imported_unknown => error.ImportedDurationUnknown,
-        };
-    }
 };
 
 pub const Lease = union(enum(u8)) {
