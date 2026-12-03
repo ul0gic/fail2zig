@@ -248,6 +248,27 @@ output format, described below. Detailed
 jail output switches to complete stacked blocks on narrow terminals. History
 counts retained confirmations, not every ban ever issued.
 
+### JSON items
+
+With `--output json`, `list` and `history` return their rows in `items`. Both
+name the banned address in a `scope` object:
+
+| `scope` field | Meaning |
+| ------------- | ------- |
+| `address` | The banned address, or the network address of a CIDR ban. |
+| `prefix` | The prefix length: 32 or 128 for one host, shorter for a network. |
+| `family` | `v4` or `v6`. |
+| `subject_kind` | `host` or `network`. |
+
+A `list` item also carries `jail`, `lease` (`finite` or `permanent`),
+`deadline_us` (the expiry in microseconds since the epoch, `null` when
+permanent), `confirmed` (the kernel rule is confirmed installed), `origin`
+(`detection`, `manual`, `config`, or `null` when unknown) and `expired` (`true`
+for a `config` ban whose configured expiry has passed). A `history` item carries
+`sequence`, `jail`, `confirmed_us` (when the ban was confirmed), `scope` and
+`origin`. `--details` adds `matches`, which holds the matched line when one is
+retained.
+
 ### Matched lines
 
 ```bash
