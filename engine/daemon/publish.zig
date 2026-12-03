@@ -39,6 +39,8 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn publishPool(self: *Coordinator, now_ms: u64) !void {
             if (!self.published_pool.pending) if (self.last_pool_ms) |last| if (now_ms -| last < quiet_interval_ms) return;
+            const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish_state) else {};
+            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             self.last_pool_ms = now_ms;
             const sample = try self.store.retryPoolOccupancy(self.clock.wallUs());
             if (sample) |value| self.metrics_state.setPoolOccupancy(value.occupancy.tracked, value.occupancy.banned);
@@ -810,6 +812,8 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn publishHealth(self: *Coordinator) void {
+            const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish_state) else {};
+            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             const snapshot = self.gate.snapshot();
             var next_expiry: ?i64 = null;
             var expiry_current = self.effects == null;

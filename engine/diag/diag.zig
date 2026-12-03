@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Records section timings, counters, gauges, limits and events in diagnostic builds, as a JSON journal and metrics.
-// Holds: Nothing is recorded on a thread that has not called attach; every recording entry point returns early while attached is false.
+// Does:  Records section timings, counters, gauges, limits, events and lock totals in diag builds, as a JSON journal and metrics.
+// Holds: Only the one attached thread writes recorder state; any other thread adds only to the atomic lock totals.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -12,17 +12,27 @@ const posix = std.posix;
 pub const banner = "DIAGNOSTIC BUILD — not for production";
 
 pub const Section = enum {
+    startup_admission,
+    startup_schema,
+    startup_maintenance,
+    startup_recovery,
+    recovery,
     journal,
     file,
+    detect,
     dump,
     compare,
     expiry,
+    begin,
     commit,
     wal,
+    checkpoint,
     publish,
+    publish_state,
     fsync,
     readback,
     dispatch,
+    admin,
     reload,
     select,
     owners,
@@ -32,7 +42,6 @@ pub const Section = enum {
     spent_prune,
     obsolete_reclaim,
     capacity_count,
-    tally_check,
     diagnostics,
 };
 pub const Counter = enum {
@@ -49,8 +58,9 @@ pub const Counter = enum {
     ingest_full_bursts,
     write_commits,
     commit_rows,
-    consistency_checks,
-    consistency_skipped,
+    state_lock_acquisitions,
+    state_lock_wait_us,
+    state_lock_hold_us,
     events_received,
     events_applied,
     events_dropped,
@@ -118,7 +128,7 @@ pub const Limit = enum {
     memory_reservations,
     fds,
 };
-pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, consistency_mismatch, events_overflowed };
+pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, events_overflowed };
 pub const EventDetail = struct {
     subject: []const u8 = "",
     cause: []const u8 = "",
@@ -179,6 +189,7 @@ const Snapshot = struct {
     write_failures: u64 = 0,
     process_cpu_ns: u64 = 0,
     worker_cpu_ns: u64 = 0,
+    children_cpu_ns: u64 = 0,
 };
 
 const State = struct {
@@ -200,8 +211,60 @@ const State = struct {
 
 threadlocal var attached: bool = false;
 var state: State = .{};
+// Why: Set by the first attach and never cleared, so an attach after handOff continues the same recording.
+var recording_started: bool = false;
+var startup_span: ?Span = null;
 var published_mutex: std.Io.Mutex = .init;
 var published: ?Snapshot = null;
+var lock_acquisitions: std.atomic.Value(u64) = .init(0);
+var lock_wait_ns: std.atomic.Value(u64) = .init(0);
+var lock_hold_ns: std.atomic.Value(u64) = .init(0);
+
+// Does:  The coordinator's mutex in a diag build: every thread's acquisitions and its wait and hold time go into atomic totals.
+pub const TimedMutex = struct {
+    inner: std.Io.Mutex = .init,
+    held_since_ns: ?u64 = null,
+
+    pub const init: TimedMutex = .{};
+
+    pub fn lockUncancelable(self: *TimedMutex, io: std.Io) void {
+        if (self.inner.tryLock()) return self.acquired(monotonicNs());
+        const waiting_since = monotonicNs();
+        self.inner.lockUncancelable(io);
+        const now = monotonicNs();
+        if (waiting_since) |start| if (now) |end| {
+            _ = lock_wait_ns.fetchAdd(end -| start, .monotonic);
+        };
+        self.acquired(now);
+    }
+
+    // Holds: held_since_ns is written only by the thread that holds the lock and read by it before the lock is released.
+    fn acquired(self: *TimedMutex, now: ?u64) void {
+        self.held_since_ns = now;
+        _ = lock_acquisitions.fetchAdd(1, .monotonic);
+    }
+
+    pub fn unlock(self: *TimedMutex, io: std.Io) void {
+        const since = self.held_since_ns;
+        const now = monotonicNs();
+        self.inner.unlock(io);
+        if (since) |start| if (now) |end| {
+            _ = lock_hold_ns.fetchAdd(end -| start, .monotonic);
+        };
+    }
+};
+
+// Why: Lock timing runs on threads that may not be attached, so a failed read drops that one sample instead of touching state.
+fn monotonicNs() ?u64 {
+    const ts = sys.clock_gettime(.MONOTONIC) catch return null;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn foldLockTotals() void {
+    state.total.counters[@backingInt(Counter.state_lock_acquisitions)] = lock_acquisitions.load(.monotonic);
+    state.total.counters[@backingInt(Counter.state_lock_wait_us)] = lock_wait_ns.load(.monotonic) / std.time.ns_per_us;
+    state.total.counters[@backingInt(Counter.state_lock_hold_us)] = lock_hold_ns.load(.monotonic) / std.time.ns_per_us;
+}
 
 pub const Span = struct {
     section: Section,
@@ -235,16 +298,33 @@ fn clockNs(id: posix.clockid_t) u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+fn timevalUs(value: posix.timeval) u64 {
+    return @as(u64, @intCast(value.sec)) * std.time.us_per_s + @as(u64, @intCast(value.usec));
+}
+
 fn threadStimeUs() u64 {
-    const usage = posix.getrusage(posix.rusage.THREAD);
-    return @as(u64, @intCast(usage.stime.sec)) * std.time.us_per_s + @as(u64, @intCast(usage.stime.usec));
+    return timevalUs(posix.getrusage(posix.rusage.THREAD).stime);
+}
+
+// Why: RUSAGE_CHILDREN counts only children that have terminated and been waited for (getrusage(2)), so a running child is not in it yet.
+fn childrenCpuNs() u64 {
+    const usage = posix.getrusage(posix.rusage.CHILDREN);
+    return (timevalUs(usage.utime) + timevalUs(usage.stime)) * std.time.ns_per_us;
 }
 
 pub fn attach() void {
+    if (recording_started) {
+        attached = true;
+        state.total.worker_cpu_ns = clockNs(.THREAD_CPUTIME_ID);
+        state.at_summary.worker_cpu_ns = state.total.worker_cpu_ns;
+        state.last_coord_stime_us = threadStimeUs();
+        return;
+    }
     state.timer = shared.clock.Timer.start() catch |err| {
         std.log.err("diag: timer unavailable: {s}", .{@errorName(err)});
         return;
     };
+    recording_started = true;
     attached = true;
     state.started_wall_ns = state.timer.read();
     state.last_summary_ns = state.started_wall_ns;
@@ -259,6 +339,7 @@ pub fn attach() void {
 
 pub fn detach() void {
     if (!attached) return;
+    startupPhase(null);
     publish();
     summarize(state.timer.read());
     if (state.journal) |fd| {
@@ -267,6 +348,24 @@ pub fn detach() void {
         state.journal = null;
     }
     attached = false;
+}
+
+// Does:  Ends recording on the startup thread with a summary of startup and leaves the journal open for the next attach.
+// Holds: It runs before the next recording thread is spawned, so the spawn orders every write here before that thread's attach.
+pub fn handOff() void {
+    if (!attached) return;
+    startupPhase(null);
+    publish();
+    summarize(state.timer.read());
+    attached = false;
+}
+
+// Does:  Closes the open startup phase span and opens the next phase's; null closes it and opens none.
+// Holds: Called only while no other span is open, so a phase span is always the outermost and spans stay nested.
+pub fn startupPhase(next: ?Section) void {
+    if (!attached) return;
+    if (startup_span) |span| leave(span);
+    startup_span = if (next) |section| enter(section) else null;
 }
 
 fn openJournal() void {
@@ -515,6 +614,8 @@ fn publish() void {
     const span = enter(.diagnostics);
     state.total.process_cpu_ns = clockNs(.PROCESS_CPUTIME_ID);
     state.total.worker_cpu_ns = clockNs(.THREAD_CPUTIME_ID);
+    state.total.children_cpu_ns = childrenCpuNs();
+    foldLockTotals();
     if (residentBytes()) |bytes| state.total.gauges[@backingInt(Gauge.rss_bytes)] = bytes;
     sampleDescriptors();
     leave(span);
@@ -588,6 +689,8 @@ fn summarize(now_ns: u64) void {
     defer state.last_coord_stime_us = coord_stime_us;
     total.process_cpu_ns = clockNs(.PROCESS_CPUTIME_ID);
     total.worker_cpu_ns = clockNs(.THREAD_CPUTIME_ID);
+    total.children_cpu_ns = childrenCpuNs();
+    foldLockTotals();
     const proc_ns = total.process_cpu_ns -| prior.process_cpu_ns;
     const coord_ns = total.worker_cpu_ns -| prior.worker_cpu_ns;
     var attributed_ns: u64 = 0;
@@ -602,7 +705,7 @@ fn summarize(now_ns: u64) void {
 fn writeSummary(w: *std.Io.Writer, now_ns: u64, proc_ns: u64, coord_ns: u64, attributed_ns: u64, stime_ms: u64) !void {
     const total = &state.total;
     const prior = &state.at_summary;
-    try w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"summary\",\"window_ms\":{d},\"proc_cpu_ms\":{d},\"coord_cpu_ms\":{d},\"coord_stime_ms\":{d},\"other_thr_cpu_ms\":{d},\"unattributed_coord_cpu_ms\":{d}", .{
+    try w.print("{{\"ts_ms\":{d},\"t_s\":{d},\"type\":\"summary\",\"window_ms\":{d},\"proc_cpu_ms\":{d},\"coord_cpu_ms\":{d},\"coord_stime_ms\":{d},\"other_thr_cpu_ms\":{d},\"unattributed_coord_cpu_ms\":{d},\"children_cpu_ms\":{d}", .{
         shared.clock.milliTimestamp(),
         (now_ns -| state.started_wall_ns) / std.time.ns_per_s,
         ms(now_ns -| state.last_summary_ns),
@@ -611,6 +714,7 @@ fn writeSummary(w: *std.Io.Writer, now_ns: u64, proc_ns: u64, coord_ns: u64, att
         stime_ms,
         ms(proc_ns -| coord_ns),
         @as(i64, @intCast(ms(coord_ns))) - @as(i64, @intCast(ms(attributed_ns))),
+        ms(total.children_cpu_ns -| prior.children_cpu_ns),
     });
     try w.writeAll(",\"sections\":{");
     var first = true;
@@ -697,8 +801,8 @@ pub fn writeMetrics(w: *std.Io.Writer) !void {
     }
     for (snapshot.events, 0..) |value, i| try w.print("f2z_diag_events_total{{kind=\"{s}\"}} {d}\n", .{ @tagName(@as(Event, @fromBackingInt(@intCast(i)))), value });
     try w.print(
-        "f2z_diag_events_suppressed_total {d}\nf2z_diag_clock_failures_total {d}\nf2z_diag_journal_write_failures_total {d}\nf2z_diag_process_cpu_seconds_total {d}\nf2z_diag_worker_cpu_seconds_total {d}\n",
-        .{ snapshot.events_suppressed, snapshot.clock_failures, snapshot.write_failures, seconds(snapshot.process_cpu_ns), seconds(snapshot.worker_cpu_ns) },
+        "f2z_diag_events_suppressed_total {d}\nf2z_diag_clock_failures_total {d}\nf2z_diag_journal_write_failures_total {d}\nf2z_diag_process_cpu_seconds_total {d}\nf2z_diag_worker_cpu_seconds_total {d}\nf2z_diag_children_cpu_seconds_total {d}\n",
+        .{ snapshot.events_suppressed, snapshot.clock_failures, snapshot.write_failures, seconds(snapshot.process_cpu_ns), seconds(snapshot.worker_cpu_ns), seconds(snapshot.children_cpu_ns) },
     );
 }
 

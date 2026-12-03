@@ -59,11 +59,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
                 if (self.adminWorkLocked()) |work_item| {
                     self.mutex.unlock(shared.runtime.io());
+                    const diag_span = if (comptime build_options.diag) diag_mod.enter(.admin) else {};
                     switch (work_item.phase) {
                         .executing => self.executeAdmin(work_item.request),
                         .awaiting => self.settleAdmin(work_item.request),
                         .staged, .done => {},
                     }
+                    if (comptime build_options.diag) diag_mod.leave(diag_span);
                     self.mutex.lockUncancelable(shared.runtime.io());
                 }
                 self.mutex.unlock(shared.runtime.io());
@@ -115,6 +117,8 @@ pub fn Methods(comptime Coordinator: type) type {
         fn tick(self: *Coordinator) !void {
             if (comptime build_options.diag) if (self.effects) |manager| manager.setClockRate(self.clock.rate());
             if (self.gate.snapshot().phase != .healthy) {
+                const diag_span = if (comptime build_options.diag) diag_mod.enter(.recovery) else {};
+                defer if (comptime build_options.diag) diag_mod.leave(diag_span);
                 if (self.effects) |manager| manager.expireDuringOutage() catch |failure| {
                     manager.status.cause = failure;
                 };

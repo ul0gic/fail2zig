@@ -10,6 +10,8 @@ const durable = @import("../store/store.zig");
 const group_commit = @import("../store/group_commit.zig");
 const health = @import("../platform/storage_health.zig");
 const time = @import("../time/time.zig");
+const build_options = @import("build_options");
+const diag_mod = @import("../diag/diag.zig");
 
 pub const ReceiptAdmission = struct {
     generation: [32]u8,
@@ -222,6 +224,8 @@ pub const Pipeline = struct {
     }
 
     fn acknowledgeFrame(self: *Pipeline, batch: []const records.Record, acknowledged: *usize) !void {
+        const diag_span = if (comptime build_options.diag) diag_mod.enter(.detect) else {};
+        defer if (comptime build_options.diag) diag_mod.leave(diag_span);
         if (batch.len > group_commit.max_batch_records) return error.InvalidRecord;
         var frame = self.store.beginBatch() catch |failure| {
             self.failed(failure);
@@ -297,6 +301,8 @@ pub const Pipeline = struct {
     }
 
     fn acknowledgeAdmitted(self: *Pipeline, record: records.Record) !void {
+        const diag_span = if (comptime build_options.diag) diag_mod.enter(.detect) else {};
+        defer if (comptime build_options.diag) diag_mod.leave(diag_span);
         if (try self.alreadyAdmitted(record)) return;
         var observed = record;
         var receipt: ?durable.Receipt = null;

@@ -506,7 +506,7 @@ pub const Coordinator = struct {
     maintenance_validated: bool = false,
     ownership_fenced: bool = false,
     fairness: health.Fairness = .{},
-    mutex: std.Io.Mutex = .init,
+    mutex: if (build_options.diag) diag_mod.TimedMutex else std.Io.Mutex = .init,
     stop_mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     stopping: bool = false,
@@ -1179,6 +1179,7 @@ pub const Coordinator = struct {
             return err;
         };
         try self.verifyStateIdentity();
+        if (comptime build_options.diag) diag_mod.startupPhase(.startup_schema);
         self.reportStartup(.schema, "schema", 0, 0);
         self.store = durable.Store.openRuntimeDetailed(a, cfg.global.state_file, &open_diag) catch |err| {
             logStateOpenFailure("runtime open", cfg.global.state_file, err, open_diag);
@@ -1200,6 +1201,7 @@ pub const Coordinator = struct {
         errdefer if (self.self_addresses) |*list| list.deinit(a);
         errdefer self.destroyEffects();
         try self.prepareStore();
+        if (comptime build_options.diag) diag_mod.startupPhase(.startup_maintenance);
         var validation_turns = self.startup_retirement_progress;
         self.reportStartup(.maintenance, "maintenance validation", validation_turns, 0);
         while (!try self.store.validateMaintenanceTurn(&self.maintenance_validation)) {
@@ -1219,6 +1221,7 @@ pub const Coordinator = struct {
                 );
         }
         errdefer self.destroyRuntime();
+        if (comptime build_options.diag) diag_mod.startupPhase(.startup_recovery);
         try self.store.beginStartupAdmission();
         errdefer self.store.abortStartupAdmission();
         var custom_reclaim_completed = false;
@@ -1264,6 +1267,7 @@ pub const Coordinator = struct {
         self.published_config_digest = admitted_config.digest;
         self.generation_admitted = true;
         self.publishHealth();
+        if (comptime build_options.diag) diag_mod.startupPhase(null);
         return self;
     }
 
@@ -1659,6 +1663,11 @@ fn reloadSignal(info: *const std.os.linux.signalfd_siginfo, ctx: ?*anyopaque) vo
     }
 }
 pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const u8) !void {
+    if (comptime build_options.diag) {
+        diag_mod.attach();
+        diag_mod.startupPhase(.startup_admission);
+    }
+    errdefer if (comptime build_options.diag) diag_mod.detach();
     var notifier: ?sd_notify.Notifier = sd_notify.Notifier.fromEnvironment() catch |err| blk: {
         std.log.warn("sd_notify disabled: {s}", .{@errorName(err)});
         break :blk null;
@@ -1706,7 +1715,10 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
         logStateOpenFailure("history reader open", cfg.global.state_file, err, history_open_diag);
         break :blk null;
     };
-    if (comptime build_options.diag) std.log.warn("{s}", .{diag_mod.banner});
+    if (comptime build_options.diag) {
+        std.log.warn("{s}", .{diag_mod.banner});
+        diag_mod.handOff();
+    }
     try coordinator.start();
     defer coordinator.stop();
     const backend_name = if (coordinator.startup_backend) |selected| @tagName(selected) else "none";

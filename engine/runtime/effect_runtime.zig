@@ -660,7 +660,6 @@ pub const Manager = struct {
             if (!self.events_subscribed) self.dropInventory();
             return .{ .wait = self.waitDue() };
         }
-        if (comptime build_options.diag) self.store.diagKernelCheck(held.snapshot.entries.len, held.start_us, held.end_us);
         self.status = .{ .ready = true, .confirmed = self.status.confirmed };
         self.last_verified_ns = self.monotonic(self.monotonic_context);
         if (comptime build_options.diag) diag_mod.verified();
