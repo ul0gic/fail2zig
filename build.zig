@@ -82,20 +82,6 @@ pub fn build(b: *std.Build) void {
     });
     b.step("check", "Report compile errors in the executable without building it").dependOn(&engine_check.step);
 
-    const release_lifecycle_mod = b.createModule(.{
-        .root_source_file = b.path("tests/e2e/ban_lifecycle.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    release_lifecycle_mod.addImport("shared", shared_mod);
-    const release_lifecycle_exe = b.addExecutable(.{
-        .name = "fail2zig-release-lifecycle",
-        .root_module = release_lifecycle_mod,
-    });
-    const install_release_lifecycle = b.addInstallArtifact(release_lifecycle_exe, .{});
-    b.step("test-release-lifecycle", "Build the test-only privileged release lifecycle helper").dependOn(&install_release_lifecycle.step);
-
     const no_diag_exe = b.addExecutable(.{
         .name = "f2z-check-no-diag",
         .root_module = b.createModule(.{ .root_source_file = b.path("scripts/check_no_diag.zig"), .target = b.graph.host, .optimize = .Debug }),

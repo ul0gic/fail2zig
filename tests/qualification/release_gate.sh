@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Cuts the installed baseline over to a candidate, runs the lifecycle and status checks and a held start, then restores the baseline.
+# Does:  Cuts the installed baseline over to a candidate, upgrades it in place and runs a held start, then restores the baseline.
 # Holds: The exit trap deletes its backup only after every restored artifact and the nftables ruleset match the baseline.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_BIN="${1:?usage: release_gate.sh ABSOLUTE_BIN_DIR [hold-seconds] [full|service|journal]}"
+LOCAL_BIN="${1:?usage: release_gate.sh ABSOLUTE_BIN_DIR [hold-seconds]}"
 HOLD_SECONDS="${2:-0}"
-PROFILE="${3:-full}"
 PROBE_IP="${RELEASE_GATE_PROBE_IP:-}"
 [[ "$HOLD_SECONDS" =~ ^[0-9]+$ ]] && [ "$HOLD_SECONDS" -le 120 ] || exit 2
-case "$PROFILE" in full|service|journal) ;; *) exit 2 ;; esac
 if [ -n "$PROBE_IP" ]; then
-    [ "$PROFILE" = journal ] || exit 2
     [[ "$PROBE_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || exit 2
     IFS=. read -r probe_a probe_b probe_c probe_d <<< "$PROBE_IP"
     for probe_octet in "$probe_a" "$probe_b" "$probe_c" "$probe_d"; do
@@ -26,7 +23,6 @@ fi
 [ "$(id -u)" -eq 0 ] || { echo 'release gate requires root' >&2; exit 2; }
 [ -x /usr/local/bin/fail2zig ] || { echo 'release gate requires an existing baseline installation' >&2; exit 2; }
 [ -x "$LOCAL_BIN/fail2zig" ] || exit 2
-[ -x "$LOCAL_BIN/fail2zig-release-lifecycle" ] || { echo 'release gate requires the Zig lifecycle helper' >&2; exit 2; }
 BACKUP="$(mktemp -d /var/backups/fail2zig-release-gate.XXXXXX)"
 chmod 0700 "$BACKUP"
 WAS_ACTIVE=0
@@ -175,21 +171,6 @@ restore() {
     exit "$result"
 }
 trap restore EXIT
-# Why: The lifecycle helper programs the firewall, so each run uses a private network namespace that keeps its changes off the host ruleset.
-if [ "$PROFILE" = full ]; then
-    printf 'release-gate: backend=nftables profile=deep\n'
-    unshare --net timeout --kill-after=5 90 \
-        "$LOCAL_BIN/fail2zig-release-lifecycle" "$LOCAL_BIN/fail2zig" nftables
-    for backend in iptables ipset; do
-        printf 'release-gate: backend=%s profile=representative\n' "$backend"
-        unshare --net timeout --kill-after=5 30 \
-            "$LOCAL_BIN/fail2zig-release-lifecycle" "$LOCAL_BIN/fail2zig" "$backend" representative
-    done
-elif [ "$PROFILE" = service ]; then
-    printf 'release-gate: reusing accepted backend lifecycles; profile=service\n'
-else
-    printf 'release-gate: reusing accepted backend and service checks; profile=journal\n'
-fi
 BASELINE_CLIENT=/usr/local/bin/fail2zig
 if [ "$HAD_CLIENT" -eq 1 ]; then BASELINE_CLIENT=/usr/local/bin/fail2zig-client; fi
 [ "$("$BASELINE_CLIENT" --output json list)" = "[]" ] || {
@@ -237,7 +218,7 @@ INSTALL_ATTEMPTED=1
 cmp /etc/fail2zig/config.toml "$BACKUP/config/config.toml"
 verify_state_copy "$BACKUP/original-state"
 UPGRADE_CONFIG="$BACKUP/upgrade-config.toml"
-awk -v profile="$PROFILE" '
+awk '
     /^\[jails\.sshd\]$/ { section="sshd"; print; next }
     /^\[jails\.recidive\]$/ { section="recidive"; print; next }
     /^\[jails\.nginx-http-auth\]$/ { section="nginx"; print; next }
@@ -257,9 +238,6 @@ grep -A3 '^\[jails.recidive\]$' "$UPGRADE_CONFIG" | grep -q '^source[[:space:]]*
 install -o root -g fail2zig -m 0640 "$UPGRADE_CONFIG" /etc/fail2zig/config.toml
 rm -f "$UPGRADE_CONFIG"
 verify_state_copy "$BACKUP/original-state"
-if [ "$PROFILE" != journal ]; then
-    bash "$SCRIPT_DIR/../e2e/deploy_status_honesty.sh" --local-bin "$LOCAL_BIN" --skip-install --force
-fi
 systemctl start fail2zig
 pid="$(systemctl show fail2zig -p MainPID --value)"
 cmp "/proc/$pid/exe" "$LOCAL_BIN/fail2zig"

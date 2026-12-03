@@ -1534,3 +1534,37 @@ proofs:
       - "accepted: verified iptables rollback preserves a superseding manual owner"
       - "accepted: iptables ban, reload, unban and disable retain their confirmed kernel meaning"
     also_proven_by: null
+
+  - id: "CTL-120"
+    control: "Each backend hooks its drop for banned addresses on the input path of the daemon's network namespace for both address families, so a confirmed ban refuses the peer's new connections and its removal restores them."
+    script: "enforcement-storage/traffic-enforcement.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-362"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "ip6tables"]
+    cases:
+      - "accepted: before any ban both IPv4 sources connect on nftables"
+      - "refused: a confirmed nftables ban lets the banned IPv4 source connect"
+      - "accepted: while 192.0.2.142 is banned on nftables, 192.0.2.143 still connects"
+      - "accepted: unban on nftables lets the IPv4 source connect again"
+      - "accepted: before any ban both IPv6 sources connect on nftables"
+      - "refused: a confirmed nftables ban lets the banned IPv6 source connect"
+      - "accepted: while 2001:db8::142 is banned on nftables, 2001:db8::143 still connects"
+      - "accepted: unban on nftables lets the IPv6 source connect again"
+      - "accepted: before any ban both IPv4 sources connect on ipset"
+      - "refused: a confirmed ipset ban lets the banned IPv4 source connect"
+      - "accepted: while 192.0.2.142 is banned on ipset, 192.0.2.143 still connects"
+      - "accepted: unban on ipset lets the IPv4 source connect again"
+      - "accepted: before any ban both IPv6 sources connect on ipset"
+      - "refused: a confirmed ipset ban lets the banned IPv6 source connect"
+      - "accepted: while 2001:db8::142 is banned on ipset, 2001:db8::143 still connects"
+      - "accepted: unban on ipset lets the IPv6 source connect again"
+      - "accepted: before any ban both IPv4 sources connect on iptables"
+      - "refused: a confirmed iptables ban lets the banned IPv4 source connect"
+      - "accepted: while 192.0.2.142 is banned on iptables, 192.0.2.143 still connects"
+      - "accepted: unban on iptables lets the IPv4 source connect again"
+      - "accepted: before any ban both IPv6 sources connect on iptables"
+      - "refused: a confirmed iptables ban lets the banned IPv6 source connect"
+      - "accepted: while 2001:db8::142 is banned on iptables, 2001:db8::143 still connects"
+      - "accepted: unban on iptables lets the IPv6 source connect again"
+    also_proven_by: null

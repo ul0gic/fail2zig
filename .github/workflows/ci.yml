@@ -65,7 +65,7 @@ jobs:
       - name: Lint scripts
         run: |
           shellcheck -S warning tests/tools/*.sh tests/qualification/*.sh tests/qualification/acceptance/*/*.sh \
-            tests/e2e/*.sh .github/scripts/*.sh scripts/install.sh
+            .github/scripts/*.sh scripts/install.sh
       - name: Check Ruby syntax
         run: |
           status=0
