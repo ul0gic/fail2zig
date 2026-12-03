@@ -5,7 +5,25 @@
 
 require_relative "../contract"
 
-FIXTURES = File.expand_path("../../fixtures/rule-test", __dir__)
+# Why: The custom-rule walkthrough in the reference prints this rule and these records; the case runs them as written there.
+APP_RULE = <<~JSON
+  {
+    "id": "app-denied",
+    "source": "application",
+    "format": "template",
+    "template": "Denied login for {user:word} from {peer:ip} port {port:uint}",
+    "subject": "peer",
+    "conditions": [{ "field": "port", "number": 2201 }],
+    "exclude": [{ "field": "user", "text": "probe" }]
+  }
+JSON
+APP_LOG = <<~LOG
+  Denied login for alice from 203.0.113.100 port 2201
+  Denied login for bob from 203.0.113.101 port 22
+  Denied login for probe from 203.0.113.102 port 2201
+  Accepted login for carol from 203.0.113.103 port 2201
+  Denied login for dave from not-an-ip port 2201
+LOG
 
 Contract.run do
   test "import-config exits 0 with an enabled jail, 1 with none and 2 on a parse failure" do |fixture|
@@ -48,15 +66,32 @@ Contract.run do
     [wrong.empty?, wrong.empty? ? "#{usage.length} usage exits 2; #{unavailable.length} unavailable exits 3" : wrong.inspect]
   end
 
-  test "rule-test gives the same report twice and exits 1 for a missing input and 2 without a rule" do |fixture|
-    args = ["rule-test", "--file", File.join(FIXTURES, "sshd.log"), "--service", "sshd", "--output", "json"]
+  test "rule-test reports the documented custom-rule example, repeats it, and exits 1 for a missing input and 2 without a rule" do |fixture|
+    log = File.join(fixture.root, "app.log")
+    rule = File.join(fixture.root, "app-rule.json")
+    File.write(log, APP_LOG)
+    File.write(rule, APP_RULE)
+    args = ["rule-test", "--file", log, "--rule-file", rule, "--timestamp", "undated", "--output", "table"]
+    # Why: event_time_us is the receipt time for undated input, so only line, outcome, reason and identity are compared.
+    rows = lambda do |result|
+      result.stdout.lines.map { |line| line.chomp.split("\t") }.select { |cells| cells.first.match?(/\A\d+\z/) }.map { |cells| cells[0, 4] }
+    end
     first = fixture.command(*args)
     second = fixture.command(*args)
-    missing = fixture.command("rule-test", "--file", File.join(fixture.root, "absent.log"), "--service", "sshd")
+    counts = first.stdout.lines.find { |line| line.start_with?("counts") }&.chomp
+    expected = [
+      %w[1 match matched 203.0.113.100],
+      %w[2 miss condition_failed -],
+      %w[3 ignore exclusion_matched 203.0.113.102],
+      %w[4 miss template_mismatch -],
+      %w[5 reject invalid_subject -]
+    ]
+    missing = fixture.command("rule-test", "--file", File.join(fixture.root, "absent.log"), "--rule-file", rule)
     usage = fixture.command("rule-test")
-    report = first.exit_code == 0 ? JSON.parse(first.stdout) : nil
-    ok = report.is_a?(Hash) && first.stdout == second.stdout && missing.exit_code == 1 && usage.exit_code == 2
-    [ok, "first=#{first.exit_code} same=#{first.stdout == second.stdout} missing=#{missing.exit_code} usage=#{usage.exit_code}"]
+    ok = first.exit_code.zero? && counts == "counts\tmatched=1\tmissed=2\tignored=1\trejected=1" && rows.call(first) == expected &&
+         rows.call(second) == expected && missing.exit_code == 1 && usage.exit_code == 2
+    [ok, "exit #{first.exit_code}; #{counts.inspect}; rows #{rows.call(first).inspect}; repeat same=#{rows.call(second) == expected}; " \
+         "missing=#{missing.exit_code} usage=#{usage.exit_code}"]
   end
 
   test "help exits 0 when the reader of its output has gone" do |fixture|

@@ -326,7 +326,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001"]
     threats: ["THR-001"]
-    needs: ["root", "ruby", "tests/fixtures/filter-attribution from the same checkout"]
+    needs: ["root", "ruby"]
     cases:
       - "accepted: <filter> attributes every genuine record to its producer's peer and refuses every ambiguous one (one case per filter, eleven filters, 97 records)"
     also_proven_by: null

@@ -31,6 +31,7 @@ contracts:
     docs:
       - docs/reference/cli-fail2zig.md#configuration-inspection-and-projection
       - docs/reference/cli-fail2zig.md#offline-rule-testing
+      - docs/reference/custom-rules.md#a-first-rule
       - docs/reference/cli-fail2zig.md#exit-classes
       - docs/reference/cli-fail2zig-client.md#exit-classes
 

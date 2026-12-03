@@ -15,7 +15,6 @@ Each folder answers one question:
 - `dast/`: the running daemon survives hostile use of its interfaces. Runs on the lab target.
 - `qualification/`: release gate, sustained load and the largest supported state. Runs on the lab target.
 - `e2e/`: the release gate's privileged lifecycle helper and status check.
-- `fixtures/`: shared input data: service log corpora, rule-test inputs and original fail2ban configuration.
 - `tools/`: developer tooling, not tests: `local-ci` (the local CI run), `diag/` (diagnostic runs), the state fixture generator, the effect recovery verifier, the system-call probe and the manual `ssh_brute.sh`.
 
 Proofs, fuzzing, hostile-use runs, qualification and load run on purpose, on the

@@ -116,7 +116,7 @@ pub fn build(b: *std.Build) void {
     const contract = b.addSystemCommand(&.{"env"});
     contract.addPrefixedFileArg("F2Z_BIN=", engine_exe.getEmittedBin());
     contract.addArgs(&.{ "ruby", "tests/contract/run.rb" });
-    // Why: The contract suite reads its scripts and fixtures from the tree on every run, which the build cache cannot see.
+    // Why: The contract suite reads its scripts from the tree on every run, which the build cache cannot see.
     contract.has_side_effects = true;
     b.step("test", "Run the contract tests against the executable this configuration builds").dependOn(&contract.step);
 
