@@ -158,27 +158,4 @@ pub fn build(b: *std.Build) void {
     load_fixture_mod.linkLibrary(sqlite);
     const load_fixture = b.addExecutable(.{ .name = "f2z-load-fixture", .root_module = load_fixture_mod });
     b.step("build-load-fixture", "Build the scale state fixture generator").dependOn(&b.addInstallArtifact(load_fixture, .{}).step);
-
-    const sys_probe_mod = b.createModule(.{
-        .root_source_file = b.path("tests/tools/sys_probe.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    sys_probe_mod.addImport("shared", shared_mod);
-    sys_probe_mod.linkLibrary(sqlite);
-    const sys_probe = b.addExecutable(.{ .name = "f2z-sys-probe", .root_module = sys_probe_mod });
-    b.step("build-sys-probe", "Build the system-call and clock probe").dependOn(&b.addInstallArtifact(sys_probe, .{}).step);
-
-    const recovery_fixture_mod = b.createModule(.{
-        .root_source_file = b.path("tests/tools/effect_recovery/fixture.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    recovery_fixture_mod.addImport("shared", shared_mod);
-    recovery_fixture_mod.addImport("engine_test", component_api);
-    recovery_fixture_mod.linkLibrary(sqlite);
-    const recovery_fixture = b.addExecutable(.{ .name = "f2z-effect-recovery-fixture", .root_module = recovery_fixture_mod });
-    b.step("build-effect-recovery-fixture", "Build the isolated effect recovery verification fixture").dependOn(&b.addInstallArtifact(recovery_fixture, .{}).step);
 }

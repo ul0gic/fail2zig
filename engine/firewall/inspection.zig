@@ -440,9 +440,6 @@ pub const Inspector = struct {
         if (self.events) |*sock| sock.close();
         self.events = null;
     }
-    pub fn subscribed(self: *const Inspector) bool {
-        return self.events != null;
-    }
     pub fn rememberPort(self: *Inspector, port_id: u32) void {
         if (port_id == 0 or self.ownPort(port_id)) return;
         self.own_ports[self.own_port_cursor] = port_id;
