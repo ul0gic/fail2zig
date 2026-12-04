@@ -1,7 +1,5 @@
 // Does:  Holds the site's public identity and the product version it describes, for build-time pages, metadata and crawler files.
-// Holds: The version is read from the product's own manifest at build time, so the site never names a release by hand.
-
-import { readFileSync } from 'node:fs';
+// Holds: The version comes from the product's own manifest through the build, so the site never names a release by hand.
 
 export const site = {
   origin: 'https://fail2zig.com',
@@ -12,10 +10,10 @@ export const site = {
   language: 'en',
 } as const;
 
-const manifest = readFileSync(new URL('../../build.zig.zon', import.meta.url), 'utf8');
-const declared = /^\s*\.version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
+// Why: The build sets it from build.zig.zon before pages load, and Vite writes it into the browser bundle as a literal.
+const declared = process.env.FAIL2ZIG_VERSION;
 if (declared === undefined) {
-  throw new Error('build.zig.zon declares no version');
+  throw new Error('FAIL2ZIG_VERSION is unset; the build reads it from build.zig.zon');
 }
 
 // Why: Releases are published when a plain version merges to main, so a suffixed version is not released yet.
