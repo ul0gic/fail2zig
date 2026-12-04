@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 2
     outputs:
       full: ${{ steps.select.outputs.full }}
+      website: ${{ steps.select.outputs.website }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -64,6 +65,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/ci.py workflows
+
+  website:
+    name: Website
+    needs: select
+    if: needs.select.outputs.website == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: website/.nvmrc
+          package-manager-cache: false
+      - name: Install, check and build the website
+        run: python3 .github/scripts/ci.py website
 
   build:
     name: Build (${{ matrix.target }})
@@ -120,7 +138,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [select, lint, workflows, build, contract]
+    needs: [select, lint, workflows, website, build, contract]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -130,6 +148,8 @@ jobs:
           LINT: ${{ needs.lint.result }}
           WORKFLOWS: ${{ needs.workflows.result }}
           FULL: ${{ needs.select.outputs.full }}
+          WEBSITE: ${{ needs.select.outputs.website }}
+          SITE: ${{ needs.website.result }}
           BUILD: ${{ needs.build.result }}
           CONTRACT: ${{ needs.contract.result }}
         run: |
@@ -139,4 +159,8 @@ jobs:
           case "$FULL:$BUILD:$CONTRACT" in
             true:success:success|false:skipped:skipped) ;;
             *) echo "full=$FULL build=$BUILD contract=$CONTRACT"; exit 1 ;;
+          esac
+          case "$WEBSITE:$SITE" in
+            true:success|false:skipped) ;;
+            *) echo "website=$WEBSITE result=$SITE"; exit 1 ;;
           esac
