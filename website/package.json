@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "lint": "biome check . --error-on-warnings",
     "fix": "biome check --write .",
-    "knip": "knip"
+    "knip": "knip",
+    "deploy": "wrangler deploy"
   },
   "dependencies": {
     "@lightstart/light": "github:ul0gic/lightstart#feaeb396e7a52b2cd87ba379dbc8e66db9844686"
@@ -23,7 +24,8 @@
     "knip": "6.50.0",
     "marked": "18.4.0",
     "typescript": "7.0.2",
-    "vite": "8.4.1"
+    "vite": "8.4.1",
+    "wrangler": "4.166.0"
   },
   "packageManager": "pnpm@12.26.0",
   "engines": {

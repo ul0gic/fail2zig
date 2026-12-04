@@ -14,3 +14,8 @@ minimumReleaseAgeExclude:
   - "@biomejs/cli-linux-x64@2.6.10"
   - "@biomejs/cli-win32-arm64@2.6.10"
   - "@biomejs/cli-win32-x64@2.6.10"
+
+# Why: Wrangler validates its platform binaries at install, so these two build scripts are allowed.
+allowBuilds:
+  esbuild: true
+  workerd: true
