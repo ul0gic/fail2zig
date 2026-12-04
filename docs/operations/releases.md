@@ -9,18 +9,20 @@ release; nothing else is dispatched by hand.
 
 | Job | Checks |
 |---|---|
-| Select checks | Whether the pull request changes anything besides the public documents |
+| Select checks | Whether the pull request changes the product, the website, or only the public documents |
 | Source checks | Zig formatting, whitespace, workflow and issue-template YAML, the installer's shell, Ruby syntax, license headers, and the routing of the select job |
 | Workflow security | actionlint and zizmor, each pinned by SHA-256, over the workflows and actions |
 | Build (x86_64, aarch64) | A stripped, baseline musl ReleaseSafe executable per target, with no diagnostic build markers, no program interpreter and no shared library; the x86_64 executable must report the in-tree version |
 | Contract tests | The documented command, configuration, lifecycle and operations behaviour, run against the x86_64 executable the build job produced |
+| Website | The website's locked install, type check, lint, unused-code check and build, which fails on broken links, metadata or content-security-policy violations |
 | CI result | Requires every selected job to pass |
 
 A pull request that changes only `docs/*.md`, `README.md`, `CONTRIBUTING.md`,
-`CODE_OF_CONDUCT.md`, `SECURITY.md` or `CHANGELOG.md` skips the builds and
-contract tests. Any other path, including a file the list does not name and
-either side of a rename, selects the full checks. A newer push to the pull
-request cancels the older run.
+`CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md` or files under `website/`
+skips the builds and contract tests. A change under `website/` runs the Website
+job; the website is never built into the executable. Any other path, including a
+file the list does not name and either side of a rename, selects the full checks.
+A newer push to the pull request cancels the older run.
 
 Each build job uploads its executable as `fail2zig-<target>`, kept for 30 days.
 These are test candidates, not releases.

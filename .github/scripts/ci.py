@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig contributors
-# Does:  Runs each CI part (select, lint, workflows, build, contract) the same way on a GitHub runner and on a development host.
+# Does:  Runs each CI part (select, lint, workflows, website, build, contract) the same way on a GitHub runner and on a development host.
 # Holds: Every check in a part runs even after an earlier one fails, and the part exits non-zero when any check failed.
 
 import argparse
@@ -25,6 +25,10 @@ ZIZMOR = ("https://github.com/zizmorcore/zizmor/releases/download/v1.25.2/zizmor
           "aa1facd105f0d83fe5c55b1adcd9d7417de5d83aa27471f91dc0b66cf3803577", "zizmor")
 # Why: A pull request that changes only these documents cannot change the product, so it skips the builds and contract tests.
 DOCS_ONLY = re.compile(r"(docs/.*\.md|README\.md|CONTRIBUTING\.md|CODE_OF_CONDUCT\.md|SECURITY\.md|CHANGELOG\.md)")
+# Why: The website is never built into the executable, so a change under it runs the website checks instead of the product checks.
+WEBSITE = re.compile(r"website/.*")
+# Why: Node 26 ships no corepack, so pnpm runs at the version the website's package.json pins.
+PNPM = ["npx", "--yes", "pnpm@12.26.0"]
 # Why: readelf names the machine this way for the two release targets (binutils elf/common.h EM_X86_64 and EM_AARCH64).
 MACHINES = {"x86_64-linux-musl": "Advanced Micro Devices X86-64", "aarch64-linux-musl": "AArch64"}
 
@@ -78,10 +82,11 @@ def select_routing():
         # Why: Scratch commits must not depend on the host's identity, signing setup or hooks.
         for key, value in (("user.name", "CI"), ("user.email", "ci@example.invalid"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")):
             git("config", key, value)
-        (Path(scratch) / "docs").mkdir()
-        (Path(scratch) / "engine").mkdir()
+        for folder in ("docs", "engine", "website"):
+            (Path(scratch) / folder).mkdir()
         (Path(scratch) / "docs" / "guide.md").write_text("guide\n")
         (Path(scratch) / "engine" / "example.zig").write_text("source\n")
+        (Path(scratch) / "website" / "page.ts").write_text("page\n")
         git("add", ".")
         git("commit", "-qm", "initial")
         base = git("rev-parse", "HEAD")
@@ -94,11 +99,14 @@ def select_routing():
             return git("rev-parse", "HEAD")
 
         cases = [
-            ("docs only", "pull_request", branch("docs", lambda: (Path(scratch) / "docs" / "guide.md").write_text("updated\n")), (0, "full=false")),
-            ("manual run", "workflow_dispatch", base, (0, "full=true")),
-            ("unknown file", "pull_request", branch("unknown", lambda: (Path(scratch) / "new-build-input").write_text("x\n")), (0, "full=true")),
-            ("source moved into docs", "pull_request", branch("moved", lambda: git("mv", "engine/example.zig", "docs/example.md")), (0, "full=true")),
-            ("unlisted top-level document", "pull_request", branch("notes", lambda: (Path(scratch) / "RELEASE_NOTES.md").write_text("x\n")), (0, "full=true")),
+            ("docs only", "pull_request", branch("docs", lambda: (Path(scratch) / "docs" / "guide.md").write_text("updated\n")), (0, "full=false\nwebsite=false")),
+            ("manual run", "workflow_dispatch", base, (0, "full=true\nwebsite=true")),
+            ("unknown file", "pull_request", branch("unknown", lambda: (Path(scratch) / "new-build-input").write_text("x\n")), (0, "full=true\nwebsite=false")),
+            ("source moved into docs", "pull_request", branch("moved", lambda: git("mv", "engine/example.zig", "docs/example.md")), (0, "full=true\nwebsite=false")),
+            ("unlisted top-level document", "pull_request", branch("notes", lambda: (Path(scratch) / "RELEASE_NOTES.md").write_text("x\n")), (0, "full=true\nwebsite=false")),
+            ("website only", "pull_request", branch("site", lambda: (Path(scratch) / "website" / "page.ts").write_text("updated\n")), (0, "full=false\nwebsite=true")),
+            ("website and source", "pull_request", branch("both", lambda: [(Path(scratch) / name).write_text("updated\n") for name in ("website/page.ts", "engine/example.zig")]), (0, "full=true\nwebsite=true")),
+            ("source moved into website", "pull_request", branch("into-site", lambda: git("mv", "engine/example.zig", "website/example.ts")), (0, "full=true\nwebsite=true")),
             ("malformed head", "pull_request", "a" * 39, (1, "")),
         ]
         failed = 0
@@ -162,7 +170,7 @@ def release_shape(binary, target):
 
 
 def select(_args):
-    full = True
+    full = website = True
     if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
         base, head = os.environ["PR_BASE"], os.environ["PR_HEAD"]
         if not re.fullmatch(r"[0-9a-f]{40}", base) or not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -170,10 +178,11 @@ def select(_args):
         # Why: --no-renames lists both sides of a rename, so moving source into docs/ still selects full checks.
         changed = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"],
                                  capture_output=True, check=True).stdout.decode().split("\0")
-        full = any(path and not DOCS_ONLY.fullmatch(path) for path in changed)
+        full = any(path and not DOCS_ONLY.fullmatch(path) and not WEBSITE.fullmatch(path) for path in changed)
+        website = any(WEBSITE.fullmatch(path) for path in changed)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"full={str(full).lower()}\n")
-    print(f"Full product checks: {str(full).lower()}")
+        output.write(f"full={str(full).lower()}\nwebsite={str(website).lower()}\n")
+    print(f"Full product checks: {str(full).lower()}; website checks: {str(website).lower()}")
     return 0
 
 
@@ -188,6 +197,16 @@ def lint(args):
         ("Ruby syntax", ruby_syntax),
         ("license headers", license_headers),
         ("check selection", select_routing),
+    ]
+
+
+def website():
+    return [
+        ("install", [*PNPM, "--dir", "website", "install", "--frozen-lockfile"]),
+        ("type check", [*PNPM, "--dir", "website", "run", "check"]),
+        ("lint", [*PNPM, "--dir", "website", "run", "lint"]),
+        ("unused code", [*PNPM, "--dir", "website", "run", "knip"]),
+        ("build and delivery check", [*PNPM, "--dir", "website", "exec", "vite", "build"]),
     ]
 
 
@@ -235,13 +254,14 @@ def run(checks, stop_on_first=False):
 def main():
     parser = argparse.ArgumentParser(description="The CI checks, shared by the GitHub workflows and the local run.")
     parts = parser.add_subparsers(dest="part", required=True)
-    parts.add_parser("select", help="on GitHub: write full=true|false to GITHUB_OUTPUT (false for a docs-only pull request)")
+    parts.add_parser("select", help="on GitHub: write full= and website=true|false to GITHUB_OUTPUT for the pull request's changed paths")
     lint_part = parts.add_parser("lint", help="formatting, whitespace, YAML, installer shell, Ruby syntax, license headers, check selection")
     lint_part.add_argument("--base", default="HEAD^1", help="revision the whitespace check compares against (default: HEAD^1)")
     parts.add_parser("workflows", help="actionlint and zizmor, pinned by SHA-256, over the workflows and actions")
     build_part = parts.add_parser("build", help="one release executable, checked for diagnostic markers and its static stripped shape")
     build_part.add_argument("--target", required=True, choices=sorted(MACHINES), help="Zig target triple")
     build_part.add_argument("--out", required=True, help="install prefix; the executable lands in <out>/bin/fail2zig")
+    parts.add_parser("website", help="the website's locked install, type check, lint, unused-code check and build")
     contract_part = parts.add_parser("contract", help="the Ruby contract tests against one executable")
     contract_part.add_argument("--binary", required=True, help="the executable to test")
     args = parser.parse_args()
@@ -253,6 +273,9 @@ def main():
         sys.exit(run(lint(args)))
     if args.part == "workflows":
         sys.exit(run([("workflow security", workflow_tools)]))
+    if args.part == "website":
+        # Why: Every later check needs the installed dependencies, so a failed install ends the part there.
+        sys.exit(run(website(), stop_on_first=True))
     if args.part == "build":
         # Why: Each later check reads the executable the build produced, so a failed step ends the part there.
         sys.exit(run(build(args), stop_on_first=True))

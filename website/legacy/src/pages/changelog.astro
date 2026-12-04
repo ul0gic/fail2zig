@@ -1,8 +1,0 @@
----
-import { getEntry } from 'astro:content';
-import DocArticle from '@/components/DocArticle.astro';
-const entry = await getEntry('docs', 'changelog');
-if (!entry) throw new Error('The engine changelog was not imported.');
----
-
-<DocArticle entry={entry} />
