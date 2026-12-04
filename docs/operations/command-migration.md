@@ -53,13 +53,20 @@ as text. The native classes are the contract; the JSON `outcome` field carries t
 
 `table` output is for people; `json` for scripts; `plain` is tab-separated. `list --sort`
 sorts the returned rows in every format and does not change default ordering. Sorted
-malformed or missing IP/jail keys fail before any output. Jail mode is configured
-`enforce_configured` intent; observed protection remains the separate `enforcing`
-field. Human jail output labels configured `MODE` and observed `PROTECTION` separately.
-`active` means the daemon's existing protection criteria are met, not per-jail kernel
-verification; `unconfirmed` does not mean installed rules are absent. Unknown values
-remain unknown. Plain jail output keeps its 11 columns; an unknown active-ban count is
-`-`, while known zero remains `0`. Plain list output keeps its existing `0` expiry
+malformed or missing IP/jail keys fail before any output.
+
+Jail output separates configured intent from observed protection:
+
+- Jail mode is configured `enforce_configured` intent; observed protection remains the
+  separate `enforcing` field. Human jail output labels configured `MODE` and observed
+  `PROTECTION` separately.
+- `active` means the daemon's existing protection criteria are met, not per-jail kernel
+  verification; `unconfirmed` does not mean installed rules are absent. Unknown values
+  remain unknown.
+- Plain jail output keeps its 11 columns; an unknown active-ban count is `-`, while known
+  zero remains `0`.
+
+Plain list output keeps its existing `0` expiry
 convention for permanent or unknown expiry; use JSON for explicit fields.
 
 `stats` returns the worker's retained snapshot and does not read SQLite, scan bans,
@@ -128,17 +135,28 @@ atomically. Unban remains available. Removal transfers remaining work to retirem
 ### Live reload versus restart
 
 `fail2zig reload` (or `SIGHUP`) builds the whole proposed generation before publishing it.
-Live keys: per-jail `maxretry`, `bantime`, the `bantime_increment_*` keys including
-`bantime_increment_decay`, `ignoreip`, `ignoreself`, `ignoretime`, `banip` and
-`history_max_matches`; the global `log_level` and `history_max_matches`; adding or removing a
-jail; and the contents of a custom jail's `ignore_file`. An `ignoreip` edit applies from the
-next event and never alters an existing ban. Everything else is restart-only and reported as
-`outcome: "restart_required"` with the offending keys in `reasons`: every other `[global]`
-key, jail `enabled`, `enforce`/`banaction`, `findtime`, `on_truncation` (reason
-`jails.<name>.on_truncation`), source and plan keys (`logpath`, `source`, `filter`,
-`timestamp`, timezone keys, `journal_executables`, `rule_files`), and policy edits on a
-disabled or `internal`-source jail. An invalid proposal
-is `rejected` and the running generation is untouched.
+An invalid proposal is `rejected` and the running generation is untouched.
+
+These apply live:
+
+- per-jail `maxretry`, `bantime`, the `bantime_increment_*` keys including
+  `bantime_increment_decay`, `ignoreip`, `ignoreself`, `ignoretime`, `banip` and
+  `history_max_matches`;
+- the global `log_level` and `history_max_matches`;
+- adding or removing a jail;
+- the contents of a custom jail's `ignore_file`.
+
+An `ignoreip` edit applies from the next event and never alters an existing ban.
+
+Everything else is restart-only and reported as `outcome: "restart_required"` with the
+offending keys in `reasons`:
+
+- every other `[global]` key;
+- jail `enabled`, `enforce`/`banaction`, `findtime` and `on_truncation` (reason
+  `jails.<name>.on_truncation`);
+- source and plan keys (`logpath`, `source`, `filter`, `timestamp`, timezone keys,
+  `journal_executables`, `rule_files`);
+- policy edits on a disabled or `internal`-source jail.
 
 Native `bantime`, `findtime`, `bantime_increment_max_bantime` and `bantime_increment_jitter`
 accept integer seconds or quoted durations such as `"1h30m"`. This does not change the reload
@@ -164,8 +182,7 @@ storage and protection state.
 
 ## Migration workflow
 
-This workflow accepts supported **fail2ban schema-4 SQLite** input. It does not convert
-fail2zig v0.3.0 binary state. For an existing native database's service-account transition,
+This workflow accepts supported **fail2ban schema-4 SQLite** input. For an existing native database's service-account transition,
 follow [upgrading fail2zig state](migration-continuity.md#upgrading-fail2zig-state).
 
 The offline preparation commands never touch the running fail2ban service, its database or
@@ -284,22 +301,31 @@ The rollback is journaled under the same run in two phases:
 
 1. **Restore the source.** The recovery point `recovery-point-<run16>.sqlite3` in the staging
    directory is validated against the plan's snapshot, and the live source database is
-   fingerprinted through the SQLite backup API (WAL-aware). A recovery-point or source
-   fingerprint mismatch finishes the step as `rollback_failed` with nothing written (exit 4).
-   Environment failures (unreadable recovery point or source, no space, a failed rename
-   after which the original is put back) are `operational_failure`, exit 1, and the run stays
-   resumable. A failure to write or sync `restoring-<run16>` (no space, a quota, an I/O
-   error) also happens before the original moves: the command exits 1, leaves the step open
-   with no outcome recorded, and a rerun repeats the restore. Otherwise the post-cutover
-   deltas are carried back: native bans into
-   `bans`/`bips`, released or expired staged owners removed from `bips`, and scopes with
-   protocol or port restrictions reported as `unsupported`. The derived database is written
-   beside the source, fsync'd and given the original's owner and mode, and its SHA-256 is
-   written to `restoring-<run16>` in the staging directory. The original then moves to
-   `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm` siblings (nothing is
-   deleted); the derived file is renamed into place and the source directory is synced; the
-   marker `restored-<run16>` in the staging directory then records the completed swap. Each
-   staging file is fsync'd together with the staging directory, so both survive a power loss.
+   fingerprinted through the SQLite backup API (WAL-aware). Failures end the step this way:
+
+   - A recovery-point or source fingerprint mismatch finishes the step as `rollback_failed`
+     with nothing written (exit 4).
+   - Environment failures (unreadable recovery point or source, no space, a failed rename
+     after which the original is put back) are `operational_failure`, exit 1, and the run
+     stays resumable.
+   - A failure to write or sync `restoring-<run16>` (no space, a quota, an I/O error) also
+     happens before the original moves: the command exits 1, leaves the step open with no
+     outcome recorded, and a rerun repeats the restore.
+
+   Otherwise the post-cutover deltas are carried back: native bans into `bans`/`bips`,
+   released or expired staged owners removed from `bips`, and scopes with protocol or port
+   restrictions reported as `unsupported`. The swap then runs in order:
+
+   1. The derived database is written beside the source, fsync'd and given the original's
+      owner and mode, and its SHA-256 is written to `restoring-<run16>` in the staging
+      directory.
+   2. The original moves to `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm`
+      siblings (nothing is deleted).
+   3. The derived file is renamed into place and the source directory is synced.
+   4. The marker `restored-<run16>` in the staging directory records the completed swap.
+
+   Each staging file is fsync'd together with the staging directory, so both survive a
+   power loss.
    The command then exits 3 and prints the next command. If the marker cannot be written
    after the swap, the command exits 5 with the step open; a rerun finds the source matching
    `restoring-<run16>` and writes the marker.

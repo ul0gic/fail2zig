@@ -20,18 +20,9 @@ steps, and the [release notes](../../RELEASE_NOTES.md) list every change.
 | v0.4.9 (schema 28)    | Install 0.4.12 and start it. One step, to schema 29.                            |
 | v0.4.8 (schema 26)    | Install 0.4.12 and start it. Two steps in the same start: schema 28, then 29.   |
 | v0.4.7 (schema 25)    | Install 0.4.12 and start it. Three steps in the same start: 26, 28, then 29.    |
-| v0.4.6 (schema 24)    | Install v0.4.7 first and start it once, then upgrade to 0.4.12.                 |
-| v0.4.5 or earlier     | No supported path. Start from a fresh state and plan the protection gap.        |
-| v0.3.0 binary state   | No converter. The installer refuses to reinterpret it; start from fresh state.  |
 
-v0.4.7 is the minimum supported release. Releases, downloads and Git tags before
-it are retired, and installing or rolling back to them is unsupported.
-
-For a v0.4.6 state, install the
-[v0.4.7 release](https://github.com/ul0gic/fail2zig/releases/tag/v0.4.7) and
-start it once. That start upgrades schema 24 to 25 after writing
-`<state_file>.pre25-backup`. Confirm `fail2zig version` reports 0.4.7 and
-`fail2zig status` shows healthy storage before you continue.
+v0.4.7 is the oldest release that upgrades. A state last written by an earlier
+release cannot be upgraded: start from a fresh state and plan the protection gap.
 
 ## Before you upgrade
 

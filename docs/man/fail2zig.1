@@ -1735,7 +1735,7 @@ other write bit; the daemon refuses to serve otherwise.
 .I /var/lib/fail2zig/state.bin
 Durable SQLite state: records, decisions, effects, history and source positions.
 The parent and database must be owned by the daemon UID, with no group or
-other write access. This is not the legacy v0.3.0 binary state format.
+other write access.
 .TP
 .I global.log_target
 Optional append-only log file (mode 0640) instead of stderr; reopened on
@@ -1755,9 +1755,7 @@ or restart services. It changes ownership only for the default native SQLite
 directory, database and existing WAL/SHM files; active writers, unsafe paths,
 legacy binary state and automatic custom-path upgrades are refused.
 .PP
-No automatic conversion of v0.3.0 binary state is provided. Starting a fresh
-native database does not preserve its saved bans, counters, history or source
-positions. Supported fail2ban schema-4 SQLite migration is a separate workflow.
+Supported fail2ban schema-4 SQLite migration is a separate workflow.
 Native destination migration must run as the service UID with the required
 capabilities and caller-owned private staging, with the destination daemon
 stopped. See docs/operations/command-migration.md and migration-continuity.md.
@@ -1766,9 +1764,9 @@ v0.4.7 is the minimum supported upgrade source. The first start of this version
 upgrades a state last written by v0.4.9 (schema 28) to schema 29, which drops the
 table that kept one row for every log line read and adds the counters the state-file
 page budget reads. A state last written by v0.4.8 (schema 26) first takes the step to
-schema 28, and one written by v0.4.7 (schema 25) the steps to 26 and 28. States last
-written by v0.4.6 or earlier are not a supported upgrade path; upgrade them through
-v0.4.7 first, or start from a fresh state. Before each step the daemon writes a
+schema 28, and one written by v0.4.7 (schema 25) the steps to 26 and 28. A state
+last written by an earlier release cannot be upgraded; start from a fresh state.
+Before each step the daemon writes a
 coherent, verified copy of the database to a backup, which needs free space of twice
 the database size plus 32 MiB, and refuses to start if that file already exists; move
 an old backup aside only when it is not the sole copy of earlier state.
@@ -1867,8 +1865,6 @@ Report bugs at
 .UE .
 .
 .SH HISTORY
-fail2zig 0.1.0 was the first public release, April 2026.
-fail2zig 0.3.0 was released September 2026.
 fail2zig 0.4.7 was released October 2026 with runtime ignore entries, a
 truncation policy per jail and the batched stop.
 fail2zig 0.4.8 was released October 2026 with one shared 65,536-ban pool,

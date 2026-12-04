@@ -622,7 +622,7 @@ and spelling; an explicit empty list is rejected. Custom journal rules require
 an explicit nonempty list. Each explicit path must be a root-owned regular
 executable without group/other write permission.
 .PP
-Existing explicit profiles retain the 0.4.0 journal selectors for sshd and
+Explicit profiles select the journal names sshd and
 sshd-session. Automatic profiles that discover sshd-auth also select that name.
 The effective paths and query are part of saved source identity. Changed SSH
 layouts or switching profile modes may cause RetryGenerationMismatch on restart;
@@ -1052,8 +1052,8 @@ also excluded, because
 .B ignoreself
 defaults to true.
 .
-.SS PortSentry v2.0.7 history file (v0.4.3)
-This v0.4.3 integration targets the upstream PortSentry v2.0.7 history
+.SS PortSentry v2.0.7 history file
+This integration targets the upstream PortSentry v2.0.7 history
 file at
 .IR /var/log/portsentry.log .
 It does not support the legacy PortSentry 1.2 format, including a same-named
@@ -1124,9 +1124,6 @@ Full reference:
 .UE
 .
 .SH HISTORY
-The fail2zig.toml format was introduced in fail2zig 0.1.0.
-Quoted native duration strings were added in fail2zig 0.4.0. Backend aliases
-and positioned configuration diagnostics from 0.3.0 remain supported.
 The
 .B on_truncation
 jail key was added in fail2zig 0.4.7.

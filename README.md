@@ -188,8 +188,9 @@ enabling a jail.
 ## Platform and support
 
 Releases ship static musl executables for x86_64 and AArch64. Debian 13 x86_64
-has selected live qualification. AArch64 has cross-build and emulated checks;
-these do not qualify live kernel enforcement. Isolated Ubuntu 24.04 SSH log-source checks do not establish
+has selected live qualification. The AArch64 executable is cross-built and checked
+to be a static, stripped AArch64 binary; nothing runs it, so it has no runtime or
+live kernel enforcement qualification. Isolated Ubuntu 24.04 SSH log-source checks do not establish
 full Ubuntu platform support. See [installation and upgrades](docs/operations/installation.md)
 for the release targets and validation limits.
 

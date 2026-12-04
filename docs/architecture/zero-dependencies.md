@@ -69,17 +69,15 @@ external dependencies.
 
 Two Linux artifacts are published: x86_64 and ARM64. Earlier releases also shipped
 other targets; [installation](../operations/installation.md) lists them. Selected
-live qualification used Debian 13 x86_64 before the version-only change from the
-unpublished 0.3.1 candidate.
-The 0.4.2 artifacts passed native/emulated command checks. Its firewall-observation
-path also received isolated live nftables and iptables checks on x86_64.
+live qualification uses Debian 13 x86_64. The firewall-observation path also
+received isolated live nftables and iptables checks on x86_64.
 
-The 0.4.3 PortSentry v2.0.7 recipe adds Debian 13 IPv4/IPv6 TCP-connect qualification
+The PortSentry v2.0.7 recipe adds Debian 13 IPv4/IPv6 TCP-connect qualification
 through nftables ban, expiry and restored connectivity.
 
-The ARM64 target has cross-build, static-inspection and QEMU smoke evidence;
-real-hardware/kernel enforcement is untested. Ubuntu checks cover the 0.4.1 SSH
-repair, not firewall support. Static musl linkage alone does not establish support
+The ARM64 target is cross-built and statically inspected but never run;
+real-hardware/kernel enforcement is untested. Ubuntu checks cover the SSH
+defaults, not firewall support. Static musl linkage alone does not establish support
 on every distribution, router or container.
 Firewall effects are limited to the daemon's current network namespace; moving
 it between namespaces through custom selectors or service overrides is unsupported.

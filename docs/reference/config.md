@@ -138,29 +138,38 @@ no extra flag. Under the shipped systemd unit a custom `socket_path` or
 | <span id="history_max_matches"></span>`history_max_matches` | Integer `0–1024`, `10`                    | Matched log lines kept per address across all jails. A jail can lower its own share.                                           |
 
 The database and its parent must belong to the daemon UID. The historical
-`.bin` extension does not make it the legacy binary format. The daemon trusts
-history that is consistent with itself: anyone who can write as the daemon UID can
-change bans and history in a way the daemon cannot detect. Keep that account and the
-state directory restricted to the service, and keep backups where that account
-cannot write if you need to check history independently. Native startup
-refuses corrupt, incompatible or inaccessible required state instead of starting
-empty. New work (log records, manual bans, `banip` additions, `ignore add`, a new
-reload) is admitted only while the file's used pages, plus the pages owed to work
-already admitted, fit in 262,144 pages (1 GiB). At that line sources wait with
-`StorageCapacity`, the manual commands are rejected with it, and expiry, unban and
-cleanup keep writing; intake resumes by itself when room returns. SQLite's own limit
-is 16,384 pages higher, so the file can reach 1 GiB plus 64 MiB; a file past that is
-refused at startup. A full filesystem pauses ingestion with `StorageFull` and
-retries while rules already in the kernel stay enforced. The file never shrinks;
-rows removed by cleanup and retention free pages for reuse inside it, and `status`
-shows allocated and used pages. There is no setting for the capacity; see the
-[resource boundaries](../architecture.md#resource-boundaries).
+`.bin` extension does not make it the legacy binary format.
+
+The daemon trusts history that is consistent with itself: anyone who can write as
+the daemon UID can change bans and history in a way the daemon cannot detect. Keep
+that account and the state directory restricted to the service, and keep backups
+where that account cannot write if you need to check history independently. Native
+startup refuses corrupt, incompatible or inaccessible required state instead of
+starting empty.
+
+The state file's size is bounded, and there is no setting for its capacity (see the
+[resource boundaries](../architecture.md#resource-boundaries)):
+
+- New work (log records, manual bans, `banip` additions, `ignore add`, a new reload)
+  is admitted only while the file's used pages, plus the pages owed to work already
+  admitted, fit in 262,144 pages (1 GiB). At that line sources wait with
+  `StorageCapacity`, the manual commands are rejected with it, and expiry, unban and
+  cleanup keep writing; intake resumes by itself when room returns.
+- SQLite's own limit is 16,384 pages higher, so the file can reach 1 GiB plus 64 MiB;
+  a file past that is refused at startup.
+- A full filesystem pauses ingestion with `StorageFull` and retries while rules
+  already in the kernel stay enforced.
+- The file never shrinks; rows removed by cleanup and retention free pages for reuse
+  inside it, and `status` shows allocated and used pages.
+
 A configuration that sets `native_memory_ceiling_mb = 256` explicitly must raise
 it or the daemon refuses with `NativeMemoryAdmission`. Above about twenty jails
 the default of 512 refuses startup the same way; raise it for larger
-configurations. Storage failure pauses
-affected ingestion and reports degraded health while retaining protection.
-Preserve the database and WAL/SHM coherently; do not delete them to clear an error.
+configurations.
+
+Storage failure pauses affected ingestion and reports degraded health while
+retaining protection. Preserve the database and WAL/SHM coherently; do not delete
+them to clear an error.
 See [upgrades](../guides/upgrading.md) and the
 [memory model](../architecture/memory-model.md).
 
@@ -250,12 +259,17 @@ Only a jail with `rule_files` looks up names, for two reasons:
 Each lookup asks for A and AAAA records over UDP with recursion requested, and
 repeats the question over TCP when the reply is truncated. Queries and replies are
 plain DNS: they are not encrypted and not DNSSEC-validated, so every network hop
-between the host and the resolver sees the names. A reply counts only when it
-comes from the configured address and port and carries the query's random 16-bit
-id, name and record type. Past those checks the answer is trusted as it stands:
-every address in a host-name subject's answer (up to 16) is handled as if the rule
-had matched that address, and no address in an exclusion's answer is banned. A
-resolver, or anyone who can answer in its place, can therefore have an unrelated
+between the host and the resolver sees the names.
+
+A reply counts only when it comes from the configured address and port and carries
+the query's random 16-bit id, name and record type. Past those checks the answer is
+trusted as it stands:
+
+- Every address in a host-name subject's answer (up to 16) is handled as if the rule
+  had matched that address.
+- No address in an exclusion's answer is banned.
+
+A resolver, or anyone who can answer in its place, can therefore have an unrelated
 address banned or excluded. An answer is cached for its TTL, at most 300 s; an
 answer that the name does not exist, for at most 30 s.
 
@@ -382,16 +396,23 @@ reports the reason
 `host addresses could not be refreshed: <cause>; the last known host addresses stay excluded`.
 
 If the read fails at start, no host address is excluded until a read succeeds.
-The daemon logs the failure once,
-`native: this host's addresses could not be read: <cause>; ignoreself covers no address; retrying every 1 s to 60 s until a read succeeds`,
-and retries on its own: the first retry comes 1 s later, and each failed retry
+The daemon logs the failure once:
+
+```text
+native: this host's addresses could not be read: <cause>; ignoreself covers no address; retrying every 1 s to 60 s until a read succeeds
+```
+
+It then retries on its own: the first retry comes 1 s later, and each failed retry
 doubles the wait up to 60 s. Failed retries are not logged. While the read is
 failing, `fail2zig status` shows `Host addresses: unreadable (<cause>); retrying`
 and its JSON carries `"host_addresses":"unreadable"` with the cause in
 `host_addresses_cause`; once a read has succeeded they are `"read"` and `null`.
 When a retry or a reload reads the addresses, every `ignoreself` jail excludes
-them at once and the daemon logs
-`native: this host's addresses were read after a failed start read: count=<count> addresses=<list>; ignoreself jails exclude them`.
+them at once and the daemon logs:
+
+```text
+native: this host's addresses were read after a failed start read: count=<count> addresses=<list>; ignoreself jails exclude them
+```
 
 `fail2zig ignore list` shows the host addresses with source `self` for every
 jail that excludes them, including a jail with `rule_files`.
@@ -495,15 +516,19 @@ protection state does not change.
 While files wait, a file the jail has read to its end and that has not grown for
 5 minutes gives up its place, whether it was renamed, removed or neither. The
 daemon logs the release and keeps the file's position in memory, and the freed
-place goes to the next waiting match in path order. A released file keeps its
-saved position, also across restarts, and is never read again from its start. One
-that has not grown does not count as waiting; one that grows again waits for a
-place like any other match and is then read from where it stopped. A released
-file is recognised by device and inode, so a rotated copy is found under its new
-name, and a renamed copy read to its end is released the same way when a restart
-finds a new file at its old path. When a full discovery pass no longer finds a
-released file, its saved position is deleted; if it was not read to its end, a
-`rotated_unread_removed` loss is recorded, as for a removed file.
+place goes to the next waiting match in path order. A released file:
+
+- keeps its saved position, also across restarts, and is never read again from its
+  start;
+- does not count as waiting while it has not grown; one that grows again waits for a
+  place like any other match and is then read from where it stopped;
+- is recognised by device and inode, so a rotated copy is found under its new name,
+  and a renamed copy read to its end is released the same way when a restart finds a
+  new file at its old path;
+- loses its saved position when a full discovery pass no longer finds it; if it was
+  not read to its end, a `rotated_unread_removed` loss is recorded, as for a removed
+  file.
+
 At start, saved positions beyond the 8 places are placed by state: a file still at
 its path and read to its end is released again, a file with unread data takes the
 place of one that is read to its end, and the rest wait to be read from their
@@ -552,20 +577,24 @@ parsing workspace is also rejected with its envelope byte count. The per-source
 count in `status --output json` is `oversized_rejections`.
 
 The journal reader runs `journalctl` once per read, and each run has a 5-second
-deadline. After a read that found no new
-entries, the next run waits at least 1 second. A run that exits 0 succeeds even if
-it wrote to standard error: its entries are processed and its cursor is saved,
-the error text is read and discarded without being stored or shown, and the source
-stays healthy. `fail2zig jails --output json` then reports
-`source_stderr_present: true`, and the daemon logs a warning with the byte count,
-at most once a minute per jail. A run that exits with a non-zero status, is killed
-by a signal or misses its deadline fails with `JournalChildFailed` or
-`JournalTimeout`. The daemon reads again after 1, 2, 4, 8 and 16 seconds and then
-every 30 seconds; after 12 failed retries it pauses the source with that cause
-while other jails keep enforcing, and a daemon restart tries again. While it
-retries, `fail2zig jails` shows `broken (<cause>; exit=<code>)` or
-`broken (<cause>; signal=<number>)`, with `; stderr` when the failed run wrote
-to standard error.
+deadline. After a read that found no new entries, the next run waits at least 1
+second.
+
+A run that exits 0 succeeds even if it wrote to standard error: its entries are
+processed and its cursor is saved, the error text is read and discarded without
+being stored or shown, and the source stays healthy. `fail2zig jails --output json`
+then reports `source_stderr_present: true`, and the daemon logs a warning with the
+byte count, at most once a minute per jail.
+
+A run that exits with a non-zero status, is killed by a signal or misses its
+deadline fails with `JournalChildFailed` or `JournalTimeout`:
+
+- The daemon reads again after 1, 2, 4, 8 and 16 seconds and then every 30 seconds.
+- After 12 failed retries it pauses the source with that cause while other jails keep
+  enforcing, and a daemon restart tries again.
+- While it retries, `fail2zig jails` shows `broken (<cause>; exit=<code>)` or
+  `broken (<cause>; signal=<number>)`, with `; stderr` when the failed run wrote to
+  standard error.
 
 | Key                       | Contract                                                                                                                                   |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -584,14 +613,20 @@ source = "journald"
 journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 ```
 
-`auto` resolves the configured source at startup. `file` reads declared paths;
-`journald` requires journalctl and admitted origins; `internal` is the confirmed-ban
-feed for recidive. Internal recidive does not use log paths or custom rule files.
+The `source` values:
+
+- `auto` resolves the configured source at startup.
+- `file` reads declared paths.
+- `journald` requires journalctl and admitted origins.
+- `internal` is the confirmed-ban feed for recidive. Internal recidive does not use
+  log paths or custom rule files.
+
 A built-in SSH jail with no `journal_executables` setting discovers available
 root-owned executables from a bounded catalog of standard SSH paths. Discovery
 rejects unsafe path ownership or permissions. An explicit nonempty list remains an
 exact override; an empty list is invalid, and custom journal rules require an explicit
 profile.
+
 A source is healthy only after its runtime checks pass; configuration validation
 alone is not that check. A missing log file is reported as `missing (FileNotFound)`
 by `jails` and is not a failure. See [log watching](../architecture/log-watching.md)

@@ -90,7 +90,7 @@ file**. Deleting it discards every ban, every read position and the history.
 | `RetryGenerationMismatch` | A jail's source, filter profile or policy differs from what the state was saved with. The daemon also logs `source/profile or policy differs from saved state`. | Restore the previous source configuration and SSH executable layout, then restart. |
 | `SourceGenerationMismatch` | A saved source belongs to a different jail or source definition than the configured one. | Restore the source configuration the state was written with. |
 | `UnsupportedSchema` | The state was written by a newer release than this executable. | Run the release that wrote it, or [roll back](upgrading.md#roll-back) with the backup the upgrade kept. |
-| `NativeStateMigrationRequired` | The state file is the v0.3.0 binary format. | There is no converter. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
+| `NativeStateMigrationRequired` | The state file is in a retired binary format that no supported release writes. | There is no converter; start from a fresh state. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
 | `CorruptDatabase` | The file is not empty and is not an SQLite database. | Check `state_file` points at the right file. Restore from a backup. |
 | `ForeignDatabase` | The file is an SQLite database that fail2zig did not create. | Check `state_file` points at the right file. |
 | `schema N migration refused: backup <file> already exists` | An earlier upgrade left its backup in place. | Keep it if it is the only copy of earlier state; otherwise move it aside and restart. See [upgrading](upgrading.md). |

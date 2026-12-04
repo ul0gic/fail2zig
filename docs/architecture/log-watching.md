@@ -42,7 +42,7 @@ actual read/search permissions under the service identity.
 
 ### Malformed file encoding
 
-Starting in 0.4.3, file ingestion replaces invalid encoding bytes and continues
+File ingestion replaces invalid encoding bytes and continues
 processing, preserving source progress and reporting replacements. This prevents
 malformed encoding from stalling affected file ingestion. It does not relax the
 selected timestamp contract or turn every repaired line into a matching event.
@@ -80,7 +80,7 @@ journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 ```
 
 An explicit list is an exact origin profile. When it is omitted for a built-in SSH
-jail, fail2zig 0.4.1 and later discover available executables from a bounded catalog
+jail, fail2zig discovers available executables from a bounded catalog
 of standard SSH paths, verifying ownership, permissions and supported symlinks.
 Custom journal rules still require an explicit nonempty profile. Check the executable
 locations and origin policy for your host.

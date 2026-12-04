@@ -376,11 +376,16 @@ getting banned. Add well-known transactional mail provider IP ranges to
 **What it matches:** Dovecot IMAP and POP3 authentication failures. Covers:
 `imap-login: Disconnected (auth failed)`, `pop3-login: Disconnected (auth failed)`,
 and PAM authentication failures. A disconnect without authentication attempts is
-not one of the built-in failure patterns. IMAP and POP3 login messages use
-the comma-separated `rip=` field. PAM worker messages use the address after
-the user name in `pam(user,address)` or `pam(user,address,<session>)`. The
-login log format must emit a nonempty `rip` from Dovecot's `remote_ip` for
-each event used for enforcement. Dovecot omits empty elements. If a custom
+not one of the built-in failure patterns.
+
+The address comes from one of two places:
+
+- IMAP and POP3 login messages use the comma-separated `rip=` field.
+- PAM worker messages use the address after the user name in `pam(user,address)` or
+  `pam(user,address,<session>)`.
+
+The login log format must emit a nonempty `rip` from Dovecot's `remote_ip` for each
+event used for enforcement. Dovecot omits empty elements. If a custom
 layout omits the real address and prints unescaped user text in its place,
 the resulting line can be indistinguishable from one with a genuine peer.
 That layout is unqualified. [Dovecot login log format](https://doc.dovecot.org/latest/core/summaries/settings.html#login_log_format_elements)
@@ -606,9 +611,8 @@ with `source = "file"` and `timestamp = "iso8601"`. Syslog, stdout and journal
 envelopes are outside this integration.
 
 **Qualified deployment:** PortSentry v2.0.7 on Debian 13 with IPv4/IPv6 nftables
-bans, expiry and restored connectivity. `--connect` was qualified in 0.4.3;
-`--stealth -m pcap -i <interface>` (TCP SYN, FIN, NULL and XMAS scans, and UDP)
-in 0.4.7. Legacy 1.2 and other 2.x versions stay unqualified. Automatic bans
+bans, expiry and restored connectivity, in `--connect` mode and in
+`--stealth -m pcap -i <interface>` mode (TCP SYN, FIN, NULL and XMAS scans, and UDP). Legacy 1.2 and other 2.x versions stay unqualified. Automatic bans
 cover the source across host ports and protocols.
 
 Follow the [PortSentry setup guide](../guides/portsentry.md) for the sensor settings,

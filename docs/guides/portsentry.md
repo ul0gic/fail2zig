@@ -9,8 +9,7 @@ last_verified: 2026-10-22
 
 PortSentry detects connections to selected unused ports. fail2zig reads its
 history file and owns the resulting ban policy, durable state and firewall enforcement.
-Run the sensor with response actions disabled so there is one ban owner. The
-integration arrived in 0.4.3; stealth and UDP detection were qualified in 0.4.7.
+Run the sensor with response actions disabled so there is one ban owner.
 
 ## Qualified scope
 

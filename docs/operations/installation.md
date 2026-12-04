@@ -22,15 +22,26 @@ the latest release unless `FAIL2ZIG_VERSION` is set, downloads the executable,
 support files and `SHA256SUMS`, and verifies every file it installs. It creates a
 non-login `fail2zig` service account, preserves existing configuration, installs
 the unit and man pages, and refuses active state writers or a legacy binary state
-file. It refuses while `fail2zig.service` is active, while any process runs the
-installed `<prefix>/bin/fail2zig`, while any process holds the state file or
-its `-wal` or `-shm` open, or, once the `fail2zig` account exists, while any
-process in the installer's mount namespace runs as that account's uid. A
-container process that runs with the same uid in its own mount namespace does
-not block the install; when the installer cannot read a matching process's mount
-namespace, it refuses. It names the unit or PID; stop that service or
-process and run it again. It does not recursively change state ownership. To use
-a locally built binary, run `sudo scripts/install.sh --local-bin zig-out/bin` from the checkout.
+file. It does not recursively change state ownership.
+
+It refuses to install while:
+
+- `fail2zig.service` is active;
+- any process runs the installed `<prefix>/bin/fail2zig`;
+- any process holds the state file or its `-wal` or `-shm` open;
+- once the `fail2zig` account exists, any process in the installer's mount namespace
+  runs as that account's uid.
+
+A container process that runs with the same uid in its own mount namespace does not
+block the install; when the installer cannot read a matching process's mount
+namespace, it refuses. It names the unit or PID; stop that service or process and run
+it again.
+
+To use a locally built binary, run this from the checkout:
+
+```bash
+sudo scripts/install.sh --local-bin zig-out/bin
+```
 
 Run as root, the installer stages and verifies the release in a new directory
 under `$TMPDIR`, or `/tmp` when `TMPDIR` is unset. It refuses to stage unless
@@ -134,17 +145,15 @@ Each release provides one combined daemon/admin executable per target:
 | Target | Qualification |
 |---|---|
 | `x86_64-linux-musl` | Selected live Debian 13 qualification; isolated Ubuntu 24.04 SSH log-source checks do not establish full platform support |
-| `aarch64-linux-musl` | Cross-build, static inspection and QEMU smoke |
+| `aarch64-linux-musl` | Cross-build and static inspection; not run |
 
-Releases up to v0.4.11 also shipped `arm-linux-musleabihf`, `mips-linux-musleabi`
-and `mipsel-linux-musleabi`; later releases do not. On any other architecture the
-installer stops before changing anything:
+On any other architecture the installer stops before changing anything:
 
 ```text
 unsupported architecture: armv7l. fail2zig is built for x86_64 and aarch64 only; nothing was installed
 ```
 
-Emulated checks do not qualify real hardware or kernel enforcement. Journal input
+The AArch64 checks do not qualify real hardware or kernel enforcement. Journal input
 requires `journalctl`; iptables and ipset backends require their host tools.
 
 ## Manual installation
@@ -213,34 +222,50 @@ and the [runtime architecture](../architecture.md) for the full boundary.
 ## Custom state directory under systemd
 
 Changing `[global] state_file` changes the database path the daemon opens. It does
-not change the service's filesystem access. The shipped unit uses
-`ProtectSystem=strict`, with explicit `ReadWritePaths` entries for
-`/var/lib/fail2zig` and `/run/fail2zig`. A custom persistent parent outside its
-writable exceptions can therefore fail with `ReadOnlyFileSystem` even when an
-administrator can write there from a shell. `PrivateTmp` still provides writable
-private temporary directories. Its inherited
-`StateDirectory=fail2zig` also makes systemd create `/var/lib/fail2zig` before the
-daemon starts. That directory appearing does not mean the daemon ignored the
-configured path. The daemon reads `state_file` and `socket_path` only from the
-configuration, and the administrative commands use the configured `socket_path`
-when `--socket` is not given. Granting the service write access to a directory is
-the administrator's decision: neither the daemon nor the installer edits the unit.
-When the grant is missing, startup names the directory and points to this section,
-and the installer prints the complete override for your configuration.
-A directory under `/run` is granted with `RuntimeDirectory=<name below /run>`, because
-`/run` is emptied at boot and systemd creates the directory at every start, as it does
-for `/run/fail2zig`; any other directory is granted with `ReadWritePaths=` and must
-exist before the service starts.
+not change what the service may write. The shipped unit uses `ProtectSystem=strict`
+and allows writes only where it says so:
+
+- `ReadWritePaths` grants `/var/lib/fail2zig` and `/run/fail2zig`. A custom
+  persistent parent outside them can fail with `ReadOnlyFileSystem`, even when an
+  administrator can write there from a shell.
+- `PrivateTmp` still provides writable private temporary directories.
+- The inherited `StateDirectory=fail2zig` makes systemd create `/var/lib/fail2zig`
+  before the daemon starts. That directory appearing does not mean the daemon
+  ignored the configured path.
+
+The daemon reads `state_file` and `socket_path` only from the configuration, and
+the administrative commands use the configured `socket_path` when `--socket` is
+not given.
+
+Granting the service write access to a directory is the administrator's decision:
+neither the daemon nor the installer edits the unit. When the grant is missing,
+startup names the directory and points to this section, and the installer prints
+the complete override for your configuration. The grant depends on where the
+directory is:
+
+- A directory under `/run` is granted with `RuntimeDirectory=<name below /run>`.
+  `/run` is emptied at boot, so systemd creates the directory at every start, as
+  it does for `/run/fail2zig`.
+- Any other directory is granted with `ReadWritePaths=` and must exist before the
+  service starts.
+
+### Example: move state to /srv
 
 This example relocates native SQLite state to `/srv/fail2zig-state/state.bin`,
 keeping the shipped socket path. It assumes the installed service runs as
-`fail2zig:fail2zig`; inspect `sudo systemctl cat fail2zig.service` and
-`sudo systemctl show fail2zig.service -p User -p Group -p ExecStart` first, and
-adapt the exact owner/group if your installation differs. The installer accepts
-a custom `state_file` and `socket_path`: it reads them from the configuration with
-the new executable, applies its usual ownership and safety checks to that state
-path, and, when the unit does not yet grant the directories, ends with a "Before
-starting" notice giving the override below. It never writes the override itself.
+`fail2zig:fail2zig`. Inspect the unit first, and adapt the exact owner and group if
+your installation differs:
+
+```bash
+sudo systemctl cat fail2zig.service
+sudo systemctl show fail2zig.service -p User -p Group -p ExecStart
+```
+
+The installer accepts a custom `state_file` and `socket_path`. It reads them from
+the configuration with the new executable and applies its usual ownership and
+safety checks to that state path. When the unit does not yet grant the
+directories, it ends with a "Before starting" notice giving the override below.
+It never writes the override itself.
 
 1. Stop the service and every other daemon, migration or repair process that can
    write this state. Keep them stopped until the configuration and unit agree.
@@ -365,11 +390,14 @@ An in-place upgrade on the same state directory is unaffected.
 ## Host firewall reloads
 
 A reload of the host firewall that removes the daemon's table does not need a fail2zig
-restart. Debian's stock `/etc/nftables.conf` starts with `flush ruleset`, so
-`systemctl reload nftables` and `systemctl restart nftables` delete every table, including
-the daemon's `f2z_<hash>`. `systemctl stop nftables` (which runs `nft flush ruleset`),
-`nft delete table inet f2z_<hash>` and `nft destroy table inet f2z_<hash>` have the same
-effect. The daemon sees the change in the nftables event stream, audits the
+restart. These commands delete the daemon's table `f2z_<hash>`:
+
+- `systemctl reload nftables` and `systemctl restart nftables`, because Debian's stock
+  `/etc/nftables.conf` starts with `flush ruleset`, which deletes every table;
+- `systemctl stop nftables`, which runs `nft flush ruleset`;
+- `nft delete table inet f2z_<hash>` and `nft destroy table inet f2z_<hash>`.
+
+The daemon sees the change in the nftables event stream, audits the
 table, finds it gone, installs it again and replays every live ban from its state
 database. Until the first audit of the new table, `fail2zig status` reports protection
 `unknown` with cause `InstallationLost`; then the cause clears and the confirmed counts
@@ -395,13 +423,18 @@ executable, configuration and a coherent backup of the native database with its
 WAL/SHM siblings. An older binary cannot read newer checkpoint and marker data.
 Rollback requires the matching backup and binary, not an executable swap.
 
-v0.4.7 is the minimum supported upgrade source. The first start of this release
-upgrades a state last written by v0.4.9 (schema 28) to schema 29 in place. A state
-last written by v0.4.8 (schema 26) first takes the step to schema 28, and one
-written by v0.4.7 (schema 25) the steps to 26 and 28. Schema 29 drops the table
-that kept one row for every log line read and adds the counters the state-file
-page budget reads. States last written by v0.4.6 or earlier are not a supported
-upgrade path; upgrade them through v0.4.7 first, or start from a fresh state.
+The first start of this release upgrades older state in place:
+
+| State last written by | Steps                   |
+| --------------------- | ----------------------- |
+| v0.4.9 (schema 28)    | To 29                   |
+| v0.4.8 (schema 26)    | To 28, then 29          |
+| v0.4.7 (schema 25)    | To 26, then 28, then 29 |
+
+Schema 29 drops the table that kept one row for every log line read and adds the
+counters the state-file page budget reads. v0.4.7 is the oldest release that
+upgrades; a state last written by an earlier release cannot be upgraded, so start
+from a fresh state.
 
 - Before each change it writes a coherent, verified copy of the database to a
   backup. It needs free space of twice the database size plus 32 MiB, and refuses
@@ -467,9 +500,8 @@ also leaves installed rules in the kernel with their timeouts; run
 The installer changes ownership only for the configured native SQLite state path
 and refuses active writers, unsafe state directories and legacy binary state. Follow the
 [state upgrade boundary](migration-continuity.md#upgrading-fail2zig-state) before
-replacing an installation; never delete state to bypass a refusal. Released
-v0.3.0 binary state has no automatic converter, and releases before v0.4.7 are not
-an upgrade source: upgrade them through v0.4.7 first, or start from a fresh state.
+replacing an installation; never delete state to bypass a refusal. Releases
+before v0.4.7 are not an upgrade source: start from a fresh state.
 
 ## Daemon log file and rotation
 

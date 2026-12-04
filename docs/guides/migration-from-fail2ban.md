@@ -10,8 +10,6 @@ last_verified: 2026-11-16
 fail2ban configuration inspection and state migration are separate operations.
 Review supported protection before switching: a matching filter name does not
 prove equivalent detection, and unsupported enabled protection blocks activation.
-Legacy fail2zig 0.3.0 binary state has no converter; see the
-[upgrade guide](upgrading.md).
 
 ## Before you start
 
@@ -22,8 +20,8 @@ The legacy same-named Fail2ban `portsentry` filter does not map to the new
 PortSentry v2.0.7 history integration. Set it up separately using the
 [qualified recipe](portsentry.md). Upgrading an existing native fail2zig
 installation follows the [upgrade guide](upgrading.md).
-Selected live qualification used Debian 13 x86_64; other release architectures
-have build/static/QEMU smoke evidence. Ubuntu and non-x86 hardware enforcement
+Selected live qualification used Debian 13 x86_64; the AArch64 release is cross-built
+and statically inspected but never run. Ubuntu and non-x86 hardware enforcement
 remain untested. A kernel version alone does not establish support.
 
 Journal input needs journald and journalctl. nftables uses direct netlink;
@@ -77,8 +75,7 @@ gives exact keys and inheritance.
 
 ## Migration workflow
 
-This workflow accepts supported **fail2ban schema-4 SQLite** input. It does not convert
-fail2zig v0.3.0 binary state. For an existing native database's service-account transition,
+This workflow accepts supported **fail2ban schema-4 SQLite** input. For an existing native database's service-account transition,
 follow [upgrading fail2zig state](upgrading.md).
 
 The offline preparation commands never touch the running fail2ban service, its database or
@@ -265,22 +262,31 @@ The rollback is journaled under the same run in two phases:
 
 1. **Restore the source.** The recovery point `recovery-point-<run16>.sqlite3` in the staging
    directory is validated against the plan's snapshot, and the live source database is
-   fingerprinted through the SQLite backup API (WAL-aware). A recovery-point or source
-   fingerprint mismatch finishes the step as `rollback_failed` with nothing written (exit 4).
-   Environment failures (unreadable recovery point or source, no space, a failed rename
-   after which the original is put back) are `operational_failure`, exit 1, and the run stays
-   resumable. A failure to write or sync `restoring-<run16>` (no space, a quota, an I/O
-   error) also happens before the original moves: the command exits 1, leaves the step open
-   with no outcome recorded, and a rerun repeats the restore. Otherwise the post-cutover
-   deltas are carried back: native bans into
-   `bans`/`bips`, released or expired staged owners removed from `bips`, and scopes with
-   protocol or port restrictions reported as `unsupported`. The derived database is written
-   beside the source, fsync'd and given the original's owner and mode, and its SHA-256 is
-   written to `restoring-<run16>` in the staging directory. The original then moves to
-   `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm` siblings (nothing is
-   deleted); the derived file is renamed into place and the source directory is synced; the
-   marker `restored-<run16>` in the staging directory then records the completed swap. Each
-   staging file is fsync'd together with the staging directory, so both survive a power loss.
+   fingerprinted through the SQLite backup API (WAL-aware). Failures end the step this way:
+
+   - A recovery-point or source fingerprint mismatch finishes the step as `rollback_failed`
+     with nothing written (exit 4).
+   - Environment failures (unreadable recovery point or source, no space, a failed rename
+     after which the original is put back) are `operational_failure`, exit 1, and the run
+     stays resumable.
+   - A failure to write or sync `restoring-<run16>` (no space, a quota, an I/O error) also
+     happens before the original moves: the command exits 1, leaves the step open with no
+     outcome recorded, and a rerun repeats the restore.
+
+   Otherwise the post-cutover deltas are carried back: native bans into `bans`/`bips`,
+   released or expired staged owners removed from `bips`, and scopes with protocol or port
+   restrictions reported as `unsupported`. The swap then runs in order:
+
+   1. The derived database is written beside the source, fsync'd and given the original's
+      owner and mode, and its SHA-256 is written to `restoring-<run16>` in the staging
+      directory.
+   2. The original moves to `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm`
+      siblings (nothing is deleted).
+   3. The derived file is renamed into place and the source directory is synced.
+   4. The marker `restored-<run16>` in the staging directory records the completed swap.
+
+   Each staging file is fsync'd together with the staging directory, so both survive a
+   power loss.
    The command then exits 3 and prints the next command. If the marker cannot be written
    after the swap, the command exits 5 with the step open; a rerun finds the source matching
    `restoring-<run16>` and writes the marker.

@@ -118,14 +118,14 @@ state inspection alone does not test every surrounding routing/firewall rule.
 
 ## Release evidence
 
-The 0.4.0 Debian 13 x86_64 baseline covered all three backends. The 0.4.2
+Live checks on Debian 13 x86_64 cover all three backends. The
 observation path received isolated nftables and iptables checks; live ipset
 observation and end-to-end packet reachability remain unqualified. The 0.4.8
 campaign on `f2z-target` (Debian 13, kernel 6.12, nftables, 8 vCPU, 16 GiB)
 measured a cold restart with 65,536 installed bans reaching readiness in 373 s,
 idle at 12 % of one core at that size and 3.5 % with 20,000 bans, and a healthy
 stop of about one second; these are measurements on that host, not guarantees.
-The ARM64 artifact has build/static/QEMU smoke evidence, not live hardware
+The ARM64 artifact is cross-built and statically inspected but never run, so it has no live hardware
 enforcement qualification. See the
 [release notes](../../RELEASE_NOTES.md)
 and [migration verification](../guides/migration-from-fail2ban.md#verify-protection).

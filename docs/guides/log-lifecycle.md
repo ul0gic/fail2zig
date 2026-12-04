@@ -184,16 +184,22 @@ relying on `reload`, which is not a confirmed way to clear the pause.
 | `paused (cause)`  | Status gives the cause and the command for a repairable loss. A changed prefix requires investigation. For a [refused path](#refused-paths), fix the path and restart the daemon. |
 | `broken (cause)`  | The source failed; the cause in parentheses names why.                         |
 
-`status` adds `Sources: N unhealthy`, one `Paused:` block per paused source with
-its repair command or an explanation, a `Waiting:` or `Broken:` row with the cause for a jail whose
-source is unhealthy but not paused, a `Missing:` row per configured path with no file, a
-`Limited:` row per glob with files left unread, and a
-`Loss events:` row for every source that resumed
-under `restart`, including after a changed prefix. `--details` lists each retained event, newest first, up to 256
-per source. In JSON, `paused_sources` counts the paused sources and `sources[]`
+`status` adds `Sources: N unhealthy` and these rows:
+
+- one `Paused:` block per paused source, with its repair command or an explanation;
+- a `Waiting:` or `Broken:` row with the cause, for a jail whose source is unhealthy but
+  not paused;
+- a `Missing:` row per configured path with no file;
+- a `Limited:` row per glob with files left unread;
+- a `Loss events:` row for every source that resumed under `restart`, including after a
+  changed prefix. `--details` lists each retained event, newest first, up to 256 per
+  source.
+
+In JSON, `paused_sources` counts the paused sources and `sources[]`
 carries, per source, `state`, `cause`, `loss_reason`, `inode`, `committed_offset`,
-`observed_size`, `repair`, `loss_events` and `last_loss`. A reading source with
-oversized rejections also appears here. Its `oversized_rejections` count is saved
+`observed_size`, `repair`, `loss_events` and `last_loss`.
+
+A reading source with oversized rejections also appears here. Its `oversized_rejections` count is saved
 with its cursor. Table output shows positive counts under `Oversized:`. Plain
 output reports the count on a `source_rejections` line. Retiring the file cursor
 also retires its count. Use

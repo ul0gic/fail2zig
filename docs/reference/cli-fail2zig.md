@@ -8,7 +8,7 @@ last_verified: 2026-10-22
 ---
 
 One executable contains the daemon, administration, rule testing and migration tools.
-Use `fail2zig <command>`; the separate `fail2zig-client` executable was retired in 0.4.0.
+Use `fail2zig <command>`.
 For status, bans, exclusions, history and reload, see the [administration reference](cli-fail2zig-client.md).
 
 ## Run the daemon
@@ -141,8 +141,7 @@ phases. Every subcommand takes `--output json|table`, default `json`.
 `--run-id` is the 64-digit hexadecimal id that `cutover` prints. Without
 `--socket`, the configured `socket_path` is used.
 
-The input is supported fail2ban schema-4 SQLite; fail2zig 0.3.0 binary state is
-not converted. Follow the [migration guide](../guides/migration-from-fail2ban.md)
+The input is supported fail2ban schema-4 SQLite. Follow the [migration guide](../guides/migration-from-fail2ban.md)
 for ownership, continuity, activation and rollback requirements.
 
 ## Signals and service readiness

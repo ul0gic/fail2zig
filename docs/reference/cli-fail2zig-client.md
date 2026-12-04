@@ -7,9 +7,7 @@ audience: operator
 last_verified: 2026-11-16
 ---
 
-Administration uses the same `fail2zig` executable as the daemon. The separate
-`fail2zig-client` was used before v0.4.0; those releases and their Git tags are
-retired. See the [changelog](../../CHANGELOG.md) for the old release history.
+Administration uses the same `fail2zig` executable as the daemon.
 
 ## Synopsis
 
@@ -48,13 +46,17 @@ The socket is mode `0660`, and the caller is identified through `SO_PEERCRED`.
 | Member of the service/monitor group | `status`, `jails`, `stats`, `version`, the redacted `config` and `ignore list` with addresses redacted. |
 
 Group membership alone does not grant ban, unban, ignore or reload authority, and
-it does not show ban lists, history or the firewall inventory. The shipped service uses `fail2zig:fail2zig`; the installer supports a
-custom group. The same group can read `/etc/fail2zig/config.toml` (mode `0640`,
+it does not show ban lists, history or the firewall inventory. The shipped service
+uses `fail2zig:fail2zig`; the installer supports a custom group.
+
+The same group can read `/etc/fail2zig/config.toml` (mode `0640`,
 group `fail2zig`), so the redaction in `config` and `ignore list` does not hide
 configured paths and addresses from its members. Add to the group only people you
 trust with the whole configuration, and run read-only monitoring tools under a
 separate account outside it, for example one that reads the
-[Prometheus endpoint](#prometheus-and-http-alternatives). `ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls,
+[Prometheus endpoint](#prometheus-and-http-alternatives).
+
+`ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls,
 `history reset`, `reload`, `firewall withdraw` and the online `repair-source` each
 write an `audit` line to the daemon log with the command, target, caller UID,
 outcome and `request=<id>`. A request answered `pending` writes a second line with
@@ -134,91 +136,116 @@ states. Inspect storage and enforcement causes when the daemon is degraded.
 Check protection knowledge age, pending bans and overdue removals. A stale or
 degraded status is not confirmation of current kernel protection.
 
+### Effective configuration
+
 `config --output json` returns an object with `jails` and `global`. Each `jails`
 entry is the jail's effective policy after defaults and overrides: `name`,
 `enabled`, `filter`, `source`, `logpath`, `maxretry`, `findtime` and `bantime`,
 `bantime_permanent`, `banaction`, `ignoreip`, `history_max_matches` and
-`history_max_matches_inherited`. `findtime` and `bantime` are whole seconds, so
-`bantime = "1h30m"` reads `5400`; a permanent ban time reads `bantime` `0` with
-`bantime_permanent` `true`. `banaction` is the enforcing backend or `log-only`.
+`history_max_matches_inherited`.
 
-`status` table output adds `State file: <bytes> (<pages> pages of <max_pages>)`,
-where `<max_pages>` is SQLite's limit of 278,528 pages, `Used pages: <used_pages> of
-<pages> allocated` (pages in use, excluding the free pages the file keeps for reuse;
-new work waits when these, plus the pages owed to admitted work, reach 262,144) and `Tracking pool: <tracked> of <limit> tracked,
-<banned> of <limit> banned` against the shared pool of 65,536 tracked addresses
-and 65,536 live bans. A paused file source appears as a `Paused:` block with the
-jail, path and cause. For a repairable loss it includes the exact `repair-source`
-command. For a changed prefix it explains that repair does not apply. A continuity loss under
-`on_truncation = "refuse"` keeps the cause `ResumeLost` and adds the reason the
-daemon detected, `truncated`, `prefix_changed` or `replaced`, for example
-`Paused: sshd /var/log/auth.log (ResumeLost: prefix_changed)`; any other pause
-shows no reason. In JSON each `sources` entry carries `loss_reason` (one of those
-three, or `null`) after `cause`. A listed source with a cursor reports its
-`oversized_rejections` count. A positive count also lists a healthy source.
-Plain output adds a `source_rejections` line with the jail, kind, path or `-`,
-inode or `-` and count. Plain output prints one tab-separated `source`
-line per listed source: jail, kind, path or `-`, state, cause or `-`,
-`on_truncation` or `-`, loss event count, latest loss `wall_us` or `-`, latest
-loss committed offset or `-`, and `loss_reason` or `-`. A source that resumed
-under `on_truncation = "restart"` shows a `Loss events:` row, and `--details`
-lists each retained event. A source that is unhealthy but not paused appears as a
-`Waiting:` or `Broken:` row with the jail, source kind and cause, and `Cause:`
-names that error instead of `unknown`. A jail that holds a log line until a DNS
-lookup for a host name in its allowlist is answered shows a `Waiting:` row with the
-jail, path, `DnsUnresolved`, the resolver's cause and how long the line has been
-held, for example `Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held
-2m)`, where `expired` means the resolver did not reply within the lookup's
-4-second limit; it clears on the first definite or unusable answer and does not
-change `Cause:` or the protection state. A host-name subject is never held, so it
-never shows this row. In JSON this is a `sources` entry with `state` `waiting`,
-`cause` `DnsUnresolved`, `resolver_cause` (`expired`, `timeout`, `unavailable`,
-`server`, `incomplete` or `truncated`) and `held_ms`; plain output adds a
-`source_dns_hold` line with the jail, path, resolver cause and `held_ms`
-([DNS and timezone data](config.md#dns-and-timezone-data)). JSON adds `state_file_bytes`, `state_file_pages`,
-`state_file_max_pages`, `state_file_used_pages`, `pool_tracked`, `pool_banned`, `pool_tracking_limit`,
-`pool_ban_limit`, `paused_sources` and a `sources` array. Use
-`status --output json`; there is no `--json` flag.
+- `findtime` and `bantime` are whole seconds, so `bantime = "1h30m"` reads `5400`.
+- A permanent ban time reads `bantime` `0` with `bantime_permanent` `true`.
+- `banaction` is the enforcing backend or `log-only`.
 
-If the daemon could not read the host's addresses for `ignoreself` at start,
-`status` shows `Host addresses: unreadable (<cause>); retrying` until a retry or
-a reload reads them. JSON adds `host_addresses` (`read` or `unreadable`) and
-`host_addresses_cause` (the error name, or `null` once a read has succeeded)
-([configuration reference](config.md#self-exclusion)).
+### What `status` shows
 
-A configured log path or glob with no file shows as a `Missing:` row with its jail
-and path; JSON and plain output add `missing_sources`. It is an availability
-notice, not a paused source, and the row clears when a matching file appears.
+Table output adds three capacity lines:
 
-A glob that matches more files than the jail has places for (8 per jail) shows as
-a `Limited:` row with its jail, pattern and the number of matching files left
-unread, for example `Limited: nginx /var/log/nginx/*.access.log (SourceLimit: 3
-unread)`. The jail keeps reading the files it has, its source health stays `ok`
-and the protection state does not change; the row clears when places free up or
-the matches fall back within the limit. In JSON this is a `sources` entry with
-`state` `limited`, `cause` `SourceLimit` and `unread_files`; plain output prints
-it as a `source` line with state `limited` and adds a `source_limited` line with
-the jail, pattern and unread count ([glob limits](config.md#glob-limits)).
+- `State file: <bytes> (<pages> pages of <max_pages>)`, where `<max_pages>` is SQLite's
+  limit of 278,528 pages.
+- `Used pages: <used_pages> of <pages> allocated`: pages in use, excluding the free
+  pages the file keeps for reuse. New work waits when these, plus the pages owed to
+  admitted work, reach 262,144.
+- `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned`, against
+  the shared pool of 65,536 tracked addresses and 65,536 live bans.
+
+A source that needs attention gets its own row:
+
+- `Paused:` A paused file source, with the jail, path and cause. For a repairable loss
+  it includes the exact `repair-source` command; for a changed prefix it explains that
+  repair does not apply. A continuity loss under `on_truncation = "refuse"` keeps the
+  cause `ResumeLost` and adds the reason the daemon detected, `truncated`,
+  `prefix_changed` or `replaced`, for example
+  `Paused: sshd /var/log/auth.log (ResumeLost: prefix_changed)`; any other pause shows
+  no reason.
+- `Loss events:` A source that resumed under `on_truncation = "restart"`; `--details`
+  lists each retained event.
+- `Waiting:` or `Broken:` A source that is unhealthy but not paused, with the jail,
+  source kind and cause. `Cause:` names that error instead of `unknown`.
+- `Waiting:` with `DnsUnresolved` A jail that holds a log line until a DNS lookup for a
+  host name in its allowlist is answered, with the jail, path, the resolver's cause and
+  how long the line has been held, for example
+  `Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held 2m)`. `expired` means
+  the resolver did not reply within the lookup's 4-second limit. The row clears on the
+  first definite or unusable answer and does not change `Cause:` or the protection
+  state. A host-name subject is never held, so it never shows this row
+  ([DNS and timezone data](config.md#dns-and-timezone-data)).
+- `Missing:` A configured log path or glob with no file, with its jail and path. It is
+  an availability notice, not a paused source, and the row clears when a matching file
+  appears.
+- `Limited:` A glob that matches more files than the jail has places for (8 per jail),
+  with its jail, pattern and the number of matching files left unread, for example
+  `Limited: nginx /var/log/nginx/*.access.log (SourceLimit: 3 unread)`. The jail keeps
+  reading the files it has, its source health stays `ok` and the protection state does
+  not change; the row clears when places free up or the matches fall back within the
+  limit ([glob limits](config.md#glob-limits)).
+
+If the daemon could not read the host's addresses for `ignoreself` at start, `status`
+shows `Host addresses: unreadable (<cause>); retrying` until a retry or a reload reads
+them ([configuration reference](config.md#self-exclusion)).
+
+### `status` in JSON and plain output
+
+Use `status --output json`; there is no `--json` flag. JSON adds `state_file_bytes`,
+`state_file_pages`, `state_file_max_pages`, `state_file_used_pages`, `pool_tracked`,
+`pool_banned`, `pool_tracking_limit`, `pool_ban_limit`, `paused_sources` and a `sources`
+array.
+
+- Each `sources` entry carries `loss_reason` (`truncated`, `prefix_changed`,
+  `replaced` or `null`) after `cause`.
+- A listed source with a cursor reports its `oversized_rejections` count. A positive
+  count also lists a healthy source.
+- A DNS hold is a `sources` entry with `state` `waiting`, `cause` `DnsUnresolved`,
+  `resolver_cause` (`expired`, `timeout`, `unavailable`, `server`, `incomplete` or
+  `truncated`) and `held_ms`.
+- A glob limit is a `sources` entry with `state` `limited`, `cause` `SourceLimit` and
+  `unread_files`.
+- Missing paths add `missing_sources`, in JSON and plain output.
+- The host address read adds `host_addresses` (`read` or `unreadable`) and
+  `host_addresses_cause` (the error name, or `null` once a read has succeeded).
+
+Plain output prints one tab-separated `source` line per listed source: jail, kind, path
+or `-`, state, cause or `-`, `on_truncation` or `-`, loss event count, latest loss
+`wall_us` or `-`, latest loss committed offset or `-`, and `loss_reason` or `-`. It
+also adds:
+
+- a `source_rejections` line with the jail, kind, path or `-`, inode or `-` and count;
+- a `source_dns_hold` line with the jail, path, resolver cause and `held_ms`;
+- a `source` line with state `limited` and a `source_limited` line with the jail,
+  pattern and unread count, for a glob limit.
+
+### Source health in `jails`
 
 `jails` shows SOURCE HEALTH per jail: `ok`, `missing (FileNotFound)`,
-`waiting (<cause>)`, `paused (<cause>)` or `broken (<cause>)`. `missing` is a
-healthy state: the log is absent and reading resumes when it appears. `waiting
-(RetryCapacity)` means the jail is waiting for room in the tracking pool and
-resumes as room frees. `waiting (StorageCapacity)` means the state file has reached
-its page capacity: the source keeps its position without pausing, rules stay
-enforced, and reading resumes by itself when room returns. `waiting
-(DnsUnresolved: <resolver cause>, held <age>)` means the jail holds a log line until
-a DNS lookup for an allowlist host name is answered; JSON adds `dns_held`,
-`dns_cause` and `dns_held_ms`, and plain output keeps its 11 columns. For a
-journal source, `broken (<cause>; exit=<code>)` or `broken (<cause>; signal=<number>)`
-names how `journalctl` failed, with `; stderr` when it wrote to standard error;
-JSON carries `source_exit_code`, `source_signal` and `source_stderr_present`. A
-healthy journal source whose latest `journalctl` run exited 0 but wrote to
-standard error stays `ok` with `source_stderr_present` `true`; the text itself is
-never shown ([journal reader](config.md#source-and-time-contracts)). In `jails`, MODE is configured enforcement and PROTECTION
-is observed protection. A plain-output ban count of `-` is unknown; `0` means
-known empty. See the [log file lifecycle](../guides/log-lifecycle.md) for the
-source states.
+`waiting (<cause>)`, `paused (<cause>)` or `broken (<cause>)`.
+
+| SOURCE HEALTH | Meaning |
+| --- | --- |
+| `missing (FileNotFound)` | A healthy state: the log is absent and reading resumes when it appears. |
+| `waiting (RetryCapacity)` | The jail is waiting for room in the tracking pool and resumes as room frees. |
+| `waiting (StorageCapacity)` | The state file has reached its page capacity: the source keeps its position without pausing, rules stay enforced, and reading resumes by itself when room returns. |
+| `waiting (DnsUnresolved: <resolver cause>, held <age>)` | The jail holds a log line until a DNS lookup for an allowlist host name is answered. JSON adds `dns_held`, `dns_cause` and `dns_held_ms`, and plain output keeps its 11 columns. |
+| `broken (<cause>; exit=<code>)` or `broken (<cause>; signal=<number>)` | For a journal source, how `journalctl` failed, with `; stderr` when it wrote to standard error. JSON carries `source_exit_code`, `source_signal` and `source_stderr_present`. |
+
+A healthy journal source whose latest `journalctl` run exited 0 but wrote to standard
+error stays `ok` with `source_stderr_present` `true`; the text itself is never shown
+([journal reader](config.md#source-and-time-contracts)). In `jails`, MODE is configured
+enforcement and PROTECTION is observed protection. A plain-output ban count of `-` is
+unknown; `0` means known empty. See the [log file lifecycle](../guides/log-lifecycle.md)
+for the source states.
+
+### Storage
 
 `Storage:` in `status` is the storage phase: `starting`, `healthy`, `paused`,
 `recovering` or `intervention`. While storage is paused, `Cause:` names the failure
@@ -240,13 +267,23 @@ cause when it is one of the four above. A source that stops for one of these cau
 resumes after recovery without a restart. A cause that is not retryable outside a
 record batch moves storage to `intervention`, which does not retry.
 
-`--details` expands table output for `status`, `jails`, `stats` and
-`firewall show`. For `stats` and `firewall show` plain and JSON output is
-unchanged; `status --details` also adds the retained loss events to plain and JSON
-output (`loss_events`). On `list` and `history` it adds the matched line in every
-output format, described below. Detailed
-jail output switches to complete stacked blocks on narrow terminals. History
+### Detailed output and `stats`
+
+`--details` expands table output for `status`, `jails`, `stats` and `firewall show`.
+
+- For `stats` and `firewall show` plain and JSON output is unchanged.
+- `status --details` also adds the retained loss events to plain and JSON output
+  (`loss_events`).
+- On `list` and `history` it adds the matched line in every output format, described
+  below.
+
+Detailed jail output switches to complete stacked blocks on narrow terminals. History
 counts retained confirmations, not every ban ever issued.
+
+`stats` reads the worker's published snapshot without requesting a fresh firewall
+inspection or database scan. Show snapshot age separately from firewall readback
+age. Its counters accumulate since daemon start and reset on restart; they are not
+rates or lifetime totals.
 
 ### JSON items
 
@@ -304,11 +341,6 @@ column and as JSON `origin`. `list --origin` keeps only bans of that origin;
 `expired` set to true. History events written before 0.4.8 show `detection`.
 `list --sort` is optional in table, plain and JSON output; it sorts addresses
 numerically, IPv4 before IPv6. Without the flag, listing order is unchanged.
-
-`stats` reads the worker's published snapshot without requesting a fresh firewall
-inspection or database scan. Show snapshot age separately from firewall readback
-age. Its counters accumulate since daemon start and reset on restart; they are not
-rates or lifetime totals.
 
 ## Firewall observation
 
@@ -507,18 +539,29 @@ sudo fail2zig support-bundle
 sudo fail2zig support-bundle --out - --include-addresses > bundle.json
 ```
 
-`support-bundle` writes one redacted JSON file for a bug report: versions, `status`,
-`jails` and `stats` payloads, retained loss events, the effective configuration and
-the SHA-256 of the configuration file, state-file page and per-table sizes, kernel
-readback counts, memory, host basics and the last warnings and errors from the
-daemon log (default 200 lines, at most 2,000). Run it as root; it also works while
-the daemon is stopped. A root run reads only the journal as root and collects
-everything else in a child process running as the `fail2zig` account. Addresses become `v4-<hash>` or `v6-<hash>` unless
-`--include-addresses` is given; path fields and words starting with `/`, other than
-configured log paths, become `<path>`; host names in address fields and this host's
-name become `<host>`; the bundle carries no ban list. Free text such as log lines can
-still contain parts of paths with spaces and other names a message quotes. The
-default output is `./fail2zig-support-<UTC time>.json`, mode 0600, never
+`support-bundle` writes one redacted JSON file for a bug report. It holds:
+
+- versions, and the `status`, `jails` and `stats` payloads;
+- retained loss events;
+- the effective configuration and the SHA-256 of the configuration file;
+- state-file page and per-table sizes, and kernel readback counts;
+- memory and host basics;
+- the last warnings and errors from the daemon log (default 200 lines, at most 2,000).
+
+Run it as root; it also works while the daemon is stopped. A root run reads only the
+journal as root and collects everything else in a child process running as the
+`fail2zig` account.
+
+The bundle is redacted:
+
+- Addresses become `v4-<hash>` or `v6-<hash>` unless `--include-addresses` is given.
+- Path fields and words starting with `/`, other than configured log paths, become
+  `<path>`.
+- Host names in address fields and this host's name become `<host>`.
+- The bundle carries no ban list.
+
+Free text such as log lines can still contain parts of paths with spaces and other
+names a message quotes. The default output is `./fail2zig-support-<UTC time>.json`, mode 0600, never
 overwritten, and appears only once complete. Exit 4 means the bundle was written
 with sections that record an error. Read the file before attaching it. See the
 [support-bundle guide](../operations/support-bundle.md).
@@ -545,8 +588,9 @@ committed. Three outcomes leave work to check:
 
 Text output prints `outcome`, `generation`, `request_id` and one `reason` line per
 reason. `generation` is the generation the daemon is running when it replies.
-These outcome objects, refusals included, are printed on standard output. An
-error that is not a reload outcome, such as `mutation requires root or daemon uid`
+These outcome objects, refusals included, are printed on standard output.
+
+An error that is not a reload outcome, such as `mutation requires root or daemon uid`
 for a caller in the monitor group, is printed on standard error as an error
 object (`{"error":{"code":403,"message":"..."}}` in JSON mode) and exits 1.
 
