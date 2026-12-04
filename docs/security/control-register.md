@@ -193,7 +193,7 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 | Where | [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`docs/reference/config.md`](../reference/config.md) |
 | What you see | The log records the host addresses read at start and any change on reload. |
 | Proven by | [`tests/proofs/ingestion-detection/host-self-exclusion.rb`](../../tests/proofs/ingestion-detection/host-self-exclusion.rb): 5 of 5 cases passed, last run 2026-12-02. |
-| Limits | An address assigned between reloads is excluded only from the next reload ([GUAR-039](guarantees.md#guar-039)). A failed read at start leaves no host address excluded until a retry succeeds ([CTL-093](#ctl-093)). Custom-rule jails do not show host addresses in `ignore list`. |
+| Limits | An address assigned between reloads is excluded only from the next reload ([GUAR-039](guarantees.md#guar-039)). A failed read at start leaves no host address excluded until a retry succeeds ([CTL-093](#ctl-093)). |
 
 ### CTL-093
 

@@ -13,10 +13,30 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
-## Unreleased
+## 0.4.13 — 2026-12-04
+
+**Security fixes from the threat model review, and the model published in `docs/security/`**
+
+A security and fix release. A threat model review of 0.4.12 found the problems
+this release fixes, and the model is now published with each control and how it
+is proven. A log line over 2,048 bytes or a host name that never resolves no longer
+stops a jail, eleven built-in filters take the address only from the service's
+own field, and a slow administrative command no longer stalls the daemon's other
+interfaces. Migration, the installer, the client and the support bundle check
+what they rely on before they act. The state format is unchanged from 0.4.10.
+Some inputs that 0.4.12 accepted are now refused; read
+[Upgrade and compatibility](RELEASE_NOTES.md#upgrade-and-compatibility) before
+upgrading.
 
 ### Security {sec}
 
+- `sources` **A log line over 2,048 bytes no longer pauses its jail.** A file or
+  journal record longer than the 2,048-byte limit paused its source until an
+  operator repaired it, so one web request with a long path could stop a web
+  jail. The record is now skipped without matching, its position is saved past
+  it, and the source keeps detecting. `fail2zig status` counts it in the source's
+  `oversized_rejections`, and a warning names the source and the size. A source
+  still pauses when it cannot tell where the next record starts.
 - `dns` **A host name captured from a log line no longer holds its jail.** A jail
   whose custom rule has `"subject_kind": "hostname"` held each line until the
   resolver gave an address list or said the name does not exist, and read nothing
@@ -28,6 +48,157 @@ Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
   While the resolver is down, such lines produce no ban, and each distinct name
   that cannot be resolved can still delay its jail by up to the 4-second lookup
   limit.
+- `filters` **Eleven built-in filters take the address only from the service's own
+  field.** `apache-auth`, `apache-overflows`, `courier`, `dovecot`, `mysqld-auth`,
+  `named-refused`, `nginx-http-auth`, `nginx-limit-req`, `postfix`, `proftpd` and
+  `vsftpd` searched the line for their field marker, so an address written into a
+  user name, request path or referrer could be taken as the peer. Each now
+  recognises its service's event and reads the peer only from the field the
+  service writes; text after that field is never searched. In Dovecot, Courier
+  and MySQL records, where user text can come before the peer, a repeated marker
+  means the failure does not count. `fail2zig rule-test` shows the peer each line
+  yields.
+- `admin` **A slow administrative command no longer stalls the daemon.** While a
+  command or a reload waited for storage, the daemon's event loop waited with it,
+  so `status`, other commands, the HTTP endpoints and signals were held up. The
+  event loop no longer waits: a command is answered when storage finishes it, or
+  with outcome `pending` (exit 5) at its deadline, 3 seconds for a ban or unban
+  and 2 seconds for a reload. Every reply carries a `request_id`, and the audit
+  log records `outcome=pending` and then the final outcome under the same id.
+- `config` **The configuration file must be a regular file reached without a
+  symbolic link.** Start and reload opened the path like any file, so a link was
+  followed and a FIFO could hold the daemon waiting for a writer. Both now refuse
+  a path that ends in a symbolic link (`ConfigSymlink`) or names something other
+  than a regular file (`ConfigNotRegularFile`), and read the file from the
+  descriptor they checked. At start the daemon prints `config: <path>: symbolic
+  link; refusing to start`; a reload is `rejected`. Point `--config` at the link's
+  target.
+- `config` **The daemon's log file cannot be the state database or a watched
+  log.** `log_target` was left out of the path collision checks, so the daemon
+  could write its log into its own state database or into a log a jail reads. A
+  collision now stops the start with `config: <first> and <second> are the same
+  file; refusing to start`, and a reload that would cause one is `rejected`.
+- `sources` **A watched log that is a symbolic link, or that any user can write,
+  is refused.** A link at a log path was followed to whatever it named, and a log
+  any local user could write was read like any other. The source now opens the
+  log inside its checked directory without following a link at the last
+  component, and refuses a file or directory that every user can write; group
+  write is allowed. The refused source pauses with `LogPathSymlink` or
+  `LogPathWritableByOthers`, the daemon log names the path and a link's target,
+  and other jails keep enforcing.
+- `exclusions` **Custom-rule jails exclude this host's addresses.** A jail built
+  from `rule_files` left the host's own addresses out of its ignore list even
+  with `ignoreself` on, so a custom rule could ban the host. A reload with an
+  unchanged configuration did not read the addresses again, and a failed read at
+  a reload could leave none excluded. Every jail now excludes them unless
+  `ignoreself` is off, every accepted reload reads them again and keeps the last
+  known set when the read fails, and `fail2zig ignore list` shows them with
+  source `self` for custom-rule jails too.
+- `exclusions` **A failed read of this host's addresses at start is retried.** The
+  daemon started with no host address excluded and stayed that way until a reload
+  read them. It now retries from 1 second, doubling to 60 seconds, until a read
+  succeeds. Meanwhile `fail2zig status` shows `Host addresses: unreadable
+  (<cause>); retrying`, and the log records the addresses once they are read.
+- `client` **`fail2zig` checks the daemon's socket before it sends anything.** The
+  client connected to the socket path and sent the request without checking who
+  listened there. It now refuses a symbolic link, a directory not owned by root
+  or the socket's owner or that others can write, and a listener whose kernel
+  credentials are neither the socket owner's nor root's. It prints `refusing
+  socket <path>: <reason>` and sends nothing.
+- `client` **Text from the daemon and the configuration is escaped in client
+  output.** Some `config` fields and daemon error messages reached the terminal
+  as raw bytes, and an error message was copied into JSON output unencoded.
+  Control bytes now print as escapes such as `\x1B` and `\n` in table and plain
+  output, and JSON output encodes them, so it stays valid JSON.
+- `client` **The self-ban guard refuses when it cannot read every host address.**
+  With more than 256 host addresses, addresses that changed during the read or a
+  failed read, `fail2zig ban` checked only the addresses it had read, or none. It
+  now refuses with `error: refusing to ban <target>: host address discovery was
+  incomplete (<cause>)` and exits 1, unless you pass `--force`.
+- `client` **`--timeout` covers the whole command.** The timeout applied to each
+  send and receive, so a daemon that answered slowly, a little at a time, could
+  hold a command well past it. Each request now has one deadline from connect;
+  past it the client prints `Daemon did not respond within <timeout>ms. Check
+  daemon health.` and exits 3.
+- `nftables` **A table of the same name in another family no longer changes the
+  daemon's view.** Kernel change events were matched on table and set name only,
+  so a change to a same-named table in another nftables family counted as a
+  change to the daemon's own `inet` table. Family, table and set must now all
+  match; other events leave status, the ban count and `list` unchanged.
+- `systemd` **The `systemctl status` line no longer shows log paths, and stays
+  current.** The daemon's status line, which every local user can read, named a
+  paused log's path; it stopped changing once the daemon was ready, and a
+  log-only daemon showed `Enforcing`. It is now updated while the daemon runs,
+  reads `Enforcing`, `Log-only`, `Degraded (<cause>)` or `Unknown (<cause>)`, and
+  names paused, broken or waiting sources by jail and cause, never by path.
+- `http` **The HTTP listener closes idle connections on its own timer.** A client
+  that sent nothing was closed only when another client connected, and a burst of
+  connections was accepted, closed and logged until the kernel's queue was empty.
+  An idle client is now closed 5 to 6 seconds after it connects, and the listener
+  accepts at most 16 connections each time it wakes, so a waiting client is still
+  answered after a burst.
+- `state` **A stored source position is used only with the types it was written
+  with.** Fields were converted from SQLite values before their storage type was
+  checked, so a damaged or edited state file could supply a position of another
+  type. A field of the wrong type now stops ingestion with `InvalidRecord` before
+  the source moves.
+- `admin` **Every administrative change writes an audit line.** `firewall
+  withdraw`, `migrate activate` and `migrate rollback` wrote none. They now log,
+  for example, `audit: command="firewall withdraw"`, and every audit line ends
+  with `request=<id>`.
+- `migration` **Migration reads a plan only from a file its user or root owns.**
+  `migrate` commands read the plan from any file, and staging read the fail2ban
+  database snapshot again after the plan had been checked against it. A plan must
+  now be a regular file owned by the user running the command or by root that no
+  one else can write; otherwise the command prints `PlanFileUnsafe` or
+  `NotRegularFile` and stops. Staging imports from the recovery copy whose hash
+  matched the plan. `migrate plan` writes the file with mode 0600, as before.
+- `migration` **Cutover refuses a filter or action that changed after planning.**
+  The plan's filter and action fingerprints were taken apart from the files
+  checked for drift, so a file added after planning, such as a new
+  `filter.d/sshd.local`, went unnoticed. The plan now records every filter and
+  action it classified, absent ones included, and `validate`, the cutover's first
+  step and its staging step refuse any change, for example with `migrate cutover:
+  plan drifted: filter-changed:sshd`, and ask for a new plan. Each fail2ban
+  configuration file must be a regular file of at most 1 MiB, checked on the
+  descriptor that is read.
+- `migration` **Imported bans respect this host's exclusions.** Activation put
+  every imported ban live without checking the destination jail's `ignoreip` and
+  this host's addresses. An excluded ban is now skipped inside the activation
+  transaction, the activation report and `migrate status` list each one under
+  `skipped_excluded` with its reason, and the daemon log counts them.
+- `install` **The installer recognises a running daemon by its executable and
+  state, not its name.** Any process named `fail2zig` stopped the install. It now
+  stops when `fail2zig.service` is active, a process runs the installed
+  executable, a process holds the state file open, or a process in the
+  installer's mount namespace runs as the `fail2zig` account, and the message
+  names the service or the PID.
+- `install` **A root install stages only in root-controlled directories.** A root
+  run now stages only under directories owned by root that others cannot write
+  without the sticky bit, so a `TMPDIR` in a user's home stops it with `staging
+  directory is not owned by root`. A symbolic link or a file that is not regular
+  at a destination is refused before its owner or mode changes.
+- `install` **The installer accepts only release tags and bounds each download.**
+  `--version` and `FAIL2ZIG_VERSION` must have the form `vMAJOR.MINOR.PATCH`, the
+  leading `v` optional. Each file needs exactly one `SHA256SUMS` entry, matched as
+  a literal name. Each download has a size bound and a time bound per attempt,
+  and all staged files together are bounded; the
+  [installation guide](docs/operations/installation.md#download-time-and-size-bounds)
+  lists them. The installer stops before changing anything and names the bound.
+- `diagnostics` **The support bundle collects as the `fail2zig` account and redacts
+  more.** Run as root, `fail2zig support-bundle` read the configuration, state and
+  logs as root and ran `nft` from the caller's `PATH`. Root now reads only the
+  journal; a child process drops to the `fail2zig` account to collect, parse and
+  redact the rest, and `nft --version` runs only from `/usr/sbin/nft`. Words that
+  start with `/` become `<path>` except configured log paths, host names in
+  address fields and this host's name become `<host>`, and warnings from a
+  JSON-format log file are kept. The file is written as `.partial` and renamed
+  only when complete, so a failed run leaves no file. Without a `fail2zig`
+  account, a root run writes nothing.
+- `paths` **Checking a path no longer mounts it.** 0.4.12 looked up file status
+  by path without the flag that keeps the kernel from triggering an automount,
+  so checking a configured path on an automount point could mount it. Every such
+  lookup now passes `AT_NO_AUTOMOUNT`.
 
 ### Fixed {fix}
 
@@ -83,9 +254,112 @@ Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
   again from the new ban set, up to 3 attempts. If the bans keep changing past
   that, it answers 409, `ban set or configuration changed during the query; run it
   again`. Only a query that sent a cursor is told to drop it.
+- `admin` **After `applied`, `list` shows the change.** A `ban` or `unban` could
+  answer `applied` before `list` showed the new state. A command that changes
+  bans now replies once the ban list is updated. If that update fails, the
+  outcome is `partial` (exit 4): the change is confirmed in the kernel and `list`
+  does not show it yet.
+- `filters` **Apache 2.4 authentication failures are counted.** `apache-auth` and
+  `apache-overflows` missed failures in Apache 2.4's default error-log format,
+  which puts a message ID such as `AH01617:` after the `[client address:port]`
+  field. `apache-auth` now counts Basic authentication failures (AH01617), unknown
+  users (AH01618) and Digest password mismatches (AH01792 and AH01794), as well as
+  the older messages without IDs, and `apache-overflows` reads the same client
+  field.
+- `sources` **A log created again on the same inode restarts under
+  `on_truncation = "restart"`.** When a log was deleted and created again and the
+  filesystem gave it the same inode, the source paused with `prefix_changed` even
+  though the jail asked for `restart`. It is now read again from the start and a
+  loss event is recorded. Under the default `refuse` it still pauses, and status
+  names `prefix_changed`.
+- `status` **Status no longer offers a repair that cannot work.** For a source
+  paused because the start of its file changed (`prefix_changed`), `status`
+  printed a `repair-source` command the daemon would refuse. It now says that
+  repair does not apply, and JSON shows `repair: null`. A file truncated below its
+  saved position still gets the command.
+- `nftables` **A deleted firewall table is installed again without a restart.**
+  When another program deleted the daemon's nftables table, status kept showing
+  the earlier protection as current until the next audit, and that audit failed
+  without installing the table again, so only a restart put the bans back. A ban
+  removed with `nft destroy element` also stayed in the daemon's view until the
+  next audit. Any change to the table by another program now marks protection as
+  not current at once; a missing table is installed again and every live ban is
+  put back from the state file. Status shows protection unknown with
+  `InstallationLost`, then active again, and the log records the loss and the
+  re-install.
+- `reload` **A reload right after another one applies.** Each applied reload left
+  storage rebuilding for a moment, and a reload sent within about 2 seconds was
+  rejected with `reload failed before publication: PersistenceUnavailable;
+  current generation retained`. It now waits for the rebuild, up to 2 seconds,
+  and applies. Past that it is rejected with `reload refused: storage is still
+  recovering from the previous change; retry`.
+- `reload` **A reload that changes only `log_level` applies it.** It answered
+  `noop` and the old level stayed. It now answers `applied` and the new level
+  takes effect.
+- `reload` **A failed reload says the running configuration was kept only when it
+  was.** Every failed reload answered `current generation retained`, including
+  one whose commit outcome was unknown. That is now said only for a reload rolled
+  back before commit, as `nothing was committed and the running generation is
+  kept`. When the outcome is unknown the reply is `uncertain` (exit 5) and asks
+  you to check `fail2zig status`.
+- `reload` **A refused `reload` prints the daemon's error.** In JSON mode the
+  client copied the daemon's error text to standard output as if it were a
+  reload report, so a monitor-group member running `fail2zig --output json
+  reload` got output that was not JSON; plain and table output showed
+  `unparseable`. Such an error now goes to standard error, as
+  `{"error":{"code":403,"message":"mutation requires root or daemon uid"}}` in
+  JSON mode or as the message itself, with exit 1. `ignore add` and `ignore
+  remove` print such an error the same way.
+- `systemd` **A failed readiness notification is sent again.** The daemon counted
+  `READY=1` as delivered before sending it, so if the send failed, systemd never
+  saw readiness and stopped the service at its start timeout. The daemon now
+  repeats the send until one succeeds, and logs the first failure and the late
+  delivery once each.
+- `migration` **A rollback interrupted by a power loss can be finished.** The
+  rollback recorded its marker after it moved the restored fail2ban database into
+  place, without syncing the staging directory, so after a power loss a rerun
+  could not tell that the move had happened. The restored database's SHA-256 is
+  now recorded and synced first, and a rerun completes an interrupted move when
+  the fail2ban database matches it; a database that changed in any other way
+  stays failed. A full disk while recording, or a source directory the process
+  cannot search, ends the run as a retryable failure (exit 1) with nothing moved.
 
 ### Changed {feat}
 
+- `dns` **Status shows a jail waiting on an unresolved host name.** A jail held by
+  a host-name exclusion while the resolver failed looked healthy. `fail2zig
+  status` now shows `Waiting: <jail> <path> (DnsUnresolved: <cause>, held
+  <age>)`, `fail2zig jails` shows its source health as `waiting (DnsUnresolved:
+  <cause>, held <age>)`, and JSON carries `resolver_cause` and `held_ms`.
+- `install` **A dry run says what it downloads and runs.** `install.sh --help` and
+  the installation guide now state that `--dry-run` downloads and verifies the
+  release into a staging directory, runs the verified executable once with
+  `--test-config` when a configuration exists, and changes nothing installed.
+  The installer logs that run before it starts it.
+
+### Performance {perf}
+
+- `memory` **Lower memory use.** The daemon packs SQLite's page buffers into
+  shared blocks. On the lab host with 5,001 bans, the idle daemon uses 143,564 KiB
+  of resident memory instead of 164,256 KiB on the same build without the change,
+  and with 65,536 bans its peak falls by 12,784 KiB.
+
+### Documentation {feat}
+
+- `docs` **The threat model is published.** `docs/security/` holds the
+  [threat model](docs/security/threat-model.md), the guarantees fail2zig makes,
+  what it does not guarantee and what it assumes, the threats at each trust
+  boundary, every control with what you see when it acts and the proof that shows
+  it, and the accepted risks.
+- `docs` **The AArch64 release is described as it is checked.** The README and
+  the installation, architecture and verification documents now say the AArch64
+  executable is cross-built and checked to be a static AArch64 binary, but never
+  run, so no runtime or kernel behaviour is qualified on it.
+- `docs` **Output formats and warnings are documented.** The references list the
+  JSON fields of `list` and `history` items and of `config --output json`, where
+  durations are whole seconds. They also give the warnings that
+  `--validate-config` and start log for a deprecated `backend` key or a state
+  file on volatile storage, and the start-up steps the daemon reports to systemd.
 - `docs` **Source limits are documented.** The configuration reference now states
   the journal reader's 5-second deadline, retries and pause, the 1-second wait
   after an empty read, the 2,048-byte limit on decoded text, the 8-file and
