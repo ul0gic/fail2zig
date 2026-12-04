@@ -1,0 +1,41 @@
+#:schema node_modules/wrangler/config-schema.json
+# fail2zig.com — Workers Static Assets.
+#
+# The custom domain (fail2zig.com) is bound to this Worker via the
+# Cloudflare dashboard (Workers → Custom Domains), NOT via a [[routes]]
+# block here. Dashboard-managed custom domains handle DNS + routing +
+# SSL in one step; a routes block on top of that would be redundant
+# and can conflict on deploy.
+#
+# Assets only: no Worker code, so there is no dynamic surface to harden.
+
+name = "fail2zig-web"
+compatibility_date = "2026-04-22"
+workers_dev = false
+
+[assets]
+directory = "./dist"
+# The build emits a real dist/404.html. Serve it on miss instead
+# of treating this as an SPA that rewrites everything to index.html.
+not_found_handling = "404-page"
+
+# Observability — granular per-signal model. Top-level `enabled = false`
+# disables the legacy unified flag; the `[observability.logs]` and
+# `[observability.traces]` sub-blocks control each signal individually.
+# Logs on (mirrors what's enabled in the Cloudflare dashboard); traces
+# off — there's no dynamic Worker code in the request path on a static-
+# assets deployment, so traces would be empty noise.
+[observability]
+enabled = false
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+persist = true
+head_sampling_rate = 1

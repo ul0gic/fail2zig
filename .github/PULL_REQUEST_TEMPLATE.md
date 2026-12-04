@@ -1,22 +1,16 @@
-## What this changes
+<!-- Start from an issue: CONTRIBUTING.md explains why. -->
 
-## Related issue
+Closes #
 
-## Type of change
+## What changed
 
-- [ ] Bug fix (non-breaking)
-- [ ] New feature (non-breaking)
-- [ ] Breaking change (existing behavior changes — bumps minor version)
-- [ ] Filter addition
-- [ ] Documentation
-- [ ] Build / CI / packaging
-- [ ] Refactor (no behavior change)
+| Change | Why |
+|---|---|
+|  |  |
 
-## Verification
+## How you tested it
+<!-- The commands you ran and what you saw. CI builds both targets and runs the
+     contract tests; say what you ran beyond that (a real host, a firewall backend). -->
 
-Describe the checks you ran and their results. For documentation or template changes,
-check the wording, links, and applicable formatting or YAML. For code changes, include
-relevant builds and tests, regression coverage, and runtime checks where needed.
-Note any checks you could not run. CI selects lightweight or full checks based on the changed files.
-
-## Notes for reviewers
+- [ ] I ran `make test` and it passed.
+- [ ] I exercised the change itself, not just the build, as described above.

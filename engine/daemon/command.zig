@@ -84,8 +84,16 @@ pub fn Methods(comptime Coordinator: type) type {
             };
         }
 
-        pub fn commandAuth(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !shared.Response {
+        pub fn commandAuth(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
+            return switch (cmd) {
+                .admin_v1 => |request| self.adminSubmit(a, request, peer),
+                .reload_v1 => self.reloadSubmit(a, peer),
+                else => .{ .now = try commandNow(self, cmd, peer, a) },
+            };
+        }
+
+        fn commandNow(self: *Coordinator, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !shared.Response {
             if (cmd == .list and peer.class == .monitor) return .{ .err = .{ .code = 403, .message = try a.dupe(u8, "administrator required for ban details") } };
             if (cmd == .query_v1) return self.queryResponse(a, cmd.query_v1.slice(), switch (peer.class) {
                 .admin => .admin,
@@ -97,15 +105,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 try self.statusPayload(&output, a, peer.class == .monitor);
                 return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
             }
-            if (cmd == .admin_v1 or cmd == .reload_v1) {
-                var output: std.ArrayListUnmanaged(u8) = .empty;
-                defer output.deinit(a);
-                return switch (cmd) {
-                    .admin_v1 => |request| self.adminResponse(&output, a, request, peer.uid),
-                    else => self.reloadResponse(&output, a, peer.uid),
-                };
-            }
-            return command(ctx, cmd, a);
+            return command(self, cmd, a);
         }
 
         fn readinessInputs(self: *Coordinator, jails: *[max_jails]readiness.Jail) readiness.Inputs {
@@ -157,6 +157,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn writeJails(self: *Coordinator, output: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
             var rows: [max_jails]JailListRow = undefined;
+            var holds: [max_jails]?struct { cause: []const u8, held_ms: u64 } = undefined;
             const count = capture: {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
@@ -187,7 +188,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     .decisions = jail.summary.decisions,
                     .cause = jail.source_error,
                     .diagnostic = jail.source_diagnostic,
+                    .stderr = jail.source_stderr,
                 };
+                for (self.jails, 0..) |*jail, i| holds[i] = if (jail.dns_hold) |*hold| .{ .cause = hold.cause, .held_ms = effect_ms -| hold.since_ms } else null;
                 break :capture self.jails.len;
             };
             var sink = query_v1.ByteSink{ .out = output, .allocator = a, .limit = shared.protocol.max_payload_size - 16 };
@@ -223,7 +226,10 @@ pub fn Methods(comptime Coordinator: type) type {
                         .cause = if (row.cause) |cause| @errorName(cause) else "none",
                         .source_exit_code = if (row.diagnostic) |detail| detail.exit_code else null,
                         .source_signal = if (row.diagnostic) |detail| detail.signal else null,
-                        .source_stderr_present = if (row.diagnostic) |detail| @as(?bool, detail.stderr_present) else null,
+                        .source_stderr_present = if (row.diagnostic) |detail| @as(?bool, detail.stderr_present) else if (row.stderr) @as(?bool, true) else null,
+                        .dns_held = holds[i] != null,
+                        .dns_cause = if (holds[i]) |hold| @as(?[]const u8, hold.cause) else null,
+                        .dns_held_ms = if (holds[i]) |hold| @as(?u64, hold.held_ms) else null,
                     },
                     .{},
                     w,

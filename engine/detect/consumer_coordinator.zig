@@ -393,7 +393,11 @@ pub const Coordinator = struct {
                                 continue;
                             }
                         }
-                        const cached = (try self.cache.?.lookup(request, input.processing_us)) orelse return self.needDns(request, .subject, occurrence);
+                        const cached = (try self.cache.?.lookup(request, input.processing_us)) orelse {
+                            // Why: A name whose lookup failed yields no address, as a nonexistent name does, so the line is not held.
+                            if (try self.cache.?.failed(request, input.processing_us) != null) continue;
+                            return self.needDns(request, .subject, occurrence);
+                        };
                         try self.dnsRead(request, cached.revision, cached.result.valid_until_us);
                         for (cached.result.answer.addresses[0..cached.result.answer.count]) |ip| try self.address(ip, false, i, occurrence, input.processing_us);
                     },
@@ -423,6 +427,8 @@ pub const Coordinator = struct {
         if (subject.unenforceable()) kind = .unenforceable else if (!excluded) {
             const decision = try self.ignores.live.check(ip, self.cache, now_us);
             if (decision.kind == .pending) return self.needDns(decision.request.?, .exclusion, occurrence);
+            // Why: An allowlist name with an unusable answer can neither clear nor condemn the address, so it yields no outcome and no ban.
+            if (decision.kind == .unusable) return;
             for (decision.dependencies[0..decision.count]) |dep| try self.dnsRead(dep.request, dep.revision, dep.valid_until_us);
             if (decision.kind == .ignored) kind = .ignored;
         }

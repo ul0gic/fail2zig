@@ -1,0 +1,257 @@
+---
+import { DOCS_IS_PREVIEW, DOCS_TARGET_VERSION, ENGINE_VERSION, ENGINE_RELEASE_URL } from '@/lib/version';
+
+const footerVersion = DOCS_IS_PREVIEW ? DOCS_TARGET_VERSION : ENGINE_VERSION;
+const releaseLabel = DOCS_IS_PREVIEW ? 'Upcoming release' : 'Latest release';
+const releaseHref = DOCS_IS_PREVIEW ? '/docs' : ENGINE_RELEASE_URL;
+
+const year = new Date().getFullYear();
+const groups = [
+  {
+    title: 'Product',
+    links: [
+      { label: 'Overview', href: '/' },
+      { label: 'Features', href: '/features' },
+      { label: 'Integrations', href: '/integrations' },
+      { label: 'Why fail2zig', href: '/why' },
+      { label: 'Changelog', href: '/changelog' },
+    ],
+  },
+  {
+    title: 'Documentation',
+    links: [
+      { label: 'Docs overview', href: '/docs' },
+      { label: 'Upgrade and rollback', href: '/docs/guides/upgrading' },
+      { label: 'Log file lifecycle', href: '/docs/guides/log-lifecycle' },
+      { label: 'PortSentry setup', href: '/docs/guides/portsentry' },
+      { label: 'Migration guide', href: '/docs/guides/migration-from-fail2ban' },
+      { label: 'Configuration', href: '/docs/reference/config' },
+      { label: 'Daemon CLI', href: '/docs/reference/cli-fail2zig' },
+      { label: 'Administration', href: '/docs/reference/cli-fail2zig-client' },
+    ],
+  },
+  {
+    title: 'Security',
+    links: [
+      { label: 'Threat model', href: '/threat-model' },
+      { label: 'Verify a release', href: '/docs/guides/verifying-zero-dependencies' },
+      {
+        label: 'Report vulnerability',
+        href: 'https://github.com/ul0gic/fail2zig/security/advisories/new',
+      },
+      {
+        label: 'Security policy',
+        href: 'https://github.com/ul0gic/fail2zig/blob/main/SECURITY.md',
+      },
+    ],
+  },
+  {
+    title: 'Project',
+    links: [
+      { label: 'Source code', href: 'https://github.com/ul0gic/fail2zig' },
+      { label: 'Releases', href: 'https://github.com/ul0gic/fail2zig/releases' },
+      { label: 'Issue tracker', href: 'https://github.com/ul0gic/fail2zig/issues' },
+    ],
+  },
+];
+---
+
+<footer class="site-footer">
+  <div class="footer-inner">
+    <div class="footer-main">
+      <div class="footer-identity">
+        <a href="/" class="footer-brand" aria-label="fail2zig home">fail<span>2</span>zig</a>
+        <p class="footer-tagline">A fail2ban replacement for Linux. <br>One static binary. Kernel-enforced bans.</p>
+        <a class="footer-release" href={releaseHref}
+          >{releaseLabel} · v{footerVersion} <span aria-hidden="true">↗</span></a
+        >
+      </div>
+      <nav class="footer-navigation" aria-label="Footer">
+        {groups.map((group) => (
+          <div class="footer-group">
+            <h2>{group.title}</h2>
+            <ul>
+              {group.links.map((link) => (
+                <li>
+                  <a href={link.href}>
+                    {link.label}
+                    {link.href.startsWith('https://') && (
+                      <span class="external-mark" aria-hidden="true">
+                        ↗
+                      </span>
+                    )}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </nav>
+    </div>
+    <div class="footer-bottom">
+      <p>
+        © {year} ul0gic <span aria-hidden="true">·</span> Code licensed
+        <a href="https://github.com/ul0gic/fail2zig/blob/main/LICENSE">AGPL-3.0-or-later</a>
+      </p>
+      <div class="footer-legal">
+        <p>Cookieless analytics via Cloudflare.</p>
+        <nav aria-label="Legal"><a href="/privacy">Privacy</a><a href="/terms">Terms</a></nav>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<style>
+.site-footer {
+  padding: var(--space-12) 0 var(--space-6);
+  font-family: var(--sans);
+  font-size: var(--text-base);
+  color: var(--nav-fg-dim);
+}
+.footer-inner {
+  max-width: 1280px;
+  margin-inline: auto;
+  padding-inline: var(--space-8);
+}
+.footer-main {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.9fr) minmax(0, 2.4fr);
+  gap: var(--space-16);
+}
+.footer-main > *,
+.footer-group {
+  min-width: 0;
+}
+.footer-brand {
+  display: inline-block;
+  font: 600 var(--text-2xl) / 1.3 var(--mono);
+  color: var(--nav-fg);
+  letter-spacing: -0.04em;
+  text-decoration: none;
+}
+.footer-brand span {
+  color: var(--accent);
+}
+.footer-tagline {
+  max-width: 34ch;
+  margin: var(--space-4) 0 var(--space-5);
+  font-size: var(--text-base);
+  line-height: 1.7;
+}
+.footer-release {
+  font: var(--text-2xs) / 1.7 var(--mono);
+  color: var(--nav-fg);
+}
+.footer-release span {
+  color: var(--accent);
+}
+.footer-navigation {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-8);
+}
+.footer-group h2 {
+  font: 500 var(--text-xs) / 1.6 var(--mono);
+  color: var(--accent);
+  margin: 0 0 var(--space-3);
+}
+.footer-group ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.footer-group a {
+  display: inline-block;
+  padding-block: var(--space-1-5);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
+.external-mark {
+  color: var(--nav-fg-dim);
+  font-size: var(--text-2xs);
+}
+.site-footer a {
+  text-underline-offset: 4px;
+}
+.site-footer a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.site-footer a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+.footer-bottom {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-6);
+  margin-top: var(--space-10);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--nav-line);
+  font-size: var(--text-xs);
+  line-height: 1.7;
+}
+.footer-bottom p {
+  margin: 0;
+}
+.footer-bottom a {
+  color: var(--nav-fg);
+}
+.footer-bottom > p a {
+  white-space: nowrap;
+}
+.footer-bottom > p > span {
+  padding-inline: var(--space-1-5);
+}
+.footer-legal {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3) var(--space-6);
+  flex-wrap: wrap;
+}
+.footer-legal nav {
+  display: flex;
+  gap: var(--space-5);
+}
+@media (max-width: 1100px) {
+  .footer-main {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-8);
+  }
+  .footer-tagline {
+    max-width: none;
+    margin-block: var(--space-3);
+  }
+  .footer-tagline br {
+    display: none;
+  }
+}
+@media (max-width: 600px) {
+  .site-footer {
+    padding-block: var(--space-10) var(--space-6);
+  }
+  .footer-inner {
+    padding-inline: var(--space-5);
+  }
+  .footer-navigation {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-8) var(--space-5);
+  }
+  .footer-group a {
+    padding-block: var(--space-2);
+    overflow-wrap: anywhere;
+  }
+  .footer-bottom {
+    margin-top: var(--space-8);
+    gap: var(--space-4);
+  }
+  .footer-bottom > p {
+    max-width: 34ch;
+  }
+  .footer-legal {
+    gap: var(--space-2) var(--space-5);
+  }
+}
+</style>

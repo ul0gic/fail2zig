@@ -4,7 +4,7 @@ description: 'The HTTP endpoints, every Prometheus metric, the health and status
 sidebar_position: 5
 category: Reference
 audience: operator
-last_verified: 2026-11-16
+last_verified: 2026-12-02
 ---
 
 fail2zig exposes two read interfaces for monitoring. The HTTP listener serves
@@ -47,9 +47,10 @@ curl --fail http://127.0.0.1:9100/api/health
 | Method              | `GET` only. Any other method, `HEAD` included, returns 405 `only GET`.             |
 | Query string        | Ignored.                                                                           |
 | Request size        | 8 KiB of headers. A larger request returns 413 `request too large`.                |
-| Read deadline       | 5 seconds from accept.                                                             |
+| Read deadline       | 5 seconds from accept. The listener checks deadlines once a second, so a client that has not sent a complete request is closed without a response between 5 and 6 seconds after accept, with or without other traffic. |
 | Concurrent clients  | 16. A further connection is closed without a response.                             |
 | Accept rate         | 100 connections per second. Excess connections are closed and logged.              |
+| Accepts per wake-up | 16. Connections still queued are taken on the event loop's next pass, so a burst does not hold the loop away from clients already connected. |
 | Response size       | 64 KiB. A larger body returns 500.                                                 |
 | Connection          | One request per connection; every response carries `Connection: close`.            |
 
@@ -214,15 +215,55 @@ A refused or failed query prints one object and exits non-zero:
 | 400  | The request is malformed: an unknown kind, a bad `--limit`, a malformed cursor.          |
 | 403  | The caller is not an administrator, or a mutation came from a uid that may not mutate.   |
 | 404  | `unknown jail`.                                                                          |
-| 409  | The cursor expired, or the configuration changed during the query.                       |
+| 409  | The cursor expired, or the ban set or configuration changed during the query. Without `--cursor` the message is `ban set or configuration changed during the query; run it again`. |
 | 413  | The response would exceed 1 MiB.                                                         |
 | 500  | `query source failed`: the daemon could not read what the query needs.                   |
 | 503  | `query source is not available`: the daemon has not published that view yet.             |
+
+A connection the daemon has no slot for gets code 429, `daemon busy: all control
+connections in use; retry`, and `fail2zig` exits 3. An oversized frame or a stalled
+request or reply is closed without an error. The limits are in
+[socket limits](cli-fail2zig-client.md#socket-limits).
 
 The command's exit status follows the
 [exit classes](cli-fail2zig-client.md#exit-classes): a mutation that was applied
 without full confirmation exits 4, one whose outcome is unknown exits 5, and every
 other refusal exits 1.
+
+### Mutation and reload outcomes
+
+`ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls, `history reset`,
+the online `repair-source`, `firewall withdraw`, the migration steps and `reload`
+print one outcome object with `schema_version` 1. A ban looks like this:
+
+```json
+{"schema_version":1,"kind":"ban","outcome":"applied","request_id":"5a7e915a52680c0d8277b795c673dd4267605d7ba1d441984066c0dc501652c3","generation":"c7494c561ce8305611a9f8400696e77ab4cfe21b853525039676cf992dcb0ae1","mutation_revision":42,"enforced":true,"reasons":[]}
+```
+
+A reload carries `schema_version`, `outcome`, `request_id`, `generation` and
+`reasons`. `request_id` is 64 hex characters: the id the client sent with the
+request. The daemon writes the same id as `request=` on the request's audit line.
+`generation` is the generation the daemon is running when it replies.
+
+| `outcome` | Code | Exit | Meaning |
+| --- | --- | --- | --- |
+| `applied` | ok | 0 | Committed and, for a ban or unban, confirmed in the kernel. When the command changes bans, `list` already shows the change. |
+| `noop` | ok | 0 | Reload only: nothing changed. |
+| `rejected` | 409 | 1 | Nothing was committed; the store rolled back and the running generation is kept. The reason names the cause. |
+| `absent` | 404 | 1 | The jail or owner does not exist. |
+| `restart_required` | 412 | 1 | Reload only: a changed key applies only at start. |
+| `partial` | 507 | 4 | The change committed and a later step failed: kernel confirmation within the deadline, the update of the ban list that `list` reads, or the revision read-back after a reload. |
+| `uncertain` | 508 | 5 | A commit or rollback failed, or the kernel outcome is unknown. Storage reopens before the next change. |
+| `pending` | 508 | 5 | The reply deadline passed while the daemon is still running the request. Its final outcome goes to the audit line with the same `request_id`. |
+
+The reply deadlines are 3 s for most commands, 4 s for `ignore add --unban`, 10 s
+for `firewall withdraw` and the migration steps, and 2 s for `reload`. A request
+the daemon has not started by then is `rejected` with `worker did not accept the
+request within <n> ms; no state was changed`. Only one administrative command and
+one reload run at a time; a second is `rejected` with `administration already in
+progress` or `reload already in progress`. The
+[troubleshooting guide](../guides/troubleshooting.md#a-command-answers-pending-uncertain-or-partial)
+says what to do after `pending`, `uncertain` and `partial`.
 
 ### `stats`
 

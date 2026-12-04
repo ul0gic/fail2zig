@@ -1,3 +1,203 @@
+# fail2zig v0.4.13
+
+Version 0.4.13 fixes the problems a threat model review of 0.4.12 found, and
+publishes the model in [docs/security/](docs/security/threat-model.md) with each
+control, what you see when it acts and how it is proven. One long log line or a
+host name that never resolves no longer stops a jail, eleven built-in filters
+read the address only from the service's own field, and a slow administrative
+command no longer stalls the daemon. Migration, the installer, the client and
+the support bundle check what they rely on before they act. The state format is
+unchanged from 0.4.10. Some inputs that 0.4.12 accepted are now refused; read
+[Upgrade and compatibility](#upgrade-and-compatibility) before upgrading. Every
+change is described in the [changelog](CHANGELOG.md).
+
+## Changes
+
+- Skip a log line over 2,048 bytes. Such a line paused its source until an
+  operator repaired it, so one web request with a long path could stop a web
+  jail. It is now skipped without matching, counted per source in
+  `oversized_rejections` and named in a warning.
+- End a failed host-name lookup at once. A custom rule whose subject is a host
+  name held its jail until the resolver answered, with no deadline; the line now
+  produces no ban and the failure is remembered for 300 seconds. An allowlist
+  host name whose answer can never be used leaves the line without a ban, and a
+  jail that waits on the resolver shows `waiting (DnsUnresolved: <cause>, held
+  <age>)` in `status` and `jails`.
+- Take the address only from the service's own field in `apache-auth`,
+  `apache-overflows`, `courier`, `dovecot`, `mysqld-auth`, `named-refused`,
+  `nginx-http-auth`, `nginx-limit-req`, `postfix`, `proftpd` and `vsftpd`. An
+  address written into a user name, request path or referrer is no longer taken
+  as the peer. `apache-auth` also counts Apache 2.4's default-format failures
+  (AH01617, AH01618, AH01792 and AH01794).
+- Refuse a watched log that is a symbolic link, or that any user can write. Its
+  source pauses with `LogPathSymlink` or `LogPathWritableByOthers` and other jails
+  keep enforcing.
+- Keep a jail whose glob matches more than 8 files reading. It reads 8 at a time,
+  lists the rest under `Limited:` in `status`, and a file that has been quiet for
+  5 minutes gives its place to one that waits. A rename-rotated copy keeps its
+  saved position instead of being read again from the start.
+- Read a log created again on the same inode from the start under
+  `on_truncation = "restart"`, and stop offering a `repair-source` command that
+  cannot apply to a `prefix_changed` source.
+- Accept a `journalctl` run that exits 0 and writes to stderr; the exit status
+  decides.
+- Exclude this host's addresses in custom-rule jails too, read them again at
+  every reload, and retry a failed read at start every 1 to 60 seconds instead of
+  starting with none excluded.
+- Answer a slow administrative command with `pending` (exit 5) at its deadline
+  instead of holding up `status`, the HTTP endpoints and signals. Every reply
+  carries a `request_id`, and the audit line repeats it with the final outcome.
+- Reply `applied` to a ban or unban only once `list` shows it.
+- Refuse a manual ban in a log-only jail even when another jail enforces.
+- Keep the last of the 8 socket connections for root and the daemon's uid, and
+  tell a refused client `Daemon busy: all control connections in use; retry.`
+  (exit 3). Admin access resumes within a second of restoring the socket
+  directory's mode.
+- Copy the first page of `list` again, up to 3 times, when bans change during
+  the copy, instead of answering 409.
+- Apply a reload sent while storage rebuilds after the previous one, and a
+  reload that changes only `log_level`. A failed reload says the running
+  configuration was kept only when nothing was committed.
+- Write an audit line for `firewall withdraw`, `migrate activate` and `migrate
+  rollback`.
+- Check the daemon's socket and the listener's credentials before the client
+  sends anything, escape control bytes from daemon and configuration text, give
+  each command one deadline for `--timeout`, refuse a guarded `ban` when not
+  every host address could be read, and print a refused `reload`'s error on
+  standard error.
+- Install a deleted nftables table again and put every live ban back without a
+  restart. A change by another program marks protection as not current at once,
+  an `nft destroy element` is seen at once, and a same-named table in another
+  nftables family is ignored.
+- Keep the `systemctl status` line current and free of log paths, and send
+  `READY=1` again until systemd receives it.
+- Close an idle HTTP client 5 to 6 seconds after it connects, and accept at most
+  16 connections each time the listener wakes.
+- Refuse a configuration path that ends in a symbolic link or is not a regular
+  file, and a `log_target` that is the state database, the socket or a watched
+  log.
+- Use a stored source position only when its fields have the types they were
+  written with.
+- Check path status without triggering an automount.
+- Read a migration plan only from a regular file its user or root owns, stage
+  from the recovery copy whose hash matched the plan, refuse cutover when any
+  filter or action changed after planning, skip imported bans that this host
+  excludes, and let a rollback interrupted by a power loss finish.
+- Recognise a running daemon in the installer by its executable, its state file
+  and its account rather than its name, stage only under root-controlled
+  directories, accept only `vMAJOR.MINOR.PATCH` tags, and bound every download.
+- Run the root support bundle's collection as the `fail2zig` account, run `nft`
+  only from `/usr/sbin`, redact more paths and host names, keep warnings from a
+  JSON log file, and leave no file when a run fails.
+- Use less memory. On the lab host with 5,001 bans the idle daemon holds
+  143,564 KiB resident instead of 164,256 KiB on the same build without the
+  change.
+- Publish the [threat model](docs/security/threat-model.md), state that the
+  AArch64 executable is cross-built and checked but not run, and document the
+  source limits, the JSON fields of `list`, `history` and `config`, and the
+  warnings that validation and start log.
+
+## Upgrade and compatibility
+
+No store schema step was added in this release. A v0.4.10, v0.4.11 or v0.4.12
+state is at schema 29 and is opened as it is: no upgrade step, no backup and no
+extra time at the first start. Older states take the steps in the
+[upgrade guide](docs/guides/upgrading.md). v0.4.7 remains the minimum supported
+upgrade source.
+
+To return to v0.4.12, v0.4.11 or v0.4.10, stop the daemon, reinstall the older
+executable and start it. All four releases use schema 29, so no backup is
+needed.
+
+These are refused now and were accepted by 0.4.12. Check them before upgrading:
+
+- A configuration path that ends in a symbolic link, or that names something
+  other than a regular file, stops the daemon at start with `config: <path>:
+  symbolic link; refusing to start` or `not a regular file`, and a reload is
+  rejected. Point `--config` at the target. The installer already refused a
+  linked `/etc/fail2zig/config.toml`.
+- A `log_target` file that is the state database, one of its sidecar files, the
+  socket or a jail's `logpath` stops the daemon at start.
+- A watched log that is a symbolic link at its last component, or a log or log
+  directory that every user can write, pauses its jail with `LogPathSymlink` or
+  `LogPathWritableByOthers`. Set `logpath` to the link's target, or remove write
+  access for other users, then restart. The
+  [log file lifecycle](docs/guides/log-lifecycle.md#refused-paths) has the steps.
+- The installer stops while any process in its mount namespace runs as the
+  `fail2zig` account, and accepts only `vMAJOR.MINOR.PATCH` tags. Run as root,
+  it stages only under a directory owned by root, so unset a `TMPDIR` that
+  points into a home directory.
+- `fail2zig support-bundle` run as root needs the `fail2zig` account; without it,
+  it writes nothing.
+- `fail2zig ban` refuses when the client could not read every host address. Check
+  the target and pass `--force` to ban anyway.
+
+Scripts and monitoring that read command output:
+
+- Administrative replies carry `request_id`, and audit lines end with
+  `request=<id>`. A ban or unban not finished within 3 seconds, or a reload
+  within 2, answers `pending` with exit 5; its final outcome goes to the audit
+  line with the same id. A ban change confirmed in the kernel that `list` does
+  not show yet answers `partial` with exit 4.
+- A refused `reload` prints its error on standard error, as
+  `{"error":{"code":403,"message":"..."}}` in JSON mode, with exit 1.
+- `status --output json` adds `oversized_rejections` per source and the host
+  address read state, and DNS waits appear as `waiting` sources with
+  `resolver_cause` and `held_ms`.
+- `migrate inspect --output json` reports `schema_version` 2, and a filter or
+  action with no files has the state `absent`.
+
+A fail2ban migration in progress: a plan made by 0.4.12 is plan schema 1. 0.4.13
+still reads it, so `migrate status` and `migrate rollback` work on its run, but
+it no longer starts or stages a cutover:
+
+- `migrate validate` reports the outcome `drifted` with the reason
+  `plan-schema-outdated:1` and exits 1.
+- `migrate cutover` stops at its first step with `migrate cutover: plan drifted:
+  plan-schema-outdated:1`. A run that 0.4.12 interrupted before staging stops at
+  staging with `migrate cutover: refused: plan-schema-outdated:1; the plan's
+  classification is stale, plan again`, before anything is staged. Either way
+  the run is recorded as failed, so a rerun with the same `--run-id` is refused.
+- A run that 0.4.12 already took past staging continues without this check.
+
+Finish a cutover with 0.4.12 before you upgrade, or run `migrate plan` again
+with 0.4.13 and start a new cutover with the new plan file.
+
+## Known limitations
+
+- While the resolver is down, a custom rule whose subject is a host name
+  produces no ban for those lines, and each distinct name that cannot be
+  resolved can delay its jail by up to the 4-second lookup limit.
+- The accepted risks, and the controls whose proof is still open, are listed in
+  [docs/security/risks.md](docs/security/risks.md).
+- The limitations listed for v0.4.11 still apply, except one: v0.4.10 left open
+  whether `history_retention` bounds the growth of ban history. A proof run on
+  2026-12-03 showed it does: history older than the retention is removed, and
+  per-address retry rows stop at 131,072, so used pages level off under steady
+  churn.
+
+## Verification scope
+
+The contract tests for the command line, configuration, daemon lifecycle and
+operations run in CI against the x86_64 executable, and the release workflow
+runs them against the bytes it publishes before it creates the release.
+
+The control proofs ran on a Debian 13 x86_64 lab host on 2026-12-02 and
+2026-12-03, against builds of this release made during its development. Of the
+120 controls in the [control register](docs/security/control-register.md), 107
+have a proof script whose recorded run passed on those dates. 11 rest on one
+showing on an earlier release, and 2 are not yet shown; the register names them.
+
+The AArch64 executable is cross-built and statically checked. It is not run.
+
+The upgrade from v0.4.12 ran on the Debian 13 x86_64 lab host on 2026-12-04
+with the x86_64 executable of this release, once with the default paths and once
+with paths set through a systemd override. In both runs every kind of record (live
+and configured bans, history with matched lines, ignore entries, jail states,
+source positions and kernel scopes) was unchanged across the upgrade and a
+restart, pending failures carried over, and a new ban and unban reached the
+kernel.
+
 # fail2zig v0.4.12
 
 Version 0.4.12 fixes a daemon that could refuse to start with thousands of bans

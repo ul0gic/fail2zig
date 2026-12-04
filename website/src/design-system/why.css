@@ -1,0 +1,146 @@
+/* Does:  Styles the why page: the model-and-code panel, the claims beside the recorded session, the decisions and where it fits. */
+/* Holds: In the fit lists only the two headings carry the accent rule; their rows stay neutral. */
+
+.model {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+/* Why: The label column is as wide as the longest label so both lists start at the same edge. */
+.model-row {
+  display: grid;
+  grid-template-columns: 8ch minmax(0, 1fr);
+  gap: var(--space-4);
+  padding: var(--space-4);
+}
+
+.model-row + .model-row {
+  border-top: 1px solid var(--line);
+}
+
+.model-row dt {
+  color: var(--fg-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.model-terms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  color: var(--fg-body);
+}
+
+.model-changes {
+  display: grid;
+  gap: var(--space-2);
+  color: var(--fg);
+}
+
+.runs-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-16);
+}
+
+.claims {
+  display: grid;
+  gap: var(--space-8);
+}
+
+/* Why: The prompt and the comment marker are two characters wide, so a wrapped line continues under the text. */
+.session-note,
+.session-command,
+.session-output {
+  display: block;
+  padding-left: 2ch;
+  text-indent: -2ch;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.session-note {
+  color: var(--fg-dim);
+}
+
+.session-output + .session-note {
+  margin-top: var(--space-4);
+}
+
+.session-command {
+  color: var(--fg);
+}
+
+.session-output {
+  color: var(--fg-body);
+}
+
+.session mark {
+  background: none;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.decisions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-12) var(--space-16);
+}
+
+.decision {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--accent);
+}
+
+.decision-number {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+}
+
+.decision h3 {
+  font-size: var(--text-xl);
+  letter-spacing: -0.01em;
+}
+
+.decision p {
+  max-width: 60ch;
+  color: var(--fg-body);
+  line-height: 1.6;
+}
+
+.fit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-16);
+}
+
+.fit h3 {
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--accent);
+  font-size: var(--text-lg);
+}
+
+.fit-list li {
+  padding-block: var(--space-4);
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-body);
+}
+
+@media (max-width: 1100px) {
+  .runs-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .decisions,
+  .fit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

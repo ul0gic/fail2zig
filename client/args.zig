@@ -1201,11 +1201,14 @@ pub const help_ban =
     \\                        (the jail's bantime if omitted)
     \\    --scope host        Ban the single address (default)
     \\    --scope net <cidr>  Ban the given network instead of the host
-    \\    --force             Ban even a loopback address, an address of this host,
-    \\                        or your SSH peer address
+    \\    --force             Skip the lockout guard: ban even a loopback address, an
+    \\                        address of this host or your SSH peer address
     \\
     \\Without --force, ban refuses a target that is or contains a loopback address,
     \\an address of this host, or the client address of the SSH session it runs in.
+    \\It also refuses any other target when it could not read every host address
+    \\(more than 256 addresses, addresses changing during the read, or a failed
+    \\read), because the target might then be one of them.
     \\Banning an address on the jail's ignore list is applied with a warning.
     \\A ban set by the jail's banip list cannot be changed here: edit banip.
     \\
@@ -1468,18 +1471,26 @@ pub const help_support_bundle =
     \\
     \\Collects versions, daemon status, jails, stats, continuity loss events, the
     \\effective configuration with its file and loaded SHA-256, state file page and
-    \\per-table sizes, kernel readback counts, memory, host basics, and the last <n>
-    \\(default 200, at most 2000) warnings and errors from the daemon log into one JSON
-    \\file. Run it as root; sections it cannot read record their error.
+    \\per-table sizes, kernel readback counts, memory, host basics (nft --version from
+    \\/usr/sbin/nft only, never PATH), and the last <n> (default 200, at most 2000)
+    \\warnings and errors from the daemon log into one JSON file. Sections it cannot
+    \\read record their error. Root collects every section but reads only the journal
+    \\as root: a child process drops to the fail2zig account (no supplementary groups)
+    \\to collect, parse and redact the rest, and root writes the result. Without a
+    \\fail2zig account a root run writes nothing. The daemon's user collects all but
+    \\the journal log, which needs journal access.
     \\
     \\Addresses become v4-<hash> or v6-<hash>, stable within one bundle only; loopback
     \\and unspecified addresses are kept. --include-addresses keeps every address.
-    \\Paths other than configured log paths become <path>.
+    \\Path fields and words starting with '/' become <path>, except configured log
+    \\paths. Host names in address fields and this host's name become <host>. Log
+    \\lines and messages can still hold other names and parts of paths with spaces.
     \\
-    \\The default output is ./fail2zig-support-<UTC time>.json, created mode 0600 and
-    \\never overwritten; '-' writes to stdout. Exit 0 when every section was collected,
-    \\4 when the bundle was written with sections that record an error, 1 when nothing
-    \\was written.
+    \\The default output is ./fail2zig-support-<UTC time>.json, mode 0600, never
+    \\overwritten. It is written to a .partial file beside it and renamed into place
+    \\only when complete; a failed write removes the .partial file. '-' writes to
+    \\stdout. Exit 0 when every section was collected, 4 when the bundle was written
+    \\with sections that record an error, 1 when nothing was written.
     \\
 ;
 

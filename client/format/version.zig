@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Renders client and daemon version information as JSON, plain lines or a table.
-// Holds: Table output escapes every version string with renderDiagnostic; plain output prints daemon_version, git_commit, build_date raw.
+// Holds: Daemon version strings pass through renderDiagnostic in table output and the escaping plain-line helper in plain output.
 
 const std = @import("std");
+const plainOpt = @import("shared.zig").plainOpt;
 const OutputFormat = @import("shared.zig").OutputFormat;
 const Color = @import("shared.zig").Color;
 const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
@@ -46,9 +47,9 @@ pub fn formatVersion(
                     .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
                 ) catch return;
                 defer parsed.deinit();
-                if (parsed.value.daemon_version) |v| try writer.print("daemon\t{s}\n", .{v});
-                if (parsed.value.git_commit) |c| try writer.print("git\t{s}\n", .{c});
-                if (parsed.value.build_date) |d| try writer.print("built\t{s}\n", .{d});
+                if (parsed.value.daemon_version) |v| try plainOpt(writer, "daemon", v);
+                if (parsed.value.git_commit) |c| try plainOpt(writer, "git", c);
+                if (parsed.value.build_date) |d| try plainOpt(writer, "built", d);
             }
         },
         .table => {

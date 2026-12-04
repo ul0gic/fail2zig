@@ -1,0 +1,407 @@
+/* Does:  Styles the docs pages: the topic list, the article's prose, tables, code and diagrams, the contents and paging. */
+/* Holds: Text, code, tables and diagrams share one column edge; wide code and tables scroll inside their own frames. */
+
+/* Why: Code and tables in the docs run past 90 columns, so the docs column gets about 240px more than other pages. */
+.docs-layout {
+  max-width: var(--docs-width);
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 200px;
+  align-items: start;
+  gap: var(--space-12);
+  padding-block: var(--space-12) var(--space-20);
+}
+
+.docs-sidebar,
+.docs-contents {
+  position: sticky;
+  top: calc(var(--header-height) + var(--space-8));
+  max-height: calc(100dvh - var(--header-height) - var(--space-12));
+  overflow-y: auto;
+}
+
+.docs-topic-group + .docs-topic-group {
+  margin-top: var(--space-8);
+}
+
+.docs-topic-label {
+  margin-bottom: var(--space-3);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.docs-topic-group a,
+.docs-contents a {
+  display: block;
+  padding: var(--space-1-5) var(--space-3);
+  border-left: 1px solid var(--line);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  transition:
+    color var(--duration-quick) ease,
+    border-color var(--duration-quick) ease;
+}
+
+.docs-contents a {
+  border-left-color: var(--accent);
+}
+
+.docs-topic-group a[aria-current="page"] {
+  border-left-color: var(--accent);
+  color: var(--fg);
+}
+
+.docs-browse {
+  display: none;
+  margin-bottom: var(--space-8);
+  border: 1px solid var(--line);
+}
+
+.docs-browse summary {
+  padding: var(--space-3) var(--space-4);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  list-style: none;
+  cursor: pointer;
+}
+
+.docs-browse summary::-webkit-details-marker {
+  display: none;
+}
+
+.docs-browse-mark {
+  display: inline-block;
+  margin-left: var(--space-3);
+  color: var(--accent);
+}
+
+.docs-browse[open] .docs-browse-mark {
+  transform: rotate(45deg);
+}
+
+.docs-browse nav {
+  padding: var(--space-2) var(--space-4) var(--space-5);
+  border-top: 1px solid var(--line);
+}
+
+.docs-heading h1 {
+  margin-top: var(--space-4);
+  font-size: var(--text-display-3);
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+.docs-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-6);
+}
+
+.docs-format {
+  padding: var(--space-1-5) var(--space-3);
+  font-size: var(--text-2xs);
+}
+
+.docs-prose {
+  margin-top: var(--space-8);
+  color: var(--fg-body);
+  line-height: 1.7;
+}
+
+.docs-prose > :first-child {
+  margin-top: 0;
+}
+
+.docs-prose :is(p, ul, ol, blockquote, hr, .docs-code, .docs-table, .docs-diagram) {
+  margin-top: var(--space-5);
+}
+
+.docs-prose :is(h2, h3, h4) {
+  color: var(--fg);
+  font-weight: var(--heading-weight);
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+}
+
+.docs-prose h2 {
+  margin-top: var(--space-16);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--accent);
+  font-size: var(--text-2xl);
+}
+
+.docs-prose h3 {
+  margin-top: var(--space-10);
+  font-size: var(--text-xl);
+}
+
+.docs-prose h4 {
+  margin-top: var(--space-8);
+  font-size: var(--text-lg);
+}
+
+.docs-prose ul {
+  padding-left: var(--space-5);
+  list-style: disc;
+}
+
+.docs-prose ol {
+  padding-left: var(--space-6);
+  list-style: decimal;
+}
+
+.docs-prose li + li,
+.docs-prose li > :is(ul, ol) {
+  margin-top: var(--space-2);
+}
+
+.docs-prose li::marker {
+  color: var(--accent);
+}
+
+/* Why: Numbered items are procedure steps that each hold paragraphs and commands, so they need more space than bullets. */
+.docs-prose ol > li + li {
+  margin-top: var(--space-8);
+}
+
+.docs-prose ol > li::marker {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+}
+
+.docs-prose li > :first-child {
+  margin-top: 0;
+}
+
+.docs-prose strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.docs-prose a:where(:not(.docs-heading-link, .btn, .security-card)) {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: var(--space-1);
+  transition:
+    color var(--duration-quick) ease,
+    text-decoration-color var(--duration-quick) ease;
+}
+
+.docs-prose :where(:not(pre)) > code {
+  color: var(--fg);
+  font-size: 0.9em;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.docs-prose blockquote {
+  padding-left: var(--space-4);
+  border-left: 1px solid var(--line-strong);
+}
+
+.docs-prose hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.docs-table {
+  overflow-x: auto;
+}
+
+.docs-table table {
+  width: 100%;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+
+.docs-table :is(th, td) {
+  padding: var(--space-2) var(--space-4) var(--space-2) 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.docs-table th {
+  border-bottom-color: var(--line-strong);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.docs-code .command-head {
+  min-height: var(--space-8);
+}
+
+.docs-copy {
+  padding: var(--space-0-5) var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+  transition:
+    color var(--duration-quick) ease,
+    border-color var(--duration-quick) ease;
+}
+
+.docs-code code {
+  color: var(--fg-body);
+}
+
+.tok-comment {
+  color: var(--fg-dim);
+}
+
+.tok-name {
+  color: var(--fg);
+}
+
+.tok-string {
+  color: var(--accent-dim);
+}
+
+.tok-literal {
+  color: var(--accent);
+}
+
+.docs-diagram {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.docs-diagram-canvas {
+  padding: var(--space-4);
+  overflow-x: auto;
+}
+
+/* Why: The drawing names its colours as these variables, so the site's tokens are mapped onto them here. */
+.docs-diagram svg {
+  max-width: none;
+  margin-inline: auto;
+  font-family: var(--sans);
+  --_text: var(--fg);
+  --_text-sec: var(--fg-body);
+  --_text-muted: var(--fg-dim);
+  --_text-faint: var(--fg-faint);
+  --_line: var(--line-strong);
+  --_arrow: var(--accent);
+  --_node-fill: var(--bg-elev);
+  --_node-stroke: var(--line-strong);
+  --_group-fill: var(--bg);
+  --_group-hdr: var(--bg-elev);
+  --_inner-stroke: var(--line);
+  --_key-badge: var(--bg-soft);
+}
+
+.docs-diagram details {
+  border-top: 1px solid var(--line);
+  font-size: var(--text-xs);
+}
+
+.docs-diagram summary {
+  padding: var(--space-3) var(--space-4);
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+
+.docs-diagram pre {
+  padding: 0 var(--space-4) var(--space-4);
+  overflow-x: auto;
+}
+
+.docs-pagination {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-6);
+  margin-top: var(--space-16);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--line);
+}
+
+.docs-pagination a {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--fg);
+  font-weight: 500;
+  transition: color var(--duration-quick) ease;
+}
+
+.docs-pagination span {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  font-weight: 400;
+}
+
+.docs-next {
+  text-align: right;
+}
+
+.docs-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .docs-layout {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+
+  .docs-contents {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .docs-layout {
+    grid-template-columns: minmax(0, 1fr);
+    padding-top: var(--space-8);
+  }
+
+  .docs-sidebar {
+    display: none;
+  }
+
+  .docs-browse {
+    display: block;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .docs-topic-group a:hover,
+  .docs-contents a:hover,
+  .docs-pagination a:hover,
+  .docs-heading-link:hover {
+    color: var(--accent);
+  }
+
+  .docs-prose a:where(:not(.docs-heading-link, .btn, .security-card)):hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+  }
+
+  .docs-copy:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .docs-topic-group a,
+  .docs-contents a,
+  .docs-prose a,
+  .docs-copy,
+  .docs-pagination a {
+    transition: none;
+  }
+}

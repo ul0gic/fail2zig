@@ -447,7 +447,7 @@ pub const Store = struct {
     }
     pub fn configureRuntimeLimits(self: *Store) Error!void {
         configureHeapLimit();
-        try self.exec("PRAGMA cache_size=-32768; PRAGMA wal_autocheckpoint=0;");
+        try self.exec(std.fmt.comptimePrint("PRAGMA cache_size=-{d}; PRAGMA wal_autocheckpoint=0;", .{budget.cache_kib}));
         try self.configurePageLimit();
         if (self.statement_cache == null) {
             const cache = try self.allocator.create([statement_cache_slots]CachedStatement);
@@ -481,6 +481,8 @@ pub const Store = struct {
         };
         if (comptime build_options.diag) diag_mod.gauge(.wal_bytes, stat.size);
         if (stat.size < 16 * 1024 * 1024) return;
+        const checkpoint_span = if (comptime build_options.diag) diag_mod.enter(.checkpoint) else {};
+        defer if (comptime build_options.diag) diag_mod.leave(checkpoint_span);
         self.work_remaining = 1000;
         var row = try self.statement("PRAGMA wal_checkpoint(TRUNCATE);");
         defer row.deinit();
@@ -507,8 +509,12 @@ pub const Store = struct {
         // Why: A startup admission already holds the write transaction; its operations nest as savepoints through beginAdmissionWrite.
         if (self.startup_admission) return error.DatabaseFailure;
         if (self.runtime_path) |path| try self.maintainWal(path);
-        // Why: IMMEDIATE takes the write lock at BEGIN, so a busy database fails here rather than at the first write.
-        try self.exec("BEGIN IMMEDIATE;");
+        {
+            const diag_span = if (comptime build_options.diag) diag_mod.enter(.begin) else {};
+            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
+            // Why: IMMEDIATE takes the write lock at BEGIN, so a busy database fails here rather than at the first write.
+            try self.exec("BEGIN IMMEDIATE;");
+        }
         self.admission = class;
         self.retry_admission_work_left = 256;
         if (comptime build_options.diag) self.diagMarkChanges();
@@ -587,7 +593,6 @@ pub const Store = struct {
 
     // Holds: Effect views are invalidated before COMMIT and never restored here, so a failed COMMIT leaves them invalid.
     pub fn commitEffectTransaction(self: *Store, changed: bool) Error!void {
-        if (comptime build_options.diag) self.diagRecountTallies();
         if (changed) if (self.effect_invalidation) |hook| hook.invalidate(hook.context);
         try self.commitTransaction();
         if (changed) {
@@ -599,23 +604,6 @@ pub const Store = struct {
         }
         self.noted_count = 0;
         self.noted_ambiguous = false;
-    }
-    fn diagRecountTallies(self: *Store) void {
-        const diag_span = diag_mod.enter(.tally_check);
-        defer diag_mod.leave(diag_span);
-        const saved_work = self.work_remaining;
-        const saved_error = self.last_error_code;
-        defer {
-            self.work_remaining = saved_work;
-            self.last_error_code = saved_error;
-        }
-        inline for (comptime std.enums.values(TalliedTable)) |table| if (@field(self.row_tallies, @tagName(table))) |tallied| {
-            self.work_remaining = 1000;
-            if (self.integer("SELECT count(*) FROM " ++ @tagName(table) ++ ";")) |counted| {
-                diag_mod.count(.consistency_checks, 1);
-                if (counted != tallied) diag_mod.event(.consistency_mismatch, .{ .subject = @tagName(table), .cause = "row_tally", .value = @abs(counted - tallied) });
-            } else |_| diag_mod.count(.consistency_skipped, 1);
-        };
     }
     // Holds: A table is counted once per transaction; insertedRows and removedRows adjust the tally and deletedRows discards it.
     pub fn tableRows(self: *Store, table: TalliedTable) Error!i64 {
@@ -762,6 +750,7 @@ pub const Store = struct {
     pub const markMigrationDeltasApplied = MigrationMethods.markMigrationDeltasApplied;
     pub const migrationStepSucceeded = MigrationMethods.migrationStepSucceeded;
     pub const migrationActivatedKeys = MigrationMethods.migrationActivatedKeys;
+    pub const migrationStepDetail = MigrationMethods.migrationStepDetail;
 
     const LoadRepairMigrationMethods = @import("load_repair_migration.zig").Methods(@This());
     pub const loadRepairStatus = LoadRepairMigrationMethods.loadRepairStatus;
@@ -848,16 +837,6 @@ pub const Store = struct {
     pub const diagMarkChanges = DiagChecksMethods.diagMarkChanges;
     pub const diagCommitted = DiagChecksMethods.diagCommitted;
     pub const diagSweep = DiagChecksMethods.diagSweep;
-    pub const diagKernelCheck = DiagChecksMethods.diagKernelCheck;
-
-    pub fn inspectInteger(self: *Store, sql: [:0]const u8) Error!i64 {
-        if (!@import("builtin").is_test) @compileError("inspectInteger is test-only");
-        return self.integer(sql);
-    }
-    pub fn inspectExec(self: *Store, sql: [:0]const u8) Error!void {
-        if (!@import("builtin").is_test) @compileError("inspectExec is test-only");
-        return self.exec(sql);
-    }
 
     const MaintenanceMethods = @import("maintenance.zig").Methods(@This());
     pub const adminRevision = MaintenanceMethods.adminRevision;

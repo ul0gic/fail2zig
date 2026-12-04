@@ -78,7 +78,6 @@ pub fn Methods(comptime Manager: type) type {
                 },
                 .acknowledged => |acked| {
                     for (indices[0..consumed]) |index| self.markers[index] = null;
-                    self.rememberOwnPort(acked.port_id);
                     self.applyAcknowledged(indices[0..consumed]) catch |failure| {
                         std.log.warn("native: acknowledged batch of {d} effects could not enter the view: {s}", .{ consumed, @errorName(failure) });
                         return failure;
@@ -196,10 +195,11 @@ pub fn Methods(comptime Manager: type) type {
                     return .progress;
                 }
                 self.recordFirewallDirect(.effect_dispatch, failure);
-                if (!transientReadback(failure)) return error.EffectBackendUncertain;
+                if (failure != error.InstallationLost and !transientReadback(failure)) return error.EffectBackendUncertain;
                 self.markers[index] = null;
                 self.last_mutation_ns = prior_mutation_ns;
                 self.last_mutation_wall_us = prior_mutation_wall_us;
+                if (failure == error.InstallationLost) return failure;
                 return self.deferReadback();
             };
             switch (result) {

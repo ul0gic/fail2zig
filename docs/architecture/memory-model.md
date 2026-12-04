@@ -24,9 +24,12 @@ Startup builds a resource plan and refuses configurations that cannot fit their
 native memory or descriptor budgets. The default plan admits at most 64 enabled
 jails and eight file incarnations per jail. All jails share one tracking pool of
 65,536 tracked addresses and 65,536 live bans; a live ban holds no tracking entry.
-When the pool is full the oldest idle tracked address makes room; live bans are
-never evicted, and a jail that reaches a limit reports `waiting (RetryCapacity)`
-and resumes as room frees. Rule programs also have explicit input and work limits.
+When the pool is full the oldest idle tracked address whose firewall rule is
+confirmed removed makes room, chosen from the 16 oldest; live bans are never
+evicted, and a jail that reaches a limit reports `waiting (RetryCapacity)` and
+resumes as room frees. The tracked figure is checked when an address is added, so
+bans that expire can take it above 65,536 for a while
+([resource boundaries](../architecture.md#resource-boundaries)). Rule programs also have explicit input and work limits.
 
 | Configuration              | Default | Boundary                                                                                |
 | -------------------------- | ------- | --------------------------------------------------------------------------------------- |
@@ -34,9 +37,20 @@ and resumes as room frees. Rule programs also have explicit input and work limit
 | `native_memory_ceiling_mb` | 512     | Native admission budget; the 65,536-ban plan is about 337 MiB with two enforcing jails. |
 | `native_fd_ceiling`        | 8192    | Descriptor admission budget; at start the soft open-file limit is raised toward it, never past the hard limit. |
 
-SQLite has its own bounded heap of 64 MiB, counted in the admission figure, with
-a 32 MiB page cache inside it. Stored retry rows are bounded at the tracking limit
-plus 65,536, which is 131,072 by default.
+SQLite has a 64 MiB hard limit on its live allocations and a 32 MiB page-cache
+target within that limit. Both ordinary allocations and page buffers count
+toward the same heap total.
+
+On Linux with 4 KiB system pages, the daemon can pack fifteen 4,368-byte
+buffers into sixteen pages. It reserves 32 MiB of virtual address space and
+touches pages as slots are used. When the last slot using a page is freed, the
+daemon asks the kernel to discard that page. SQLite uses its original allocator
+for other sizes, when all slots are occupied, or when the platform cannot
+support this layout. A failed discard also sends new allocations to the original
+allocator. OS page rounding and allocator bookkeeping contribute to process RSS.
+
+Stored retry rows are bounded at the tracking limit plus 65,536, which is
+131,072 by default.
 
 Adding sources or native rules can change the admitted plan. A syntactically valid
 configuration can still fail runtime admission; inspect the reported cause rather
@@ -64,7 +78,9 @@ waits while settlement, expiry, unban and cleanup keep writing. SQLite's own lim
 is 16,384 pages higher, so the file can reach 1 GiB plus 64 MiB; a file past that
 is refused at start. It never shrinks: rows removed by cleanup and retention free
 pages for reuse inside it. Records are kept only while something needs them, and
-the two per-address memory tables are capped at 65,536 rows each. `status` shows
+the two per-address memory tables are trimmed back toward 65,536 rows each, a
+threshold rather than a strict maximum, since rows whose address is still in use are
+kept. `status` shows
 allocated and used pages. The
 [resource boundaries](../architecture.md#resource-boundaries) give the details.
 

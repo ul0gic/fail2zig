@@ -1,0 +1,53 @@
+/* Does:  Styles the missing-page explanation and its routes back into the site. */
+/* Holds: Every route back is a plain link with a visible hover and focus state. */
+
+.not-found {
+  max-width: 720px;
+  margin: var(--space-24) auto var(--space-32);
+  padding-inline: var(--gutter);
+}
+
+.not-found-code {
+  margin-bottom: var(--space-4);
+  color: var(--fg-faint);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.not-found h1 {
+  margin-bottom: var(--space-6);
+  font-size: var(--text-display-3);
+  letter-spacing: -0.01em;
+}
+
+.not-found .lede {
+  max-width: 56ch;
+  margin-bottom: var(--space-10);
+  font-size: var(--text-base);
+  line-height: 1.6;
+}
+
+.not-found-routes {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.9;
+}
+
+.not-found-routes a {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-ghost);
+  text-underline-offset: 3px;
+}
+
+.not-found-routes a:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+
+.not-found-hint {
+  margin-left: var(--space-2);
+  color: var(--fg-faint);
+}

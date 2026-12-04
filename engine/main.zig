@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Routes the one executable's arguments to the daemon, the administrative client or an offline tool, and starts the daemon.
-// Holds: The daemon runs only after its configuration loads and validates and the socket directory exists; earlier failures exit nonzero.
+// Holds: The daemon runs only after its configuration loads and validates, its paths do not collide and the socket directory exists.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -21,16 +21,9 @@ fn configuredLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), 
 }
 
 pub const event_loop_mod = @import("platform/event_loop.zig");
-pub const native_store_mod = @import("store/store.zig");
-pub const firewall_scope_mod = @import("firewall/scope.zig");
-pub const native_action_outcome_mod = @import("effect/action_outcome.zig");
-pub const native_effect_mod = @import("effect/effect.zig");
 pub const firewall = @import("firewall/backend.zig");
 pub const config_mod = @import("config/config.zig");
-pub const migration_mod = @import("config/migration.zig");
-pub const migration_snapshot_mod = @import("migration/sqlite_snapshot.zig");
-pub const migration_fixture_mod = @import("migration/fail2ban_fixture.zig");
-pub const cli_mod = cli;
+const migration_mod = @import("config/migration.zig");
 
 pub const version = build_options.version;
 
@@ -317,6 +310,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    @import("store/sqlite_page_allocator.zig").install() catch |err|
+        std.log.warn("SQLite page allocator unavailable, using the default allocator: {s}", .{@errorName(err)});
     try runDaemon(heap, &cfg, opts.config_path);
 }
 
@@ -339,6 +334,14 @@ fn printConfigLoadError(
                 "config: {s}: writable by a non-root group (mode {o:0>4}); refusing to start — fix: chmod 0640 {s}\n",
                 .{ path, diag.mode, path },
             );
+            return;
+        },
+        error.ConfigNotRegularFile => {
+            try w.print("config: {s}: not a regular file; refusing to start\n", .{path});
+            return;
+        },
+        error.ConfigSymlink => {
+            try w.print("config: {s}: symbolic link; refusing to start — fix: pass --config the link's target\n", .{path});
             return;
         },
         else => {},
@@ -400,6 +403,14 @@ fn runDaemon(heap: std.mem.Allocator, cfg: *const config_mod.Config, config_path
         value.drain();
         value.deinit();
     };
+    var collision: @import("config/paths.zig").Collision = .{};
+    // Why: The log file is opened for append before the daemon admits its paths, so a log file naming the state database is refused first.
+    @import("config/paths.zig").checkCollisions(heap, cfg, &collision) catch |err| {
+        if (err == error.NativePathAlias) {
+            std.log.err("config: {s} and {s}{s} are the same file; refusing to start", .{ collision.first, collision.second, collision.suffix });
+        } else std.log.err("config: path collision check failed: {s}; refusing to start", .{@errorName(err)});
+        std.process.exit(shared.ExitClass.rejected.code());
+    };
     const to_stderr = std.mem.eql(u8, cfg.global.log_target, "stderr");
     if (!to_stderr or cfg.global.log_format == .json) {
         const target: log_target.Target = if (to_stderr) .stderr else .{ .file = cfg.global.log_target };
@@ -445,8 +456,9 @@ fn warnIfVolatileStateDir(state_file: []const u8) void {
 
 fn ensureSocketDir(socket_path: []const u8) !void {
     const dir = std.fs.path.dirname(socket_path) orelse return;
-    std.Io.Dir.cwd().createDir(shared.runtime.io(), dir, .fromMode(0o755)) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
+    std.Io.Dir.cwd().createDir(shared.runtime.io(), dir, .fromMode(0o710)) catch |err| switch (err) {
+        // Why: An existing directory belongs to whoever made it (the unit's RuntimeDirectoryMode or the operator), so its mode is kept.
+        error.PathAlreadyExists => return,
         else => {
             std.log.err(
                 "ipc: failed to create socket parent dir '{s}': {s}",
@@ -455,11 +467,9 @@ fn ensureSocketDir(socket_path: []const u8) !void {
             return err;
         },
     };
-
-    sys.fchmodat(std.posix.AT.FDCWD, dir, 0o750, 0) catch |err| {
-        std.log.warn(
-            "ipc: chmod of socket parent dir '{s}' failed: {s}",
-            .{ dir, @errorName(err) },
-        );
+    // Why: The unit's UMask=0077 strips the group search bit from mkdir, and members of the socket group need it to reach the socket.
+    sys.fchmodat(std.posix.AT.FDCWD, dir, 0o710, 0) catch |err| {
+        std.log.err("ipc: chmod of socket parent dir '{s}' failed: {s}", .{ dir, @errorName(err) });
+        return err;
     };
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds the status, metrics and health pages from published daemon state.
+// Does:  Builds the status, metrics and health pages and the protection state and cause the status line shares.
 // Holds: Status and metrics values are captured while the coordinator mutex is held and serialized only after it is released.
 
 const std = @import("std");
@@ -14,8 +14,10 @@ const query_v1 = @import("../net/query_v1.zig");
 const readiness = @import("../platform/readiness.zig");
 const metrics_mod = @import("../diag/metrics.zig");
 const http = @import("../net/http.zig");
+const health = @import("../platform/storage_health.zig");
 const daemon = @import("daemon.zig");
 const Jail = daemon.Jail;
+const Knowledge = daemon.Knowledge;
 const query_mod = @import("query.zig");
 const CaptureMemory = query_mod.CaptureMemory;
 const legacy_allowance = query_mod.legacy_allowance;
@@ -53,18 +55,51 @@ pub fn Methods(comptime Coordinator: type) type {
                     .on_truncation = if (entry.on_truncation) |policy| @tagName(policy) else null,
                     .state = @tagName(entry.state),
                     .cause = if (entry.cause) |cause| try memory.text(cause) else null,
+                    .loss_reason = if (entry.loss_reason) |reason| @tagName(reason) else null,
                     .inode = entry.inode,
                     .committed_offset = entry.committed_offset,
                     .observed_size = entry.observed_size,
                     .repair = if (entry.repair) |repair| (if (redact) redacted_text else try memory.text(repair)) else null,
                     .loss_events = entry.loss_events,
                     .last_loss = if (entry.last_loss) |event| lossJson(event) else null,
+                    .oversized_rejections = entry.oversized_rejections,
+                    .unread_files = entry.unread_files,
                 };
                 offset += 1;
             };
             return result;
         }
-        fn renderSources(writer: *std.Io.Writer, sources: []SourceJson) !void {
+        const HeldSource = struct { row: SourceJson, resolver_cause: []const u8, held_ms: u64 };
+        fn captureHolds(self: *const Coordinator, memory: *CaptureMemory, redact: bool, now_ms: u64, out: *[daemon.max_jails]HeldSource) ![]HeldSource {
+            var count: usize = 0;
+            for (self.jails) |*jail| {
+                const hold = if (jail.dns_hold) |*value| value else continue;
+                const journal = jail.plan == .journal;
+                out[count] = .{
+                    .row = .{
+                        .jail = try memory.text(jail.name),
+                        .kind = if (journal) "journal" else "file",
+                        .path = if (hold.path_len) |len| (if (redact) redacted_text else try memory.text(hold.path[0..len])) else null,
+                        .on_truncation = if (journal) null else @tagName(jail.on_truncation),
+                        .state = "waiting",
+                        .cause = "DnsUnresolved",
+                        .loss_reason = null,
+                        .inode = null,
+                        .committed_offset = null,
+                        .observed_size = null,
+                        .repair = null,
+                        .loss_events = 0,
+                        .last_loss = null,
+                    },
+                    .resolver_cause = hold.cause,
+                    .held_ms = now_ms -| hold.since_ms,
+                };
+                count += 1;
+            }
+            return out[0..count];
+        }
+        // Holds: Every row is a SourceJson object; a held row only adds resolver_cause and held_ms after the shared keys.
+        fn renderSources(out: *std.ArrayListUnmanaged(u8), writer: *std.Io.Writer, sources: []SourceJson, held: []const HeldSource) !void {
             std.sort.pdq(SourceJson, sources, {}, struct {
                 fn less(_: void, x: SourceJson, y: SourceJson) bool {
                     return switch (std.mem.order(u8, x.jail, y.jail)) {
@@ -74,7 +109,21 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                 }
             }.less);
-            try std.json.Stringify.value(sources, .{}, writer);
+            try writer.writeByte('[');
+            for (sources, 0..) |row, i| {
+                if (i != 0) try writer.writeByte(',');
+                try std.json.Stringify.value(row, .{}, writer);
+            }
+            for (held, sources.len..) |entry, i| {
+                if (i != 0) try writer.writeByte(',');
+                try std.json.Stringify.value(entry.row, .{}, writer);
+                if (out.items[out.items.len - 1] != '}') return error.InvalidStatusPayload;
+                out.items.len -= 1;
+                try writer.writeAll(",\"resolver_cause\":");
+                try std.json.Stringify.value(entry.resolver_cause, .{}, writer);
+                try writer.print(",\"held_ms\":{d}}}", .{entry.held_ms});
+            }
+            try writer.writeByte(']');
         }
         fn rangeConfirmed(self: *const Coordinator, jail: *const Jail, now: i64, known: bool) u32 {
             if (!known or !self.jailEnforces(jail)) return 0;
@@ -85,6 +134,43 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             return count;
         }
+        pub const Protection = enum { active, @"log-only", unknown, degraded };
+        pub const ProtectionView = struct { protection: Protection, cause: []const u8 };
+
+        // Holds: fail2zig status and the systemd status line take protection and cause only from here, so they never disagree.
+        pub fn protectionView(self: *const Coordinator, observation: health.WorkerStatus, known: ?Knowledge) ProtectionView {
+            const gate = self.published_health;
+            var healthy = gate.phase == .healthy and observationSound(observation);
+            var paused_sources: u32 = 0;
+            var unpaused_unhealthy: u32 = 0;
+            var blocked_source: ?[]const u8 = null;
+            var source_cause: ?[]const u8 = null;
+            for (self.jails) |*jail| {
+                healthy = healthy and jail.healthy;
+                if (!jail.healthy and !jailPaused(jail)) {
+                    unpaused_unhealthy += 1;
+                    if (source_cause == null) if (jail.source_error) |cause| {
+                        source_cause = @errorName(cause);
+                    };
+                }
+                if (!jail.healthy and blocked_source == null) if (jail.source_error) |cause| if (pipeline.Pipeline.commitBlocked(cause)) {
+                    blocked_source = @errorName(cause);
+                };
+                for (jail.source_status) |entry| paused_sources += @intFromBool(entry.state == .paused);
+            }
+            if (self.published_effects) |effects| healthy = healthy and !(effects.uncertain and !self.published_view.transient_uncertain);
+            if (self.backend_failure != null) healthy = false;
+            const withdrawn = if (self.published_effects) |effects| effects.withdrawn else false;
+            const protection: Protection = if (!healthy or withdrawn) .degraded else if (self.published_effects == null) .@"log-only" else if (known.? == .none) .unknown else if (known.? == .stale or self.overBlocking()) .degraded else .active;
+            const knowledge_cause: ?[]const u8 = if (known) |k| switch (k) {
+                .stale => "ReadbackStale",
+                .none => if (self.published_effects.?.cause == null) "ReadbackPending" else null,
+                .fresh => null,
+            } else null;
+            const none_cause: []const u8 = if (paused_sources != 0 and unpaused_unhealthy == 0) "SourcePaused" else blocked_source orelse source_cause orelse "none";
+            const cause: []const u8 = if (gate.phase == .intervention and gate.last_failure != null) @errorName(gate.last_failure.?.cause) else if (observation.clock_uncertain) "ClockUncertain" else if (observation.stalled) "WorkerStalled" else if (withdrawn) "FirewallWithdrawn" else if (known != null and known.? == .none and knowledge_cause != null) knowledge_cause.? else if (self.overBlocking()) "EffectRemovalOverdue" else if (knowledge_cause) |value| value else if (gate.last_failure) |failure| @errorName(failure.cause) else if (self.published_effects) |effects| if (effects.cause) |value| @errorName(value) else none_cause else if (self.backend_failure) |failure| @errorName(failure) else none_cause;
+            return .{ .protection = protection, .cause = cause };
+        }
         pub fn statusPayload(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, redact: bool) !void {
             return self.statusPayloadLimit(out, a, redact, legacy_allowance);
         }
@@ -92,6 +178,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var memory = try CaptureMemory.init(a, status_capture_bytes);
             defer memory.deinit(a);
             var generation_hex: [64]u8 = undefined;
+            var held_buffer: [daemon.max_jails]HeldSource = undefined;
             const captured = blk: {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
@@ -100,32 +187,18 @@ pub fn Methods(comptime Coordinator: type) type {
                 const sampled_ms = observationMs();
                 const effect_ms = monotonic(self);
                 const observation = self.worker_observation.read(sampled_ms, sampled_wall);
-                var healthy = gate.phase == .healthy and observationSound(observation);
                 var decisions: u64 = 0;
                 var installed: u32 = 0;
                 var unhealthy_sources: u32 = 0;
                 var paused_sources: u32 = 0;
                 var missing_sources: u32 = 0;
                 var missing_known = true;
-                var unpaused_unhealthy: u32 = 0;
-                var blocked_source: ?[]const u8 = null;
-                var source_cause: ?[]const u8 = null;
                 var waiting_sources: u32 = 0;
                 const now = sampled_wall orelse self.start_us;
                 for (self.jails) |jail| {
                     if (jail.plan == .file and (!jail.source_signature.built or !jail.source_signature.presence_known)) missing_known = false;
-                    healthy = healthy and jail.healthy;
                     waiting_sources += @intFromBool(Coordinator.capacityWaiting(&jail));
                     if (!jail.healthy) unhealthy_sources += 1;
-                    if (!jail.healthy and !jailPaused(&jail)) {
-                        unpaused_unhealthy += 1;
-                        if (source_cause == null) if (jail.source_error) |cause| {
-                            source_cause = @errorName(cause);
-                        };
-                    }
-                    if (!jail.healthy and blocked_source == null) if (jail.source_error) |cause| if (pipeline.Pipeline.commitBlocked(cause)) {
-                        blocked_source = @errorName(cause);
-                    };
                     for (jail.source_status) |entry| {
                         paused_sources += @intFromBool(entry.state == .paused);
                         missing_sources += @intFromBool(entry.state == .missing);
@@ -133,20 +206,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     decisions +|= jail.summary.decisions;
                     installed +|= rangeConfirmed(self, &jail, now, self.confirmationKnown(effect_ms));
                 }
-                if (self.published_effects) |effects| healthy = healthy and !(effects.uncertain and !self.published_view.transient_uncertain);
-                if (self.backend_failure != null) healthy = false;
                 const known = self.knowledge(effect_ms);
-                const withdrawn = if (self.published_effects) |effects| effects.withdrawn else false;
-                const protection: []const u8 = if (!healthy or withdrawn) "degraded" else if (self.published_effects == null) "log-only" else if (known.? == .none) "unknown" else if (known.? == .stale or self.overBlocking()) "degraded" else "active";
+                const view = protectionView(self, observation, known);
+                const protection: []const u8 = @tagName(view.protection);
                 const active_bans: ?u32 = if (known) |k| (if (k == .none) null else self.published_view.installed_live) else installed;
-                const knowledge_cause: ?[]const u8 = if (known) |k| switch (k) {
-                    .stale => "ReadbackStale",
-                    .none => if (self.published_effects.?.cause == null) "ReadbackPending" else null,
-                    .fresh => null,
-                } else null;
                 generation_hex = std.fmt.bytesToHex(self.published_generation, .lower);
                 const effect_diagnostic = if (self.published_effects) |effects| effects.diagnostic else null;
-                const none_cause: []const u8 = if (paused_sources != 0 and unpaused_unhealthy == 0) "SourcePaused" else blocked_source orelse source_cause orelse "none";
                 break :blk .{
                     .payload = .{
                         .version = version,
@@ -168,7 +233,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         .overdue_bookkeeping = if (known != null) @as(?u64, self.published_view.overdue -| self.published_view.overdue_blocking) else null,
                         .dump_interrupted = if (known != null) @as(?u64, self.published_view.dump_interrupted) else null,
                         .storage = @tagName(gate.phase),
-                        .cause = if (gate.phase == .intervention and gate.last_failure != null) @errorName(gate.last_failure.?.cause) else if (observation.clock_uncertain) "ClockUncertain" else if (observation.stalled) "WorkerStalled" else if (withdrawn) "FirewallWithdrawn" else if (known != null and known.? == .none and knowledge_cause != null) knowledge_cause.? else if (self.overBlocking()) "EffectRemovalOverdue" else if (knowledge_cause) |cause| cause else if (gate.last_failure) |failure| @errorName(failure.cause) else if (self.published_effects) |effects| if (effects.cause) |cause| @errorName(cause) else none_cause else if (self.backend_failure) |failure| @errorName(failure) else none_cause,
+                        .cause = view.cause,
                         .sqlite_code = if (gate.last_failure) |failure| failure.diagnostics.sqlite_code else null,
                         .next_retry_ms = gate.next_retry_ms,
                         .committed_records = gate.committed_records,
@@ -197,9 +262,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     .paused = paused_sources,
                     .waiting_sources = waiting_sources,
                     .intake_waiting = self.published_intake_waiting,
+                    .host_addresses_cause = if (self.self_address_retry) |retry| @as(?[]const u8, @errorName(retry.cause)) else null,
                     .footprint = self.published_footprint,
                     .pool = self.published_pool,
                     .sources = try captureSources(self, &memory, redact),
+                    .held = try captureHolds(self, &memory, redact, effect_ms, &held_buffer),
                 };
             };
             var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = limit };
@@ -219,6 +286,8 @@ pub fn Methods(comptime Coordinator: type) type {
             writer.print(",\"intake\":\"{s}\",\"intake_cause\":", .{if (captured.intake_waiting) "waiting" else "open"}) catch |raw| return sink.failure orelse raw;
             std.json.Stringify.value(if (captured.intake_waiting) @as(?[]const u8, "StorageCapacity") else null, .{}, writer) catch |raw| return sink.failure orelse raw;
             writer.print(",\"waiting_sources\":{d}", .{captured.waiting_sources}) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"host_addresses\":\"{s}\",\"host_addresses_cause\":", .{if (captured.host_addresses_cause == null) "read" else "unreadable"}) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(captured.host_addresses_cause, .{}, writer) catch |raw| return sink.failure orelse raw;
             writer.print(",\"pool_sample_available\":{},\"pool_sample_pending\":{},\"pool_sample_as_of_us\":", .{ captured.pool.sample != null, captured.pool.pending }) catch |raw| return sink.failure orelse raw;
             std.json.Stringify.value(if (captured.pool.sample) |sample| @as(?i64, sample.as_of_us) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
             if (captured.pool.sample) |sample| {
@@ -226,7 +295,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit }) catch |raw| return sink.failure orelse raw;
             }
             writer.writeAll(",\"sources\":") catch |raw| return sink.failure orelse raw;
-            renderSources(writer, captured.sources) catch |raw| return sink.failure orelse raw;
+            renderSources(out, writer, captured.sources, captured.held) catch |raw| return sink.failure orelse raw;
             writer.print(",\"schema_version\":{d}}}", .{query_v1.schema_version}) catch |raw| return sink.failure orelse raw;
         }
         pub fn knowledgeAgeMs(self: *const Coordinator, now_ms: ?u64) ?u64 {

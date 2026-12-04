@@ -46,40 +46,30 @@ runtime needs neither Python nor a SQLite service, CLI or shared library.
 Journal ingestion uses the host's `journalctl`; iptables and ipset backends use
 those host tools. nftables enforcement uses kernel netlink directly.
 
-While editing, run the relevant named suite, for example:
+`make test` (or `zig build test -Doptimize=ReleaseSafe`) builds the executable
+and runs the contract tests against it. They need Ruby and no root; see
+[tests/README.md](tests/README.md). Local test builds use two compile jobs by
+default; override this with `make test ZIG_JOBS=4` when resources allow.
 
-```bash
-zig build test-firewall -Doptimize=ReleaseSafe
-zig build test-ci-assembled -Doptimize=ReleaseSafe
-```
-
-`make test` runs the delivered daemon/client smoke check. `make test-full` runs
-the firewall parser suites and the assembled daemon suites in sequence. Local
-test builds use two compile jobs by default; override this with
-`make test-full ZIG_JOBS=4` when resources allow. Suite definitions live in
-[build.zig](build.zig).
-
-Do not run daemon/startup test suites concurrently in the same checkout: they
-share `zig-out/bin/fail2zig`. Some integration tests need privileges, host tools
-or kernel features and may skip when those are absent. Include skips and the
-environment in your PR's verification notes; a hosted test pass does not prove
-live firewall enforcement on every supported architecture. Use an isolated test
-machine or namespace for tests that change firewall state.
+Behaviour that needs a firewall, the installed service or root is proven on an
+isolated test machine, not on a development host. Include the environment in
+your PR's verification notes; a hosted test pass does not prove live firewall
+enforcement on every supported architecture.
 
 Local checks are optional conveniences, not substitutes for required CI.
-PR CI owns source, security and product qualification; ordinary merges do not
-repeat it. Full PR runs publish a tested x86_64 candidate and SHA-256. Release
-workflows build the five targets in GitHub and publish the verified package after
-approval. See [CI and releases](docs/operations/releases.md) for selection, kernel
-coverage, hashes and the release procedure.
+PR CI is the gate: it checks the source and workflows, builds the x86_64 and
+aarch64 executables and runs the contract tests against the x86_64 one. A merge
+that sets a new version publishes the release. See
+[CI and releases](docs/operations/releases.md) for what each job checks and how a
+release is made.
 
 ## Filing an issue
 
 Choose the form that fits:
 
-- [Bug report](https://github.com/ul0gic/fail2zig/issues/new?template=bug_report.yml): what happened, what you expected and how to reproduce it.
-- [Feature request](https://github.com/ul0gic/fail2zig/issues/new?template=feature_request.yml): the problem you want to solve and what would help. Examples and interest in submitting a PR are optional.
-- [Filter contribution](https://github.com/ul0gic/fail2zig/issues/new?template=filter_contribution.yml): a service filter and representative input.
+- [Bug report](https://github.com/ul0gic/fail2zig/issues/new?template=bug_report.yml): what happened, how to reproduce it, and the output of `fail2zig support-bundle`.
+- [Feature request](https://github.com/ul0gic/fail2zig/issues/new?template=feature_request.yml): the problem you want to solve and what would help. Examples are optional.
+- [Filter request](https://github.com/ul0gic/fail2zig/issues/new?template=filter_contribution.yml): the service and sample attack log lines.
 
 Use [Discussions](https://github.com/ul0gic/fail2zig/discussions) for setup questions
 or ideas that are not yet actionable.

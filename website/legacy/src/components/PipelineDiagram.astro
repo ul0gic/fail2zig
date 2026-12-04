@@ -1,0 +1,578 @@
+---
+// The loop is generated from one timing table so the keyframes for every layout variant
+// stay in sync; hand-expanded CSS for this would be ~2000 lines nobody could edit safely.
+
+interface Props {
+  stackAt?: number;
+}
+const { stackAt = 1100 } = Astro.props;
+
+const T = 13.5;
+const R = '.pipeline-wire';
+const MAXRETRY = 3;
+const IP = '203.0.113.7';
+const SET = 'inet fail2zig banned_ipv4';
+const BAN = `ban: jail='sshd' ip=${IP} duration=3600s ban_count=1 action=nftables`;
+const IP_HTML = `<b class="ip">${IP}</b>`;
+
+const BODY = 'var(--fg-body)';
+const DIM = 'var(--fg-dim)';
+const FAINT = 'var(--fg-faint)';
+const FG = 'var(--fg)';
+const ACCENT = 'var(--accent)';
+const GHOST = 'var(--accent-ghost)';
+
+interface Match {
+  html: string;
+  short: string;
+  appear: number;
+  pulse: number;
+  highlight: number;
+  lift: number;
+  travel: number;
+  mark: number;
+}
+interface Drop {
+  html: string;
+  short: string;
+  appear: number;
+  pulse: number;
+  drop: number;
+}
+type LogEvent = Match | Drop;
+const isMatch = (e: LogEvent): e is Match => 'mark' in e;
+
+const EVENTS: LogEvent[] = [
+  {
+    html: `Failed password for root from ${IP_HTML} port 51022 ssh2`,
+    short: `…root from ${IP_HTML} port 51022 ssh2`,
+    appear: 0,
+    pulse: 0.9,
+    highlight: 1.2,
+    lift: 1.55,
+    travel: 1.9,
+    mark: 2.15,
+  },
+  {
+    html: 'Accepted publickey for deploy from 198.51.100.4 port 40112 ssh2',
+    short: '…deploy from 198.51.100.4 port 40112 ssh2',
+    appear: 2.4,
+    pulse: 3.2,
+    drop: 3.5,
+  },
+  {
+    html: `Failed password for root from ${IP_HTML} port 51030 ssh2`,
+    short: `…root from ${IP_HTML} port 51030 ssh2`,
+    appear: 4.4,
+    pulse: 5.3,
+    highlight: 5.6,
+    lift: 5.95,
+    travel: 6.3,
+    mark: 6.55,
+  },
+  {
+    html: 'Disconnected from user deploy 198.51.100.4 port 40112',
+    short: '…user deploy 198.51.100.4 port 40112',
+    appear: 6.8,
+    pulse: 7.6,
+    drop: 7.9,
+  },
+  {
+    html: `Received disconnect from ${IP_HTML} port 22:11: Bye Bye [preauth]`,
+    short: `…from ${IP_HTML} port 22:11: Bye Bye [preauth]`,
+    appear: 8.6,
+    pulse: 9.5,
+    highlight: 9.8,
+    lift: 10.15,
+    travel: 10.5,
+    mark: 10.75,
+  },
+];
+const BAN_AT = 10.8;
+const TRAVEL_ON = 10.95;
+const PRINT = 11.35;
+const FADE = 13.1;
+
+type Pt = readonly [number, number];
+interface Decl {
+  opacity?: number;
+  transform?: string;
+  color?: string;
+  background?: string;
+}
+type Stop = [number, Decl];
+
+const px = (n: number) => `${Math.round(n * 10) / 10}px`;
+const tl = (p: Pt, extra = '') => `translate(${px(p[0])},${px(p[1])})${extra ? ` ${extra}` : ''}`;
+const pct = (t: number) => ((Math.min(Math.max(t, 0), T) / T) * 100).toFixed(3);
+const decl = (d: Decl) =>
+  [
+    d.opacity === undefined ? '' : `opacity:${d.opacity}`,
+    d.transform === undefined ? '' : `transform:${d.transform}`,
+    d.color === undefined ? '' : `color:${d.color}`,
+    d.background === undefined ? '' : `background:${d.background}`,
+  ]
+    .filter((s) => s !== '')
+    .join(';');
+const kf = (name: string, stops: Stop[]) => {
+  const merged = new Map<number, Decl>();
+  for (const [t, d] of stops) merged.set(t, { ...(merged.get(t) ?? {}), ...d });
+  const body = [...merged.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([t, d]) => `${pct(t)}%{${decl(d)}}`)
+    .join('');
+  return `@keyframes ${name}{${body}}`;
+};
+
+interface Horizontal {
+  mode: 'h';
+  fs: number;
+  lh: number;
+  pad: number;
+  slot0: number;
+  tokY: number;
+  wireY: number;
+  labY: number;
+  banY: number;
+  frame: number;
+  x: { src: number; parse: number; decide: number; enforce: number };
+}
+interface Vertical {
+  mode: 'v';
+  fs: number;
+  lh: number;
+  pad: number;
+  rail: number;
+  labX: number;
+  cx: number;
+  slot0: number;
+  parseY: number;
+  decideY: number;
+  enfY: number;
+  elem: Pt;
+  banY: number;
+  banLines: number;
+  short: boolean;
+  frame: number;
+  minH: number;
+}
+type Geom = Horizontal | Vertical;
+
+interface Points {
+  lineX: number;
+  parse: Pt;
+  decide: Pt;
+  enforce: Pt;
+  pulseFrom: Pt;
+  pulseTo: Pt;
+  dropAt: Pt;
+  dropAxis: 'scaleX' | 'scaleY';
+}
+
+const slotY = (G: Geom, i: number) => G.slot0 + i * G.lh;
+const ticksV = (G: Vertical) => ({
+  src: slotY(G, 4) + G.lh / 2,
+  parse: G.parseY + G.lh / 2,
+  decide: G.decideY + G.lh / 2,
+  enforce: G.enfY + G.lh / 2,
+});
+
+const points = (G: Geom): Points => {
+  if (G.mode === 'h') {
+    return {
+      lineX: G.pad,
+      parse: [G.x.parse, G.tokY],
+      decide: [G.x.decide, G.tokY],
+      enforce: [G.x.enforce, G.tokY],
+      pulseFrom: [G.x.src, G.wireY - 1],
+      pulseTo: [G.x.parse - 40, G.wireY - 1],
+      dropAt: [G.x.parse, G.wireY + 1],
+      dropAxis: 'scaleY',
+    };
+  }
+  const tk = ticksV(G);
+  return {
+    lineX: G.cx,
+    parse: [G.cx, G.parseY],
+    decide: [G.cx, G.decideY],
+    enforce: G.elem,
+    pulseFrom: [G.rail - 1, tk.src],
+    pulseTo: [G.rail - 1, tk.parse - 40],
+    dropAt: [G.rail - 14, tk.parse],
+    dropAxis: 'scaleX',
+  };
+};
+
+const frameCss = (G: Geom) =>
+  `${R} .frame{--fs:${G.fs}px;--lh:${G.lh}px;height:${G.frame}px;margin-top:${-G.frame / 2}px}`;
+
+const layoutH = (G: Horizontal) => {
+  const stages: [string, number][] = [
+    ['src', G.x.src],
+    ['parse', G.x.parse],
+    ['decide', G.x.decide],
+    ['enforce', G.x.enforce],
+  ];
+  return [
+    frameCss(G),
+    `${R} .wire{left:${G.pad}px;top:${G.wireY}px;width:calc(100% - ${2 * G.pad}px);height:1px}`,
+    ...stages.map(
+      ([n, x]) =>
+        `${R} .t-${n}{left:${x}px;top:${G.wireY - 3}px;width:1px;height:7px}` +
+        `${R} .l-${n}{left:${x}px;top:${G.labY}px}`,
+    ),
+    `${R} .pulse{width:40px;height:2px;background:linear-gradient(90deg,transparent,var(--accent))}`,
+    `${R} .drop{width:1px;height:14px;transform-origin:top}`,
+    `${R} .set{transform:${tl([G.x.enforce, G.tokY - G.lh])}}`,
+    `${R} .ban{transform:${tl([G.pad, G.banY])};white-space:nowrap}`,
+  ];
+};
+
+const layoutV = (G: Vertical) => {
+  const tk = ticksV(G);
+  const stages: [string, number, number][] = [
+    ['src', slotY(G, 4), tk.src],
+    ['parse', G.parseY, tk.parse],
+    ['decide', G.decideY, tk.decide],
+    ['enforce', G.enfY, tk.enforce],
+  ];
+  return [
+    `${R} .stage{min-height:${G.minH}px}`,
+    frameCss(G),
+    `${R} .wire{left:${G.rail}px;top:${tk.src}px;width:1px;height:${tk.enforce - tk.src}px}`,
+    ...stages.map(
+      ([n, rowY, tickY]) =>
+        `${R} .t-${n}{left:${G.rail - 3}px;top:${tickY}px;width:7px;height:1px}` +
+        `${R} .l-${n}{left:${G.labX}px;top:${rowY}px;font-size:var(--fs);line-height:var(--lh)}`,
+    ),
+    `${R} .pulse{width:2px;height:40px;background:linear-gradient(180deg,transparent,var(--accent))}`,
+    `${R} .drop{width:14px;height:1px;transform-origin:right}`,
+    `${R} .ln{width:calc(100% - ${G.cx + G.pad}px);overflow:hidden;text-overflow:ellipsis}`,
+    `${R} .full{visibility:${G.short ? 'hidden' : 'visible'}}${R} .short{visibility:${G.short ? 'visible' : 'hidden'}}`,
+    `${R} .set{transform:${tl([G.cx, G.enfY])}}`,
+    `${R} .ban{transform:${tl([G.pad, G.banY])};white-space:normal;width:calc(100% - ${2 * G.pad}px)}`,
+  ];
+};
+
+const stackedCss = (G: Geom) => {
+  const top = G.slot0 + G.lh;
+  const height = (lines: number) => G.banY + G.lh * lines - top + 4;
+  const lines = G.mode === 'h' ? 1 : G.banLines;
+  const css = [
+    `${R} .stage{height:${height(lines)}px;aspect-ratio:auto;min-height:0}${R} .frame{top:${-top}px;margin-top:0}`,
+  ];
+  if (G.mode === 'v' && lines === 1) {
+    const wraps = Math.ceil(2 * G.pad + BAN.length * G.fs * 0.6);
+    css.push(`@container (max-width:${wraps - 1}px){${R} .stage{height:${height(2)}px}}`);
+  }
+  return css.join('');
+};
+
+const motion = (G: Geom, s: string) => {
+  const P = points(G);
+  const cw = G.fs * 0.6;
+  const slot = (i: number): Pt => [P.lineX, slotY(G, i)];
+  const css: string[] = [];
+  const frames: string[] = [];
+  const anim = (sel: string, name: string, ease = 'linear') => {
+    css.push(`${R} ${sel}{animation:${name}${s} ${T}s ${ease} infinite}`);
+  };
+  const firstMark = EVENTS.find(isMatch)?.mark ?? 0;
+  const markX = P.decide[0] + IP.length * cw + 10;
+  const markY = P.decide[1] + Math.round((G.lh - 10) / 2);
+  const markAt = (i: number): Pt => [markX + i * 6, markY];
+  const dropBase = tl(P.dropAt, `${P.dropAxis}(0)`);
+  const dropFull = tl(P.dropAt, `${P.dropAxis}(1)`);
+  const pulse: Stop[] = [[0, { opacity: 0, transform: tl(P.pulseFrom) }]];
+  const drop: Stop[] = [[0, { opacity: 0, transform: dropBase }]];
+
+  EVENTS.forEach((ev, i) => {
+    const n = i + 1;
+    const laters = EVENTS.slice(i + 1);
+    const next = laters[0];
+    const tally = EVENTS.slice(0, i).filter(isMatch).length;
+    const bans = tally + 1 === MAXRETRY;
+
+    const line: Stop[] = [
+      [0, { opacity: 0, transform: tl(slot(4)), color: BODY }],
+      [ev.appear, { opacity: 0, transform: tl(slot(4)) }],
+      [ev.appear + 0.15, { opacity: 1 }],
+    ];
+    let pos = 4;
+    let gone = false;
+    for (const later of laters) {
+      line.push([later.appear, { transform: tl(slot(pos)) }]);
+      pos -= 1;
+      if (pos <= 0) {
+        line.push([later.appear + 0.25, { opacity: 0, transform: tl(slot(0)) }]);
+        gone = true;
+        break;
+      }
+      line.push([later.appear + 0.25, { transform: tl(slot(pos)) }]);
+    }
+    let endColor = BODY;
+    if (!isMatch(ev)) {
+      line.push([ev.drop, { color: BODY }], [ev.drop + 0.25, { color: FAINT }]);
+      endColor = FAINT;
+    } else if (next) {
+      line.push([next.appear, { color: BODY }], [next.appear + 0.25, { color: DIM }]);
+      endColor = DIM;
+    }
+    if (!gone) line.push([FADE, { opacity: 1 }]);
+    line.push([T, { opacity: 0, transform: tl(slot(gone ? 0 : pos)), color: endColor }]);
+    frames.push(kf(`ln${n}${s}`, line));
+    anim(`.ln${n}`, `ln${n}`);
+
+    pulse.push(
+      [ev.pulse - 0.01, { opacity: 0, transform: tl(P.pulseFrom) }],
+      [ev.pulse, { opacity: 1, transform: tl(P.pulseFrom) }],
+      [ev.pulse + 0.3, { opacity: 1, transform: tl(P.pulseTo) }],
+      [ev.pulse + 0.36, { opacity: 0, transform: tl(P.pulseTo) }],
+    );
+
+    if (!isMatch(ev)) {
+      drop.push(
+        [ev.drop - 0.01, { opacity: 0, transform: dropBase }],
+        [ev.drop, { opacity: 1, transform: dropBase }],
+        [ev.drop + 0.2, { opacity: 1, transform: dropFull }],
+        [ev.drop + 0.6, { opacity: 0, transform: dropFull }],
+      );
+      return;
+    }
+
+    frames.push(
+      kf(`ip${n}${s}`, [
+        [0, { color: 'inherit', background: 'transparent' }],
+        [ev.highlight, { color: 'inherit', background: 'transparent' }],
+        [ev.highlight + 0.08, { color: ACCENT, background: GHOST }],
+        [ev.highlight + 0.45, { color: ACCENT, background: GHOST }],
+        [ev.highlight + 0.75, { color: ACCENT, background: 'transparent' }],
+        [T, { color: ACCENT, background: 'transparent' }],
+      ]),
+    );
+    anim(`.ln${n} .ip`, `ip${n}`);
+
+    const shown = G.mode === 'v' && G.short ? ev.short : ev.html;
+    const ipAt: Pt = [P.lineX + shown.indexOf(IP_HTML) * cw, slotY(G, 4)];
+    const tok: Stop[] = [
+      [0, { opacity: 0, transform: tl(ipAt) }],
+      [ev.lift, { opacity: 0, transform: tl(ipAt) }],
+      [ev.lift + 0.05, { opacity: 1 }],
+      [ev.lift + 0.3, { transform: tl(P.parse) }],
+      [ev.travel, { transform: tl(P.parse) }],
+      [ev.travel + 0.25, { transform: tl(P.decide) }],
+    ];
+    if (bans) {
+      tok.push(
+        [TRAVEL_ON, { transform: tl(P.decide) }],
+        [TRAVEL_ON + 0.3, { transform: tl(P.enforce) }],
+        [FADE, { opacity: 1, transform: tl(P.enforce) }],
+        [T, { opacity: 0, transform: tl(P.enforce) }],
+      );
+    } else {
+      tok.push([ev.travel + 0.3, { opacity: 0 }], [T, { opacity: 0, transform: tl(P.decide) }]);
+    }
+    frames.push(kf(`tok${n}${s}`, tok));
+    anim(`.tok${n}`, `tok${n}`, 'cubic-bezier(.2,.7,.2,1)');
+
+    frames.push(
+      kf(`mk${tally + 1}${s}`, [
+        [0, { opacity: 0, background: DIM, transform: tl(markAt(tally)) }],
+        [ev.mark, { opacity: 0, background: DIM }],
+        [ev.mark + 0.08, { opacity: 1, background: DIM }],
+        [BAN_AT, { background: DIM }],
+        [BAN_AT + 0.1, { background: ACCENT }],
+        [FADE, { opacity: 1, background: ACCENT }],
+        [T, { opacity: 0, background: ACCENT, transform: tl(markAt(tally)) }],
+      ]),
+    );
+    anim(`.m${tally + 1}`, `mk${tally + 1}`);
+  });
+
+  pulse.push([T, { opacity: 0, transform: tl(P.pulseFrom) }]);
+  frames.push(kf(`pulse${s}`, pulse));
+  anim('.pulse', 'pulse', 'cubic-bezier(.4,0,.6,1)');
+
+  drop.push([T, { opacity: 0, transform: dropBase }]);
+  frames.push(kf(`drop${s}`, drop));
+  anim('.drop', 'drop', 'ease-out');
+
+  frames.push(
+    kf(`dip${s}`, [
+      [0, { opacity: 0, color: FG, transform: tl(P.decide) }],
+      [firstMark, { opacity: 0, color: FG }],
+      [firstMark + 0.1, { opacity: 1, color: FG }],
+      [BAN_AT, { color: FG }],
+      [BAN_AT + 0.1, { color: ACCENT }],
+      [FADE, { opacity: 1, color: ACCENT }],
+      [T, { opacity: 0, color: ACCENT, transform: tl(P.decide) }],
+    ]),
+  );
+  anim('.dip', 'dip');
+
+  frames.push(
+    kf(`ban${s}`, [
+      [0, { opacity: 0 }],
+      [PRINT, { opacity: 0 }],
+      [PRINT + 0.15, { opacity: 1 }],
+      [FADE, { opacity: 1 }],
+      [T, { opacity: 0 }],
+    ]),
+  );
+  anim('.ban', 'ban');
+
+  const still: string[] = [`${R} .ln1,${R} .pulse{opacity:0}`];
+  EVENTS.forEach((ev, i) => {
+    if (i === 0) return;
+    const n = i + 1;
+    const last = i === EVENTS.length - 1;
+    const color = !isMatch(ev) ? FAINT : last ? BODY : DIM;
+    still.push(`${R} .ln${n}{opacity:1;color:${color};transform:${tl(slot(i))}}`);
+    if (!isMatch(ev)) return;
+    still.push(`${R} .ln${n} .ip{color:${ACCENT}${last ? `;background:${GHOST}` : ''}}`);
+    if (last) still.push(`${R} .tok${n}{opacity:1;transform:${tl(P.enforce)}}`);
+  });
+  still.push(`${R} .dip{opacity:1;color:${ACCENT};transform:${tl(P.decide)}}`);
+  for (let i = 0; i < MAXRETRY; i += 1) {
+    still.push(`${R} .m${i + 1}{opacity:1;background:${ACCENT};transform:${tl(markAt(i))}}`);
+  }
+  still.push(`${R} .drop{opacity:1;transform:${dropFull}}`, `${R} .ban{opacity:1}`);
+
+  return { css, frames, still };
+};
+
+const WIRE_H: Horizontal = {
+  mode: 'h',
+  fs: 12,
+  lh: 18,
+  pad: 24,
+  slot0: 106,
+  tokY: 216,
+  wireY: 240,
+  labY: 250,
+  banY: 304,
+  frame: 400,
+  x: { src: 24, parse: 340, decide: 548, enforce: 696 },
+};
+const RAIL_6: Vertical = {
+  mode: 'v',
+  fs: 11,
+  lh: 18,
+  pad: 20,
+  rail: 20,
+  labX: 32,
+  cx: 100,
+  slot0: 2,
+  parseY: 114,
+  decideY: 142,
+  enfY: 170,
+  elem: [100 + (SET.length + 3) * 6.6, 170],
+  banY: 214,
+  banLines: 1,
+  short: false,
+  frame: 250,
+  minH: 272,
+};
+const RAIL_4: Vertical = {
+  mode: 'v',
+  fs: 10.5,
+  lh: 16,
+  pad: 16,
+  rail: 16,
+  labX: 26,
+  cx: 84,
+  slot0: -4,
+  parseY: 96,
+  decideY: 120,
+  enfY: 144,
+  elem: [84 + (SET.length + 3) * 6.3, 144],
+  banY: 188,
+  banLines: 2,
+  short: true,
+  frame: 224,
+  minH: 256,
+};
+const RAIL_3: Vertical = {
+  ...RAIL_4,
+  elem: [84 + 2 * 6.3, 160],
+  banY: 204,
+  banLines: 3,
+  frame: 252,
+  minH: 272,
+};
+
+const base = [
+  `${R}{container-type:inline-size;width:100%;max-width:1100px;margin-left:auto}`,
+  `${R} .stage{position:relative;overflow:hidden;width:100%;aspect-ratio:1100/500;color:${BODY};font-family:var(--mono);font-weight:400;-webkit-font-smoothing:antialiased;font-variant-ligatures:none}`,
+  `${R} .frame{position:absolute;left:0;right:0;top:50%;overflow:hidden}`,
+  `${R} .frame>*{position:absolute;top:0;left:0;margin:0;white-space:nowrap;font-size:var(--fs);line-height:var(--lh)}`,
+  `${R} .wire,${R} .tick{background:var(--line-strong)}`,
+  `${R} .lab{font-size:11px;color:var(--fg-mute)}`,
+  `${R} .ln{will-change:transform}`,
+  `${R} .short{visibility:hidden}`,
+  `${R} .ip{font-weight:400;color:inherit;padding:0 1px;margin:0 -1px}`,
+  `${R} .tok{color:${ACCENT};opacity:0}`,
+  `${R} .dip{color:${FG};opacity:0}`,
+  `${R} .mk{width:2px;height:10px;background:${DIM};opacity:0}`,
+  `${R} .drop{background:${DIM}}`,
+  `${R} .set{color:${DIM}}`,
+  `${R} .ban{color:${FG};font-weight:500;opacity:0}`,
+];
+
+const variants: [Geom, string, string | null][] = [
+  [WIRE_H, 'h', null],
+  [RAIL_6, 'r6', '879px'],
+  [RAIL_4, 'r4', '479px'],
+  [RAIL_3, 'r3', '335px'],
+];
+const scoped = (query: string | null, body: string) =>
+  query === null ? body : `@container (max-width:${query}){${body}}`;
+const built = variants.map(([G, s, query]) => {
+  const m = motion(G, s);
+  const layout = G.mode === 'h' ? layoutH(G) : layoutV(G);
+  return {
+    live: scoped(query, [...layout, ...m.css, ...m.frames].join('')),
+    stacked: scoped(query, stackedCss(G)),
+    still: scoped(query, m.still.join('')),
+  };
+});
+const off = `${R} .ln,${R} .ln .ip,${R} .tok,${R} .dip,${R} .mk,${R} .pulse,${R} .drop,${R} .ban{animation:none}`;
+const css = [
+  ...base,
+  ...built.map((b) => b.live),
+  `@media (max-width:${stackAt}px){${built.map((b) => b.stacked).join('')}}`,
+  `@media (prefers-reduced-motion:reduce){${off}${built.map((b) => b.still).join('')}}`,
+].join('\n');
+
+const label = `How fail2zig works: sshd log lines are read at source, parsed for the client address, tallied at decide, and on the third failed login ${IP} is banned at enforce by adding it to the nftables set ${SET}.`;
+---
+
+<style is:inline set:html={css}></style>
+<div class="pipeline-wire">
+  <div class="stage" role="img" aria-label={label}>
+    <div class="frame">
+      <i class="wire"></i>
+      <i class="tick t-src"></i>
+      <i class="tick t-parse"></i>
+      <i class="tick t-decide"></i>
+      <i class="tick t-enforce"></i>
+      <span class="lab l-src">source</span>
+      <span class="lab l-parse">parse</span>
+      <span class="lab l-decide">decide</span>
+      <span class="lab l-enforce">enforce</span>
+      <i class="pulse"></i>
+      <i class="drop"></i>
+      {EVENTS.map((ev, i) => <span class={`ln ln${i + 1} full`} set:html={ev.html} />)}
+      {EVENTS.map((ev, i) => <span class={`ln ln${i + 1} short`} set:html={ev.short} />)}
+      <span class="tok tok1">{IP}</span>
+      <span class="tok tok3">{IP}</span>
+      <span class="tok tok5">{IP}</span>
+      <span class="dip">{IP}</span>
+      <i class="mk m1"></i>
+      <i class="mk m2"></i>
+      <i class="mk m3"></i>
+      <span class="set">{SET}</span>
+      <span class="ban">{BAN}</span>
+    </div>
+  </div>
+</div>

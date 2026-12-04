@@ -8,30 +8,22 @@ last_verified: 2026-11-16
 ---
 
 This page covers what changes for an existing installation when you move to
-0.4.12. The [installation guide](../operations/installation.md) has the install
+0.4.13. The [installation guide](../operations/installation.md) has the install
 steps, and the [release notes](../../RELEASE_NOTES.md) list every change.
 
 ## Which releases can upgrade
 
-| State last written by | Path to 0.4.12                                                                  |
+| State last written by | Path to 0.4.13                                                                  |
 | --------------------- | ------------------------------------------------------------------------------- |
-| v0.4.11 (schema 29)   | Install 0.4.12 and start it. No state change.                                   |
-| v0.4.10 (schema 29)   | Install 0.4.12 and start it. No state change.                                   |
-| v0.4.9 (schema 28)    | Install 0.4.12 and start it. One step, to schema 29.                            |
-| v0.4.8 (schema 26)    | Install 0.4.12 and start it. Two steps in the same start: schema 28, then 29.   |
-| v0.4.7 (schema 25)    | Install 0.4.12 and start it. Three steps in the same start: 26, 28, then 29.    |
-| v0.4.6 (schema 24)    | Install v0.4.7 first and start it once, then upgrade to 0.4.12.                 |
-| v0.4.5 or earlier     | No supported path. Start from a fresh state and plan the protection gap.        |
-| v0.3.0 binary state   | No converter. The installer refuses to reinterpret it; start from fresh state.  |
+| v0.4.12 (schema 29)   | Install 0.4.13 and start it. No state change.                                   |
+| v0.4.11 (schema 29)   | Install 0.4.13 and start it. No state change.                                   |
+| v0.4.10 (schema 29)   | Install 0.4.13 and start it. No state change.                                   |
+| v0.4.9 (schema 28)    | Install 0.4.13 and start it. One step, to schema 29.                            |
+| v0.4.8 (schema 26)    | Install 0.4.13 and start it. Two steps in the same start: schema 28, then 29.   |
+| v0.4.7 (schema 25)    | Install 0.4.13 and start it. Three steps in the same start: 26, 28, then 29.    |
 
-v0.4.7 is the minimum supported release. Releases, downloads and Git tags before
-it are retired, and installing or rolling back to them is unsupported.
-
-For a v0.4.6 state, install the
-[v0.4.7 release](https://github.com/ul0gic/fail2zig/releases/tag/v0.4.7) and
-start it once. That start upgrades schema 24 to 25 after writing
-`<state_file>.pre25-backup`. Confirm `fail2zig version` reports 0.4.7 and
-`fail2zig status` shows healthy storage before you continue.
+v0.4.7 is the oldest release that upgrades. A state last written by an earlier
+release cannot be upgraded: start from a fresh state and plan the protection gap.
 
 ## Before you upgrade
 
@@ -46,7 +38,7 @@ start it once. That start upgrades schema 24 to 25 after writing
 4. Check that no backup from an earlier upgrade is in the way. The daemon
    refuses to start if the backup file it is about to write already exists. Move
    an old backup aside only when it is not your only copy of earlier state.
-5. Check the architecture. 0.4.12 is released for x86_64 and aarch64 only; a host
+5. Check the architecture. 0.4.13 is released for x86_64 and aarch64 only; a host
    on ARM hard float or MIPS stays on 0.4.11, and the installer refuses it.
 6. Use the current installer. The `install.sh` shipped with v0.4.9, v0.4.10 and
    v0.4.11 refuses to upgrade an installation that already has a configuration,
@@ -57,9 +49,9 @@ start it once. That start upgrades schema 24 to 25 after writing
 
 ## What the first start does
 
-The first start of 0.4.12 on a state older than v0.4.10 upgrades it in place and
-logs the result and the backup path. A v0.4.10 or v0.4.11 state is already at
-schema 29 and is opened as it is, with no backup and no upgrade step.
+The first start of 0.4.13 on a state older than v0.4.10 upgrades it in place and
+logs the result and the backup path. A v0.4.10, v0.4.11 or v0.4.12 state is
+already at schema 29 and is opened as it is, with no backup and no upgrade step.
 
 | Step            | Backup written first        | What it changes                                                         |
 | --------------- | --------------------------- | ----------------------------------------------------------------------- |
@@ -153,9 +145,11 @@ interrupted runs, backups and refusal meanings.
 Coming from v0.4.9:
 
 - `bantime_increment_decay = 0` still means escalation memory is never reset by
-  time. The memory for each jail and address is now capped at 65,536 rows per
-  table, and at the cap the least recently written address without a live ban is
-  forgotten, so a returning address can start again at the base `bantime`.
+  time. The memory for each jail and address is now trimmed back toward 65,536
+  rows per table: above it, the oldest addresses with no retry decision and no
+  firewall rule still in place or unsettled are forgotten, so a returning address can start again at the base
+  `bantime`. Addresses that still have one are kept, so a table can stay above
+  65,536 rows until enough of them become idle.
 - `state_file_max_pages` and the `State file:` line now report SQLite's limit of
   278,528 pages, 16,384 above the capacity of 262,144 pages that new work is
   measured against. An alert that compares `fail2zig_state_file_pages` with
@@ -209,7 +203,7 @@ sudo fail2zig list --details
 sudo fail2zig firewall show
 ```
 
-`version` reports the running daemon, which must read 0.4.12. `status` shows the
+`version` reports the running daemon, which must read 0.4.13. `status` shows the
 state file's allocated pages and, on the `Used pages:` line, the pages in use;
 the tracking pool against its limits; each paused, waiting, broken or missing
 source; and retained loss events. `jails` shows source health per jail and agrees
@@ -225,9 +219,9 @@ An older binary refuses a newer state with `UnsupportedSchema`, so rollback
 restores the backup; swapping the executable alone does not work. After the
 schema 29 step, the `.pre29-backup` is the only way back to 0.4.9.
 
-Returning from 0.4.12 to 0.4.11 or 0.4.10 is the exception: all three use schema
-29, so stop the daemon, reinstall the older executable and start it. No backup is
-involved.
+Returning from 0.4.13 to 0.4.12, 0.4.11 or 0.4.10 is the exception: all four use
+schema 29, so stop the daemon, reinstall the older executable and start it. No
+backup is involved.
 
 1. Stop the daemon.
 2. Restore the backup over the state file: `.pre29-backup` to return to v0.4.9,

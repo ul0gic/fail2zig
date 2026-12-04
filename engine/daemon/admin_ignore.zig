@@ -25,6 +25,8 @@ pub fn Methods(comptime Coordinator: type) type {
         const IgnoreWork = Coordinator.IgnoreWork;
         const configuredIgnoreDeadlines = Coordinator.configuredIgnoreDeadlines;
         const findConfigJail = Coordinator.findConfigJail;
+        const hostExclusion = @import("ignore.zig").Methods(Coordinator).hostExclusion;
+        const publishChangedOwners = admin.Methods(Coordinator).publishChangedOwners;
         const ignoreCell = Coordinator.ignoreCell;
         const max_lifted_bans = Coordinator.max_lifted_bans;
         const max_listed_bans = Coordinator.max_listed_bans;
@@ -222,8 +224,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 ban.lift = .incomplete;
                 ban.reason = "kernel removal not confirmed within the deadline";
             };
-            if (ignore_state.lifting) self.publishOwners() catch |failure| if (failure != error.StaleEffect) {
-                std.log.warn("native: owner view not republished after ignore lifts: {s}", .{@errorName(failure)});
+            if (ignore_state.lifting) switch (publishChangedOwners(self, request)) {
+                .published => {},
+                .wait => return,
+                .missing => for (ignore_state.bans[0..ignore_state.ban_count]) |*ban| if (ban.lift == .confirmed) {
+                    ban.lift = .incomplete;
+                    ban.reason = "kernel removal confirmed; the owner list was not updated";
+                },
             };
             self.completeAdmin(request, self.finishIgnoreAdd(request));
         }
@@ -265,7 +272,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const now = self.clock.wallUs();
             const deadlines = try configuredIgnoreDeadlines(self.allocator, &self.store, name, literals, resolved.ignoretime_s, .read, now);
             defer self.allocator.free(deadlines);
-            const own: []const shared.IpAddress = if (resolved.ignoreself) self.selfAddressList() else &.{};
+            const own = hostExclusion(self.live_cfg, name, self.selfAddressList());
             const before = try ignore_set.EffectiveIgnore.build(self.allocator, literals, deadlines, runtime[0..runtime_count], own, now);
             defer before.deinit(self.allocator);
             var existing: ?ignore_set.Source = null;
@@ -383,7 +390,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const now = self.clock.wallUs();
             const deadlines = try configuredIgnoreDeadlines(self.allocator, &self.store, name, literals, if (resolved) |value| value.ignoretime_s else null, .read, now);
             defer self.allocator.free(deadlines);
-            const own: []const shared.IpAddress = if (resolved != null and resolved.?.ignoreself) self.selfAddressList() else &.{};
+            const own = hostExclusion(self.live_cfg, name, self.selfAddressList());
             const before = try ignore_set.EffectiveIgnore.build(self.allocator, literals, deadlines, runtime[0..runtime_count], own, now);
             defer before.deinit(self.allocator);
             var entry_text: [64]u8 = undefined;

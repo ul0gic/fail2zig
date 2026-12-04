@@ -1,0 +1,150 @@
+/* Does:  Styles the shared pieces pages compose: buttons, eyebrow labels, the lede, text links, terminal panels and the closing call to action. */
+/* Holds: Hover styles apply only where the pointer can hover; keyboard focus always keeps the global focus ring. */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) ease,
+    color var(--duration-quick) ease,
+    border-color var(--duration-quick) ease;
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--surface-ink);
+}
+
+.eyebrow {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.eyebrow-dot {
+  display: inline-block;
+  width: var(--space-1-5);
+  height: var(--space-1-5);
+  margin-right: var(--space-2);
+  background: var(--accent);
+  vertical-align: middle;
+}
+
+.lede {
+  max-width: 62ch;
+  color: var(--fg-body);
+  font-size: var(--text-lg);
+  line-height: 1.55;
+}
+
+.text-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--fg);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: var(--space-1);
+  transition:
+    color var(--duration-quick) ease,
+    text-decoration-color var(--duration-quick) ease;
+}
+
+.text-link > span {
+  color: var(--accent);
+}
+
+.command-block {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-ink);
+}
+
+.command-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: var(--space-10);
+  padding-inline: var(--space-4);
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+}
+
+.command-block pre {
+  padding: var(--space-4);
+  overflow-x: auto;
+  font-size: var(--text-xs);
+  line-height: 1.7;
+}
+
+.command-prompt {
+  color: var(--fg-dim);
+  user-select: none;
+}
+
+.cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-8);
+}
+
+.cta-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin-top: var(--space-6);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* Why: The install action keeps the accent on hover so it still reads as the one thing to do; it only lightens. */
+  .btn-primary:hover {
+    border-color: color-mix(in oklch, var(--accent) 85%, var(--fg));
+    background: color-mix(in oklch, var(--accent) 85%, var(--fg));
+    color: var(--surface-ink);
+  }
+
+  .text-link:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .text-link {
+    transition: none;
+  }
+
+  .btn:active {
+    transform: none;
+  }
+}

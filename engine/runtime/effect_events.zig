@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Applies kernel element and generation events to the held inventory between full readbacks.
-// Holds: A generation gap or lost event marks events unhealthy, so the inventory stops counting as current until a readback.
+// Does:  Applies kernel element, generation and table structure events to the held inventory between full readbacks.
+// Holds: A generation gap, a lost event or a foreign change to the owned table marks events unhealthy until the next readback.
 
-const std = @import("std");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const firewall = @import("../firewall/inspection.zig");
@@ -43,14 +42,6 @@ pub fn Methods(comptime Manager: type) type {
             _ = self.inspector.drainEvents(.{ .context = self, .apply = ignoreKernelEvent }, 4096) catch {};
             self.last_generation = null;
         }
-        pub fn rememberOwnPort(self: *Manager, port_id: u32) void {
-            if (port_id == 0 or self.ownPort(port_id)) return;
-            self.own_ports[self.own_port_cursor] = port_id;
-            self.own_port_cursor = (self.own_port_cursor + 1) % @as(u8, self.own_ports.len);
-        }
-        pub fn ownPort(self: *const Manager, port_id: u32) bool {
-            return port_id != 0 and std.mem.indexOfScalar(u32, &self.own_ports, port_id) != null;
-        }
         pub fn loseEvents(self: *Manager) void {
             self.inventory_discontinuity +|= 1;
             self.events_healthy = false;
@@ -68,7 +59,7 @@ pub fn Methods(comptime Manager: type) type {
                 },
                 .elements => |elements| {
                     // Why: Acknowledged batches are applied to the snapshot, so events from this process's netlink ports are skipped.
-                    if (self.ownPort(elements.pid)) return;
+                    if (self.inspector.ownPort(elements.pid)) return;
                     const held = &(self.inventory orelse return);
                     const offset_ms = @divTrunc(self.wall(self.wall_context) - held.end_us, 1000);
                     const delta = try self.inspector.applyEvent(&held.snapshot, elements, offset_ms) orelse return;
@@ -76,6 +67,10 @@ pub fn Methods(comptime Manager: type) type {
                     self.counters.events_applied += applied;
                     if (comptime build_options.diag) diag_mod.count(.events_applied, applied);
                     if (delta.added != 0 or delta.removed != 0) self.events_dirty = true;
+                },
+                .structure => |structure| {
+                    // Why: A foreign change to the owned table, chain, rules or sets carries no element events, so only an audit shows it.
+                    if (!self.inspector.ownPort(structure.pid) and self.inspector.ownedTable(structure.family, structure.table)) self.loseEvents();
                 },
                 .other => {},
             }

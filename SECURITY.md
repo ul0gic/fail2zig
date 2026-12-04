@@ -108,4 +108,4 @@ Published advisories, audit reports, and disclosure timelines live at:
 
 <https://github.com/ul0gic/fail2zig/security/advisories>
 
-The threat model this policy is derived from: <https://fail2zig.com/threat-model>
+This policy is derived from the [threat model](docs/security/threat-model.md).

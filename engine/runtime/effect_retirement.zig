@@ -18,6 +18,7 @@ pub fn Methods(comptime Manager: type) type {
         // Holds: Settles an already issued operation from readback; it never dispatches or withdraws an effect.
         pub fn reconcileJailRetirement(self: *Manager, request: durable.Store.JailRetirementReconciliation) Step {
             return self.reconcileJailRetirementInner(request) catch |failure| {
+                if (failure == error.InstallationLost) return self.installationLost();
                 self.dropInventory();
                 self.status.ready = false;
                 self.status.uncertain = true;
@@ -181,6 +182,7 @@ pub fn Methods(comptime Manager: type) type {
             const before = cursor.*;
             return self.withdrawJailRetirementInner(intent, cursor) catch |failure| {
                 cursor.* = before;
+                if (failure == error.InstallationLost) return .{ .step = self.installationLost() };
                 self.dropInventory();
                 self.status.ready = false;
                 self.status.uncertain = true;

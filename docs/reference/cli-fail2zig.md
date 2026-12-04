@@ -8,7 +8,7 @@ last_verified: 2026-10-22
 ---
 
 One executable contains the daemon, administration, rule testing and migration tools.
-Use `fail2zig <command>`; the separate `fail2zig-client` executable was retired in 0.4.0.
+Use `fail2zig <command>`.
 For status, bans, exclusions, history and reload, see the [administration reference](cli-fail2zig-client.md).
 
 ## Run the daemon
@@ -24,7 +24,7 @@ without firewall capability when its file, journal and state permissions allow i
 
 | Option              | Behavior                                                                                                                                         |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--config <path>`   | Read configuration; default `/etc/fail2zig/config.toml`. `--config=<path>` is also accepted.                                                     |
+| `--config <path>`   | Read configuration; default `/etc/fail2zig/config.toml`. `--config=<path>` is also accepted. The path must not end in a symbolic link and must name a regular file that neither other users nor a non-root group can write ([admission rules](config.md#file-format-and-permissions)). |
 | `--foreground`      | Run in foreground, the only supported mode.                                                                                                      |
 | `--validate-config` | Validate configuration and print the configured jail summary without starting the daemon. This does not prove live source or firewall readiness. |
 | `--test-config`     | Alias for `--validate-config`.                                                                                                                   |
@@ -141,8 +141,7 @@ phases. Every subcommand takes `--output json|table`, default `json`.
 `--run-id` is the 64-digit hexadecimal id that `cutover` prints. Without
 `--socket`, the configured `socket_path` is used.
 
-The input is supported fail2ban schema-4 SQLite; fail2zig 0.3.0 binary state is
-not converted. Follow the [migration guide](../guides/migration-from-fail2ban.md)
+The input is supported fail2ban schema-4 SQLite. Follow the [migration guide](../guides/migration-from-fail2ban.md)
 for ownership, continuity, activation and rollback requirements.
 
 ## Signals and service readiness
@@ -150,13 +149,42 @@ for ownership, continuity, activation and rollback requirements.
 | Signal              | Behavior                                                                                                                |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `SIGTERM`, `SIGINT` | Stop cleanly. Installed rules stay in the kernel with their timeouts; run `firewall withdraw` first for an empty table. |
-| `SIGHUP`            | Validate and apply a supported live configuration generation; report invalid or restart-required changes.               |
+| `SIGHUP`            | Admit, validate and apply a supported live configuration generation, the same as `fail2zig reload`; log invalid, colliding or restart-required changes. A `log_level`-only change applies. The daemon keeps serving while the reload runs and logs `native reload (SIGHUP): outcome=<outcome> request=<id>` with its reasons when it finishes, plus an audit line with the same id; after 2 seconds without an outcome it logs `pending` first. While storage recovers from the previous change, the reload is held until storage turns healthy; if it is still recovering after 2 seconds, the reload logs `reload refused: storage is still recovering from the previous change; retry` and changes nothing. See [admission rules](config.md#file-format-and-permissions) and [path collisions](config.md#path-collisions). |
 | `SIGUSR1`           | Reopen `log_target` after rotation.                                                                                     |
 
 The unit uses `Type=notify`. `READY=1` follows admission of configuration, storage,
 every source that can resume and enforcing protection; `RELOADING=1` and
 `STOPPING=1` report transitions. A source that cannot resume is paused and does
-not hold back readiness. No socket-activation unit ships. See [reload boundaries](cli-fail2zig-client.md#reload).
+not hold back readiness. No socket-activation unit ships.
+
+Before readiness the daemon sends `EXTEND_TIMEOUT_USEC=` with a `STATUS=` line
+naming its current startup step and its progress. The steps run through
+admission, schema, migration, maintenance and recovery (for example
+`maintenance validation 12` or `retry admission 3`), then the wait for
+readiness, which names the first component not yet ready: `config`, `storage`,
+`sources`, `clock`, `enforcement` or `admin`. A line is sent when a step begins
+and then at most every 10 seconds while the step advances. Each extension is at
+most 30 seconds from the last advance, so a start that stops advancing still
+meets the unit's start timeout. `READY=1` is sent once. See [reload boundaries](cli-fail2zig-client.md#reload).
+
+Readiness counts as delivered only when the `READY=1` send succeeds. If the
+first send fails, the daemon logs
+`sd_notify READY failed: <error>; retrying on each publication tick` once and
+resends `READY=1` on each publication tick until a send succeeds, which logs
+`sd_notify READY delivered after an earlier failed send`. If the start timeout
+passes first, systemd stops the daemon. Without `NOTIFY_SOCKET` the daemon
+sends nothing and retries nothing.
+
+The daemon sends readiness and a status line to the notification socket systemd
+provides in `NOTIFY_SOCKET`, and trusts that receiver. The status line, which
+`systemctl status fail2zig` shows to every local user, carries startup progress
+until readiness. From readiness on it follows protection and source state and is
+resent only when its text changes: the protection word as `fail2zig status`
+reports it (`Enforcing`, `Log-only`, `Unknown (cause)` or `Degraded (cause)`),
+then either the jail count (`Enforcing; 3 jails`) or the paused, broken and
+waiting sources with jail names and causes
+(`Degraded (SourcePaused); 1 source paused: sshd (ResumeLost); see fail2zig status`).
+It never carries a path; `fail2zig status` shows the detail to administrators.
 
 ## Exit classes
 
@@ -264,5 +292,9 @@ fail2zig support-bundle [--out <path>|-] [--config <path>] [--socket <path>]
 while the daemon is stopped. `--log-lines` takes 0 to 2,000, default 200;
 `--timeout` defaults to 5000 ms. It exits 0 when every section was collected, 4
 when the bundle was written with sections that record an error, 1 when nothing was
-written (an existing output file is never overwritten) and 2 on a usage error. See
-the [support-bundle guide](../operations/support-bundle.md).
+written and 2 on a usage error. The bundle is written to a `.partial` file beside the
+output and renamed into place only when complete; an existing output file is never
+overwritten, and a failed write removes the `.partial` file. `nft --version` runs
+as `/usr/sbin/nft`, never through `PATH`. See the
+[support-bundle guide](../operations/support-bundle.md) for what redaction removes and
+what free text can still contain.

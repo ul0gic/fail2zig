@@ -29,15 +29,26 @@ rule bans the address, only for port 2201, and never for the user `probe`:
 }
 ```
 
-Test it against sample records before any jail uses it. The repository carries
-this rule and a sample log as fixtures:
+Test it against sample records before any jail uses it. Save the rule as
+`app-rule.json` and these five records as `app.log`:
+
+```text
+Denied login for alice from 203.0.113.100 port 2201
+Denied login for bob from 203.0.113.101 port 22
+Denied login for probe from 203.0.113.102 port 2201
+Accepted login for carol from 203.0.113.103 port 2201
+Denied login for dave from not-an-ip port 2201
+```
+
+Then run:
 
 ```bash
-fail2zig rule-test --file tests/fixtures/rule-test/custom.log \
-  --rule-file tests/fixtures/rule-test/custom-rule.json --timestamp undated --output table
+fail2zig rule-test --file app.log --rule-file app-rule.json --timestamp undated --output table
 ```
 
 ```text
+input	file	app.log	lines_read=5
+rule	rule_file	app-denied
 counts	matched=1	missed=2	ignored=1	rejected=1
 line	outcome	reason	identity	event_time_us	time	pattern
 1	match	matched	203.0.113.100	1794711595826245	time-eligible-receipt	-
@@ -192,6 +203,26 @@ With `"subject_kind": "hostname"` the rule captures a host name and the daemon
 resolves it before banning. The jail then needs a configured resolver
 (`dns_server`); without one the daemon refuses with `HostnameResolutionRequired`.
 In `rule-test`, pass `--identity dns --dns-server <ip:port>`.
+
+The captured name comes from the log line, so whoever writes the line chooses
+which name is sent to `dns_server` on `dns_port`, in plain, unencrypted DNS.
+Every address in the answer, up to 16, is then handled as if the rule had matched
+it, so a resolver that answers with an unrelated address can have that address
+banned. The daemon checks only that the reply comes from the configured endpoint
+and matches the query; it does not validate DNSSEC. If you cannot trust the
+resolver and the path to it that far, capture an address instead (`"subject_kind":
+"ip"`); a rule with an address subject never makes a lookup.
+
+A line waits for its lookup, which has 4 seconds, and the jail reads nothing else
+from its files meanwhile. When the lookup gives no address list and no answer
+that the name does not exist, the name yields no address: the line produces no
+ban from it and its position is saved as for a line that does not match. The
+daemon remembers the failure for 300 s, so the same name is not asked about again
+until then, and logs a warning naming the jail, the host name and the resolver's
+cause; the line is stored as one with no match, so the log is where the skip shows. While the
+resolver is down, lines with host-name subjects therefore produce no ban, and each
+distinct name that cannot be resolved can delay the jail by up to 4 seconds. See
+[DNS and timezone data](config.md#dns-and-timezone-data) for the full contract.
 
 ## Limits
 

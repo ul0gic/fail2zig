@@ -97,35 +97,41 @@ inspection; fail2zig's native nftables path does not require `nft`.
 | Artifact                | Evidence                                                                                                    |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `x86_64-linux-musl`     | Selected Debian 13 live systemd/foreground, file/journal, backend, identity, recovery and migration checks. |
-| `aarch64-linux-musl`    | Static cross-build, ELF inspection and QEMU command smoke.                                                  |
+| `aarch64-linux-musl`    | Static cross-build and ELF inspection (machine, static, no shared libraries, stripped); it is not run.      |
 
-The 0.4.0 release established the selected Debian 13 x86_64 baseline. The 0.4.1
-SSH repair added isolated Debian and Ubuntu journal-origin and restart checks; that
-does not establish Ubuntu firewall support. The 0.4.2 observation path received
-isolated nftables and iptables checks, including retained stale state and nftables
-inspection with the `nft` executable hidden. Live ipset observation, remote targets,
-general end-to-end packet reachability and non-x86 hardware enforcement remain
-unqualified by those observation checks. The separate 0.4.3 PortSentry v2.0.7
-TCP-connect recipe was qualified on Debian 13 with IPv4/IPv6 nftables bans,
-expiry and restored connectivity; see [its exact scope](portsentry.md).
-The 0.4.4 firewall fixes also received isolated Debian 13 nftables and ipset
-expiry-wave and live SSH enforcement checks. These do not qualify other hardware
-or every firewall topology.
+Debian 13 x86_64 is the selected live baseline. Beyond it:
 
-The 0.4.5 release qualified source repair, schema migration and rollback, plus
-independent Debian 13 x86_64 nftables, iptables and ipset checks. Version 0.4.6
-added focused command, formatting, query and restart checks. The 0.4.7 campaign
-ran on a one-vCPU, 4 GiB Debian 13 host with nftables: the ignore commands, a
+- The SSH defaults also received isolated Debian and Ubuntu journal-origin and restart
+  checks; that does not establish Ubuntu firewall support.
+- The firewall observation path received isolated nftables and iptables checks,
+  including retained stale state and nftables inspection with the `nft` executable
+  hidden. Live ipset observation, remote targets, general end-to-end packet
+  reachability and non-x86 hardware enforcement remain unqualified by those
+  observation checks.
+- The separate PortSentry v2.0.7 TCP-connect recipe was qualified on Debian 13 with
+  IPv4/IPv6 nftables bans, expiry and restored connectivity; see
+  [its exact scope](portsentry.md).
+- Isolated Debian 13 nftables and ipset expiry-wave and live SSH enforcement checks
+  have also run.
+
+These do not qualify other hardware or every firewall topology.
+
+Release campaigns added these checks:
+
+- Earlier campaigns qualified source repair, schema migration and rollback, plus
+  independent Debian 13 x86_64 nftables, iptables and ipset checks.
+- The 0.4.7 campaign ran on a one-vCPU, 4 GiB Debian 13 host with nftables: the ignore commands, a
 2,000-ban session, the kernel-gated suite on all three backends, a reboot with
 PortSentry history truncation, and PortSentry connect, stealth and UDP detection.
-The 0.4.8 campaign ran on the same host resized to 8 vCPU and 16 GiB: the schema 26
+- The 0.4.8 campaign ran on the same host resized to 8 vCPU and 16 GiB: the schema 26
 upgrade of a 65,536-ban state, a 65,536-ban cold restart, idle and stop, `banip`,
 origins and timed entries, the lockout guard over SSH, online `repair-source`,
 jail add and remove on reload, and the missing, truncated and replaced log cases.
-For 0.4.9, a v0.4.8 state with sixteen jails and 5,000 bans was upgraded on that
+- For 0.4.9, a v0.4.8 state with sixteen jails and 5,000 bans was upgraded on that
 host under the shipped unit, started, enforced a new ban, showed its matched
 line, removed it and restarted with every ban in the kernel; no performance
 figures were measured for 0.4.9.
+
 Cross-builds for the other targets do not imply live-kernel qualification there.
 See the [release notes](../../RELEASE_NOTES.md)
 for the current release's verification scope.

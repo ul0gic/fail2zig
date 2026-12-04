@@ -25,7 +25,7 @@ pub fn binding(parent: [32]u8, policy: Policy, window_us: i64) ![32]u8 {
     hash.final(&result);
     return result;
 }
-pub const Reason = enum { missing, malformed, out_of_range, unsupported_precision, future };
+pub const Reason = enum { missing, malformed, out_of_range, unsupported_precision, future, oversized };
 pub const Input = union(enum) { parsed: time.Timestamp, rejected: Reason };
 pub const Origin = enum { event, receipt, clock_adjusted };
 pub const Evidence = struct {
@@ -84,6 +84,7 @@ pub const Result = union(enum) {
                 .out_of_range => self.marked("time-rejected-range"),
                 .unsupported_precision => self.marked("time-rejected-precision"),
                 .future => self.marked("time-rejected-future"),
+                .oversized => "rejected-oversized",
             },
         };
     }
@@ -152,6 +153,7 @@ pub const Counters = struct {
             .eligible => |evidence| self.counted(.eligible, evidence.origin),
             .obsolete => |evidence| self.counted(.obsolete, evidence.origin),
             .rejected => |value| self.counted(switch (value.reason) {
+                .oversized => return self,
                 .missing => .missing,
                 .future => .future,
                 else => .malformed,

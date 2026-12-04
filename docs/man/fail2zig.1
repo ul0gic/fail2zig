@@ -1,4 +1,4 @@
-.TH FAIL2ZIG 1 "2026-10-21" "fail2zig 0.4.8" "User Commands"
+.TH FAIL2ZIG 1 "2026-12-04" "fail2zig 0.4.13" "User Commands"
 .
 .SH NAME
 fail2zig \- intrusion prevention daemon and its administration commands
@@ -81,7 +81,10 @@ after rotation;
 and
 .B SIGINT
 stop cleanly. A stop leaves the daemon's realized firewall rules in the kernel, where
-they keep their timeouts; the next start reconciles them with durable state. To stop with
+they keep their timeouts; the next start reconciles them with durable state. Only
+nftables and ipset host bans carry a kernel timeout; iptables host rules and scoped
+rules on every backend have none, so a finite one whose deadline passes while the
+daemon is stopped keeps blocking until the next start deletes it. To stop with
 an empty table, run
 .B fail2zig firewall withdraw
 first. No socket unit is shipped and
@@ -143,6 +146,7 @@ set in
 .IR /etc/fail2zig/config.toml ,
 else
 .IR /run/fail2zig/fail2zig.sock .
+The client refuses a socket in a directory that other users can write, and one whose listener is not the socket's owner or root.
 .TP
 .BI \-\-output " format"
 .BR table " (default), " json " or " plain
@@ -152,7 +156,17 @@ else
 Disable ANSI colour.
 .TP
 .BI \-\-timeout " ms"
-Command timeout. Default 5000. Expiry exits with class 3.
+Time limit for each request to the daemon, from connecting to the last byte of the response;
+a daemon that answers slowly cannot hold a request past it.
+Default 5000;
+.B firewall withdraw
+uses at least 15000.
+A command that makes several requests gives each one the full limit:
+.B list
+and
+.B status \-\-details
+read one page per request, and the ban, unban, jail, ignore, history reset and withdraw commands read the daemon status first.
+Expiry exits with class 3.
 .
 .SH COMMANDS
 Members of the
@@ -165,39 +179,64 @@ require uid 0 or the daemon uid, verified with
 .BR SO_PEERCRED .
 The read-only commands include
 .BR "ignore list" .
+The daemon serves at most 8 socket connections at once and keeps the last for uid 0
+and the daemon uid, so group members can hold at most 7. A connection without a
+slot gets
+.B "daemon busy: all control connections in use; retry"
+and the command exits 3. The frame size and the connection deadlines are listed
+under socket limits in the administration reference.
 .PP
 Every mutation request, including the online form of
 .BR repair-source ,
-writes exactly one
+writes one
 .B info
 line with scope
 .B audit
 to the daemon log once its outcome is known, for example:
 .PP
 .nf
-audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=applied
+audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=applied request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f
 .fi
 .PP
 .B command
 is the client verb
 .RB ( ban ", " unban ", " "ignore add" ", " "ignore remove" ", " reload ,
 .BR "jail pause" ", " "jail resume" ", " "jail enable" ", " "jail disable" ,
-.BR "history reset" " or " repair-source ),
+.BR "history reset" ", " repair-source " or " "firewall withdraw" ),
+.B "migrate activate"
+or
+.B "migrate rollback"
+for the activation and rollback steps of
+.BR "fail2zig migrate" ,
+or
+.B "setting batch"
+for a raw setting_batch request, which is always rejected;
 .B target
 is the address, jail or path, or
 .B \-
 when there is none (as for
-.BR reload ),
+.BR reload ", " "firewall withdraw" " and the migration steps),
 .B uid
 is the caller's uid from the socket credentials, and
 .B outcome
 is the daemon's outcome
-.RB ( applied ", " rejected ", " absent ", " partial ", " uncertain ", " noop
+.RB ( applied ", " rejected ", " absent ", " partial ", " uncertain ", " pending ", " noop
 or
-.BR restart_required ).
+.BR restart_required ),
+and
+.B request
+is the request id the reply also carries as
+.BR request_id .
+A request answered
+.B pending
+writes a second line with the same
+.B request
+and its final outcome when the daemon finishes it.
 With
 .B log_format = \(dqjson\(dq
 the same keys are fields of the line's JSON object.
+A request refused while it is parsed (a malformed body or a missing field)
+writes no audit line.
 .TP
 .B status
 Daemon summary: version, protection state
@@ -254,6 +293,24 @@ and JSON adds
 .B pool_tracking_limit
 and
 .BR pool_ban_limit .
+Every output form adds
+.PP
+.nf
+Host addresses: unreadable (<cause>); retrying
+.fi
+.PP
+while the daemon cannot read the host's addresses for
+.B ignoreself
+after a failed read at start; JSON and plain output carry
+.B host_addresses
+.RB ( read " or " unreadable )
+and
+.B host_addresses_cause
+(the error name, or null in JSON once a read has succeeded). See
+.B ignoreself
+in
+.BR fail2zig.toml (5).
+.PP
 Allocated pages are the file's size; used pages exclude the free pages SQLite keeps
 for reuse, since the file never shrinks.
 .I max_pages
@@ -267,7 +324,8 @@ The tracking pool counts subjects below
 and expired bans not yet retired; the banned count is the subjects with a live ban.
 .PP
 Paused sources. A file source that cannot resume (truncated in place below its
-committed offset, a rotated-out file removed with unread bytes, or a log replaced by a
+committed offset, rewritten in place so its first bytes differ from what was read, a
+rotated-out file removed with unread bytes, or a log replaced by a
 different file whose previous file is gone, under
 .BR "on_truncation = \(dqrefuse\(dq" )
 is paused, and the daemon keeps running. When paused sources are the only reason protection
@@ -286,6 +344,29 @@ array carries it with state
 .B waiting
 or
 .BR broken .
+A jail that holds a log line until a DNS lookup for a hostname exclusion is
+answered also shows a
+.B Waiting:
+row, with the cause
+.BR DnsUnresolved ,
+the resolver's cause and how long the line has been held, for example
+.BR "Waiting: sshd /var/log/auth.log (DnsUnresolved: expired, held 2m)" ;
+.B expired
+means the resolver did not reply within the lookup's 4-second limit.
+Only a transient failure holds a line. The jail reads nothing else until the
+resolver gives a definite or unusable answer; the hold keeps the line and its
+receipt, bans nothing a pending exclusion might cover, does not change protection,
+and clears by itself on that answer. A hostname rule subject is never held: a
+lookup that fails ends at once, the line produces no ban from that name, and the
+failure is remembered for 300 s. Its
+.B sources
+entry adds
+.B resolver_cause
+and
+.BR held_ms ;
+plain output adds a
+.B source_dns_hold
+line.
 Table output adds one
 .B Paused:
 block per source with the jail, path and cause, then the exact
@@ -293,6 +374,47 @@ block per source with the jail, path and cause, then the exact
 command and the reminder that firewall rules for every jail stay in place while the
 daemon is stopped. The command is never truncated to the terminal width. When no
 offline repair applies to the cause, the block reads that and points to the daemon log.
+A changed prefix is one such cause. Its JSON repair field is null.
+The
+.B Oversized:
+row identifies a source whose cursor includes one or more rejected oversized records.
+A continuity loss under
+.B on_truncation = \(dqrefuse\(dq
+keeps the cause
+.B ResumeLost
+and adds the reason the daemon detected,
+.BR truncated ,
+.B prefix_changed
+or
+.BR replaced ,
+for example
+.BR "Paused: sshd /var/log/auth.log (ResumeLost: prefix_changed)" ;
+any other pause shows no reason.
+.PP
+Limited sources. A jail reads at most 8 log files. When a glob matches more files
+than the jail has places for, table output shows a yellow
+.B Limited:
+row with the jail, pattern and number of unread files, for example
+.BR "Limited: nginx /var/log/nginx/*.access.log (SourceLimit: 3 unread)" .
+The jail keeps reading the files it has and a file it reads keeps its place across
+discovery and restart; free places go to new matches in path order. While files
+wait, a file read to its end that has not grown for 5 minutes gives up its place
+and is read from where it stopped if it grows again. The
+.B sources
+entry has state
+.BR limited ,
+cause
+.B SourceLimit
+and
+.BR unread_files ;
+plain output adds a
+.B source_limited
+line. The source stays healthy and protection does not change. Discovery visits at
+most 65,536 directory entries per pass and follows a pattern at most 16 components
+deep; exceeding either pauses the source with cause
+.B DiscoveryEntryLimit
+or
+.BR DiscoveryDepthLimit .
 .PP
 Missing sources. A configured file path or glob with no discovered file is shown as
 a yellow
@@ -332,7 +454,7 @@ when the daemon response predates this field.
 .IP \(bu 2
 .B sources
 \(em array, always present, empty when none: every source that is paused or has at least one
-retained loss event, plus configured missing file paths or patterns, ordered by jail then path. Each element has
+retained loss event or oversized rejection, plus configured missing file paths or patterns, ordered by jail then path. Each element has
 .BR jail ,
 .B kind
 .RB ( file
@@ -351,12 +473,22 @@ or
 .BR reading ),
 .B cause
 (null unless paused),
+.B loss_reason
+.RB ( truncated ,
+.B prefix_changed
+or
+.B replaced
+for a continuity pause under
+.BR refuse ,
+otherwise null),
 .BR inode ,
 .BR committed_offset ,
 .B observed_size
 (integers or null),
 .B repair
 (the exact command, or null when no repair applies),
+.B oversized_rejections
+(the count saved with this source's cursor, or null for a row without a source cursor),
 .B loss_events
 (retained count, 0 to 256) and
 .B last_loss
@@ -398,9 +530,12 @@ count when the daemon provides it,
 one tab-separated
 .B source
 line per listed source (jail, kind, path or \-, state, cause or \-, on_truncation or \-,
-loss event count, latest loss wall_us or \-, latest loss committed offset or \-), one
+loss event count, latest loss wall_us or \-, latest loss committed offset or \-,
+loss_reason or \-), one
 .B source_repair
-line (jail, path, command) for each source whose repair is non-null, and with
+line (jail, path, command) for each source whose repair is non-null, one
+.B source_rejections
+line (jail, kind, path or \-, inode or \-, count) for each source reporting an oversized rejection count, and with
 .B --details
 one
 .B loss_event
@@ -446,7 +581,15 @@ counts are unknown. A pending sample retains the last completed counts.
 One row per configured jail: enabled, paused, health, active bans, thresholds,
 effective action, configured mode, observed protection, and source. Table output includes the
 source failure cause and captured journalctl exit/signal metadata. Raw child stderr
-is not displayed. Plain output retains its 11-column layout.
+is never displayed. Each journalctl run has a 5-second deadline, and after a run
+that found no new entries the next waits at least 1 second. A run that exits 0
+succeeds even when it writes to stderr: its entries are processed, the source stays
+healthy, JSON
+.B source_stderr_present
+is true and the daemon logs the byte count at most once a minute. A run that exits
+non-zero, is killed by a signal or misses its deadline is retried after 1, 2, 4, 8
+and 16 s and then every 30 s; after 12 failed retries the source pauses with its
+cause. Plain output retains its 11-column layout.
 Table output distinguishes MODE (enforce, log-only or unknown) from PROTECTION
 (active, unconfirmed, log-only or unknown).
 Active means the daemon's existing protection criteria are met; it is not an
@@ -458,6 +601,10 @@ JSON also carries the additive Boolean \fBsource_paused\fR, true when any source
 \fBsource_healthy\fR and \fBcause\fR keep their meaning.
 The additive Boolean \fBsource_missing\fR is true while a source waits for its log file to appear
 under \fBon_truncation = "restart"\fR; the source stays healthy and table output shows \fBmissing (FileNotFound)\fR.
+While the jail holds a log line until a DNS lookup is answered, table output shows
+\fBwaiting (DnsUnresolved: \fIcause\fB, held \fIage\fB)\fR and JSON adds \fBdns_held\fR,
+\fBdns_cause\fR and \fBdns_held_ms\fR; only an exclusion lookup holds a line, and the hold
+clears on the resolver's first definite or unusable answer.
 Plain output retains its 11 columns and enforcing Boolean position; an unknown ban
 count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement and bans; add
 .B --details
@@ -586,7 +733,9 @@ transient readback failure interrupts it (run the command again),
 when a kernel failure leaves the remainder unknown, or
 .B rejected
 when nothing was removed. It works while storage is unhealthy and changes no
-stored state, so it has no request replay or audit record. Because a stop leaves
+stored state, so it has no request replay record; its audit line
+.RB ( command=\(dqfirewall\ withdraw\(dq " target=-" )
+is the only record of the caller. Because a stop leaves
 rules in place, run it before stopping the daemon to leave an empty table.
 .TP
 .BI ban " ip --jail name [--duration seconds|duration] [--scope host|net cidr] [--force]"
@@ -637,8 +786,28 @@ The reason reads
 .B this host's address
 or
 .BR "your SSH peer address" .
-When the interface addresses cannot be read, the guard still protects loopback and
-the SSH client address.
+.IP
+When the guard cannot list every interface address, it cannot rule out that the
+target is one of them, so it refuses every target that matches no protected
+address, also with exit status 1:
+.PP
+.nf
+.RS
+error: refusing to ban 192.0.2.7: host address discovery was incomplete (the host has more than 256 addresses and only the first 256 were read), so the target may cover an address of this host; use --force to override
+.RE
+.fi
+.IP
+The parenthesis names the cause:
+.B the host has more than 256 addresses and only the first 256 were read
+(the guard keeps at most 256),
+.B the host's addresses changed while they were being read
+(the kernel marked the address dump as interrupted), or
+.B the kernel did not answer the address request
+(the netlink read failed).
+Run the ban again, or pass
+.B \-\-force
+once you have checked the target is not this host's.
+.IP
 .B \-\-force
 skips the guard; the daemon's own authorization is unchanged, so the guard is a
 convenience against a typing mistake or a faulty script, not a security boundary.
@@ -808,9 +977,12 @@ established; 2 and 3 as for
 .BR "ignore add" .
 .TP
 .BI "ignore list" " [--jail name]"
-Read-only. Builtin jails show their effective list. Custom-rule jails show only
-configured literals and any self entries in their published custom policy;
-ignore_file values are omitted. One row per distinct jail and displayed entry,
+Read-only. Builtin jails show their effective list. Custom-rule jails show their
+configured literals and, when
+.B ignoreself
+is on, the host's addresses as
+.B self
+entries; ignore_file values are omitted. One row per distinct jail and displayed entry,
 ordered by jail name,
 then IPv4 before IPv6, numeric address, prefix length. Columns are
 .BR JAIL ,
@@ -874,8 +1046,10 @@ and an
 array. The top-level limit remains the builtin 128-entry limit. A custom jail
 adds its own
 .B limit
-of 1024, which covers the combined custom policy, including omitted file/self
-values. Displayed counts are not remaining admission slots. Custom entries do
+of 1024, which covers the configured literals and the omitted ignore_file
+values; host addresses shown as
+.B self
+do not count against it. Displayed counts are not remaining admission slots. Custom entries do
 not acquire builtin timed or runtime provenance; rule_files jails reject those
 mutations and timed settings. Members of the
 .B fail2zig
@@ -902,6 +1076,69 @@ Propose the current configuration file as a new generation. Outcomes:
 .BR noop ", " applied ", " rejected " or " restart_required
 (the restart-only keys are listed in
 .BR reasons ).
+.B rejected
+means nothing was committed and the running generation is kept.
+.B partial
+(exit 4) means the generation committed but its mutation revision was not read
+back; restart fail2zig before changing bans.
+.B uncertain
+(exit 5) means the commit or its rollback failed, so whether the new generation
+landed is unknown; storage reopens before the next change; run
+.B status
+to see the generation in force.
+.B pending
+(exit 5) means the daemon had no outcome within 2 seconds and is still applying
+the reload; its final outcome goes to the audit line with the same
+.BR request_id .
+The reply's
+.B generation
+is the generation the daemon is running when it replies.
+A reload that is not rejected and needs no restart also re-reads the host's addresses for
+.BR ignoreself ,
+even when the configuration is unchanged; a change or a failed read is named in
+.BR reasons .
+A reload whose only change is in the host's addresses reports
+.BR applied ,
+since the exclusions changed live; so does a reload whose only change is
+.BR log_level ,
+and the new level takes effect at once;
+.B noop
+means nothing changed.
+.IP
+A change that rebuilds the sources, such as a policy change or an added jail, leaves storage
+.B recovering
+for a moment after it applies. A reload sent during that recovery is held until storage
+turns healthy, then applies as usual. If storage is still recovering after
+2 seconds, the reload is
+.B rejected
+with the reason
+.B reload refused: storage is still recovering from the previous change; retry
+and nothing changes; send it again. When storage is paused by a failure or needs
+intervention, the reload is rejected at once, without waiting.
+.IP
+Outcome objects, refusals included, are printed on standard output. An error
+whose message is not a reload outcome (a request the IPC layer rejects before the
+handler, such as a monitor peer's reload) is printed as an error object on
+standard error, JSON-encoded in JSON mode, with the same exit class.
+.IP
+The daemon admits the configuration file at reload by the same rules as at start: a
+path ending in a symbolic link, anything other than a regular file, or a file writable by
+other users or by a group other than root is
+.B rejected
+with the reason
+.BI "config: " path ": " cause
+(for example
+.BR ConfigGroupWritable ),
+and a file not owned by root logs the same warning as at start. The proposed
+configuration's socket, state database, log file and every jail's
+.BR logpath ,
+including a newly added jail's, must name different files; a collision is
+.B rejected
+with
+.BR "config: <first> and <second> are the same file" .
+See
+.BR fail2zig.toml (5).
+.IP
 Live keys: per-jail
 .BR maxretry ", " bantime ", " bantime_kind ", " bantime_increment ,
 .BR bantime_increment_decay ,
@@ -1113,6 +1350,28 @@ stopped and drives activation and kernel verification inside the daemon. It is
 journaled: an unreachable socket exits 3 and prints the exact
 .B \-\-run\-id
 command to resume, and a rerun classifies the journal instead of replaying.
+A filter or action file added, changed or removed after planning, including a
+.B .local
+overlay or
+.B .d
+drop-in that did not exist at planning, stops cutover before anything is staged with
+.B "migrate cutover: plan drifted: filter-changed:\fIname\fB"
+(or
+.BR filter-removed ,
+.BR action-changed ,
+.BR action-removed )
+and exit 1; at the staging check the message is
+.BR "migrate cutover: refused: filter-changed:\fIname\fB; the plan's classification is stale, plan again" .
+Run
+.B migrate plan
+again and start a new cutover with the new plan file. Configuration files must be regular files of at
+most 1 MiB. At activation the daemon skips each imported ban whose address the destination
+jail excludes (its
+.B ignoreself
+host addresses or its ignore list); a skipped ban never becomes a firewall rule, and the
+report and
+.B status
+list it with its reason and the total.
 .B status
 (\fB\-\-plan \-\-state\-file \-\-staging\-dir \-\-backend nftables|ipset|iptables \-\-run\-id\fR) reports a run from its journal and the state file. Like
 .B cutover
@@ -1130,12 +1389,23 @@ snapshot and fingerprints the live source (WAL-aware); a mismatch is
 .B rollback_failed
 (exit 4) with nothing written, an environment failure is
 .B operational_failure
-(exit 1) and resumable. It then carries the post-cutover deltas back, moves the original
-with its journal siblings to
+(exit 1) and resumable. It then carries the post-cutover deltas back, records the derived
+database's SHA-256 in
+.I restoring-<run16>
+in the staging directory (a failed write or sync there exits 1 with the source unmoved and
+the step open), moves the original with its journal siblings to
 .IR <source>.pre-rollback-<run16> ,
 renames the fsync'd derived database into place, records a
 .I restored-<run16>
-marker in the staging directory and exits 3 with the next command. Then, with
+marker in the staging directory (each staging file is synced with its directory) and exits
+3 with the next command. A rerun without the marker whose source matches the recorded hash
+writes the marker and continues to the release; a source matching neither that hash nor the
+snapshot is
+.BR rollback_failed .
+A rerun that cannot look up the marker, source, derived file, kept copy or recorded hash for
+any reason other than absence (permission denied, an I/O error) exits 1 with the step open
+and nothing recorded.
+On a later run with
 .BR \-\-source\-verified ,
 the source control socket present and a running
 .B fail2ban-server
@@ -1242,9 +1512,34 @@ a committed repair and performs no second one.
 .
 .SH SUPPORT-BUNDLE
 .B support-bundle
-writes one JSON file to attach to a bug report. Run it as the daemon's user:
-it reads the configuration, opens the state file read-only and asks the daemon over
-its socket. A section it cannot collect records
+writes one JSON file to attach to a bug report. It reads the configuration, opens the
+state file read-only, asks the daemon over its socket and reads the daemon log. Run as
+root it collects every section, but reads only the journal as root: it looks up the
+.B fail2zig
+account in
+.IR /etc/passwd ,
+runs
+.B journalctl
+when
+.B \-\-log\-lines
+is above 0, then forks a child that clears its supplementary groups, sets its group and
+user ids to that account's, checks that it can no longer become root, and does all other
+reading, parsing and redaction. The root process writes the child's bundle to the output
+and exits with the child's status. Without a
+.B fail2zig
+account a root run writes nothing and exits 1. Run as the daemon's user it collects every
+section except a journal log
+.RB ( log_target
+=
+.BR stderr ,
+the default), which needs journal access such as membership in
+.B systemd\-journal
+or
+.BR adm .
+Any other account cannot open the state file, which only its owner or root may open.
+It reaches the socket (mode 0660) only through the socket's group, and then not as an
+administrator, so the firewall observation is refused. A
+section it cannot collect records
 .B {\(dqerror\(dq: ...}
 and the bundle is still written, so it also works while the daemon is stopped.
 .PP
@@ -1263,8 +1558,12 @@ address family; the configured memory and descriptor ceilings with the daemon pr
 .BR VmHWM ,
 .B VmSize
 and thread count; the kernel release, machine, CPU count, total and available memory and
-.BR "nft \-\-version" ;
-and the last
+the output of
+.BR "/usr/sbin/nft \-\-version" ,
+run by that absolute path and never looked up in
+.BR PATH
+.RB ( \(dqnot\ installed\(dq
+when the file does not exist); and the last
 .I n
 warning and error lines of the daemon log (default 200, at most 2000; 0 skips it). The log
 is the
@@ -1274,30 +1573,82 @@ file, or the
 journal at priority warning and above when
 .B log_target
 is
-.BR stderr .
+.BR stderr ,
+read with
+.B \-\-no\-hostname
+so its lines carry no host name field. From a file, a warning or error line is one that
+starts with
+.BR warning: ,
+.BR warning( ,
+.B error:
+or
+.B error(
+in the text format, or a JSON object whose
+.B level
+is
+.B warn
+or
+.B err
+in the JSON format; both are recognised whichever
+.B log_format
+is set.
 .PP
-Redaction applies to every string in the bundle. Each IPv4 or IPv6 address, with an
-optional
-.BI / prefix
-or IPv4
-.BI : port
-suffix, becomes
+Redaction applies to every string in the bundle. An address becomes
 .BI v4\- hash
 or
 .BI v6\- hash
 (the first 48 bits of an HMAC-SHA-256 under a key drawn for this bundle and never
-written), so one address keeps one label inside a bundle and cannot be matched across bundles. Loopback and
-unspecified addresses are kept.
+written), so one address keeps one label inside a bundle and cannot be matched across
+bundles; a
+.BI / prefix
+or
+.BI : port
+after it is kept. Addresses in 0.0.0.0/8 and 127.0.0.0/8, :: and ::1 are kept.
 .B \-\-include\-addresses
-keeps every address. Any path other than a configured
+keeps every address; paths and host names are still redacted.
+.PP
+Fields are replaced as whole values:
+.BR socket_path ,
+.BR state_file ,
+.BR timezone_root ,
+.BR ignore_file ,
+.B path
+and
 .B logpath
-or one of its expansions becomes
-.BR <path> .
-The bundle carries no ban list.
+become
+.B <path>
+unless the value is a configured
+.B logpath
+or one of its expansions;
+.BR ignoreip ,
+.BR dns_server ,
+.B metrics_bind
+and
+.B address
+become the address label, or
+.B <host>
+when the value is not an address. Every other string is free text, split into words at
+whitespace and at
+.BR "\(dq \(aq \(ga , ; ( ) [ ] { } < > = | @" ;
+a word starting with
+.B /
+becomes
+.BR <path> ,
+an address word becomes its label, and a word equal to the host's node name becomes
+.BR <host> .
+Free text can still hold the part of a path after a space or split character, a path
+that does not start a word, an address joined to other characters, and other host,
+domain and user names that a log message quotes. The bundle carries no ban list.
 .PP
 The default output is
 .IR ./fail2zig\-support\-YYYYMMDDTHHMMSSZ.json ,
-created mode 0600 and never overwritten; the path is printed on stdout.
+mode 0600; the path is printed on stdout. The bundle is written to
+.IB name . hex .partial
+beside it and renamed to the requested name only after every write succeeded, with a
+rename that never replaces an existing file; a failed write or an existing file removes
+the temporary file and exits 1. A run killed while writing can leave the
+.B .partial
+file.
 .B \-\-out \-
 writes the bundle to stdout. Each incomplete section is named on stderr. Exit 0 when
 every section was collected, 4 when the bundle was written with sections that record an
@@ -1365,7 +1716,9 @@ Daemon or transport unavailable (no socket, refused, timeout).
 A durable effect was applied but kernel confirmation is incomplete.
 .TP
 .B 5
-A durable effect may have been applied and could not be established.
+A durable effect may have been applied and could not be established, or the
+request was still running when its reply deadline passed
+.RB ( pending ).
 .
 .SH FILES
 .TP
@@ -1382,7 +1735,7 @@ other write bit; the daemon refuses to serve otherwise.
 .I /var/lib/fail2zig/state.bin
 Durable SQLite state: records, decisions, effects, history and source positions.
 The parent and database must be owned by the daemon UID, with no group or
-other write access. This is not the legacy v0.3.0 binary state format.
+other write access.
 .TP
 .I global.log_target
 Optional append-only log file (mode 0640) instead of stderr; reopened on
@@ -1402,9 +1755,7 @@ or restart services. It changes ownership only for the default native SQLite
 directory, database and existing WAL/SHM files; active writers, unsafe paths,
 legacy binary state and automatic custom-path upgrades are refused.
 .PP
-No automatic conversion of v0.3.0 binary state is provided. Starting a fresh
-native database does not preserve its saved bans, counters, history or source
-positions. Supported fail2ban schema-4 SQLite migration is a separate workflow.
+Supported fail2ban schema-4 SQLite migration is a separate workflow.
 Native destination migration must run as the service UID with the required
 capabilities and caller-owned private staging, with the destination daemon
 stopped. See docs/operations/command-migration.md and migration-continuity.md.
@@ -1413,9 +1764,9 @@ v0.4.7 is the minimum supported upgrade source. The first start of this version
 upgrades a state last written by v0.4.9 (schema 28) to schema 29, which drops the
 table that kept one row for every log line read and adds the counters the state-file
 page budget reads. A state last written by v0.4.8 (schema 26) first takes the step to
-schema 28, and one written by v0.4.7 (schema 25) the steps to 26 and 28. States last
-written by v0.4.6 or earlier are not a supported upgrade path; upgrade them through
-v0.4.7 first, or start from a fresh state. Before each step the daemon writes a
+schema 28, and one written by v0.4.7 (schema 25) the steps to 26 and 28. A state
+last written by an earlier release cannot be upgraded; start from a fresh state.
+Before each step the daemon writes a
 coherent, verified copy of the database to a backup, which needs free space of twice
 the database size plus 32 MiB, and refuses to start if that file already exists; move
 an old backup aside only when it is not the sole copy of earlier state.
@@ -1514,8 +1865,6 @@ Report bugs at
 .UE .
 .
 .SH HISTORY
-fail2zig 0.1.0 was the first public release, April 2026.
-fail2zig 0.3.0 was released September 2026.
 fail2zig 0.4.7 was released October 2026 with runtime ignore entries, a
 truncation policy per jail and the batched stop.
 fail2zig 0.4.8 was released October 2026 with one shared 65,536-ban pool,

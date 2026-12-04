@@ -27,6 +27,7 @@ pub const NFT_MSG = struct {
     pub const DELSETELEM: u16 = 14;
     pub const NEWGEN: u16 = 15;
     pub const GETGEN: u16 = 16;
+    pub const DESTROYSETELEM: u16 = 30;
 };
 
 pub const NFTA_TABLE = struct {

@@ -2,6 +2,11 @@ zig-out/
 zig-cache/
 .zig-cache/
 
+/website/node_modules/
+/website/dist/
+/website/.wrangler/
+/website/.astro/
+
 *.log
 
 .DS_Store
@@ -21,8 +26,5 @@ Screenshot*.jpg
 Screenshot*.jpeg
 
 .env
-
-# Committed test inputs, not generated logs or compiler dependency files.
-!tests/fixtures/**/*.log
-!tests/fixtures/**/*.d/
-!tests/fixtures/**/*.d/**
+.env.*
+!.env.example

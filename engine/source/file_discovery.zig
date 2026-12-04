@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Expands a log path glob into the sorted regular files it matches, a bounded number of directory entries per turn.
-// Holds: Discovery visits at most 256 entries per turn and 65,536 per episode, and fails past 16 path components or its path limit.
+// Holds: Discovery visits at most 256 entries per turn and 65,536 per episode, fails past 16 path components, and keeps at most max_paths.
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const durable = @import("durable_file_source.zig");
 const Allocator = std.mem.Allocator;
 const DiscoveryStatus = durable.DiscoveryStatus;
@@ -103,6 +104,10 @@ pub fn expandGlob(allocator: Allocator, pattern: []const u8, limit: usize) ![][]
 }
 
 pub const Discovery = struct {
+    pub const Held = struct {
+        context: *anyopaque,
+        check: *const fn (*anyopaque, []const u8, u64, u64, u64) bool,
+    };
     const Frame = struct {
         directory: std.Io.Dir,
         iterator: std.Io.Dir.Iterator,
@@ -122,6 +127,10 @@ pub const Discovery = struct {
     max_entries: usize = discovery_entries_per_episode,
     complete: bool = false,
     failure: ?anyerror = null,
+    // Does:  When set, drops matches it reports held and keeps the max_paths smallest others instead of failing with SourceLimit.
+    held: ?Held = null,
+    held_matches: usize = 0,
+    unheld_matches: usize = 0,
 
     pub fn init(allocator: Allocator, pattern: []const u8, max_paths: usize) !Discovery {
         if (pattern.len == 0 or pattern.len > 16 * 1024 or std.mem.indexOfScalar(u8, pattern, 0) != null) return error.InvalidSource;
@@ -211,6 +220,10 @@ pub const Discovery = struct {
             if (frame.component + 1 < self.component_count) {
                 _ = try self.push(path, frame.component + 1);
             } else {
+                if (self.held) |held| {
+                    try self.keepUnheld(held, frame.directory, name, path);
+                    continue;
+                }
                 const stat = frame.directory.statFile(shared.runtime.io(), name, .{}) catch |err| {
                     if (err == error.FileNotFound or err == error.NotDir) continue;
                     return err;
@@ -230,6 +243,30 @@ pub const Discovery = struct {
         }.less);
         self.complete = true;
         return .complete;
+    }
+
+    // Holds: paths stays sorted and holds the max_paths lexicographically smallest unheld matches seen so far.
+    fn keepUnheld(self: *Discovery, held: Held, directory: std.Io.Dir, name: []const u8, path: []const u8) !void {
+        const stat = sys.fstatat(directory.handle, name, 0) catch |err| {
+            if (err == error.FileNotFound) return;
+            return err;
+        };
+        if (!std.posix.S.ISREG(stat.mode)) return;
+        if (held.check(held.context, path, stat.dev, stat.ino, @intCast(stat.size))) {
+            self.held_matches += 1;
+            return;
+        }
+        self.unheld_matches += 1;
+        var index: usize = 0;
+        while (index < self.paths.items.len and std.mem.lessThan(u8, self.paths.items[index], path)) index += 1;
+        if (index == self.max_paths) return;
+        const owned_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned_path);
+        if (self.paths.items.len == self.max_paths) {
+            self.allocator.free(self.paths.items[self.paths.items.len - 1]);
+            self.paths.shrinkRetainingCapacity(self.paths.items.len - 1);
+        }
+        try self.paths.insert(index, owned_path);
     }
 
     pub fn takePaths(self: *Discovery) ![][]u8 {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Publishes the pool, jail, owner, source-status and health snapshots that IPC and HTTP readers see.
-// Holds: READY is sent once, and only after the readiness report shows every component verified.
+// Does:  Publishes the pool, jail, owner, source-status and health snapshots that IPC, HTTP and the systemd status line show.
+// Holds: READY follows the STATUS line, only after the readiness report shows every component verified, and stops once a send succeeds.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -34,9 +34,13 @@ pub fn Methods(comptime Coordinator: type) type {
         const ControlEscaped = Coordinator.ControlEscaped;
         const shell_safe = Coordinator.shell_safe;
         const quiet_interval_ms = Coordinator.quiet_interval_ms;
+        const monotonic = Coordinator.monotonic;
+        const StatusMethods = @import("query_status.zig").Methods(Coordinator);
 
         pub fn publishPool(self: *Coordinator, now_ms: u64) !void {
             if (!self.published_pool.pending) if (self.last_pool_ms) |last| if (now_ms -| last < quiet_interval_ms) return;
+            const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish_state) else {};
+            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             self.last_pool_ms = now_ms;
             const sample = try self.store.retryPoolOccupancy(self.clock.wallUs());
             if (sample) |value| self.metrics_state.setPoolOccupancy(value.occupancy.tracked, value.occupancy.banned);
@@ -362,6 +366,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     null,
                 else => null,
             };
+            const stderr_present = source == .journal and source.journal.stderrPresent();
             self.mutex.lockUncancelable(shared.runtime.io());
             const previous_cause = jail.source_error;
             const previous_diagnostic = jail.source_diagnostic;
@@ -370,6 +375,7 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.source_missing = missing;
             jail.source_error = cause;
             jail.source_diagnostic = diagnostic;
+            jail.source_stderr = stderr_present;
             self.mutex.unlock(shared.runtime.io());
             if (source == .file) for (0..2 * source.file.sources.max_sources) |_| {
                 const report = source.file.nextUnreportedContinuityFailure() orelse break;
@@ -417,7 +423,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     const cause = @errorName(state.snapshot().last_cause orelse error.SourceInterventionRequired);
                     var detail_buffer: [192]u8 = undefined;
                     const detail = switch (facts.cause) {
-                        .resume_lost => try std.fmt.bufPrint(
+                        .resume_lost => if (facts.loss_reason) |reason| try std.fmt.bufPrint(
+                            &detail_buffer,
+                            " (inode={d} committed_offset={d} size={f} reason={s})",
+                            .{ facts.inode, facts.committed_offset, OptionalNumber{ .value = facts.observed_size }, @tagName(reason) },
+                        ) else try std.fmt.bufPrint(
                             &detail_buffer,
                             " (inode={d} committed_offset={d} size={f})",
                             .{ facts.inode, facts.committed_offset, OptionalNumber{ .value = facts.observed_size } },
@@ -471,9 +481,14 @@ pub fn Methods(comptime Coordinator: type) type {
                         const presence = session.sources.configuredStatus(i).?.presence;
                         if (presence == .unknown or presence == .failed) signature.presence_known = false;
                     }
-                    for (session.repair_states[0..@min(session.repair_count, max_sources_per_jail)], 0..) |*state, index| {
+                    const tracked = @min(session.repair_count, session.sources.sources.items.len);
+                    for (session.sources.sources.items[0..tracked], session.repair_states[0..tracked], 0..) |*file, *state, index| {
                         const snapshot = state.snapshot();
                         if (snapshot.phase == .intervention) signature.causes[index] = snapshot.last_cause orelse error.SourceInterventionRequired;
+                        if (file.acknowledgedCheckpoint()) |saved| signature.files[index] = .{
+                            .incarnation = saved.incarnation,
+                            .has_rejections = saved.oversized_rejections != 0,
+                        };
                     }
                     const discovery = session.discovery_repair.snapshot();
                     if (discovery.phase == .intervention) signature.causes[max_sources_per_jail] = discovery.last_cause orelse error.SourceInterventionRequired;
@@ -482,6 +497,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .journal => |session| {
                     const snapshot = session.repairSnapshot();
                     if (snapshot.phase == .intervention) signature.causes[max_sources_per_jail] = snapshot.last_cause orelse error.SourceInterventionRequired;
+                    signature.journal_has_rejections = session.oversizedRejections() != 0;
                 },
                 .internal => {},
             }
@@ -489,18 +505,17 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn sameSignature(a: SourceSignature, b: SourceSignature) bool {
-            return a.built == b.built and a.sources == b.sources and a.configured == b.configured and a.presence_revision == b.presence_revision and a.presence_known == b.presence_known and a.loss_sequence == b.loss_sequence and a.stuck == b.stuck and std.mem.eql(
-                ?anyerror,
-                &a.causes,
-                &b.causes,
-            );
+            return a.built == b.built and a.sources == b.sources and a.configured == b.configured and
+                a.presence_revision == b.presence_revision and a.presence_known == b.presence_known and
+                a.loss_sequence == b.loss_sequence and a.stuck == b.stuck and
+                a.journal_has_rejections == b.journal_has_rejections and std.meta.eql(a.files, b.files) and std.mem.eql(?anyerror, &a.causes, &b.causes);
         }
 
         pub fn refreshSourceStatus(self: *Coordinator, jail: *Jail) !void {
             const source = jail.session orelse return;
             var signature = sourceSignature(source);
             if (!jail.healthy and source != .internal and std.mem.allEqual(?anyerror, &signature.causes, null)) signature.stuck = jail.source_error;
-            if (sameSignature(jail.source_signature, signature)) return refreshReadingOffsets(self, jail);
+            if (sameSignature(jail.source_signature, signature)) return refreshSourceProgress(self, jail, source);
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
             const entries = try buildSourceStatus(self, jail, arena.allocator(), signature.stuck);
@@ -516,25 +531,24 @@ pub fn Methods(comptime Coordinator: type) type {
             }
         }
 
-        fn refreshReadingOffsets(self: *Coordinator, jail: *Jail) void {
+        fn refreshSourceProgress(self: *Coordinator, jail: *Jail, source: Source) void {
             if (jail.source_status.len == 0) return;
-            const session = switch (jail.session orelse return) {
-                .file => |value| value,
-                else => return,
-            };
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            for (jail.source_status) |*entry| {
-                if (entry.state != .reading) continue;
-                const path = entry.path orelse continue;
-                for (session.sources.sources.items) |source| {
-                    if (!std.mem.eql(u8, source.path, path)) continue;
-                    const saved = source.committed orelse break;
+            switch (source) {
+                .file => |session| for (jail.source_status) |*entry| {
+                    const slot = entry.file_slot orelse continue;
+                    const saved = session.sources.sources.items[slot].acknowledgedCheckpoint() orelse continue;
+                    entry.oversized_rejections = saved.oversized_rejections;
+                    if (entry.state != .reading) continue;
                     entry.inode = saved.inode;
                     entry.committed_offset = saved.offset;
                     entry.observed_size = saved.observed_size;
-                    break;
-                }
+                },
+                .journal => |session| for (jail.source_status) |*entry| {
+                    entry.oversized_rejections = session.oversizedRejections();
+                },
+                .internal => {},
             }
         }
 
@@ -544,11 +558,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 .file => |session| {
                     var paused_seen = false;
                     const count = @min(session.repair_count, session.sources.sources.items.len);
-                    for (session.sources.sources.items[0..count], session.repair_states[0..count], 0..) |source, *state, index| {
+                    for (session.sources.sources.items[0..count], session.repair_states[0..count], 0..) |*source, *state, index| {
                         const facts = session.pausedSource(index);
                         var newest: files.LossEvent = undefined;
                         const events = try self.store.continuitySummary(jail.name, source.path, &newest);
-                        if (facts == null and events == 0) continue;
+                        const checkpoint = source.acknowledgedCheckpoint();
+                        const rejected: ?u64 = if (checkpoint) |saved| saved.oversized_rejections else null;
+                        if (facts == null and events == 0 and (rejected orelse 0) == 0) continue;
                         const path = try arena.dupe(u8, source.path);
                         var entry = SourceStatus{
                             .jail = jail.name,
@@ -563,6 +579,8 @@ pub fn Methods(comptime Coordinator: type) type {
                             .repair = null,
                             .loss_events = events,
                             .last_loss = null,
+                            .oversized_rejections = rejected,
+                            .file_slot = index,
                         };
                         if (events != 0) {
                             newest.jail = jail.name;
@@ -574,11 +592,12 @@ pub fn Methods(comptime Coordinator: type) type {
                             paused_seen = true;
                             entry.state = .paused;
                             entry.cause = @errorName(state.snapshot().last_cause orelse error.SourceInterventionRequired);
+                            entry.loss_reason = paused.loss_reason;
                             entry.inode = paused.inode;
                             entry.committed_offset = paused.committed_offset;
                             entry.observed_size = paused.observed_size;
                             if (paused.repair_token) |token| entry.repair = try repairCommand(arena, jail.name, source.path, token[0..paused.repair_token_len]);
-                        } else if (source.committed) |saved| {
+                        } else if (checkpoint) |saved| {
                             entry.inode = saved.inode;
                             entry.committed_offset = saved.offset;
                             entry.observed_size = saved.observed_size;
@@ -587,10 +606,28 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                     if (!paused_seen) {
                         const snapshot = session.repairSnapshot();
-                        if (snapshot.phase == .intervention) try list.append(arena, pausedWithoutPath(jail, .file, snapshot.last_cause));
+                        if (snapshot.phase == .intervention) try list.append(arena, sourceWithoutPath(jail, .file, .paused, snapshot.last_cause orelse error.SourceInterventionRequired));
                     }
                     for (0..session.sources.configuredCount()) |i| {
                         const configured = session.sources.configuredStatus(i).?;
+                        if (configured.presence == .present and configured.unread != 0) {
+                            try list.append(arena, .{
+                                .jail = jail.name,
+                                .kind = .file,
+                                .path = try arena.dupe(u8, configured.pattern),
+                                .on_truncation = jail.on_truncation,
+                                .state = .limited,
+                                .cause = "SourceLimit",
+                                .inode = null,
+                                .committed_offset = null,
+                                .observed_size = null,
+                                .repair = null,
+                                .loss_events = 0,
+                                .last_loss = null,
+                                .unread_files = configured.unread,
+                            });
+                            continue;
+                        }
                         if (configured.presence != .missing) continue;
                         var paused = false;
                         for (list.items) |entry| if (entry.state == .paused and entry.path != null and std.mem.eql(u8, entry.path.?, configured.pattern)) {
@@ -616,28 +653,38 @@ pub fn Methods(comptime Coordinator: type) type {
                             },
                         );
                     }
+                    if (stuck) |cause| for (list.items) |entry| {
+                        if (entry.state == .paused) break;
+                    } else try list.append(arena, stuckWithoutPath(jail, cause));
                 },
-                .journal => |session| {
+                .journal => |session| journal: {
                     const snapshot = session.repairSnapshot();
-                    if (snapshot.phase == .intervention) try list.append(arena, pausedWithoutPath(jail, .journal, snapshot.last_cause));
+                    const rejected = session.oversizedRejections();
+                    var entry = if (snapshot.phase == .intervention)
+                        sourceWithoutPath(jail, .journal, .paused, snapshot.last_cause orelse error.SourceInterventionRequired)
+                    else if (stuck) |cause|
+                        stuckWithoutPath(jail, cause)
+                    else if (rejected != 0)
+                        sourceWithoutPath(jail, .journal, .reading, null)
+                    else
+                        break :journal;
+                    entry.oversized_rejections = rejected;
+                    try list.append(arena, entry);
                 },
                 .internal => {},
             }
-            if (stuck) |cause| for (list.items) |entry| {
-                if (entry.state == .paused) break;
-            } else try list.append(arena, stuckWithoutPath(jail, cause));
             std.sort.pdq(SourceStatus, list.items, {}, sourceStatusLess);
             return list.toOwnedSlice(arena);
         }
 
-        fn pausedWithoutPath(jail: *const Jail, kind: @FieldType(SourceStatus, "kind"), cause: ?anyerror) SourceStatus {
+        fn sourceWithoutPath(jail: *const Jail, kind: @FieldType(SourceStatus, "kind"), state: SourceState, cause: ?anyerror) SourceStatus {
             return .{
                 .jail = jail.name,
                 .kind = kind,
                 .path = null,
                 .on_truncation = if (kind == .file) jail.on_truncation else null,
-                .state = .paused,
-                .cause = @errorName(cause orelse error.SourceInterventionRequired),
+                .state = state,
+                .cause = if (cause) |err| @errorName(err) else null,
                 .inode = null,
                 .committed_offset = null,
                 .observed_size = null,
@@ -649,20 +696,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn stuckWithoutPath(jail: *const Jail, cause: anyerror) SourceStatus {
             const kind: @FieldType(SourceStatus, "kind") = if (jail.plan == .journal) .journal else .file;
-            return .{
-                .jail = jail.name,
-                .kind = kind,
-                .path = null,
-                .on_truncation = if (kind == .file) jail.on_truncation else null,
-                .state = if (pipeline.Pipeline.commitBlocked(cause)) .waiting else .broken,
-                .cause = @errorName(cause),
-                .inode = null,
-                .committed_offset = null,
-                .observed_size = null,
-                .repair = null,
-                .loss_events = 0,
-                .last_loss = null,
-            };
+            return sourceWithoutPath(jail, kind, if (pipeline.Pipeline.commitBlocked(cause)) .waiting else .broken, cause);
         }
 
         fn sourceStatusLess(_: void, a: SourceStatus, b: SourceStatus) bool {
@@ -695,32 +729,67 @@ pub fn Methods(comptime Coordinator: type) type {
             return text.toOwnedSlice();
         }
 
-        fn writePausedStatus(self: *Coordinator, writer: *std.Io.Writer) !bool {
-            var paused: usize = 0;
+        const SourceState = @FieldType(SourceStatus, "state");
+
+        // Holds: The text names jails and causes but never a path, since systemd shows STATUS to every local user.
+        fn writeStatusLine(self: *Coordinator, writer: *std.Io.Writer) !void {
+            const effect_ms = monotonic(self);
+            const view = StatusMethods.protectionView(self, self.worker_observation.read(observationMs(), self.observationWall()), self.knowledge(effect_ms));
+            switch (view.protection) {
+                .active => try writer.writeAll("Enforcing"),
+                .@"log-only" => try writer.writeAll("Log-only"),
+                .unknown, .degraded => {
+                    try writer.writeAll(if (view.protection == .unknown) "Unknown" else "Degraded");
+                    if (!std.mem.eql(u8, view.cause, "none")) try writer.print(" ({s})", .{view.cause});
+                },
+            }
+            var listed = false;
+            for ([_]SourceState{ .paused, .broken, .waiting }) |state| {
+                if (try writeSourceGroup(self, writer, state)) listed = true;
+            }
+            if (!listed) try writer.print("; {d} {s}", .{ self.jails.len, if (self.jails.len == 1) "jail" else "jails" });
+            if (listed or view.protection == .unknown or view.protection == .degraded) try writer.writeAll("; see fail2zig status");
+        }
+
+        fn writeSourceGroup(self: *Coordinator, writer: *std.Io.Writer, state: SourceState) !bool {
+            var count: usize = 0;
             var first: ?SourceStatus = null;
-            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == .paused) {
+            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == state) {
                 if (first == null) first = entry;
-                paused += 1;
+                count += 1;
             };
             const only = first orelse return false;
-            if (paused == 1) {
-                try writer.print("Enforcing; 1 source paused: {f}", .{shared.types.fmtEscapes(only.jail)});
-                if (only.path) |path| try writer.print(" {f}", .{shared.types.fmtEscapes(path)});
-                try writer.print(" ({s}); see fail2zig status", .{only.cause orelse "SourceInterventionRequired"});
+            if (count == 1) {
+                try writer.print("; 1 source {s}: {f}", .{ @tagName(state), shared.types.fmtEscapes(only.jail) });
+                if (only.cause) |cause| try writer.print(" ({s})", .{cause});
                 return true;
             }
-            try writer.print("Enforcing; {d} sources paused (", .{paused});
+            try writer.print("; {d} sources {s} (", .{ count, @tagName(state) });
             var listed: usize = 0;
             var previous: []const u8 = "";
-            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == .paused) {
+            for (self.jails) |*jail| for (jail.source_status) |entry| if (entry.state == state) {
                 if (listed != 0 and std.mem.eql(u8, previous, entry.jail)) continue;
                 if (listed != 0) try writer.writeAll(", ");
                 try writer.print("{f}", .{shared.types.fmtEscapes(entry.jail)});
                 previous = entry.jail;
                 listed += 1;
             };
-            try writer.writeAll("); see fail2zig status");
+            try writer.writeByte(')');
             return true;
+        }
+
+        fn publishStatusLine(self: *Coordinator) void {
+            const progress = self.startup_progress orelse return;
+            if (progress.notifier == null) return;
+            var text_buffer: [4 * sd_notify.max_status_bytes]u8 = undefined;
+            var stream: std.Io.Writer = .fixed(&text_buffer);
+            self.mutex.lockUncancelable(shared.runtime.io());
+            writeStatusLine(self, &stream) catch |err| switch (err) {
+                // Why: A full buffer already holds more than max_status_bytes, which the notifier cuts to that length with an ellipsis.
+                error.WriteFailed => {},
+            };
+            self.mutex.unlock(shared.runtime.io());
+            progress.publishStatus(stream.buffered());
         }
 
         pub fn journalFailureDetail(jail: *const Jail, failure: anyerror) ?journal_sessions.FailureDiagnostic {
@@ -743,6 +812,8 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn publishHealth(self: *Coordinator) void {
+            const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish_state) else {};
+            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             const snapshot = self.gate.snapshot();
             var next_expiry: ?i64 = null;
             var expiry_current = self.effects == null;
@@ -834,24 +905,18 @@ pub fn Methods(comptime Coordinator: type) type {
                     .{ @tagName(snapshot.phase), if (snapshot.last_failure) |failure| @errorName(failure.cause) else "none", snapshot.committed_records },
                 );
             }
-            // Holds: READY is sent once, and only after readinessReport reports every component verified.
+            // Holds: READY is first attempted only after readinessReport reports every component verified, and always after STATUS.
             if (!self.notified_ready) {
                 const report = self.readinessReport();
                 if (report.ready) {
                     self.notified_ready = true;
                     if (comptime build_options.diag) diag_mod.startupReady();
                     if (self.startup_progress) |progress| progress.finish();
-                    if (self.notifier) |notifier| {
-                        var text_buffer: [4 * sd_notify.max_status_bytes]u8 = undefined;
-                        var stream: std.Io.Writer = .fixed(&text_buffer);
-                        const paused = writePausedStatus(self, &stream) catch |err| switch (err) {
-                            error.WriteFailed => true,
-                        };
-                        _ = (if (paused) notifier.readyWithStatus(stream.buffered()) else notifier.ready()) catch |err| std.log.warn("sd_notify READY failed: {s}", .{@errorName(err)});
-                    }
+                    publishStatusLine(self);
                     std.log.info("native: ready; all readiness components verified", .{});
                 } else self.reportReadinessProgress(report);
-            }
+            } else publishStatusLine(self);
+            if (self.startup_progress) |progress| progress.deliverReady();
             self.notifyReloadReady();
         }
     };

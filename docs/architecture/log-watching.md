@@ -42,11 +42,22 @@ actual read/search permissions under the service identity.
 
 ### Malformed file encoding
 
-Starting in 0.4.3, file ingestion replaces invalid encoding bytes and continues
+File ingestion replaces invalid encoding bytes and continues
 processing, preserving source progress and reporting replacements. This prevents
 malformed encoding from stalling affected file ingestion. It does not relax the
 selected timestamp contract or turn every repaired line into a matching event.
 Journal input retains strict encoding handling.
+
+Decoded text is capped at 2,048 bytes for files and the journal alike. A record
+whose text exceeds the cap after decoding and replacement is rejected as malformed:
+it is committed with the disposition `time-rejected-malformed`, its checkpoint
+advances in the same transaction, and it counts as `malformed` in the rejected-record
+warning, which is logged at most once a minute.
+
+A file jail reads at most 8 files. A glob that matches more keeps the files already
+attached in their places, fills free places in path order and reports the rest as
+`limited`, without pausing the source; see
+[glob limits](../reference/config.md#glob-limits).
 
 Native state is at schema 28 in 0.4.9; older binaries refuse it. See
 [the upgrade guide](../guides/upgrading.md) before changing versions.
@@ -69,10 +80,19 @@ journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 ```
 
 An explicit list is an exact origin profile. When it is omitted for a built-in SSH
-jail, fail2zig 0.4.1 and later discover available executables from a bounded catalog
+jail, fail2zig discovers available executables from a bounded catalog
 of standard SSH paths, verifying ownership, permissions and supported symlinks.
 Custom journal rules still require an explicit nonempty profile. Check the executable
-locations and origin policy for your host. Native journal progress is durable. This
+locations and origin policy for your host.
+
+The reader runs `journalctl` once per read with a 5-second deadline, and waits at
+least 1 second after a read that found nothing new. The exit status decides
+success: a run that exits 0 is processed and checkpointed even if it wrote to
+standard error, which is counted, discarded unread, reported as
+`source_stderr_present` in `fail2zig jails --output json` and logged as a byte count
+at most once a minute. A non-zero exit, a signal or a missed deadline is a failed
+read, retried after 1, 2, 4, 8 and 16 seconds and then every 30 seconds; after 12
+failed retries the source pauses with its cause and other jails keep enforcing. Native journal progress is durable. This
 differs from importing fail2ban state: fail2ban has no saved journal cursor to
 transfer, so that migration requires a disclosed reset/replay boundary.
 

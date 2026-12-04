@@ -24,14 +24,9 @@ const Builder = @import("inspection_builder.zig").Builder;
 const AttrMap = @import("inspection_nft_read.zig").AttrMap;
 const netlinkError = @import("inspection_nft_read.zig").netlinkError;
 const dump = @import("inspection_nft_read.zig").dump;
-const nftSetAttrs = @import("inspection_nft_read.zig").nftSetAttrs;
 const readNft = @import("inspection_nft_read.zig").readNft;
 pub const decodeSetElement = @import("inspection_nft_read.zig").decodeSetElement;
-const Tokens = @import("inspection_tool_read.zig").Tokens;
 const scanSavedTables = @import("inspection_tool_read.zig").scanSavedTables;
-const buildFixedScopedArgv = @import("inspection_tool_read.zig").buildFixedScopedArgv;
-const parseIptables = @import("inspection_tool_read.zig").parseIptables;
-const parseIpset = @import("inspection_tool_read.zig").parseIpset;
 const readTools = @import("inspection_tool_read.zig").readTools;
 pub const setName = @import("inspection_tool_read.zig").setName;
 
@@ -50,6 +45,7 @@ pub const Error = error{
     ExpiredIntent,
     UnsupportedDeadline,
     InvalidInstallation,
+    InstallationLost,
     ToolUnavailable,
     PermissionDenied,
     Timeout,
@@ -139,13 +135,6 @@ pub const Scope = struct {
             self.verdict != .drop or self.interface != null) return error.UnsupportedScope;
     }
 };
-
-pub fn canonicalizeLegacyScope(scope: Scope) Error!CanonicalScope {
-    try scope.validate();
-    const result = CanonicalScope{ .subject = canonical_scope.Subject.host(scope.address) };
-    try validateCanonicalScope(.nftables, result);
-    return result;
-}
 
 pub const max_inventory_entries: usize = 131_072;
 const max_inventory_bytes: usize = 64 * 1024 * 1024;
@@ -395,23 +384,13 @@ pub const EffectResult = union(enum) {
 };
 pub const InstallResult = union(enum) {
     verified: struct { snapshot: Snapshot, changed: bool, observed_start_wall_us: i64, observed_wall_us: i64 },
-    acknowledged: struct { sent_wall_us: i64, acked_wall_us: i64, port_id: u32 },
+    acknowledged: struct { sent_wall_us: i64, acked_wall_us: i64 },
     uncertain: FailureContext,
     pub fn deinit(self: *InstallResult) void {
         switch (self.*) {
             .verified => |*v| v.snapshot.deinit(),
             .acknowledged, .uncertain => {},
         }
-        self.* = undefined;
-    }
-};
-
-pub const ExactObservation = struct {
-    snapshot: Snapshot,
-    matches_desired: bool,
-    observed_wall_us: i64,
-    pub fn deinit(self: *ExactObservation) void {
-        self.snapshot.deinit();
         self.* = undefined;
     }
 };
@@ -433,7 +412,9 @@ pub const Inspector = struct {
     dump_interruptions: u64 = 0,
     events: ?nl.NetlinkSocket = null,
     install: ?nl.NetlinkSocket = null,
-    last_install_port: u32 = 0,
+    // Does:  The netlink ports of the sockets this inspector changed the kernel through, so events they caused are recognised.
+    own_ports: [64]u32 = @as([64]u32, @splat(0)),
+    own_port_cursor: u8 = 0,
     clock_rate: if (build_options.diag) u32 else void = if (build_options.diag) 1 else {},
     test_fault_after_mutations: if (@import("builtin").is_test) ?usize else void = if (@import("builtin").is_test) null else {},
     test_between_reads: if (@import("builtin").is_test) ?*const fn (*Inspector) void else void = if (@import("builtin").is_test) null else {},
@@ -459,8 +440,13 @@ pub const Inspector = struct {
         if (self.events) |*sock| sock.close();
         self.events = null;
     }
-    pub fn subscribed(self: *const Inspector) bool {
-        return self.events != null;
+    pub fn rememberPort(self: *Inspector, port_id: u32) void {
+        if (port_id == 0 or self.ownPort(port_id)) return;
+        self.own_ports[self.own_port_cursor] = port_id;
+        self.own_port_cursor = (self.own_port_cursor + 1) % @as(u8, self.own_ports.len);
+    }
+    pub fn ownPort(self: *const Inspector, port_id: u32) bool {
+        return port_id != 0 and mem.indexOfScalar(u32, &self.own_ports, port_id) != null;
     }
 
     pub fn admitInstallation(self: *Inspector, intent: DurableInstallationIntent) Error!AdmissionResult {
@@ -530,26 +516,6 @@ pub const Inspector = struct {
         try self.checkTime(&timer);
     }
 
-    pub fn observeExact(self: *Inspector, token: DispatchToken, clock: ClockSample) Error!ExactObservation {
-        try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
-        try validateRealizedScope(self.installation.transport, token.scope);
-        if (clock.wall_us < 0) return error.UnsupportedDeadline;
-        var elapsed = shared.clock.Timer.start() catch return error.SystemError;
-        var snapshot = try self.inspect();
-        errdefer snapshot.deinit();
-        if (snapshot.state != .owned) return error.InvalidInstallation;
-        const end = try self.clockAt(clock, &elapsed);
-        return .{
-            .snapshot = snapshot,
-            .matches_desired = self.kernelMatches(token.operation, try findEntry(snapshot.entries, token.scope, token.effect_id), clock.wall_us, end),
-            .observed_wall_us = end,
-        };
-    }
-
-    pub fn matchesSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!bool {
-        return (try self.compareSnapshot(snapshot, token, wall_start_us, wall_end_us)).matches_desired;
-    }
-
     pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!struct { present: bool, matches_desired: bool } {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         try validateRealizedScope(self.installation.transport, token.scope);
@@ -575,6 +541,7 @@ pub const Inspector = struct {
         var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         var baseline = try self.inspect();
         defer baseline.deinit();
+        if (baseline.state != .owned) return error.InstallationLost;
         const held = self.retained_bytes;
         self.retained_bytes = held + baseline.entries.len * @sizeOf(Entry);
         defer self.retained_bytes = held;
@@ -697,7 +664,7 @@ pub const Inspector = struct {
         const consumed = installed catch |err| return .{ .result = .{ .uncertain = self.failure(.effect_dispatch, err, progress) }, .consumed = tokens.len };
         const observation_start = self.clockAt(clock, &elapsed) catch |err| return .{ .result = .{ .uncertain = self.failure(.effect_verify, err, progress) }, .consumed = consumed };
         if (transport == .nftables) return .{
-            .result = .{ .acknowledged = .{ .sent_wall_us = sent_wall_us, .acked_wall_us = observation_start, .port_id = self.last_install_port } },
+            .result = .{ .acknowledged = .{ .sent_wall_us = sent_wall_us, .acked_wall_us = observation_start } },
             .consumed = consumed,
         };
         var after = self.inspect() catch |err| return .{ .result = .{ .uncertain = self.failure(.effect_verify, err, progress) }, .consumed = consumed };
@@ -869,6 +836,7 @@ pub const Inspector = struct {
     pub const installSocket = InspectionNftChangeMethods.installSocket;
     pub const drainEvents = InspectionNftChangeMethods.drainEvents;
     pub const applyEvent = InspectionNftChangeMethods.applyEvent;
+    pub const ownedTable = InspectionNftChangeMethods.ownedTable;
     pub const withdrawNft = InspectionNftChangeMethods.withdrawNft;
     pub const installNft = InspectionNftChangeMethods.installNft;
     pub const mutateNft = InspectionNftChangeMethods.mutateNft;
@@ -899,22 +867,3 @@ fn copySnapshot(allocator: mem.Allocator, source: *const Snapshot) Error!Snapsho
     copy.capacity = copy.entries.len;
     return copy;
 }
-
-const Self = @This();
-pub const TestAccess = if (@import("builtin").is_test) struct {
-    pub const builderInit = Self.Builder.init;
-    pub const builderDeinit = Self.Builder.deinit;
-    pub const builderAdd = Self.Builder.add;
-    pub const builderFinish = Self.Builder.finish;
-    pub const tokensParse = Self.Tokens.parse;
-    pub const attrMapParse = Self.AttrMap.parse;
-    pub const nftSetAttrs = Self.nftSetAttrs;
-    pub const buildFixedScopedArgv = Self.buildFixedScopedArgv;
-    pub const parseIptables = Self.parseIptables;
-    pub const parseIpset = Self.parseIpset;
-    pub const deadlineUnits = Self.deadlineUnits;
-    pub const effectMatches = Self.effectMatches;
-    pub const scanSavedTables = Self.scanSavedTables;
-    pub const entryScope = Self.entryScope;
-    pub const findEntry = Self.findEntry;
-} else struct {};

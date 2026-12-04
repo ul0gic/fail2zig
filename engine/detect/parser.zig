@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Extracts addresses and timestamps from log text and compiles token patterns into line matchers at compile time.
-// Holds: A compiled matcher never backtracks: each wildcard binds to the first match of the next token, and a later miss returns null.
+// Holds: Peer fields require a complete address and an unambiguous marker; compiled token patterns never backtrack.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -311,7 +311,7 @@ pub fn extractTimestampWithYear(
                 consumed += 6;
             }
         }
-        return .{ .ts = ts, .len = @intCast(consumed) };
+        return .{ .ts = ts, .len = std.math.cast(u16, consumed) orelse return null };
     }
 
     if (text.len >= 15 and text[3] == ' ') {
@@ -367,18 +367,93 @@ pub fn stripSyslogPrefix(line: []const u8) []const u8 {
     var pos: usize = timestamp.len;
     if (pos >= line.len or line[pos] != ' ') return line;
     while (pos < line.len and line[pos] == ' ') : (pos += 1) {}
-    const host_len = extractHost(line[pos..]) orelse return line;
-    pos += host_len;
-    if (pos >= line.len or line[pos] != ' ') return line;
+    return afterSyslogTag(line[pos..]) orelse line;
+}
+
+fn afterSyslogTag(line: []const u8) ?[]const u8 {
+    var pos: usize = extractHost(line) orelse return null;
+    if (pos >= line.len or line[pos] != ' ') return null;
     while (pos < line.len and line[pos] == ' ') : (pos += 1) {}
     const start = pos;
     const limit = @min(line.len, start + 128);
     while (pos < limit) : (pos += 1) {
         const c = line[pos];
         if (c == ':' and pos > start and pos + 1 < line.len and line[pos + 1] == ' ') return line[pos + 2 ..];
-        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.' and c != '/' and c != '[' and c != ']') return line;
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.' and c != '/' and c != '[' and c != ']') return null;
     }
-    return line;
+    return null;
+}
+
+// Does:  Removes a leading file timestamp and, when present, its syslog host and tag; journal message bodies pass through.
+pub fn serviceBody(line: []const u8) []const u8 {
+    const timestamp = extractTimestamp(line) orelse return line;
+    if (timestamp.len == line.len or line[timestamp.len] != ' ') return line;
+    const rest = std.mem.trimStart(u8, line[timestamp.len..], " ");
+    return afterSyslogTag(rest) orelse rest;
+}
+
+pub const PeerField = struct {
+    before: []const u8,
+    ip: shared.IpAddress,
+    after: []const u8,
+};
+
+pub const ApacheAddress = enum { with_port, without_port, either };
+
+pub fn decimal(bytes: []const u8) bool {
+    for (bytes) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return bytes.len != 0;
+}
+
+// Does:  Reads a peer at the cursor or after one field marker and leaves the enclosing grammar to check both sides.
+pub fn bindPeer(text: []const u8, marker: []const u8, ends: []const u8) ?PeerField {
+    return readPeerField(text, marker, ends, null);
+}
+
+pub fn bindApachePeer(text: []const u8, mode: ApacheAddress) ?PeerField {
+    const field = readPeerField(text, "[client ", "]", mode) orelse return null;
+    if (field.after.len == 0) return null;
+    return field;
+}
+
+fn readPeerField(text: []const u8, marker: []const u8, ends: []const u8, apache: ?ApacheAddress) ?PeerField {
+    const start = if (marker.len == 0) 0 else std.mem.indexOf(u8, text, marker) orelse return null;
+    const rest = text[start + marker.len ..];
+    if (marker.len != 0 and std.mem.indexOf(u8, rest, marker) != null) return null;
+    // Why: Apache ErrorLogFormat %{b}a encloses an IPv6 address in inner brackets before the port.
+    const inner_end = if (apache != null and std.mem.startsWith(u8, rest, "["))
+        (std.mem.indexOfScalar(u8, rest, ']') orelse return null) + 1
+    else
+        0;
+    const length = inner_end + (std.mem.indexOfAny(u8, rest[inner_end..], ends) orelse rest[inner_end..].len);
+    const token = rest[0..length];
+    const ip = if (apache) |mode| apacheAddress(token, mode) else exactPeer(token);
+    return .{ .before = text[0..start], .ip = ip orelse return null, .after = rest[length..] };
+}
+
+fn exactPeer(token: []const u8) ?shared.IpAddress {
+    if (token.len == 0 or token.len > 64) return null;
+    const address = extractIp(token) orelse return null;
+    if (address.len != token.len) return null;
+    return address.ip;
+}
+
+fn apacheAddress(token: []const u8, mode: ApacheAddress) ?shared.IpAddress {
+    const bare = if (mode == .with_port) null else exactPeer(token);
+    if (mode == .without_port) return bare;
+    const colon = std.mem.lastIndexOfScalar(u8, token, ':') orelse return bare;
+    const port = token[colon + 1 ..];
+    if (port.len > 5 or !decimal(port)) return bare;
+    _ = std.fmt.parseInt(u16, port, 10) catch return bare;
+    var host = token[0..colon];
+    if (std.mem.startsWith(u8, host, "[")) {
+        if (host.len < 3 or host[host.len - 1] != ']' or std.mem.indexOfScalar(u8, host, ':') == null) return null;
+        host = host[1 .. host.len - 1];
+    }
+    const address = exactPeer(host) orelse return bare;
+    // Why: An unbracketed IPv6 address can end with a decimal group that also parses as a port in Apache ErrorLogFormat.
+    if (bare != null) return null;
+    return address;
 }
 
 fn extractHost(text: []const u8) ?u16 {

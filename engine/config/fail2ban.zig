@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Reads fail2ban-format INI configuration: layered .conf and .local files, includes, interpolation, selectors and assets.
-// Holds: A source over 1 MiB or not UTF-8 is refused before parsing, and a repeated option or non-DEFAULT section fails its file.
+// Holds: Only a regular UTF-8 file of at most 1 MiB is parsed, read from the descriptor whose type and size were checked.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -515,12 +515,17 @@ fn readOptionalFile(
 ) Error!?[]const u8 {
     const full = std.fs.path.join(arena, &[_][]const u8{ source_dir, rel_path }) catch return error.OutOfMemory;
     const io = shared.runtime.io();
-    const file = std.Io.Dir.cwd().openFile(io, full, .{}) catch |err| switch (err) {
+    // Why: O_NONBLOCK keeps a FIFO from blocking the open (open(2)), and the type is checked on the descriptor that is then read.
+    const fd = shared.sys.open(full, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.AccessDenied => return error.AccessDenied,
         else => return error.ReadFailed,
     };
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
+    const stat = shared.sys.fstat(fd) catch return error.ReadFailed;
+    if (!std.posix.S.ISREG(stat.mode)) return error.ReadFailed;
+    if ((std.math.cast(u64, stat.size) orelse return error.ReadFailed) > max_file_bytes) return error.FileTooLarge;
 
     var reader = file.reader(io, &.{});
     const bytes = reader.interface.allocRemaining(arena, .limited(max_file_bytes)) catch |err| switch (err) {

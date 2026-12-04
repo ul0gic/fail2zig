@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Runs the daemon's epoll loop and dispatches ready descriptors, signalfd signals and timerfd expirations to their callbacks.
+// Does:  Runs the daemon's epoll loop and dispatches ready descriptors, signals, timer expirations and cross-thread wakes to callbacks.
 // Holds: Each event's callback is looked up at dispatch, so none runs after its fd or timer is removed, even later in the same batch.
 
 const std = @import("std");
@@ -40,6 +40,8 @@ pub const TimerCallback = *const fn (
     userdata: ?*anyopaque,
 ) void;
 
+pub const WakeCallback = *const fn (userdata: ?*anyopaque) void;
+
 const RegKind = enum { user_fd, signal, timer, wakeup };
 
 const Registration = struct {
@@ -63,6 +65,8 @@ pub const EventLoop = struct {
     registrations: std.AutoHashMap(posix.fd_t, Registration),
     running: std.atomic.Value(bool),
     next_timer_id: u64,
+    wake_cb: ?WakeCallback = null,
+    wake_userdata: ?*anyopaque = null,
 
     pub fn init(allocator: Allocator) Error!EventLoop {
         if (builtin.os.tag != .linux) return error.NotLinux;
@@ -247,7 +251,10 @@ pub const EventLoop = struct {
                 const fd = ev.data.fd;
                 const entry = self.registrations.get(fd) orelse continue;
                 switch (entry.kind) {
-                    .wakeup => drainWakeup(fd),
+                    .wakeup => {
+                        drainWakeup(fd);
+                        if (self.wake_cb) |cb| cb(self.wake_userdata);
+                    },
                     .user_fd => if (entry.user_cb) |cb|
                         cb(fd, ev.events, entry.userdata),
                     .signal => if (entry.signal_cb) |cb|
@@ -262,8 +269,20 @@ pub const EventLoop = struct {
     pub fn stop(self: *EventLoop) void {
         self.running.store(false, .release);
         // Why: epoll_wait in run has no timeout, so this eventfd write is what wakes it to see running cleared.
+        self.wake();
+    }
+
+    // Does:  Sets the callback the loop thread runs after each wake; set before run, since the loop reads it unlocked.
+    pub fn setWakeHandler(self: *EventLoop, callback: WakeCallback, userdata: ?*anyopaque) void {
+        self.wake_cb = callback;
+        self.wake_userdata = userdata;
+    }
+
+    // Does:  Wakes the loop from any thread; wakes that arrive before the loop drains the eventfd run the callback once.
+    pub fn wake(self: *EventLoop) void {
         const one: u64 = 1;
         const bytes = std.mem.asBytes(&one);
+        // Why: An eventfd write fails only when the counter would overflow (eventfd(2)), and then a wake is already pending.
         _ = sys.write(self.wakeup_fd, bytes) catch {};
     }
 };

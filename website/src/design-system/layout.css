@@ -1,0 +1,45 @@
+/* Does:  Sets the page width, gutters and section rhythm every page sits in. */
+/* Holds: Content never runs wider than the page width or closer to the edge than the gutter. */
+
+.wrap {
+  max-width: var(--page-width);
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.section {
+  padding-block: var(--space-24);
+  border-top: 1px solid var(--line);
+}
+
+.section:first-of-type {
+  border-top: 0;
+}
+
+.section-band {
+  border-top-color: var(--line-strong);
+  background: var(--bg-band);
+}
+
+.section-head {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  align-items: baseline;
+  gap: var(--space-12);
+  margin-bottom: var(--space-12);
+}
+
+.section-head .lede {
+  margin-top: var(--space-5);
+}
+
+@media (max-width: 900px) {
+  .section {
+    padding-block: var(--space-16);
+  }
+
+  .section-head {
+    grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+}

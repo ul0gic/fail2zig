@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Builds a migration plan from an inspected source and its snapshot, stores and reloads it, and checks it for staleness and drift.
-// Holds: A plan file loads only with no unknown fields, schema version 1 and a digest that matches its content; anything else is refused.
+// Holds: A plan loads only from a regular file owned by the reader or root and writable by no one else, with a matching digest.
 
 const std = @import("std");
 const shared = @import("shared");
+const sys = shared.sys;
 const inspect = @import("inspect.zig");
 const fail2ban = @import("../config/fail2ban.zig");
 const snapshot = @import("sqlite_snapshot.zig");
 const db = @import("fail2ban_db.zig");
 
-pub const schema_version: u32 = 1;
+pub const schema_version: u32 = 2;
+// Why: An older plan still loads so status and rollback can finish its run; validation and staging refuse it.
+pub const oldest_readable_schema_version: u32 = 1;
 pub const validity_us: i64 = 24 * 60 * 60 * 1_000_000;
 pub const max_plan_bytes: usize = 16 * 1024 * 1024;
 // Why: fail2ban's default socket path.
@@ -22,6 +25,7 @@ pub const Error = inspect.Error || snapshot.Error || error{
     PlanInvalid,
     PlanTampered,
     PlanWriteFailed,
+    PlanFileUnsafe,
 };
 
 pub const Continuity = enum { lossless, reset_replay };
@@ -403,7 +407,21 @@ pub fn readPlanFile(allocator: std.mem.Allocator, path: []const u8) Error!Plan {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, a, .limited(max_plan_bytes + 1)) catch |err| switch (err) {
+    const io = shared.runtime.io();
+    // Why: O_NOFOLLOW refuses a symlink at the final component and O_NONBLOCK keeps a FIFO from blocking the open (open(2)).
+    const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        error.SymLinkLoop => return error.NotRegularFile,
+        else => return error.PlanUnreadable,
+    };
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    // Why: The digest is unkeyed, so the plan is trusted only when no one but its reader or root can have written it.
+    const stat = sys.fstat(fd) catch return error.PlanUnreadable;
+    if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
+    if (stat.uid != std.os.linux.geteuid() and stat.uid != 0) return error.PlanFileUnsafe;
+    if (stat.mode & 0o022 != 0) return error.PlanFileUnsafe;
+    var reader = file.reader(io, &.{});
+    const bytes = reader.interface.allocRemaining(a, .limited(max_plan_bytes)) catch |err| switch (err) {
         error.StreamTooLong => return error.PlanTooLarge,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.PlanUnreadable,
@@ -415,10 +433,50 @@ pub fn readPlanFile(allocator: std.mem.Allocator, path: []const u8) Error!Plan {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.PlanInvalid,
     };
-    if (doc.schema_version != schema_version) return error.PlanInvalid;
+    if (doc.schema_version < oldest_readable_schema_version or doc.schema_version > schema_version) return error.PlanInvalid;
     const expected = try computeDigest(a, &doc);
     if (!std.mem.eql(u8, expected, doc.digest)) return error.PlanTampered;
     return .{ .arena = arena_state, .doc = doc, .plan_fp = fp };
+}
+
+// Does:  Lists each classified filter or action, found or absent at planning, whose files no longer match its digest; empty means none.
+pub fn assetDrift(a: std.mem.Allocator, p: *const Plan, source_dir: []const u8) Error![]const []const u8 {
+    var reasons = std.ArrayListUnmanaged([]const u8).empty;
+    // Why: An older plan recorded no digest for a filter or action without files, so it cannot show that none appeared since.
+    if (p.doc.schema_version != schema_version) {
+        try reasons.append(a, try std.fmt.allocPrint(a, "plan-schema-outdated:{d}", .{p.doc.schema_version}));
+        return reasons.toOwnedSlice(a);
+    }
+    const manifest = p.doc.manifest;
+    if (manifest != .object) return error.PlanInvalid;
+    const assets = manifest.object.get("assets") orelse return error.PlanInvalid;
+    if (assets != .array) return error.PlanInvalid;
+    for (assets.array.items) |item| {
+        if (item != .object) return error.PlanInvalid;
+        const name = jsonString(item.object, "name") orelse return error.PlanInvalid;
+        const kind_text = jsonString(item.object, "kind") orelse return error.PlanInvalid;
+        const recorded = jsonString(item.object, "sha256") orelse return error.PlanInvalid;
+        const kind = std.meta.stringToEnum(inspect.AssetKind, kind_text) orelse return error.PlanInvalid;
+        const loaded = inspect.loadAsset(a, source_dir, kind, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try reasons.append(a, try std.fmt.allocPrint(a, "{s}-unreadable:{s}:{s}", .{ kind_text, name, @errorName(err) }));
+                continue;
+            },
+        };
+        if (std.mem.eql(u8, try hex(a, inspect.assetDigest(&loaded)), recorded)) continue;
+        const change: []const u8 = if (loaded.sources.items.len == 0) "removed" else "changed";
+        try reasons.append(a, try std.fmt.allocPrint(a, "{s}-{s}:{s}", .{ kind_text, change, name }));
+    }
+    return reasons.toOwnedSlice(a);
+}
+
+fn jsonString(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .string => |s| s,
+        else => null,
+    };
 }
 
 pub const Outcome = enum { valid, stale, drifted, blocked };
@@ -458,7 +516,8 @@ pub fn validate(allocator: std.mem.Allocator, p: *const Plan, options: ValidateO
     const source_dir = options.source_dir orelse d.source_dir;
     for (d.drift.files) |f| {
         const full = if (std.fs.path.isAbsolute(f.path)) f.path else try std.fs.path.join(a, &.{ source_dir, f.path });
-        const actual = snapshot.sha256File(full) catch {
+        // Why: A configuration file is hashed under the same 1 MiB bound the parser applies, since a larger one cannot have been planned.
+        const actual = snapshot.sha256Bounded(full, fail2ban.max_file_bytes) catch {
             drifted = true;
             try reasons.append(a, try std.fmt.allocPrint(a, "file-removed:{s}", .{f.path}));
             continue;
@@ -488,6 +547,11 @@ pub fn validate(allocator: std.mem.Allocator, p: *const Plan, options: ValidateO
             drifted = true;
             try reasons.append(a, try std.fmt.allocPrint(a, "source-unreadable:{s}", .{@errorName(err)}));
         },
+    }
+
+    for (try assetDrift(a, p, source_dir)) |reason| {
+        drifted = true;
+        try reasons.append(a, reason);
     }
 
     if (d.snapshot_fp) |recorded| {

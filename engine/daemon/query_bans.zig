@@ -38,6 +38,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const configuredIgnoreDeadlines = Coordinator.configuredIgnoreDeadlines;
         const findConfigJail = Coordinator.findConfigJail;
         const formatListSubject = Coordinator.formatListSubject;
+        const hostExclusion = @import("ignore.zig").Methods(Coordinator).hostExclusion;
         const ignoreCell = Coordinator.ignoreCell;
         const ignoreSourceText = Coordinator.ignoreSourceText;
         const monotonic = Coordinator.monotonic;
@@ -226,7 +227,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try out.endArray();
             try out.endObject();
         }
-        fn configuredIgnoreItems(arena: std.mem.Allocator, reader: *durable.Store, name: []const u8, literals: []const []const u8, runtime: []const RuntimeIgnoreEntry, own: []const shared.IpAddress, ignoretime_s: ?u64, ignoreself: bool, now_us: i64, hostnames: *[]const []const u8) ![]const ignore_set.Item {
+        fn configuredIgnoreItems(arena: std.mem.Allocator, reader: *durable.Store, name: []const u8, literals: []const []const u8, runtime: []const RuntimeIgnoreEntry, host: []const shared.IpAddress, ignoretime_s: ?u64, now_us: i64, hostnames: *[]const []const u8) ![]const ignore_set.Item {
             const deadlines = try configuredIgnoreDeadlines(arena, reader, name, literals, ignoretime_s, .read, now_us);
             const parseable = try arena.alloc([]const u8, literals.len);
             const parseable_deadlines = try arena.alloc(?i64, literals.len);
@@ -245,8 +246,7 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             std.sort.pdq([]const u8, names[0..name_count], {}, hostnameLess);
             hostnames.* = names[0..name_count];
-            const listed: []const shared.IpAddress = if (ignoreself) own else &.{};
-            const list = try ignore_set.EffectiveIgnore.build(arena, parseable[0..parseable_count], parseable_deadlines[0..parseable_count], runtime, listed, now_us);
+            const list = try ignore_set.EffectiveIgnore.build(arena, parseable[0..parseable_count], parseable_deadlines[0..parseable_count], runtime, host, now_us);
             return list.entries;
         }
         pub fn hostnameLess(_: void, a: []const u8, b: []const u8) bool {
@@ -272,10 +272,10 @@ pub fn Methods(comptime Coordinator: type) type {
             });
         }
         // Why: buildIgnore puts configured entries before ignore_file values, so the first configured_count entries are configuration.
-        fn copyCustomIgnore(memory: *CaptureMemory, snapshot: *const custom_ignore.Snapshot, configured_count: usize) !IgnoreProjection {
+        fn copyCustomIgnore(memory: *CaptureMemory, snapshot: *const custom_ignore.Snapshot, configured_count: usize, host: []const shared.IpAddress) !IgnoreProjection {
             if (snapshot.entries.len > custom_ignore.max_entries or configured_count > snapshot.entries.len) return error.IgnoreLimit;
             const allocator = memory.fixed.allocator();
-            const items = try allocator.alloc(ignore_set.Item, snapshot.entries.len);
+            const items = try allocator.alloc(ignore_set.Item, snapshot.entries.len + host.len);
             const hostnames = try allocator.alloc([]const u8, custom_ignore.max_hostnames);
             var count: usize = 0;
             var names: usize = 0;
@@ -297,6 +297,10 @@ pub fn Methods(comptime Coordinator: type) type {
                     items[count] = .{ .entry = ignoreSelf(entry.self), .source = .self };
                     count += 1;
                 }
+            }
+            for (host) |address| {
+                items[count] = .{ .entry = ignoreSelf(address), .source = .self };
+                count += 1;
             }
             return .{ .items = items[0..count], .hostnames = hostnames[0..names] };
         }
@@ -343,17 +347,19 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             return .{ .items = projection.items[0..count], .hostnames = projection.hostnames[0..names] };
         }
-        fn copyIgnoreJail(self: *const Coordinator, memory: *CaptureMemory, name: []const u8, runtime: ?*const Jail) !IgnoreJail {
+        // Holds: Runs under the mutex; own is the capture's copy of the host addresses, so host never borrows live state.
+        fn copyIgnoreJail(self: *const Coordinator, memory: *CaptureMemory, name: []const u8, runtime: ?*const Jail, own: []const shared.IpAddress) !IgnoreJail {
             const cfg = findConfigJail(self.live_cfg, name);
             const resolved: ?config.ResolvedJailConfig = if (cfg) |value| config.resolveJailFromConfig(value, self.live_cfg.defaults) else null;
             const literals = if (cfg) |value| value.ignoreip orelse self.live_cfg.defaults.ignoreip else &.{};
             const custom = if (runtime) |jail| jail.custom_plan != null else if (cfg) |value| value.rule_files.len != 0 else false;
+            const host = hostExclusion(self.live_cfg, name, own);
             var items: ?[]ignore_set.Item = null;
             var hostnames: [][]const u8 = &.{};
             if (runtime) |jail| {
                 if (custom) {
                     const consumer = jail.consumer orelse return error.HistoryUnavailable;
-                    const view = try copyCustomIgnore(memory, consumer.ignores.live, literals.len);
+                    const view = try copyCustomIgnore(memory, consumer.ignores.live, literals.len, host);
                     items = view.items;
                     hostnames = view.hostnames;
                 } else if (ignoreCell(jail)) |cell| items = try memory.fixed.allocator().dupe(ignore_set.Item, cell.*.entries);
@@ -371,7 +377,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .custom = custom,
                 .literals = if (items == null) try memory.texts(literals) else &.{},
                 .ignoretime_s = if (resolved) |value| value.ignoretime_s else null,
-                .ignoreself = resolved != null and resolved.?.ignoreself,
+                .host = host,
             };
         }
         pub fn ignoreRender(ctx: ?*anyopaque, arena: std.mem.Allocator, jail_filter: ?[]const u8, redact: bool, out: *query_v1.JsonStream) anyerror!void {
@@ -385,7 +391,6 @@ pub fn Methods(comptime Coordinator: type) type {
             var count: usize = 0;
             var configured: [config.max_configured_jails]detection.Name = undefined;
             var configured_count: usize = 0;
-            var own: []const shared.IpAddress = undefined;
             var generation: [32]u8 = undefined;
             var revision: u64 = undefined;
             var now: i64 = undefined;
@@ -396,17 +401,17 @@ pub fn Methods(comptime Coordinator: type) type {
                 generation = self.published_generation;
                 revision = self.published_revision;
                 now = self.observationWall() orelse self.start_us;
-                own = try memory.fixed.allocator().dupe(shared.IpAddress, self.selfAddressList());
+                const own = try memory.fixed.allocator().dupe(shared.IpAddress, self.selfAddressList());
                 for (self.live_cfg.jails, 0..) |cfg, i| configured[i] = try detection.Name.init(cfg.name);
                 configured_count = self.live_cfg.jails.len;
                 for (self.jails) |*jail| {
                     if (jail.retiring and jail.custom_plan != null and findConfigJail(self.live_cfg, jail.name) == null) continue;
                     if (jail_filter) |name| if (!std.mem.eql(u8, name, jail.name)) continue;
-                    captures[count] = try copyIgnoreJail(self, &memory, jail.name, jail);
+                    captures[count] = try copyIgnoreJail(self, &memory, jail.name, jail, own);
                     count += 1;
                 }
                 if (jail_filter) |name| if (count == 0) {
-                    captures[0] = try copyIgnoreJail(self, &memory, name, null);
+                    captures[0] = try copyIgnoreJail(self, &memory, name, null, &.{});
                     count = 1;
                     fallback = true;
                 };
@@ -445,9 +450,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     jail.name,
                     jail.literals,
                     if (fallback) filtered[0..filtered_count] else &.{},
-                    if (fallback) &.{} else own,
+                    jail.host,
                     jail.ignoretime_s,
-                    jail.ignoreself,
                     now,
                     &hostnames,
                 );

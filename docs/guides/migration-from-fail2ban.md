@@ -10,8 +10,6 @@ last_verified: 2026-11-16
 fail2ban configuration inspection and state migration are separate operations.
 Review supported protection before switching: a matching filter name does not
 prove equivalent detection, and unsupported enabled protection blocks activation.
-Legacy fail2zig 0.3.0 binary state has no converter; see the
-[upgrade guide](upgrading.md).
 
 ## Before you start
 
@@ -22,8 +20,8 @@ The legacy same-named Fail2ban `portsentry` filter does not map to the new
 PortSentry v2.0.7 history integration. Set it up separately using the
 [qualified recipe](portsentry.md). Upgrading an existing native fail2zig
 installation follows the [upgrade guide](upgrading.md).
-Selected live qualification used Debian 13 x86_64; other release architectures
-have build/static/QEMU smoke evidence. Ubuntu and non-x86 hardware enforcement
+Selected live qualification used Debian 13 x86_64; the AArch64 release is cross-built
+and statically inspected but never run. Ubuntu and non-x86 hardware enforcement
 remain untested. A kernel version alone does not establish support.
 
 Journal input needs journald and journalctl. nftables uses direct netlink;
@@ -77,8 +75,7 @@ gives exact keys and inheritance.
 
 ## Migration workflow
 
-This workflow accepts supported **fail2ban schema-4 SQLite** input. It does not convert
-fail2zig v0.3.0 binary state. For an existing native database's service-account transition,
+This workflow accepts supported **fail2ban schema-4 SQLite** input. For an existing native database's service-account transition,
 follow [upgrading fail2zig state](upgrading.md).
 
 The offline preparation commands never touch the running fail2ban service, its database or
@@ -97,6 +94,9 @@ fail2zig migrate validate --plan plan.json [--source-dir <dir>] [--snapshot <fil
 needs `--replay-window`, otherwise the plan records a `replay-window-missing` blocker.
 `--runtime-socket` records the source service's control socket for a later rollback
 (default `/var/run/fail2ban/fail2ban.sock`).
+The plan file must be a regular file, not a symlink, owned by the user running the migration
+(or root) and writable by no one else; `migrate plan` writes it that way (mode 0600), and every
+command that takes `--plan` refuses any other file with `PlanFileUnsafe` or `NotRegularFile`.
 
 Run preparation and native destination operations as the same UID that will own the native
 daemon store. A root-created destination database is not reopenable by the `fail2zig` service
@@ -149,6 +149,71 @@ activation. Start the destination service explicitly after offline staging, then
 printed resume command against its socket to complete activation. The installer does not
 perform this handoff.
 
+### Configuration files must still match the plan
+
+`validate` and the cutover's first step hash every jail file and every filter and action the
+plan classified, including their `.local` overlays, `.d` drop-ins and includes. The plan
+records a filter or action even when none of its files existed, so a file added after
+planning counts as a change: for example, a new `filter.d/sshd.local` for a jail that used
+the built-in `sshd` filter with no files of its own. The cutover checks the filters and
+actions again just before staging, so a resumed run cannot stage against a classification
+that is out of date. If a file was added, changed or deleted, cutover stops before anything
+is staged and exits 1. At the first step the messages are:
+
+```
+migrate cutover: plan drifted: filter-changed:sshd
+migrate cutover: the plan is drifted; plan again
+```
+
+At staging the message is:
+
+```
+migrate cutover: refused: filter-changed:sshd; the plan's classification is stale, plan again
+```
+
+The reason is `filter-removed` or `action-removed` when every file planned for it is gone,
+`filter-changed` or `action-changed` for any other difference, or
+`<kind>-unreadable:<name>:<error>`. A plan made by an earlier release is refused with
+`plan-schema-outdated:1`, because it did not record filters and actions that had no files.
+The run is recorded as failed, so a rerun with the same `--run-id` is refused too. To
+recover, run `migrate plan` again and start a new cutover with the new plan file.
+
+Every fail2ban configuration file that migration reads or hashes must be a regular file.
+A FIFO, device or socket is refused, and so is a file larger than 1 MiB, the same limit the
+configuration parser applies. The type and size are checked on the open descriptor that is
+then read. Database files (the source, its snapshot and the recovery point) are hashed under
+the 1 GiB source limit.
+
+### Imported bans on excluded addresses are skipped
+
+At activation the daemon checks every imported ban against its current policy for the
+destination jail: the host's own addresses when that jail resolves `ignoreself`, and the
+jail's effective ignore list (configured `ignoreip` entries and runtime `fail2zig ignore`
+entries). A network ban is skipped when it overlaps any excluded address. A ban is also
+skipped when the daemon cannot decide it, for example when a custom-rule jail ignores a
+hostname whose addresses are not cached yet. The daemon checks the policy at activation,
+not at planning or staging, so the decision follows the configuration that is running.
+
+A skipped ban never becomes a firewall rule. Activation removes its staged row in the same
+transaction, so verification does not wait for it and rollback neither releases it nor
+writes it back to the fail2ban database. The rest of the activation proceeds. The daemon
+logs how many bans it skipped, and the table output of the cutover report and
+`migrate status` lists them (fields are tab-separated):
+
+```
+skipped_excluded	2
+skipped	sshd	192.0.2.10	ignoreself
+skipped	sshd	198.51.100.0/24	ignoreip
+```
+
+The reason is `ignoreself`, `ignoreself-unread`, `ignoreip`, `ignore-runtime`,
+`ignore-hostname-unresolved` or `ignore-check-failed`. `ignoreself-unread` means the daemon
+could not read the host's addresses at start and has not read them since, so a jail that
+resolves `ignoreself` skips every imported ban until a retry succeeds. The list is kept in the journal's activation step, which holds 4096
+bytes. When more bans are skipped than fit, the listing ends with `skipped	and <N> more`.
+`skipped_excluded` always gives the total. With `--output json`, the report carries the same
+data as `skipped_excluded` with `total`, `entries` and `not_listed`.
+
 ### Rollback
 
 Source restoration must write beside the original fail2ban database and restore its original
@@ -178,7 +243,12 @@ After the restore reports its next step, start fail2ban and verify source protec
 start the destination daemon so the second `--source-verified` operation can release its
 owners through IPC. That second operation uses the ordinary migration invocation prefix;
 the extra restore capabilities are unnecessary. Keep the source serving until rollback
-completion is confirmed. The general arguments are:
+completion is confirmed. The release checks only that the recorded control socket path
+exists and a `fail2ban-server` process runs; neither shows that fail2ban enforces the
+restored bans. Before you pass
+`--source-verified`, confirm in fail2ban and in the kernel's firewall rules that the
+restored bans are in effect, and leave fail2zig's protection in place until then.
+The general arguments are:
 
 ```
 fail2zig migrate rollback --plan plan.json --state-file <db> --staging-dir <dir> \
@@ -192,18 +262,34 @@ The rollback is journaled under the same run in two phases:
 
 1. **Restore the source.** The recovery point `recovery-point-<run16>.sqlite3` in the staging
    directory is validated against the plan's snapshot, and the live source database is
-   fingerprinted through the SQLite backup API (WAL-aware). A recovery-point or source
-   fingerprint mismatch finishes the step as `rollback_failed` with nothing written (exit 4).
-   Environment failures (unreadable recovery point or source, no space, a failed rename
-   after which the original is put back) are `operational_failure`, exit 1, and the run stays
-   resumable. Otherwise the post-cutover deltas are carried back: native bans into
-   `bans`/`bips`, released or expired staged owners removed from `bips`, and scopes with
-   protocol or port restrictions reported as `unsupported`. The derived database is written
-   beside the source, fsync'd and given the original's owner and mode; the original moves to
-   `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm` siblings (nothing is
-   deleted); the derived file is renamed into place and the directory is synced; a durable
-   marker `restored-<run16>` in the staging directory records the completed swap. The command
-   then exits 3 and prints the next command.
+   fingerprinted through the SQLite backup API (WAL-aware). Failures end the step this way:
+
+   - A recovery-point or source fingerprint mismatch finishes the step as `rollback_failed`
+     with nothing written (exit 4).
+   - Environment failures (unreadable recovery point or source, no space, a failed rename
+     after which the original is put back) are `operational_failure`, exit 1, and the run
+     stays resumable.
+   - A failure to write or sync `restoring-<run16>` (no space, a quota, an I/O error) also
+     happens before the original moves: the command exits 1, leaves the step open with no
+     outcome recorded, and a rerun repeats the restore.
+
+   Otherwise the post-cutover deltas are carried back: native bans into `bans`/`bips`,
+   released or expired staged owners removed from `bips`, and scopes with protocol or port
+   restrictions reported as `unsupported`. The swap then runs in order:
+
+   1. The derived database is written beside the source, fsync'd and given the original's
+      owner and mode, and its SHA-256 is written to `restoring-<run16>` in the staging
+      directory.
+   2. The original moves to `<source>.pre-rollback-<run16>` together with its `-wal`/`-shm`
+      siblings (nothing is deleted).
+   3. The derived file is renamed into place and the source directory is synced.
+   4. The marker `restored-<run16>` in the staging directory records the completed swap.
+
+   Each staging file is fsync'd together with the staging directory, so both survive a
+   power loss.
+   The command then exits 3 and prints the next command. If the marker cannot be written
+   after the swap, the command exits 5 with the step open; a rerun finds the source matching
+   `restoring-<run16>` and writes the marker.
 2. **Release the destination.** Requires `--source-verified`, the source control socket
    recorded in the plan, and a running `fail2ban-server` process (a stale socket is refused).
    The daemon accepts the release only while the rollback step is open; native owners stay.
@@ -211,11 +297,25 @@ The rollback is journaled under the same run in two phases:
    refused (1) release leaves the step open for a rerun; an unreachable daemon or a rejected
    request exits 3.
 
-A rerun with `--run-id` classifies by the marker and the files: marker present, release only;
-source missing with the derived file present, the swap is completed; source missing with only
-the kept copy, it is moved back and the restore repeats; source unchanged, the restore repeats;
-source changed with no marker, `rollback_failed`. Not lab-exercised: bans that expire during
-the outage window, and a rename failure after the original has been moved aside.
+A rerun with `--run-id` classifies by the marker, the files and the recorded hash, in this
+order. A lookup of the marker, the source, the derived file, the kept copy or
+`restoring-<run16>` that fails for any reason other than absence (permission denied, a
+missing search permission on a directory, an I/O error) exits 1, leaves the step open and
+records nothing; fix access and rerun. Only a path that does not exist counts as missing.
+
+- Marker present: release only.
+- Source missing, derived file present: the swap is completed and the marker written (exit 3).
+- Source missing, only the kept copy present: the copy is moved back and the restore repeats.
+- Source whose SHA-256 equals the one in `restoring-<run16>`: the swap had completed before
+  the interruption, so the marker is written and the run continues as with the marker
+  present. Without `--source-verified` it exits 3 and asks for the release. If the source
+  cannot be hashed, the step stays open (exit 5).
+- Source unchanged from the plan's snapshot: the restore repeats.
+- Any other source: `rollback_failed` (exit 4). A missing or malformed
+  `restoring-<run16>` matches no source.
+
+Not lab-exercised: bans that expire during the outage window, and a rename failure after the
+original has been moved aside.
 
 ## Continuity and replay
 
@@ -224,9 +324,13 @@ fail2ban's log positions into fail2zig. With `lossless`, a file whose recorded
 position and identity checks fail, and every journal group, blocks activation.
 Cutover writes no source position, so after cutover each timestamped file source
 reads its current file from the start, each undated file source starts at the end
-of its current file, and each journal source starts at the time its session
-starts. A timestamped line older than the jail's `findtime` does not count; a
+of its current file (or at the beginning of its last line when the file ends partway
+through one), and each journal source starts at the time its session starts. A timestamped line older than the jail's `findtime` does not count; a
 newer one counts, including a failure fail2ban already counted.
+
+Recent failures can therefore produce a ban right after cutover. Cut over during a
+quiet period; after the first start, run `sudo fail2zig list` and unban any address
+banned only for activity from before cutover.
 
 With reset/replay the planner requires a replay window, and cutover reports the
 outcome as not lossless. The window is an acknowledgement; neither cutover nor

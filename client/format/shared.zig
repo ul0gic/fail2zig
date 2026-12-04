@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Provides colour, terminal width, table cell, escaping, number and time text, query, plain-line and buffer helpers for formatters.
-// Holds: Text passed through renderDiagnostic or writeEscaped carries no C0, DEL, C1 or bidirectional control codepoint to the terminal.
+// Holds: Text through renderDiagnostic, writeEscaped or a plain-line helper carries no C0, DEL, C1 or bidirectional control codepoint.
 
 const std = @import("std");
 const sys = @import("shared").sys;
@@ -342,7 +342,10 @@ pub const col_max: usize = 48;
 
 pub fn longestLen(comptime T: type, entries: []const T, comptime field: []const u8) usize {
     var widest: usize = 0;
-    for (entries) |e| widest = @max(widest, (@field(e, field) orelse @as([]const u8, "-")).len);
+    for (entries) |e| {
+        var buffer: [diagnostic_max_bytes]u8 = undefined;
+        widest = @max(widest, renderDiagnostic(&buffer, @field(e, field) orelse "-").len);
+    }
     return widest;
 }
 
@@ -447,23 +450,29 @@ pub fn formatQuery(
 }
 
 pub fn plainOpt(writer: *std.Io.Writer, key: []const u8, value: ?[]const u8) !void {
-    try writer.print("{s}\t{s}\n", .{ key, value orelse "-" });
+    try writeEscaped(writer, key);
+    try writer.writeAll("\t");
+    try writeEscaped(writer, value orelse "-");
+    try writer.writeAll("\n");
 }
 
 pub fn plainBool(writer: *std.Io.Writer, key: []const u8, value: ?bool) !void {
-    try writer.print("{s}\t{s}\n", .{ key, boolStr(value) });
+    try writeEscaped(writer, key);
+    try writer.print("\t{s}\n", .{boolStr(value)});
 }
 
 pub fn plainInt(writer: *std.Io.Writer, key: []const u8, value: anytype) !void {
-    if (value) |v| try writer.print("{s}\t{d}\n", .{ key, v }) else try writer.print("{s}\t-\n", .{key});
+    try writeEscaped(writer, key);
+    if (value) |v| try writer.print("\t{d}\n", .{v}) else try writer.writeAll("\t-\n");
 }
 
 pub fn plainList(writer: *std.Io.Writer, key: []const u8, values: ?[]const []const u8) !void {
-    try writer.print("{s}\t", .{key});
+    try writeEscaped(writer, key);
+    try writer.writeAll("\t");
     if (values) |list| {
         for (list, 0..) |v, i| {
             if (i != 0) try writer.writeAll(",");
-            try writer.writeAll(v);
+            try writeEscaped(writer, v);
         }
     } else try writer.writeAll("-");
     try writer.writeAll("\n");

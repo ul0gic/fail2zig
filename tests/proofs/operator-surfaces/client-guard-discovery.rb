@@ -1,0 +1,62 @@
+#!/usr/bin/env ruby
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 fail2zig maintainers
+# Does:  Proves the client refuses a guarded ban when it could not read every host address, and lets --force through.
+# Holds: The daemon, its firewall and the host addresses live in a network namespace the proof creates and deletes.
+
+require "securerandom"
+require_relative "../proof"
+
+Proof.run "CTL-104" do
+  token = SecureRandom.hex(4)
+  netns = "f2z-proof-guard-#{token}"
+  unit = "f2z-proof-guard-#{token}.service"
+  run_dir = scratch_dir "run", owner: "fail2zig", mode: 0o750
+  logs = scratch_dir "logs"
+  socket = "#{run_dir}/fail2zig.sock"
+  config = "#{run_dir}/config.toml"
+  target = "203.0.113.77"
+
+  File.write "#{logs}/auth.log", ""
+  File.write config, <<~TOML
+    [global]
+    native_ingestion = true
+    state_file = "#{run_dir}/state.sqlite"
+    socket_path = "#{socket}"
+    metrics_enabled = false
+    firewall = "nftables"
+    [jails.sshd]
+    filter = "sshd"
+    source = "file"
+    timestamp = "undated"
+    logpath = ["#{logs}/auth.log"]
+  TOML
+
+  on_exit { command "ip", "netns", "delete", netns }
+  command "ip", "netns", "add", netns
+  command "ip", "-n", netns, "link", "set", "lo", "up"
+  command "ip", "-n", netns, "link", "add", "proof0", "type", "dummy"
+  command "ip", "-n", netns, "link", "set", "proof0", "up"
+  command "ip", "-n", netns, "addr", "add", "10.98.0.1/24", "dev", "proof0"
+  # Why: A manual ban on a log-only jail is rejected, so the daemon enforces, inside the proof's own namespace.
+  start_daemon unit, config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH], network: "NetworkNamespacePath=/run/netns/#{netns}"
+  client = ->(*args) { command "ip", "netns", "exec", netns, executable, "--socket", socket, *args }
+
+  accepts "a guarded ban goes through when every host address was read" do
+    client.call "ban", target, "--jail", "sshd"
+  end
+  client.call "unban", target, "--jail", "sshd"
+
+  # Why: The guard reads at most 256 host addresses, so 300 leaves discovery incomplete.
+  (2..301).each { |n| command "ip", "-n", netns, "addr", "add", "10.98.#{n / 250}.#{n % 250 + 1}/32", "dev", "proof0" }
+
+  refuses "a guarded ban when host address discovery was incomplete", with: "host address discovery was incomplete" do
+    client.call "ban", target, "--jail", "sshd"
+  end
+
+  holds "accepted: --force lets the operator ban anyway" do
+    result = client.call "ban", target, "--jail", "sshd", "--force"
+    listed = client.call("list").output.include?(target)
+    [result.success? && listed, "exit #{result.status.exitstatus}; #{target} listed=#{listed}"]
+  end
+end

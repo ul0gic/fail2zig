@@ -31,6 +31,25 @@ Addresses that can never be enforced are never banned: `0.0.0.0/8`,
 when your input provides appropriate event timestamps. Validation does not prove
 live source readiness. Keep default loopback ignores in all enforcing examples.
 
+### Which address counts
+
+On the supported formats below, a service filter takes the peer from the field
+the producer writes for the connection. If the record lacks that field or leaves
+its identity ambiguous, the failure does not count. A user name, request path
+or email address can contain another address without making it the peer.
+Apache reads the client field before the diagnostic. In nginx, the client field
+follows the module message. Once that field is identified, a copy of its label
+in the request path or referrer has no effect. In Dovecot login, Courier login
+and MySQL denial records, user text can precede the peer. A repeated peer
+marker in those fields prevents the failure from counting.
+
+This rule assumes each input record is one complete event from the configured
+producer and the log format includes its peer field. This matters for nginx
+error files. Client-controlled text can introduce a newline, and the next
+physical line can look like a separate nginx error. The file watcher cannot
+establish the origin of that line. For enforcing jails, use a source that
+preserves the boundary of each producer event. [nginx security advisory](https://nginx.org/en/security_advisories.html) · [nginx error-log framing](https://trac.nginx.org/nginx/ticket/512)
+
 ---
 
 ## SSH
@@ -41,9 +60,7 @@ live source readiness. Keep default loopback ignores in all enforcing examples.
 invalid-user, PAM, protocol and authentication-limit messages. This is a format
 contract, not qualification of every OpenSSH version or distribution.
 
-The banned address is taken only from the connection's own address field. An
-address inside a user name or other client-supplied text never selects who is
-banned.
+The SSH matcher reads the connection address in the supported OpenSSH message.
 
 **Log file:**
 
@@ -93,17 +110,24 @@ probe the same IP multiple times over days.
 Covers: no credentials provided, user not found in htpasswd file, and password
 mismatch.
 
+The peer is the numeric `client:` field that nginx appends to the error message.
+The peer is the first `client:` field after the password filename's closing
+quote. Request, host and referrer text after that field is never read for an
+address. A filename that itself contains `", client: ` belongs to a file the
+operator named, and its first such field is taken as the peer. When truncation
+could hide the end of a user name, filename or address, the failure does not
+count. [nginx basic authentication](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html#auth_basic_user_file)
+
 **Log file:** `/var/log/nginx/error.log`
 
 **Example matching lines:**
 
 ```text
-2026/04/21 12:00:00 [error] 1234#0: *1 no user/password was provided for basic authentication, client: 1.2.3.4, server: example.com
-[error] 1#0: *2 user "admin": was not found in "/etc/nginx/.htpasswd", client: 203.0.113.50, server: _
-[error] user "foo": password mismatch, client: 9.9.9.9, server: app
+2013/07/24 17:47:43 [error] 5912#0: *20 no user/password was provided for basic authentication, client: 192.0.2.31, server: _, request: "GET /supervisor/ HTTP/1.1", host: "localhost:3306"
+2011/11/04 14:01:22 [error] 26969#0: *6 user "alice": password mismatch, client: 198.51.100.32, server: site.example, request: "GET /guides/index.html HTTP/1.1", host: "site.example", referrer: "http://site.example/report/chapter-1.html"
 ```
 
-**Recommended jail settings:**
+**File jail example.** Enforcing from this file requires [trusted event boundaries](#which-address-counts).
 
 ```toml
 [jails.nginx-http-auth]
@@ -125,17 +149,17 @@ and connection-rate violations from `limit_conn_zone`. Useful for banning client
 that repeatedly trigger rate limits, indicating automated abuse rather than
 accidental misconfiguration.
 
+The peer is the numeric `client:` field following the rate-limit message and zone.
+
 **Log file:** `/var/log/nginx/error.log`
 
 **Example matching lines:**
 
 ```text
-[error] 1#0: *1 limiting requests, excess: 0.500 by zone "one", client: 1.2.3.4, server: _
-[error] limiting requests, excess: 10 by zone "req_zone", client: 203.0.113.1
-[error] 1#0: *1 limiting connections by zone "addr", client: 5.6.7.8
+2015/06/13 04:20:00 [error] 120315#0: *32086 limiting requests, excess: 1.000 by zone "mylimit", client: 192.0.2.41, server: example.org, request: "GET / HTTP/1.0", host: "example.org"
 ```
 
-**Recommended jail settings:**
+**File jail example.** Enforcing from this file requires [trusted event boundaries](#which-address-counts).
 
 ```toml
 [jails.nginx-limit-req]
@@ -194,20 +218,25 @@ bantime  = 86400  # 1 day for confirmed scanner
 
 ### `apache-auth`
 
-**What it matches:** Apache httpd basic authentication failures from the Apache
-error log. Covers: authentication failure, user not found, and password mismatch
-messages from `mod_auth_basic` and related modules.
+**What it matches:** Apache httpd Basic authentication failures (AH01617),
+Basic unknown-user errors (AH01618) and Digest password mismatches (AH01792
+and AH01794). The filter also accepts the older messages without IDs. Apache
+writes the peer in the bracketed `[client address:port]` field. Older Apache
+logs use `[client address]`. With `mod_remoteip`, the address Apache writes
+depends on its trusted-proxy configuration. [Apache ErrorLogFormat](https://httpd.apache.org/docs/2.4/mod/core.html#errorlogformat) · [mod_remoteip](https://httpd.apache.org/docs/2.4/mod/mod_remoteip.html)
 
 **Log file:** `/var/log/apache2/error.log` (Debian/Ubuntu); `/var/log/httpd/error_log` (RHEL)
 
 **Example matching lines:**
 
 ```text
-[Tue Apr 21 12:00:00.000 2026] [auth_basic:error] [pid 1:tid 2] [client 1.2.3.4:12345] user admin: authentication failure
-[error] [client 203.0.113.50:80] user foo: authentication failure for "/admin"
-[error] [client 1.2.3.4:22] user doesntexist not found: /admin
-[error] [client 1.2.3.4:22] AH01617: user admin: password mismatch: /secret
+[client 192.0.2.10:54321] AH01618: user alice not found: /private
+[client 192.0.2.10:54321] AH01617: user alice: authentication failure for "/private": Password Mismatch
+[client 192.0.2.10:54321] AH01792: user alice: password mismatch: /private
 ```
+
+These examples use Apache's published 2.4 messages and start at the client
+field. [Apache error catalog](https://cwiki.apache.org/confluence/spaces/HTTPD/pages/115522360/ListOfErrors)
 
 **Recommended jail settings:**
 
@@ -266,17 +295,19 @@ bantime  = 86400
 
 **What it matches:** Malformed or oversized HTTP requests from the Apache error
 log. Covers: invalid URI, URI too long (414), and error reading headers — patterns
-associated with buffer overflow probes and scanner tooling.
+associated with buffer overflow probes and scanner tooling. The peer is the
+address in Apache's bracketed client field before the diagnostic.
 
 **Log file:** `/var/log/apache2/error.log` (Debian/Ubuntu); `/var/log/httpd/error_log` (RHEL)
 
 **Example matching lines:**
 
 ```text
-[error] [client 1.2.3.4:22] Invalid URI in request GET /<garbage> HTTP/1.0
-[error] [client 203.0.113.1:80] request failed: URI too long (longer than 8190)
-[error] [client 10.0.0.5:55678] request failed: error reading the headers
+[Fri Feb 13 13:54:00.615892 2015] [core:info] [pid 7227:tid 140524568680192] [client 2001:db8::1:54944] AH00560: Request header exceeds LimitRequestFieldSize after merging: If
 ```
+
+Apache's default 2.4 format appends the port to an IPv6 address. Here the peer
+is `2001:db8::1` and the port is `54944`. [Producer log excerpt](https://issues.apache.org/jira/browse/SVN-4557)
 
 **Recommended jail settings:**
 
@@ -302,17 +333,18 @@ bantime  = 3600
 
 **What it matches:** Postfix SMTP-level abuse. Covers: RCPT address rejection
 (`NOQUEUE: reject`), SASL authentication failures, and lost-connection-after-AUTH
-patterns indicating credential stuffing.
+patterns indicating credential stuffing. The peer is the address inside
+`hostname[address]` in the SMTP client field, which can also include a port
+after the closing bracket. On a postscreen RCPT rejection, the field is
+`[address]:port` immediately after `RCPT from`.
 
 **Log file:** `/var/log/mail.log` (Debian/Ubuntu); `/var/log/maillog` (RHEL)
 
 **Example matching lines:**
 
 ```text
-Apr 21 12:00:00 mail postfix/smtpd[1234]: NOQUEUE: reject: RCPT from unknown[1.2.3.4]: 554 5.7.1 Relay access denied
-Apr 21 12:00:01 mail postfix/smtpd[1234]: NOQUEUE: reject: RCPT from host.example.com[203.0.113.50]: 450 4.1.2 Domain not found
-Apr 21 12:00:00 mail postfix/smtpd[1234]: warning: unknown[1.2.3.4]: SASL LOGIN authentication failed: authentication failure
-Apr 21 12:00:00 mail postfix/smtpd[1234]: lost connection after AUTH from mail.example.com[10.0.0.1]
+Feb 22 13:59:16 myhost postfix/smtpd[6702]: lost connection after AUTH from unknown[192.0.2.31]
+Jun  4 15:58:09 kopernikus postfix/smtpd[14668]: warning: client.example.org[198.51.100.31]: SASL LOGIN authentication failed: authentication failure
 ```
 
 **Recommended jail settings:**
@@ -346,14 +378,24 @@ getting banned. Add well-known transactional mail provider IP ranges to
 and PAM authentication failures. A disconnect without authentication attempts is
 not one of the built-in failure patterns.
 
+The address comes from one of two places:
+
+- IMAP and POP3 login messages use the comma-separated `rip=` field.
+- PAM worker messages use the address after the user name in `pam(user,address)` or
+  `pam(user,address,<session>)`.
+
+The login log format must emit a nonempty `rip` from Dovecot's `remote_ip` for each
+event used for enforcement. Dovecot omits empty elements. If a custom
+layout omits the real address and prints unescaped user text in its place,
+the resulting line can be indistinguishable from one with a genuine peer.
+That layout is unqualified. [Dovecot login log format](https://doc.dovecot.org/latest/core/summaries/settings.html#login_log_format_elements)
+
 **Log file:** `/var/log/mail.log` (Dovecot typically writes to the same log as Postfix)
 
 **Example matching lines:**
 
 ```text
-Apr 21 12:00:00 mail dovecot: imap-login: Disconnected (auth failed, 1 attempts in 2 secs): user=<foo>, method=PLAIN, rip=1.2.3.4, lip=10.0.0.1
-Apr 21 12:00:00 mail dovecot: pop3-login: Disconnected (auth failed, 1 attempts): user=<bar>, rip=203.0.113.50
-Apr 21 12:00:00 mail dovecot: auth-worker(1234): pam(username,1.2.3.4): pam_authenticate() failed
+Sep 05 13:49:47 imap-login: Info: Disconnected (auth failed, 1 attempts in 6 secs): user=<reader@example.org>, method=PLAIN, rip=192.0.2.21, lip=192.0.2.21, secured
 ```
 
 **Recommended jail settings:**
@@ -373,10 +415,12 @@ bantime  = 1800
 
 ### `courier`
 
-**What it matches:** Courier authentication failures, including the
-`LOGIN FAILED` form used by current Courier builds, the older `imaplogin: FAILED`
-form from legacy versions, and the SMTP `error,relay=<IP>,…msg="535 Authentication
-failed."` form.
+**What it matches:** Courier IMAP and POP3 `LOGIN FAILED` records and SMTP
+535 authentication failures. IMAP and POP3 use the bracketed `ip=[address]`
+field. A `LOGIN FAILED` record can put the address first or precede it with
+`user=NAME, ` or `method=TOKEN, `. The matcher also accepts
+`imaplogin: FAILED` with the same peer field. SMTP uses the comma-delimited
+`relay=` field immediately after `error,`.
 
 **Log file:** Courier writes to syslog; path depends on your syslog configuration.
 Common paths: `/var/log/mail.log`, `/var/log/courier/errors`.
@@ -384,8 +428,8 @@ Common paths: `/var/log/mail.log`, `/var/log/courier/errors`.
 **Example matching lines:**
 
 ```text
-Apr 21 12:00:00 mail authdaemond: LOGIN FAILED, user=foo, ip=[::ffff:1.2.3.4]
-Apr 21 12:00:00 mail authdaemond: imaplogin: FAILED, ip=[::ffff:203.0.113.50]
+Nov 20 00:16:24 mail.example imapd: LOGIN FAILED, ip=[::ffff:192.0.2.21]
+Mar 12 16:20:46 mail.example pop3d-ssl: LOGIN FAILED, user=reader, ip=[::ffff:198.51.100.22]
 ```
 
 **Recommended jail settings:**
@@ -401,7 +445,7 @@ maxretry = 5
 bantime  = 1800
 ```
 
-Note: Courier wraps IPv4 addresses in IPv6 notation (`::ffff:1.2.3.4`). fail2zig
+Courier can log IPv4 addresses in IPv6 notation (`::ffff:192.0.2.21`). fail2zig
 canonicalizes these to their IPv4 form at the parse boundary, so they will be
 tracked and banned as IPv4 addresses and will match IPv4 CIDR entries in `ignoreip`.
 
@@ -411,17 +455,18 @@ tracked and banned as IPv4 addresses and will match IPv4 CIDR entries in `ignore
 
 ### `named-refused`
 
-**What it matches:** BIND (named) queries that were denied or refused. Two
-patterns cover the modern `denied` log message and the legacy `REFUSED` message
-from older BIND versions.
+**What it matches:** BIND (named) query denials and refusals, including
+`query failed (REFUSED)`. The address immediately before `#port` in the
+initial `client` field is the peer. A hexadecimal client-object identifier
+can precede it.
 
 **Log file:** `/var/log/named/default` or `/var/log/syslog` depending on BIND configuration.
 
 **Example matching lines:**
 
 ```text
-21-Apr-2026 12:00:00.000 client @0xabc 1.2.3.4#53 (example.com): query (cache) 'example.com/A/IN' denied
-21-Apr-2026 12:00:00.000 client 203.0.113.50#53: REFUSED
+Dec 19 11:59:46 dns1 in.named[9654]: client 192.0.2.41#53: query (cache) denied
+Apr 25 14:51:38 dns2 named[184617]: client @0x7f20082400b8 198.51.100.41#50112 (host.example.net): query (cache) 'host.example.net/AAAA/IN' denied (allow-query-cache did not match)
 ```
 
 **Recommended jail settings:**
@@ -447,17 +492,16 @@ DNS server. Consider monitoring ban events before committing to low thresholds.
 
 ### `vsftpd`
 
-**What it matches:** vsftpd login failures. Two patterns: the current
-`FAIL LOGIN: Client "<IP>"` format and the older
-`Authentication failed for user x from <IP>` format.
+**What it matches:** Native vsftpd login failures. The peer is the quoted address
+that follows `FAIL LOGIN: Client`. A free-text `Authentication failed for … from …`
+message lacks that peer field and does not count.
 
 **Log file:** `/var/log/vsftpd.log`
 
 **Example matching lines:**
 
 ```text
-[pid 1234] [user] FAIL LOGIN: Client "1.2.3.4"
-[pid 5678] Authentication failed for nobody from 203.0.113.50
+Mon Jun 20 05:26:11 2016 [pid 6759] [administrator] FAIL LOGIN: Client "::ffff:192.0.2.25"
 ```
 
 **Recommended jail settings:**
@@ -477,9 +521,12 @@ bantime  = 3600
 
 ### `proftpd`
 
-**What it matches:** ProFTPD login failures. Three patterns: `no such user`,
-`USER … Login failed … from <IP>` with any reason text, and the `SECURITY VIOLATION` message from
-ProFTPD's tilde-path protection.
+**What it matches:** Unknown users, failed `USER` logins and denied root
+logins. The peer is the bracketed address in ProFTPD's session prefix,
+`server (remote-name[address])`. A diagnostic with only a trailing
+`from <IP>` does not establish the session peer.
+The `USER` form requires `(Login failed)` immediately before the final
+`: ` separator. A reason containing a further `: ` falls outside that format.
 
 **Log file:** `/var/log/proftpd/proftpd.log` or `/var/log/auth.log` depending on
 ProFTPD's `SystemLog` directive.
@@ -487,9 +534,8 @@ ProFTPD's `SystemLog` directive.
 **Example matching lines:**
 
 ```text
-mod_auth.c(..): no such user 'admin' from 1.2.3.4
-mod_auth.c(..): USER admin (Login failed): Incorrect password from 203.0.113.50
-SECURITY VIOLATION: root login attempted from 10.0.0.5
+ftp.example (192.0.2.31[192.0.2.31]) - no such user 'reader'
+Nov 12 13:21:01 host.example proftpd[19260] ftp.example (198.51.100.32[198.51.100.32]): USER guest: no such user found from 198.51.100.32 [198.51.100.32] to 192.0.2.1:21
 ```
 
 **Recommended jail settings:**
@@ -511,9 +557,10 @@ bantime  = 3600
 
 ### `mysqld-auth`
 
-**What it matches:** MySQL and MariaDB access-denied messages. Two patterns cover
-the MySQL 5.x format (`Access denied for user 'x'@'1.2.3.4'`) and the alternative
-form where the IP appears after `from '`.
+**What it matches:** Local MySQL and MariaDB authentication denials. The peer is
+the quoted numeric host in `'user'@'host'`. Outbound replication diagnostics
+can quote another server's login error and do not count. A host name or an
+address following only `from '` does not identify a numeric login peer.
 
 **Log file:** `/var/log/mysql/error.log` (Debian/Ubuntu);
 `/var/log/mysqld.log` (RHEL); MariaDB: `/var/log/mariadb/mariadb.log`
@@ -521,8 +568,8 @@ form where the IP appears after `from '`.
 **Example matching lines:**
 
 ```text
-[Warning] Access denied for user 'root'@'1.2.3.4' (using password: YES)
-2026-04-21T12:00:00.000000Z 0 [Warning] Access denied for user 'admin'@'203.0.113.50'
+2013-12-17T15:38:22.008027Z 11 [Note] Access denied for user 'reader'@'192.0.2.51' (using password: NO)
+2026-02-25T14:32:13.747552Z 125 [Note] [MY-010926] [Server] Access denied for user 'router'@'198.51.100.51' (using password: YES)
 ```
 
 **Recommended jail settings:**
@@ -564,9 +611,8 @@ with `source = "file"` and `timestamp = "iso8601"`. Syslog, stdout and journal
 envelopes are outside this integration.
 
 **Qualified deployment:** PortSentry v2.0.7 on Debian 13 with IPv4/IPv6 nftables
-bans, expiry and restored connectivity. `--connect` was qualified in 0.4.3;
-`--stealth -m pcap -i <interface>` (TCP SYN, FIN, NULL and XMAS scans, and UDP)
-in 0.4.7. Legacy 1.2 and other 2.x versions stay unqualified. Automatic bans
+bans, expiry and restored connectivity, in `--connect` mode and in
+`--stealth -m pcap -i <interface>` mode (TCP SYN, FIN, NULL and XMAS scans, and UDP). Legacy 1.2 and other 2.x versions stay unqualified. Automatic bans
 cover the source across host ports and protocols.
 
 Follow the [PortSentry setup guide](../guides/portsentry.md) for the sensor settings,

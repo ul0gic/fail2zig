@@ -3,7 +3,7 @@
 Every page describes the release this tree is tagged at. Start with the row that
 matches what you are doing.
 
-## Get it running
+## Install it
 
 | You want to | Read |
 | --- | --- |

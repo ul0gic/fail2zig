@@ -166,6 +166,8 @@ fn writeStatusPlain(writer: *std.Io.Writer, s: StatusPayload) !void {
     if (s.intake) |value| try writer.print("intake\t{s}\n", .{renderDiagnostic(&footprint_buffer, value)});
     if (s.intake_cause) |value| try writer.print("intake_cause\t{s}\n", .{renderDiagnostic(&footprint_buffer, value)});
     if (s.waiting_sources) |count| try writer.print("waiting_sources\t{d}\n", .{count});
+    if (s.host_addresses) |value| try writer.print("host_addresses\t{s}\n", .{renderDiagnostic(&footprint_buffer, value)});
+    if (s.host_addresses_cause) |value| try writer.print("host_addresses_cause\t{s}\n", .{renderDiagnostic(&footprint_buffer, value)});
     if (formatTrackingPool(&footprint_buffer, s)) |value| try writer.print("tracking_pool\t{s}\n", .{value});
     for (s.sources orelse &.{}) |source| try writeSourcePlain(writer, source);
 }
@@ -232,6 +234,7 @@ fn writeStatusTable(writer: *std.Io.Writer, s: StatusPayload, color: Color, colu
     if (formatUsedPages(&summary_buffer, s)) |value| try rowLabel(writer, "Used pages:", value, width);
     if (formatCapacity(&summary_buffer, s)) |value| try rowLabel(writer, "Capacity:", value, width);
     if (formatIntake(&summary_buffer, s)) |value| try rowLabel(writer, "Intake:", value, width);
+    if (formatHostAddresses(&summary_buffer, s)) |value| try rowLabel(writer, host_addresses_label, value, width);
     if (formatTrackingPool(&summary_buffer, s)) |value| try rowLabel(writer, tracking_pool_label, value, width);
 
     try drawBotLine(writer, width);
@@ -290,6 +293,7 @@ fn writeStatusSummary(writer: *std.Io.Writer, s: StatusPayload, color: Color, co
     if (formatUsedPages(&summary, s)) |value| try writeStatusNarrowRow(writer, "Used pages: ", value, columns);
     if (formatCapacity(&summary, s)) |value| try writeStatusNarrowRow(writer, "Capacity: ", value, columns);
     if (formatIntake(&summary, s)) |value| try writeStatusNarrowRow(writer, "Intake: ", value, columns);
+    if (formatHostAddresses(&summary, s)) |value| try writeStatusNarrowRow(writer, host_addresses_label, value, columns);
     if (formatTrackingPool(&summary, s)) |value| try writeStatusNarrowRow(writer, tracking_pool_label, value, columns);
 }
 
@@ -349,6 +353,7 @@ fn writeStatusNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color, col
     if (formatUsedPages(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Used pages: ", value, columns);
     if (formatCapacity(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Capacity: ", value, columns);
     if (formatIntake(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Intake: ", value, columns);
+    if (formatHostAddresses(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, host_addresses_label, value, columns);
     if (formatTrackingPool(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, tracking_pool_label, value, columns);
 }
 
@@ -398,12 +403,14 @@ fn statusWidth(s: StatusPayload) usize {
     if (formatUsedPages(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
     if (formatCapacity(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
     if (formatIntake(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
+    if (formatHostAddresses(&summary_buffer, s)) |value| used = @max(used, rowUsed(value) + host_addresses_label.len - label_col);
     if (formatTrackingPool(&summary_buffer, s)) |value| used = @max(used, rowUsed(value) + tracking_pool_label.len - label_col);
     used = @max(used, sourcesWidth(s));
     return @max(44, used + 2);
 }
 
 const tracking_pool_label = "Tracking pool: ";
+const host_addresses_label = "Host addresses: ";
 
 fn formatStateFile(buffer: []u8, s: StatusPayload) ?[]const u8 {
     const bytes = s.state_file_bytes orelse return null;
@@ -434,6 +441,13 @@ fn formatIntake(buffer: []u8, s: StatusPayload) ?[]const u8 {
         return std.fmt.bufPrint(buffer, "{s} ({s}), {d} sources waiting", .{ state, renderDiagnostic(&detail_buffer, cause), s.waiting_sources orelse 0 }) catch null;
     }
     return std.fmt.bufPrint(buffer, "{s}", .{state}) catch null;
+}
+
+// Does:  Describes the host address read only while it is failing; a read list gets no row.
+fn formatHostAddresses(buffer: []u8, s: StatusPayload) ?[]const u8 {
+    const cause = s.host_addresses_cause orelse return null;
+    var cause_buffer: [40]u8 = undefined;
+    return std.fmt.bufPrint(buffer, "unreadable ({s}); retrying", .{renderDiagnostic(&cause_buffer, cause)}) catch null;
 }
 
 fn formatTrackingPool(buffer: []u8, s: StatusPayload) ?[]const u8 {

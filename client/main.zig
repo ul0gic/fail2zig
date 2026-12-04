@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Runs one client command: checks its arguments, sends the daemon the requests it needs and maps the outcome to an exit code.
-// Holds: Without --force, a ban covering loopback, a host address netlink reports or the SSH peer is refused before the daemon is asked.
+// Holds: Without --force, a ban covering loopback, a host or SSH peer address, or made while host discovery is incomplete, is refused.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -13,6 +13,7 @@ pub const socket = @import("socket.zig");
 pub const format = @import("format.zig");
 pub const completions = @import("completions.zig");
 const guard = @import("guard.zig");
+const ignore_format = @import("format/ignore.zig");
 const list_order = @import("list_order.zig");
 
 pub const client_version = build_options.version;
@@ -214,15 +215,14 @@ fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, std
         stderr.print("error: invalid ban target '{s}'\n", .{target_text}) catch {};
         return .client_error;
     };
-    // Why: Without a netlink answer the host-address check is skipped; the loopback and SSH peer checks still run.
-    var self = shared.self_addresses.read(allocator) catch |err| switch (err) {
-        error.KernelUnavailable => shared.self_addresses.SelfAddresses{ .addresses = &.{}, .count = 0, .truncated = false },
+    var self: ?shared.self_addresses.SelfAddresses = shared.self_addresses.read(allocator) catch |err| switch (err) {
+        error.KernelUnavailable => null,
         error.OutOfMemory => {
             stderr.writeAll("error: out of memory while reading this host's addresses\n") catch {};
             return .client_error;
         },
     };
-    defer self.deinit(allocator);
+    defer if (self) |*list| list.deinit(allocator);
     switch (guard.check(target, self, sys.getenv("SSH_CONNECTION"))) {
         .allowed => return null,
         .protected => |protected| {
@@ -232,6 +232,15 @@ fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, std
                 .ssh_peer => "your SSH peer address",
             };
             stderr.print("error: refusing to ban {s}: {s} {f}; use --force to override\n", .{ target_text, reason, protected.matched }) catch {};
+            return .daemon_error;
+        },
+        .unverified => |unverified| {
+            const why = switch (unverified) {
+                .read_failed => "the kernel did not answer the address request",
+                .address_cap => std.fmt.comptimePrint("the host has more than {d} addresses and only the first {d} were read", .{ shared.self_addresses.max_self_addresses, shared.self_addresses.max_self_addresses }),
+                .dump_interrupted => "the host's addresses changed while they were being read",
+            };
+            stderr.print("error: refusing to ban {s}: host address discovery was incomplete ({s}), so the target may cover an address of this host; use --force to override\n", .{ target_text, why }) catch {};
             return .daemon_error;
         },
     }
@@ -661,7 +670,7 @@ const ignore_unsupported = "daemon does not support ignore commands; upgrade and
 fn finishIgnoreAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, resp: shared.Response) ExitCode {
     const payload: []const u8 = switch (resp) {
         .ok => |o| o.payload,
-        .err => |e| if (std.mem.startsWith(u8, e.message, "{")) e.message else {
+        .err => |e| if (ignore_format.isIgnoreOutcome(allocator, e.message)) e.message else {
             const message = if (e.code == 400 and std.mem.eql(u8, e.message, "unknown admin kind")) ignore_unsupported else e.message;
             format.formatError(stderr, e.code, message, globals.output, .{ .enabled = false }) catch {};
             return adminExit(resp);
@@ -747,6 +756,7 @@ const AdminOutcome = struct {
     enforced: bool = false,
     reasons: []const []const u8 = &.{},
     warning: ?[]const u8 = null,
+    request_id: ?[]const u8 = null,
 };
 
 fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat) !void {
@@ -756,18 +766,26 @@ fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, paylo
         return;
     }
     const parsed = std.json.parseFromSlice(AdminOutcome, allocator, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
-        try writer.print("outcome\tunparseable\n{s}\n", .{payload});
+        try writer.writeAll("outcome\tunparseable\n");
+        try format.writeEscaped(writer, payload);
+        try writer.writeAll("\n");
         return;
     };
     defer parsed.deinit();
-    try writer.print(
-        "kind\t{s}\noutcome\t{s}\nenforced\t{}\ngeneration\t{s}\nmutation_revision\t{d}\n",
-        .{ parsed.value.kind, parsed.value.outcome, parsed.value.enforced, parsed.value.generation, parsed.value.mutation_revision },
-    );
-    for (parsed.value.reasons) |reason| try writer.print("reason\t{s}\n", .{reason});
-    if (parsed.value.warning) |warning| {
-        if (fmt == .plain) try writer.print("warning\t{s}\n", .{warning}) else try writer.print("warning: {s}\n", .{warning});
-    }
+    try writeOutcomeLine(writer, "kind\t", parsed.value.kind);
+    try writeOutcomeLine(writer, "outcome\t", parsed.value.outcome);
+    try writer.print("enforced\t{}\n", .{parsed.value.enforced});
+    try writeOutcomeLine(writer, "generation\t", parsed.value.generation);
+    try writer.print("mutation_revision\t{d}\n", .{parsed.value.mutation_revision});
+    if (parsed.value.request_id) |id| try writeOutcomeLine(writer, "request_id\t", id);
+    for (parsed.value.reasons) |reason| try writeOutcomeLine(writer, "reason\t", reason);
+    if (parsed.value.warning) |warning| try writeOutcomeLine(writer, if (fmt == .plain) "warning\t" else "warning: ", warning);
+}
+
+fn writeOutcomeLine(writer: *std.Io.Writer, label: []const u8, value: []const u8) !void {
+    try writer.writeAll(label);
+    try format.writeEscaped(writer, value);
+    try writer.writeAll("\n");
 }
 
 fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitCode {
@@ -789,21 +807,24 @@ fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io
         .ok => |o| o.payload,
         .err => |e| e.message,
     };
+    if (resp == .err and !isReloadOutcome(allocator, payload)) {
+        format.formatError(stderr, resp.err.code, payload, globals.output, .{ .enabled = false }) catch {};
+        return adminExit(resp);
+    }
     writeReloadOutcome(allocator, stdout, payload, globals.output) catch |format_err| {
         const e = outputError(format_err, stdout);
         if (e != error.BrokenPipe) stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
     };
-    return switch (resp) {
-        .ok => .success,
-        .err => |e| switch (shared.Response.exitClassForCode(e.code)) {
-            .partial => .partial_effect,
-            .uncertain => .uncertain_effect,
-            else => .daemon_error,
-        },
-    };
+    return adminExit(resp);
 }
 
-const ReloadOutcome = struct { schema_version: u32 = 0, outcome: []const u8 = "", generation: []const u8 = "", reasons: []const []const u8 = &.{} };
+const ReloadOutcome = struct { schema_version: u32 = 0, outcome: []const u8 = "", generation: []const u8 = "", request_id: ?[]const u8 = null, reasons: []const []const u8 = &.{} };
+
+fn isReloadOutcome(allocator: std.mem.Allocator, payload: []const u8) bool {
+    const parsed = std.json.parseFromSlice(ReloadOutcome, allocator, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+    parsed.deinit();
+    return true;
+}
 
 fn writeReloadOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat) !void {
     if (fmt == .json) {
@@ -816,8 +837,10 @@ fn writeReloadOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payl
         return;
     };
     defer parsed.deinit();
-    try writer.print("outcome\t{s}\ngeneration\t{s}\n", .{ parsed.value.outcome, parsed.value.generation });
-    for (parsed.value.reasons) |reason| try writer.print("reason\t{s}\n", .{reason});
+    try writeOutcomeLine(writer, "outcome\t", parsed.value.outcome);
+    try writeOutcomeLine(writer, "generation\t", parsed.value.generation);
+    if (parsed.value.request_id) |id| try writeOutcomeLine(writer, "request_id\t", id);
+    for (parsed.value.reasons) |reason| try writeOutcomeLine(writer, "reason\t", reason);
 }
 
 fn doRequest(

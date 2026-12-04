@@ -70,6 +70,7 @@ Check paths on your own installation; do not substitute a journal tag for origin
 validation. Recidive consumes confirmed bans from other jails, so it needs no log file.
 
 The optional nginx jail stays disabled until you verify its source and matcher.
+For enforcement, the source must preserve [nginx event boundaries](../reference/filters.md#which-address-counts).
 `undated` explicitly uses the undated input contract; choose a supported dated
 contract when your format supplies usable event timestamps. Test representative
 records with `fail2zig rule-test` before enabling enforcement.

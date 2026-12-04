@@ -185,21 +185,36 @@ fn sourceHasMoved(source: db.Connection) Error!bool {
     return moved != 0;
 }
 
+// Does:  Hashes a database file: the source, a snapshot or a recovery point, under the source size limit.
 pub fn sha256File(path: []const u8) Error![32]u8 {
+    return sha256Bounded(path, Limits.max_source_bytes);
+}
+
+// Holds: Only a regular file is hashed, from the descriptor whose type was checked, and never more than max_bytes of it.
+pub fn sha256Bounded(path: []const u8, max_bytes: u64) Error![32]u8 {
     const io = shared.runtime.io();
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return switch (err) {
+    // Why: O_NONBLOCK keeps a FIFO from blocking the open (open(2)); the type is then checked on that descriptor.
+    const fd = sys.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| return switch (err) {
         error.AccessDenied => error.AccessDenied,
         else => error.StorageIo,
     };
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
+    const stat = sys.fstat(fd) catch return error.StorageIo;
+    if (!std.posix.S.ISREG(stat.mode)) return error.NotRegularFile;
+    if ((std.math.cast(u64, stat.size) orelse return error.StorageIo) > max_bytes) return error.SourceTooLarge;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
+    var total: u64 = 0;
     while (true) {
         const n = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return error.StorageIo,
         };
         if (n == 0) break;
+        total += n;
+        // Why: A file that grows after the size check is still refused once it passes the bound.
+        if (total > max_bytes) return error.SourceTooLarge;
         hasher.update(buffer[0..n]);
     }
     return hasher.finalResult();

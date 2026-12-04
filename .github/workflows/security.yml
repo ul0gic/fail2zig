@@ -24,4 +24,4 @@ jobs:
       - name: Check current Actions security advisories
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/workflow-lint.sh security
+        run: python3 .github/scripts/ci.py workflows

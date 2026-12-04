@@ -195,6 +195,13 @@ pub const Gate = struct {
         if (self.state.phase != .healthy) return error.PersistenceUnavailable;
     }
 
+    // Does:  Reports a rebuild that a change requested after the gate was healthy and that no failure has interrupted since.
+    // Holds: Every failure records last_failure until the gate is healthy again, so a fault is never reported as a rebuild.
+    pub fn rebuilding(self: *const Gate) bool {
+        const phase = self.state.phase;
+        return (phase == .paused or phase == .recovering) and self.state.has_been_healthy and self.state.last_failure == null;
+    }
+
     pub fn failed(self: *Gate, cause: anyerror, diagnostics: Diagnostics) void {
         const at = self.now() catch return;
         self.failAt(cause, diagnostics, at);

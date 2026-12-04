@@ -204,6 +204,10 @@ pub const Jail = struct {
     source_error: ?anyerror = null,
     source_missing: bool = false,
     source_diagnostic: ?journal_sessions.FailureDiagnostic = null,
+    // Does:  Records that the jail's latest journalctl run exited 0 but wrote to stderr; written only under the mutex.
+    source_stderr: bool = false,
+    // Does:  The source whose held record waits on unanswered DNS lookups; written only under the mutex, with the path copied in.
+    dns_hold: ?struct { cause: []const u8, since_ms: u64, path_len: ?usize, path: [std.fs.max_path_bytes]u8 } = null,
     last_journal_notice: ?journal_sessions.FailureDiagnostic = null,
     zone: ?*timezone.Zone = null,
     retirement: RetirementPass = .{},
@@ -242,22 +246,31 @@ pub const SourceStatus = struct {
     kind: enum { file, journal },
     path: ?[]const u8,
     on_truncation: ?config.TruncationPolicy,
-    state: enum { paused, reading, missing, waiting, broken },
+    state: enum { paused, reading, missing, waiting, broken, limited },
     cause: ?[]const u8,
+    loss_reason: ?files.Discontinuity = null,
     inode: ?u64,
     committed_offset: ?u64,
     observed_size: ?u64,
     repair: ?[]const u8,
     loss_events: u16,
     last_loss: ?files.LossEvent,
+    oversized_rejections: ?u64 = null,
+    file_slot: ?usize = null,
+    // Does:  Counts the files a limited pattern matches that no source slot is left to read.
+    unread_files: ?u64 = null,
 };
 
 pub const SourceSignature = struct {
+    const File = struct { incarnation: [16]u8, has_rejections: bool };
+
     sources: usize = 0,
     configured: usize = 0,
     presence_revision: u64 = 0,
     presence_known: bool = true,
     causes: [max_sources_per_jail + 1]?anyerror = @as([(max_sources_per_jail + 1)]?anyerror, @splat(null)),
+    files: [max_sources_per_jail]?File = @splat(null),
+    journal_has_rejections: bool = false,
     loss_sequence: u64 = 0,
     stuck: ?anyerror = null,
     built: bool = false,
@@ -493,7 +506,7 @@ pub const Coordinator = struct {
     maintenance_validated: bool = false,
     ownership_fenced: bool = false,
     fairness: health.Fairness = .{},
-    mutex: std.Io.Mutex = .init,
+    mutex: if (build_options.diag) diag_mod.TimedMutex else std.Io.Mutex = .init,
     stop_mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     stopping: bool = false,
@@ -547,8 +560,12 @@ pub const Coordinator = struct {
     live_cfg: *const config.Config,
     live_arena: ?*std.heap.ArenaAllocator = null,
     reload_request: ?*ReloadRequest = null,
+    reload_active: ?*ReloadRequest = null,
     admin_request: ?*AdminRequest = null,
-    reload_wake: std.Io.Condition = .init,
+    reply_loop: ?*loop_mod.EventLoop = null,
+    reply_server: ?*ipc.IpcServer = null,
+    admin_reply_timer: loop_mod.TimerHandle = .invalid,
+    reload_reply_timer: loop_mod.TimerHandle = .invalid,
     published_revision: u64 = 0,
     withdrawn_warned_ms: ?u64 = null,
     notifier: ?*const sd_notify.Notifier = null,
@@ -566,6 +583,7 @@ pub const Coordinator = struct {
     generation_admitted: bool = false,
     jail_storage: []Jail = &.{},
     self_addresses: ?shared.self_addresses.SelfAddresses = null,
+    self_address_retry: ?@import("ignore.zig").SelfAddressRetry = null,
     metrics_state: metrics_mod.Metrics = .{},
     published_pool: PublishedRetryPool = .{},
     published_footprint: ?@import("../store/footprint.zig").StateFileFootprint = null,
@@ -573,7 +591,7 @@ pub const Coordinator = struct {
     last_pool_ms: ?u64 = null,
     last_ignore_expiry_ms: ?u64 = null,
 
-    pub const ReloadKind = enum { applied, noop, rejected, restart_required, uncertain, partial };
+    pub const ReloadKind = enum { applied, noop, rejected, restart_required, uncertain, partial, pending };
     pub const ReloadOutcome = struct {
         kind: ReloadKind,
         generation: [32]u8 = @as([32]u8, @splat(0)),
@@ -598,7 +616,10 @@ pub const Coordinator = struct {
         arena: ?*std.heap.ArenaAllocator,
         outcome: ?ReloadOutcome = null,
         done: bool = false,
-        abandoned: bool = false,
+        deadline_replied: bool = false,
+        request_id: [32]u8,
+        ticket: ?ipc.Ticket,
+        peer_uid: u32,
     };
 
     pub fn monotonic(ctx: ?*anyopaque) u64 {
@@ -647,7 +668,12 @@ pub const Coordinator = struct {
         committed_count: u64 = 0,
         disable_revision: u64 = 0,
         outcome: ?AdminOutcomeView = null,
-        abandoned: bool = false,
+        deadline_replied: bool = false,
+        ticket: ?ipc.Ticket = null,
+        peer_uid: u32 = 0,
+        reply_wait_ms: u64 = 0,
+        address_text: [64]u8 = undefined,
+        address_text_len: u8 = 0,
         run_id: ?[32]u8 = null,
         verify_seq: u64 = 0,
         unban: bool = false,
@@ -667,11 +693,7 @@ pub const Coordinator = struct {
     const AdminMethods = @import("admin.zig").Methods(@This());
     pub const max_listed_bans = AdminMethods.max_listed_bans;
     pub const freeAdminRequest = AdminMethods.freeAdminRequest;
-    pub const Staged = AdminMethods.Staged;
-    pub const enqueueAdminLocked = AdminMethods.enqueueAdminLocked;
-    pub const expireAdminWaitLocked = AdminMethods.expireAdminWaitLocked;
     pub const adminWorkLocked = AdminMethods.adminWorkLocked;
-    pub const stageAdmin = AdminMethods.stageAdmin;
     pub const completeAdmin = AdminMethods.completeAdmin;
     pub const adminDetail = AdminMethods.adminDetail;
     pub const adminScope = AdminMethods.adminScope;
@@ -686,7 +708,16 @@ pub const Coordinator = struct {
     pub const settleAdmin = AdminMethods.settleAdmin;
     pub const auditCommand = AdminMethods.auditCommand;
     pub const auditAdmin = AdminMethods.auditAdmin;
-    pub const adminResponse = AdminMethods.adminResponse;
+    pub const adminSubmit = AdminMethods.adminSubmit;
+    pub const adminReply = AdminMethods.adminReply;
+    pub const ReplyMode = AdminMethods.ReplyMode;
+    const ReplyMethods = @import("reply.zig").Methods(@This());
+    pub const storeClean = ReplyMethods.storeClean;
+    pub const wakeLoop = ReplyMethods.wakeLoop;
+    pub const armReplyDeadline = ReplyMethods.armReplyDeadline;
+    pub const onLoopWake = ReplyMethods.onLoopWake;
+    pub const onAdminDeadline = ReplyMethods.onAdminDeadline;
+    pub const onReloadDeadline = ReplyMethods.onReloadDeadline;
     pub const writeIgnoreEntries = AdminMethods.writeIgnoreEntries;
     pub const writeIgnoreFields = AdminMethods.writeIgnoreFields;
     const AdminIgnoreMethods = @import("admin_ignore.zig").Methods(@This());
@@ -996,7 +1027,10 @@ pub const Coordinator = struct {
     pub const replaceLiveConfigLocked = ReloadMethods.replaceLiveConfigLocked;
     pub const ignoreFilePath = ReloadMethods.ignoreFilePath;
     pub const auditReload = ReloadMethods.auditReload;
-    pub const reloadResponse = ReloadMethods.reloadResponse;
+    pub const reloadSubmit = ReloadMethods.reloadSubmit;
+    pub const reloadReply = ReloadMethods.reloadReply;
+    pub const newRequestId = ReloadMethods.newRequestId;
+    pub const reload_wait_ms = ReloadMethods.reload_wait_ms;
     fn releaseResources(self: *Coordinator) void {
         if (self.resource_reservation) |reservation| self.resources.release(reservation) catch |failure| {
             std.log.err("native resource reservation release failed: {s}", .{@errorName(failure)});
@@ -1145,6 +1179,7 @@ pub const Coordinator = struct {
             return err;
         };
         try self.verifyStateIdentity();
+        if (comptime build_options.diag) diag_mod.startupPhase(.startup_schema);
         self.reportStartup(.schema, "schema", 0, 0);
         self.store = durable.Store.openRuntimeDetailed(a, cfg.global.state_file, &open_diag) catch |err| {
             logStateOpenFailure("runtime open", cfg.global.state_file, err, open_diag);
@@ -1166,6 +1201,7 @@ pub const Coordinator = struct {
         errdefer if (self.self_addresses) |*list| list.deinit(a);
         errdefer self.destroyEffects();
         try self.prepareStore();
+        if (comptime build_options.diag) diag_mod.startupPhase(.startup_maintenance);
         var validation_turns = self.startup_retirement_progress;
         self.reportStartup(.maintenance, "maintenance validation", validation_turns, 0);
         while (!try self.store.validateMaintenanceTurn(&self.maintenance_validation)) {
@@ -1185,6 +1221,7 @@ pub const Coordinator = struct {
                 );
         }
         errdefer self.destroyRuntime();
+        if (comptime build_options.diag) diag_mod.startupPhase(.startup_recovery);
         try self.store.beginStartupAdmission();
         errdefer self.store.abortStartupAdmission();
         var custom_reclaim_completed = false;
@@ -1230,6 +1267,7 @@ pub const Coordinator = struct {
         self.published_config_digest = admitted_config.digest;
         self.generation_admitted = true;
         self.publishHealth();
+        if (comptime build_options.diag) diag_mod.startupPhase(null);
         return self;
     }
 
@@ -1473,8 +1511,15 @@ pub const Coordinator = struct {
     pub const shed_notice_interval_ms: u64 = 60 * quiet_interval_ms;
     pub fn destroy(self: *Coordinator) void {
         self.stop();
-        if (self.reload_request) |request| self.freeRequest(request);
-        if (self.admin_request) |request| self.freeAdminRequest(request);
+        // Why: reload_request is only ever a request that reload_active also holds, so freeing the active one frees both.
+        if (self.reload_active) |request| {
+            if (!request.done) std.log.warn("native reload: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
+            self.freeRequest(request);
+        }
+        if (self.admin_request) |request| {
+            if (request.phase != .done) std.log.warn("native admin: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
+            self.freeAdminRequest(request);
+        }
         if (self.history_reader) |*reader| reader.close();
         self.destroyEffects();
         if (self.firewall_observation_cache) |cache| self.allocator.destroy(cache);
@@ -1518,6 +1563,7 @@ pub const Coordinator = struct {
         decisions: u64,
         cause: ?anyerror,
         diagnostic: ?journal_sessions.FailureDiagnostic,
+        stderr: bool,
     };
     const StartupMethods = @import("startup.zig").Methods(@This());
     pub const reportStartup = StartupMethods.reportStartup;
@@ -1550,6 +1596,7 @@ pub const Coordinator = struct {
     pub const rebuildIgnoreLists = IgnoreMethods.rebuildIgnoreLists;
     pub const ignoreSourceText = IgnoreMethods.ignoreSourceText;
     pub const expireIgnoreEntries = IgnoreMethods.expireIgnoreEntries;
+    pub const retrySelfAddresses = IgnoreMethods.retrySelfAddresses;
     const RecoveryMethods = @import("recovery.zig").Methods(@This());
     pub const driver = RecoveryMethods.driver;
     pub const effectBindings = RecoveryMethods.effectBindings;
@@ -1605,12 +1652,22 @@ fn drainLogs(_: u64, _: ?*anyopaque) void {
 }
 fn reloadSignal(info: *const std.os.linux.signalfd_siginfo, ctx: ?*anyopaque) void {
     const coordinator: *Coordinator = @ptrCast(@alignCast(ctx.?));
-    const outcome = coordinator.stageReload(2000);
-    Coordinator.auditReload(outcome.kind, info.uid);
-    for (outcome.reasonSlice()) |reason| std.log.warn("native reload (SIGHUP): {s}", .{reason.slice()});
-    std.log.info("native reload (SIGHUP): outcome={s}", .{@tagName(outcome.kind)});
+    const request_id = Coordinator.newRequestId();
+    switch (coordinator.stageReload(.{ .request_id = request_id, .ticket = null, .peer_uid = info.uid })) {
+        .staged => std.log.info("native reload (SIGHUP): request={s} staged", .{&std.fmt.bytesToHex(request_id, .lower)}),
+        .finished => |outcome| {
+            for (outcome.reasonSlice()) |reason| std.log.warn("native reload (SIGHUP): {s}", .{reason.slice()});
+            std.log.info("native reload (SIGHUP): outcome={s} request={s}", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(request_id, .lower) });
+            Coordinator.auditReload(@tagName(outcome.kind), info.uid, request_id);
+        },
+    }
 }
 pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const u8) !void {
+    if (comptime build_options.diag) {
+        diag_mod.attach();
+        diag_mod.startupPhase(.startup_admission);
+    }
+    errdefer if (comptime build_options.diag) diag_mod.detach();
     var notifier: ?sd_notify.Notifier = sd_notify.Notifier.fromEnvironment() catch |err| blk: {
         std.log.warn("sd_notify disabled: {s}", .{@errorName(err)});
         break :blk null;
@@ -1635,6 +1692,9 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     defer server.deinit();
     server.setCommandHandler(.{ .ctx = coordinator, .dispatch = Coordinator.command, .dispatch_auth = Coordinator.commandAuth });
     coordinator.admin_serving = &server.serving;
+    coordinator.reply_loop = &loop;
+    coordinator.reply_server = &server;
+    loop.setWakeHandler(Coordinator.onLoopWake, coordinator);
     try server.start();
     var web: ?http.HttpServer = null;
     defer if (web) |*value| value.deinit();
@@ -1655,7 +1715,10 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
         logStateOpenFailure("history reader open", cfg.global.state_file, err, history_open_diag);
         break :blk null;
     };
-    if (comptime build_options.diag) std.log.warn("{s}", .{diag_mod.banner});
+    if (comptime build_options.diag) {
+        std.log.warn("{s}", .{diag_mod.banner});
+        diag_mod.handOff();
+    }
     try coordinator.start();
     defer coordinator.stop();
     const backend_name = if (coordinator.startup_backend) |selected| @tagName(selected) else "none";

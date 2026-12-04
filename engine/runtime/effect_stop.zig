@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Withdraws every installed effect at stop in bounded batches, then reads back the withdrawn kernel set.
-// Holds: Stop finishes only when a final readback shows the owned set empty; any element left is refused as unowned.
+// Does:  Withdraws every installed effect for firewall withdraw in bounded batches, then reads back the withdrawn kernel set.
+// Holds: Withdrawal finishes only when a final readback shows the owned set empty; any element left is refused as unowned.
 
 const std = @import("std");
 const firewall = @import("../firewall/inspection.zig");

@@ -66,7 +66,6 @@ const column_type = struct {
     const blob: c_int = 4;
     const null_value: c_int = 5;
 };
-const dbconfig_no_ckpt_on_close: c_int = 1006;
 
 pub const Error = error{
     OpenFailed,
@@ -130,12 +129,6 @@ pub const Connection = struct {
 
     pub fn busyTimeoutMs(self: Connection, ms: c_int) Error!void {
         const code = api.busy_timeout(self.db, ms);
-        if (code != rc.ok) return sqliteError(code);
-    }
-
-    pub fn disableCheckpointOnClose(self: Connection) Error!void {
-        var previous: c_int = 0;
-        const code = api.db_config(self.db, dbconfig_no_ckpt_on_close, @as(c_int, 1), &previous);
         if (code != rc.ok) return sqliteError(code);
     }
 
@@ -208,11 +201,6 @@ pub const Stmt = struct {
         // Why: SQLITE_TRANSIENT is the all-ones pointer (sqlite3.h); SQLite copies the bytes before returning and never calls it.
         const transient: Destructor = @ptrFromInt(std.math.maxInt(usize));
         const code = api.bind_text(self.stmt, index, text.ptr, len, transient);
-        if (code != rc.ok) return sqliteError(code);
-    }
-
-    pub fn bindNull(self: Stmt, index: c_int) Error!void {
-        const code = api.bind_null(self.stmt, index);
         if (code != rc.ok) return sqliteError(code);
     }
 

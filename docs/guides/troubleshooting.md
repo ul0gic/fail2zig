@@ -51,6 +51,9 @@ It prints `config: OK (N jail(s) configured)` or the same error the daemon would
 | --- | --- | --- |
 | `config: <path>: world-writable (mode NNNN); refusing to start` | Anyone on the host can edit the file. | `chmod 0640 <path>`, as the line says. |
 | `config: <path>: writable by a non-root group (mode NNNN); refusing to start` | A group other than root can edit the file. | `chmod 0640 <path>`. |
+| `config: <path>: symbolic link; refusing to start — fix: pass --config the link's target` | The configuration path ends in a symbolic link. | Pass the link's target to `--config`. |
+| `config: <path>: not a regular file; refusing to start` | The path names a FIFO, device, socket or directory. | Point `--config` at a regular file. |
+| `config: <first> and <second> are the same file; refusing to start` | The socket, state database, `log_target` file or a `logpath` name one file. | Give each its own path. See [path collisions](../reference/config.md#path-collisions). |
 | `config: <path>:<line>:<col>: <Error> (key 'k' in [section])` | A key, section or value the parser does not accept. Unknown keys are errors, never ignored. | Correct the line. See the [configuration reference](../reference/config.md). |
 | `config: validation failed: <Error>; <detail>` | The file parses but a setting is not allowed. | See the validation table in the [configuration reference](../reference/config.md). |
 | `config: validation failed: NativeIngestionRequired` | `native_ingestion = false`. | Remove the key or set it to `true`. |
@@ -69,6 +72,12 @@ A configuration owned by a user other than root logs
 | `firewall: saved namespace selector ... conflicts with requested selector ... (InstallationMismatch)` | `firewall_namespace` was changed against existing state. | Restore the previous `firewall_namespace`. |
 | `NativeNamespaceAlreadyRunning` | Another enforcing fail2zig daemon runs in the same network namespace. | Stop the other daemon, or see [a second installation](../operations/installation.md#a-second-installation-in-the-same-network-namespace). |
 
+On the `ipset` and `iptables` backends the daemon runs the `iptables`,
+`ip6tables` and `ipset` programs. If it keeps failing to start one of them
+(`SpawnFailed` or `SystemError`) although the file exists and is executable, each
+failed start can leave resources charged to the daemon. Reinstall the package that
+provides the tool, restart the service, and check `fail2zig status`.
+
 ### State file
 
 These lines begin `native: startup failed: <Name>; refusing to start`,
@@ -81,7 +90,7 @@ file**. Deleting it discards every ban, every read position and the history.
 | `RetryGenerationMismatch` | A jail's source, filter profile or policy differs from what the state was saved with. The daemon also logs `source/profile or policy differs from saved state`. | Restore the previous source configuration and SSH executable layout, then restart. |
 | `SourceGenerationMismatch` | A saved source belongs to a different jail or source definition than the configured one. | Restore the source configuration the state was written with. |
 | `UnsupportedSchema` | The state was written by a newer release than this executable. | Run the release that wrote it, or [roll back](upgrading.md#roll-back) with the backup the upgrade kept. |
-| `NativeStateMigrationRequired` | The state file is the v0.3.0 binary format. | There is no converter. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
+| `NativeStateMigrationRequired` | The state file is in a retired binary format that no supported release writes. | There is no converter; start from a fresh state. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
 | `CorruptDatabase` | The file is not empty and is not an SQLite database. | Check `state_file` points at the right file. Restore from a backup. |
 | `ForeignDatabase` | The file is an SQLite database that fail2zig did not create. | Check `state_file` points at the right file. |
 | `schema N migration refused: backup <file> already exists` | An earlier upgrade left its backup in place. | Keep it if it is the only copy of earlier state; otherwise move it aside and restart. See [upgrading](upgrading.md). |
@@ -92,9 +101,12 @@ file**. Deleting it discards every ban, every read position and the history.
 | `RestoreRequired` | A record commit was rolled back and the pipeline could not resume. | Restart once. If it repeats, collect a support bundle and report it. |
 | `Interrupted` | A storage step at start exceeded its work limit. v0.4.11 did this when it put thousands of bans back into the kernel. | On v0.4.11, install 0.4.12 or later and start the service; it resumes from the same state. On a later release, restart once; if it repeats, collect a support bundle and report it. |
 
-A `state_file` on tmpfs or under `/run` logs
-`state will not survive restart; use /var/lib/fail2zig` as a warning. The daemon
-starts, and every reboot then begins from empty state.
+A `state_file` under `/run/` or in a tmpfs directory logs
+`persist: state_file '<path>' is on volatile storage (tmpfs or /run): state will
+not survive restart; use /var/lib/fail2zig` as a warning, both at
+`--validate-config` and at start. Validation still exits 0, the daemon starts,
+and every reboot then begins from empty state. A `state_file` on persistent
+storage logs no such warning.
 
 ### Sockets
 
@@ -102,7 +114,17 @@ starts, and every reboot then begins from empty state.
 | --- | --- | --- |
 | `ipc: '<path>' is served by another process` | A daemon is already serving `socket_path`. | Stop it, or give this installation its own `socket_path`. |
 | `ipc: refusing to serve '<path>': <reason>` | The socket directory is not owned by root or the service user, or is open to others. | Restore the directory's owner and mode. The shipped unit creates `/run/fail2zig` with mode `0710`. |
+| `ipc: socket path '<path>' no longer trustworthy (<reason>); refusing new connections` | The daemon is running and a new connection found the socket directory or the socket file changed, for example `ParentTooPermissive` after a `chmod` that opened the directory to others. | Restore the directory's owner and mode. No restart is needed. |
 | `config: cannot prepare socket directory: <Error>` | The directory above `socket_path` cannot be created. | Create it, or grant it in the unit as for a custom state directory. |
+
+While a running daemon refuses new connections, open connections stay served,
+commands from a new connection fail, and `/api/health` answers 503 with the
+`admin` component `degraded`. The daemon checks the path again every second.
+Within a second of the owner and mode being restored it logs
+`ipc: socket path '<path>' verified again; accepting connections`, accepts
+commands, and the `admin` component returns to `ok`. If the socket file itself was removed or
+replaced while the directory was open, the check keeps failing; restart the
+service to create a new socket.
 
 ### Limits and jail definitions
 
@@ -132,6 +154,13 @@ kernel.
 | `ClockUncertain` | The system clock moved in a way the daemon cannot order. | Check time synchronisation on the host. |
 | `WorkerStalled` | The storage worker has not made progress. | Check disk health and the journal; collect a support bundle. |
 
+`Protection: unknown` with cause `InstallationLost` means another process deleted the
+daemon's nftables table, usually a host firewall reload that runs `flush ruleset`. The
+daemon installs the table again and replays every live ban without a restart; the cause
+clears at the first audit of the new table. If the table is present but its chain, rules
+or a set are missing, the daemon refuses it as `ForeignState`; see
+[Host firewall reloads](../operations/installation.md#host-firewall-reloads).
+
 ## A jail's source is paused, waiting or missing
 
 `fail2zig jails` shows the health of each source.
@@ -143,9 +172,10 @@ kernel.
 | `waiting (StorageCapacity)` | The state file is at its page capacity; intake resumes by itself as old records are cleaned up. | Watch the `State file:` row in `status`. |
 | `waiting (...)` | A bounded internal queue is full. | It resumes by itself. Persistent waiting belongs in a support bundle. |
 | `paused (truncated)`, `paused (replaced)`, `paused (rotated_unread_removed)` | The file changed in a way that may have lost unread lines, and `on_truncation` is `refuse`. | Run the `repair-source` command that `status` prints. |
+| `ResumeLost: prefix_changed` | The file is long enough to resume, but its prefix differs from the committed one. | Inspect the writer and the file. Status explains that repair does not apply. See [changed prefix](log-lifecycle.md#changed-prefix). |
 | `broken (...)` | The source reader failed; the cause, exit status and its error output are shown. | Fix the named cause. For a journal source, check that `journalctl` runs for the service user. |
 
-For a paused file, `status` prints a `Paused:` block and the exact command:
+For a repairable file loss, copy the command from the `Paused:` block.
 
 ```bash
 sudo fail2zig repair-source --jail sshd --source /var/log/auth.log \
@@ -157,6 +187,20 @@ is emptied on purpose (PortSentry's history file, for example) should use
 `on_truncation = "restart"`. See [log file lifecycle](log-lifecycle.md).
 
 ## A jail matches nothing
+
+Check `fail2zig status --output json` for a source with a rising
+`oversized_rejections` count. The limit is 2,048 bytes including the encoded
+newline in a file, or 2,048 bytes of journal `MESSAGE`. A journal JSON envelope
+over 64 KiB also counts as oversized once the reader verifies the complete
+entry. A rejected event contributes no failure. Later entries can still
+match. The daemon logs the source and byte count at most once per minute per
+source. Inspect the producer's logging format if ordinary events exceed the
+limit.
+
+An incomplete file line waits for its newline. If a journal source pauses,
+check the cause in `status` and the daemon log. A malformed JSON entry or
+a missing, repeated or invalid top-level `__CURSOR` leaves the previous
+checkpoint in place. The cursor may follow a large `MESSAGE`.
 
 Test the jail's filter against real lines, offline:
 
@@ -190,13 +234,21 @@ Test failed logins and successful logins both, not one matching line.
 
 A ban the daemon has not confirmed is never reported as active.
 
+A finite ban ends at an absolute time on the host's wall clock. If the clock steps
+forward, for example after a large time-synchronization correction, the daemon
+treats every ban whose end the new time has passed as expired, and nothing separate
+reports the jump. Watch the host's time synchronization, and after a large correction check
+`fail2zig list` for bans you expect to still be in force.
+
 ## An address was not banned, or a ban was refused
 
 - **Ignored addresses.** `ignoreip`, `ignoreself` (the host's own addresses) and
   runtime entries from `fail2zig ignore add` are never banned by detection.
 - **`refusing to ban <address>: ...; use --force to override`.** The client
   refuses a manual ban that covers loopback, one of the host's own addresses, or
-  the address of your own SSH session. `--force` overrides it.
+  the address of your own SSH session. It also refuses any ban when it could not
+  list every host address; the message then says `host address discovery was
+  incomplete` and why. `--force` overrides it.
 - **Not enough failures.** A ban needs `maxretry` matches inside `findtime`.
 
 ## A command cannot reach the daemon
@@ -210,6 +262,43 @@ A ban the daemon has not confirmed is never reported as active.
 Root and the service user may run every command. A member of the `fail2zig`
 group may only read, and sees status and jail health but not ban lists, history
 or firewall items. See the [administration reference](../reference/cli-fail2zig-client.md).
+
+## A command answers `pending`, `uncertain` or `partial`
+
+`ban`, `unban`, `ignore`, the `jail` controls, `history reset`, `firewall withdraw`,
+the migration steps and `reload` each print an `outcome` and a `request_id`.
+Three outcomes mean the change may not be what you asked for:
+
+| Outcome | Exit | What happened | What to do |
+| --- | --- | --- | --- |
+| `pending` | 5 | The daemon had no outcome within the reply deadline (2 s for `reload`, 3 s for most commands, 10 s for `firewall withdraw` and migration) and is still running the request. | Wait, then find the final outcome in the audit line with the same id. Do not repeat the command until it is there. |
+| `uncertain` | 5 | A commit or its rollback failed, or the kernel outcome is unknown. Storage reopens before the next change. | Run `sudo fail2zig status` until storage is healthy, then check the ban, jail or generation the command was meant to change. |
+| `partial` | 4 | The change committed and a later step failed: kernel confirmation did not arrive in time, the ban list that `list` reads was not updated, or a reload's revision was not read back. | For a ban or unban, check `sudo fail2zig list`. After a `partial` reload, restart fail2zig before changing bans. |
+
+`rejected` means nothing was committed and the running generation is kept; the
+reason names the cause.
+
+Find the final outcome of a `pending` request by its id. With the default text
+log format:
+
+```bash
+sudo journalctl -u fail2zig --no-pager | grep 'request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f'
+```
+
+Replace the id with the one your command printed. The matching lines include:
+
+```text
+audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=pending request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f
+native admin: request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f finished after its deadline reply: outcome=applied
+audit: command=ban target=203.0.113.4 jail=sshd uid=0 outcome=applied request=5a7e915a5c0d4f6e8b2a1c3d9e0f7a6b4c5d8e9f0a1b2c3d4e5f6a7b8c9d0e1f
+```
+
+The daemon keeps serving `status` and other commands while a request is pending.
+A second administrative command is rejected with `administration already in
+progress`, and a second reload with `reload already in progress`, until the first
+one finishes; retry after the final audit line appears. A request can stay
+pending while the worker is busy, for example while it reinstalls bans after a
+start.
 
 ## `reload` answers `restart_required`
 
@@ -225,3 +314,7 @@ including `log_format`, `log_target`, `firewall` and paths, needs
 means the cursor no longer points at a stored record: the configuration changed,
 or `history_retention` removed the record. Run the command again without
 `--cursor`.
+
+`ban set or configuration changed during the query; run it again` answers a
+query sent without `--cursor`: the daemon published a change while it built the
+reply. Run the command again.

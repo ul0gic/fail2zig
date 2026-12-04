@@ -1,0 +1,166 @@
+/* Does:  Styles the article pages: the Security tab row, the article beside its contents, the overview list and changelog groups. */
+/* Holds: The tab row and the page share the docs width, so the tabs, the article and the contents start on one edge. */
+
+.security-bar {
+  border-bottom: 1px solid var(--line);
+}
+
+.security-tabs {
+  max-width: var(--docs-width);
+  display: flex;
+  align-items: center;
+  gap: var(--space-10);
+  padding-top: var(--space-4);
+}
+
+.security-tabs .eyebrow {
+  flex: none;
+  padding-bottom: var(--space-1);
+}
+
+.security-tabs ul {
+  display: flex;
+  gap: var(--space-6);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+/* Why: The current tab's underline sits on the bar's own bottom line, so it overlaps that line by its width. */
+.security-tabs a {
+  display: block;
+  margin-bottom: -1px;
+  padding-block: var(--space-2) var(--space-3);
+  border-bottom: 2px solid transparent;
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  transition:
+    color var(--duration-quick) ease,
+    border-color var(--duration-quick) ease;
+}
+
+.security-tabs a[aria-current="page"] {
+  border-bottom-color: var(--accent);
+  color: var(--fg);
+}
+
+.security-layout {
+  max-width: var(--docs-width);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 200px;
+  align-items: start;
+  gap: var(--space-12);
+  padding-block: var(--space-8) var(--space-20);
+}
+
+.article-meta {
+  margin-top: var(--space-4);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+}
+
+/* Why: A changelog group's type is shown as the colour of a square before its heading, not as repeated text. */
+.docs-prose h3[data-kind]::before {
+  content: "";
+  display: inline-block;
+  width: var(--space-2);
+  height: var(--space-2);
+  margin-right: var(--space-3);
+  background: var(--fg-dim);
+  vertical-align: middle;
+}
+
+.docs-prose h3[data-kind="feat"]::before {
+  background: var(--safe);
+}
+
+.docs-prose h3[data-kind="sec"]::before {
+  background: var(--accent);
+}
+
+.docs-prose h3[data-kind="perf"]::before {
+  background: var(--fg-strong);
+}
+
+.security-lede {
+  max-width: 72ch;
+  color: var(--fg-body);
+  font-size: var(--text-lg);
+  line-height: 1.6;
+}
+
+.docs-prose .security-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: var(--space-8) var(--space-10);
+  padding-left: 0;
+  list-style: none;
+}
+
+.security-card {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--line);
+  transition: border-color var(--duration-quick) ease;
+}
+
+.security-count {
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: var(--text-3xl);
+  font-weight: 500;
+  line-height: 1.1;
+}
+
+.security-count span {
+  color: var(--fg-dim);
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  font-weight: 400;
+}
+
+.security-card-label {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.security-card-text {
+  color: var(--fg-body);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+@media (max-width: 1100px) {
+  .security-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .security-tabs {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .security-tabs a:hover {
+    color: var(--fg);
+  }
+
+  .security-card:hover {
+    border-top-color: var(--accent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .security-tabs a,
+  .security-card {
+    transition: none;
+  }
+}

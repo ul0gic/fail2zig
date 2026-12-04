@@ -2,11 +2,10 @@
 
 ## Upgrading fail2zig state
 
-The filename `state.bin` does not identify its format. Keep these three cases distinct:
+The filename `state.bin` does not identify its format. Keep these two cases distinct:
 
 | Existing state | Supported path |
 |---|---|
-| Released fail2zig v0.3.0 binary state (including its format v4) | Unsupported. No automatic converter exists; a fresh native database does not carry this state forward. Do not install or roll back to a pre-v0.4.0 release. |
 | Current native fail2zig SQLite state | Reopen the same compatible database after an offline ownership transition to the service UID. Preserve the database and any WAL/SHM siblings as one coherent set. |
 | fail2ban schema-4 SQLite state | Use the supported inspect/snapshot/plan/validate/cutover workflow. It is foreign input, never the native daemon database. |
 
@@ -32,16 +31,6 @@ The native database and its dedicated real parent must belong to the service UID
 changing TOML or proving shell writability does not change the unit's filesystem
 namespace. Clearing the inherited `StateDirectory` prevents systemd recreating an
 unused default directory without deleting existing rollback state.
-
-For **released v0.3.0 binary state**, installation deliberately refuses to reinterpret the file
-as SQLite. Pre-v0.4.0 releases are unsupported and no longer distributed; do not install or
-roll back to them. Plan an explicit protection transition. A fresh native database loses saved
-bans, counters/history and source positions;
-the daemon does not adopt arbitrary legacy firewall rules as native owners. Review and record
-old protection, remove only verified old-owned effects during the planned cutover and verify
-the new daemon's protection independently. Do not run both authorities against the same state
-or assume source continuity. If this reset/gap is unacceptable, defer cutover until an acceptable
-migration path is available; the fail2ban converter does not provide one for this binary format.
 
 ## Persistence failures
 
@@ -93,6 +82,11 @@ new one:
   current file and counts only lines written after it starts.
 - A journal source starts at the time its session starts and reads nothing
   written before it. The plan's `replay_window_s` is not applied.
+
+A failure inside `findtime` before cutover can therefore count twice, once in
+fail2ban and once after cutover, and push an address to a ban. Cut over during a
+quiet period; after the first start, check `fail2zig list` and unban any address
+banned only for activity from before cutover.
 
 From then on the daemon's own committed source checkpoint is the only record of
 what has been read: a record, its receipt and the source position commit in one

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Records migration runs and their steps, stages imported owners and history, and activates or releases the staged owners.
+// Does:  Records migration runs and steps, stages imported owners and history, activates or excludes staged owners, and releases them.
 // Holds: Release touches only owners whose current decision id derives from this run and the staged row's sequence number.
 
 const std = @import("std");
+const shared = @import("shared");
 const effects = @import("../effect/effect.zig");
+const canonical_scope_mod = @import("../firewall/scope.zig");
 const Error = @import("store.zig").Error;
 const budget = @import("budget.zig");
 
@@ -127,7 +129,8 @@ pub fn Methods(comptime Store: type) type {
             try self.beginWrite();
             errdefer self.rollback();
             if (self.schema_version < 23) return error.MigrationStorageRequired;
-            var update = try self.statement("UPDATE migration_steps SET outcome=?3,detail=?4,finished_us=?5 WHERE run_id=?1 AND seq=?2 AND outcome=0 AND started_us<=?5;");
+            // Why: Activation writes its exclusion list while the step is open, and closing the step must not erase that record.
+            var update = try self.statement("UPDATE migration_steps SET outcome=?3,detail=CASE WHEN length(detail)=0 THEN ?4 ELSE detail END,finished_us=?5 WHERE run_id=?1 AND seq=?2 AND outcome=0 AND started_us<=?5;");
             defer update.deinit();
             try update.blob(1, &run_id);
             try update.int(2, @intCast(seq));
@@ -240,7 +243,13 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub const JailGeneration = struct { jail: []const u8, generation: [32]u8 };
-        pub fn activateStagedOwners(self: *Store, run_id: [32]u8, generations: []const JailGeneration, clock: effects.Clock) Error!u64 {
+        // Does:  Asks the destination whether its policy for a jail excludes a scope, and why; null means the owner may become live.
+        pub const MigrationExclusion = struct {
+            context: *anyopaque,
+            reason: *const fn (context: *anyopaque, jail: []const u8, scope: canonical_scope_mod.Scope) ?[]const u8,
+        };
+        pub const Activation = struct { activated: u64, excluded: u64 };
+        pub fn activateStagedOwners(self: *Store, run_id: [32]u8, generations: []const JailGeneration, exclusion: MigrationExclusion, clock: effects.Clock) Error!Activation {
             try self.beginClassWrite(.intake);
             errdefer self.rollback();
             if (self.schema_version < 23) return error.MigrationStorageRequired;
@@ -290,6 +299,8 @@ pub fn Methods(comptime Store: type) type {
             const canonical_scope = @import("../firewall/scope.zig");
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
             var activated: u64 = 0;
+            var excluded: u64 = 0;
+            var skips = ExclusionRecord{};
             var effect_changed = false;
             const ledger = self.schema_version >= @import("store.zig").load_repair_schema;
             for (held.items) |item| {
@@ -309,6 +320,12 @@ pub fn Methods(comptime Store: type) type {
                 const generation = for (generations) |candidate| {
                     if (std.mem.eql(u8, candidate.jail, jail)) break candidate.generation;
                 } else return error.MigrationJailUnknown;
+                if (exclusion.reason(exclusion.context, jail, scope)) |reason| {
+                    try excludeStagedOwnerTx(self, run_id, item.seq, ledger);
+                    skips.add(jail, scope.subject, reason);
+                    excluded += 1;
+                    continue;
+                }
                 var existing_revision: u64 = 0;
                 var replay = false;
                 var native: ?struct { decision_id: [32]u8, permanent: bool, deadline_us: ?i64, decided_us: i64 } = null;
@@ -367,10 +384,99 @@ pub fn Methods(comptime Store: type) type {
                 effect_changed = true;
                 activated += 1;
             }
+            if (excluded != 0) try recordExclusionsTx(self, run_id, skips.text());
             _ = try self.commitEffectClock(clock);
             try self.fault(.before_migration_activation_commit);
             try self.commitEffectTransaction(effect_changed);
-            return activated;
+            return .{ .activated = activated, .excluded = excluded };
+        }
+
+        // Does:  Ends an excluded staged owner: its staged and ledger rows go, so no later step can make it live or release it.
+        fn excludeStagedOwnerTx(self: *Store, run_id: [32]u8, seq: u64, ledger: bool) Error!void {
+            const seq_value = std.math.cast(i64, seq) orelse return error.InvalidMigrationRow;
+            if (ledger) {
+                var forget = try self.statement("DELETE FROM migration_activations WHERE run_id=?1 AND seq=?2;");
+                defer forget.deinit();
+                try forget.blob(1, &run_id);
+                try forget.int(2, seq_value);
+                try forget.done();
+            }
+            var delete = try self.statement("DELETE FROM migration_staged_owners WHERE run_id=?1 AND seq=?2;");
+            defer delete.deinit();
+            try delete.blob(1, &run_id);
+            try delete.int(2, seq_value);
+            try delete.done();
+            if (self.api.changes(self.db) != 1) return error.InvalidMigrationRow;
+        }
+
+        // Holds: The list goes to the open activate_owners step in the activation transaction, so it exists exactly with the skips.
+        fn recordExclusionsTx(self: *Store, run_id: [32]u8, text: []const u8) Error!void {
+            var update = try self.statement("UPDATE migration_steps SET detail=?2 WHERE run_id=?1 AND outcome=0 AND step=?3;");
+            defer update.deinit();
+            try update.blob(1, &run_id);
+            try update.blob(2, text);
+            try update.int(3, @backingInt(MigrationStep.activate_owners));
+            try update.done();
+            if (self.api.changes(self.db) != 1) return error.MigrationStepMissing;
+        }
+
+        // Does:  Collects one "excluded" line (jail, address, reason) per skipped owner and a final count of lines that did not fit.
+        const ExclusionRecord = struct {
+            bytes: [exclusion_detail_bytes]u8 = undefined,
+            len: usize = 0,
+            omitted: u64 = 0,
+
+            // Why: The step detail column holds at most 4096 bytes (schema CHECK); 32 are kept for the omitted-count line.
+            const exclusion_detail_bytes = 4096;
+            const reserve = 32;
+
+            fn add(self: *ExclusionRecord, jail: []const u8, subject: canonical_scope_mod.Subject, reason: []const u8) void {
+                const width: u8 = if (subject.family == .v4) 32 else 128;
+                const address: shared.IpAddress = switch (subject.family) {
+                    .v4 => .{ .ipv4 = std.mem.readInt(u32, subject.address[0..4], .big) },
+                    .v6 => .{ .ipv6 = std.mem.readInt(u128, &subject.address, .big) },
+                };
+                const room = self.bytes[self.len .. self.bytes.len - reserve];
+                const line = (if (subject.prefix == width)
+                    std.fmt.bufPrint(room, "excluded\t{s}\t{f}\t{s}\n", .{ jail, address, reason })
+                else
+                    std.fmt.bufPrint(room, "excluded\t{s}\t{f}/{d}\t{s}\n", .{ jail, address, subject.prefix, reason })) catch {
+                    self.omitted += 1;
+                    return;
+                };
+                self.len += line.len;
+            }
+
+            fn text(self: *ExclusionRecord) []const u8 {
+                if (self.omitted == 0) return self.bytes[0..self.len];
+                const tail = std.fmt.bufPrint(self.bytes[self.len..], "omitted\t{d}\n", .{self.omitted}) catch return self.bytes[0..self.len];
+                return self.bytes[0 .. self.len + tail.len];
+            }
+        };
+
+        // Does:  Returns the details every step of one kind recorded for a run, joined in step order and cut at output.len.
+        pub fn migrationStepDetail(self: *Store, run_id: [32]u8, step: MigrationStep, output: []u8) Error![]const u8 {
+            if (self.schema_version < 23) return error.MigrationStorageRequired;
+            try self.beginRead();
+            errdefer self.rollback();
+            var rows = try self.statement("SELECT detail FROM migration_steps WHERE run_id=?1 AND step=?2 ORDER BY seq;");
+            defer rows.deinit();
+            try rows.blob(1, &run_id);
+            try rows.int(2, @backingInt(step));
+            var len: usize = 0;
+            while (try rows.row()) {
+                const detail = try rows.boundedBytes(0, ExclusionRecord.exclusion_detail_bytes);
+                const take = @min(detail.len, output.len - len);
+                @memcpy(output[len..][0..take], detail[0..take]);
+                len += take;
+                // Why: Each step's detail starts on its own line, so one step's text never joins the next step's first line.
+                if (len < output.len and take != 0 and output[len - 1] != '\n') {
+                    output[len] = '\n';
+                    len += 1;
+                }
+            }
+            try self.commitTransaction();
+            return output[0..len];
         }
 
         fn recordMigrationActivationTx(self: *Store, run_id: [32]u8, seq: u64, now: i64) Error!bool {

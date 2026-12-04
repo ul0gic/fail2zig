@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Declares the record, journal field, framing callback and health types that sources hand to the record pipeline.
+// Does:  Defines framed source records and reports committed oversized records.
 // Holds: A Record only borrows its slices; nothing here owns or frees memory, so a caller that keeps a record copies it first.
 
 pub const Predecoded = struct {
@@ -28,6 +28,7 @@ pub const Record = struct {
     occurrence: []const u8,
     cursor: []const u8,
     message: []const u8,
+    oversized_bytes: ?u64 = null,
     raw_hash: [32]u8,
     predecoded: ?Predecoded = null,
     timestamp_us: ?u64 = null,
@@ -37,6 +38,17 @@ pub const Record = struct {
     byte_start: ?u64 = null,
     byte_end: ?u64 = null,
 };
+
+pub fn warnOversized(record: Record, jail: []const u8, now_ms: u64, last_notice_ms: *?u64) void {
+    const bytes = record.oversized_bytes orelse return;
+    const std = @import("std");
+    if (last_notice_ms.*) |last| if (now_ms -| last < std.time.ms_per_min) return;
+    last_notice_ms.* = now_ms;
+    const escaped = @import("shared").types.fmtEscapes;
+    std.log.warn("native: jail={f} source={f} rejected oversized record bytes={d}", .{
+        escaped(jail), escaped(record.source_path orelse record.source), bytes,
+    });
+}
 
 pub const AckCallback = *const fn (Record, ?*anyopaque) anyerror!void;
 pub const Health = enum {

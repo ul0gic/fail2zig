@@ -22,11 +22,12 @@ runtime; journal and legacy firewall backends still use their documented host to
 ## Quick start
 
 ```bash
-# Inspect the installer before running it as root.
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | less
+# Download the installer once and read it.
+curl -fsSLO https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh
+less install.sh
 
-# Install the latest release. The installer verifies downloaded assets and does not start the service.
-curl -fsSL https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh | sudo bash
+# Run the copy you read. It installs the latest release, verifies downloaded assets and does not start the service.
+sudo bash install.sh
 
 # Review /etc/fail2zig/config.toml, then validate and start protection.
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
@@ -39,8 +40,7 @@ configuration and installs the unit, man pages and example config. For a dry run
 manual installation, source build or upgrade, see
 [installation and upgrades](docs/operations/installation.md). The latest release
 is recommended; **v0.4.7 is the minimum supported upgrade source**. States last
-written by older releases are not an upgrade path; upgrade them through v0.4.7 first,
-or start them from a fresh state.
+written by an earlier release cannot be upgraded; start them from a fresh state.
 
 ## Why fail2zig
 
@@ -56,7 +56,7 @@ or start them from a fresh state.
   explicitly chooses `on_no_backend = "log-only"`.
 - **Operator visibility.** `status`, `stats`, `jails`, `list`, `history` and the read-only
   `firewall show` command expose protection and its last sampled firewall
-  observation. Optional loopback HTTP serves metrics, health and events.
+  observation. Optional loopback HTTP serves Prometheus metrics, redacted status and health; it has no event stream.
 - **Controlled migration.** The fail2ban importer reports unsupported settings;
   the supported migration workflow plans and validates an offline state projection
   before journaled cutover. Exact fail2ban compatibility is not promised.
@@ -166,8 +166,8 @@ file without a backup.
 The [migration guide](https://fail2zig.com/docs/guides/migration-from-fail2ban/)
 covers the inspect, snapshot, plan, validate, cutover and rollback workflow.
 Unsupported enabled protection, custom executable actions and unsafe continuity
-block activation before mutation. The fail2ban converter does not convert released
-v0.3.0 fail2zig binary state.
+block activation before mutation. The fail2ban converter does not convert a
+fail2zig legacy binary state file.
 
 ## Filters and integrations
 
@@ -187,8 +187,9 @@ enabling a jail.
 ## Platform and support
 
 Releases ship static musl executables for x86_64 and AArch64. Debian 13 x86_64
-has selected live qualification. AArch64 has cross-build and emulated checks;
-these do not qualify live kernel enforcement. Isolated Ubuntu 24.04 SSH log-source checks do not establish
+has selected live qualification. The AArch64 executable is cross-built and checked
+to be a static, stripped AArch64 binary; nothing runs it, so it has no runtime or
+live kernel enforcement qualification. Isolated Ubuntu 24.04 SSH log-source checks do not establish
 full Ubuntu platform support. See [installation and upgrades](docs/operations/installation.md)
 for the release targets and validation limits.
 
@@ -199,6 +200,41 @@ netlink without an `nft` executable. The [security policy](SECURITY.md) and
 [architecture](docs/architecture.md) describe the privilege and dependency
 boundaries.
 
+## Testing
+
+fail2zig is tested from the outside, against what its documentation says. Every
+behaviour test is a Ruby script that drives the real executable through its real
+interfaces: commands, the admin socket, configuration files, logs and the kernel
+firewall. Expected results come from the docs, never from the code. The
+[test layout](tests/README.md) lists every suite and where it runs.
+
+- **Contract tests** ([`tests/contract/`](tests/contract/)) check documented
+  behaviour: configuration diagnostics, commands, exit classes, status fields,
+  signals and saved state. They run without root, on any development host and on
+  every pull request: `zig build test -Doptimize=ReleaseSafe`.
+- **Control proofs** ([`tests/proofs/`](tests/proofs/)) show that each control in
+  the [threat model](docs/security/threat-model.md) holds. A proof runs the accepted
+  case first, then the attacks the control must refuse, against an installed
+  fail2zig on a disposable Debian 13 host. The
+  [control register](docs/security/control-register.md) names each control's proof
+  and when it last ran, or says why it has none.
+- **Every pull request** also checks formatting, the installer and workflow files,
+  builds both release targets and checks that each executable is static, with no
+  shared-library dependencies.
+
+### Why Ruby
+
+- **A different runtime.** The tests share no code with the Zig they test, so they
+  can only reach fail2zig the way an operator or an attacker does. A bug in shared
+  code cannot hide in the test meant to find it.
+- **Readable.** A proof reads close to the behaviour it checks (`accepts`, then
+  `refuses ... with:` the refusal text), so it can be held against the docs line by
+  line.
+- **Familiar to security researchers.** Ruby is the language of Metasploit, so many
+  people who review or extend the proofs already know it.
+- **Standard library only.** No gems: `apt install ruby` on Debian is all a proof
+  host needs, and GitHub's runners already ship Ruby.
+
 ## Documentation and contributing
 
 - [Documentation index](docs/README.md): guides, reference and architecture
@@ -206,7 +242,7 @@ boundaries.
 - [Configuration reference](docs/reference/config.md) and [command reference](docs/reference/cli-fail2zig-client.md); the manuals are [fail2zig.toml(5)](docs/man/fail2zig.toml.5) and [fail2zig(1)](docs/man/fail2zig.1)
 - [Runtime architecture](docs/architecture.md), [threat model](docs/security/threat-model.md) and [operations guides](docs/operations/)
 - [Changelog](CHANGELOG.md) and [release notes](RELEASE_NOTES.md)
-- [Online documentation](https://fail2zig.com/docs/) and [test layout](tests/README.md)
+- [Online documentation](https://fail2zig.com/docs/)
 - [Contributing](CONTRIBUTING.md), [issues](https://github.com/ul0gic/fail2zig/issues) and [discussions](https://github.com/ul0gic/fail2zig/discussions)
 
 Contributions to filters, tests, documentation and core code are welcome. Include

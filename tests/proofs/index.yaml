@@ -1,0 +1,1572 @@
+# Every proof script, the control it proves, and the threats and boundary that control stands against.
+# run.rb runs only the scripts listed here. Ids are those of the published threat model.
+proofs:
+  - id: "CTL-081"
+    control: "Migration reads a plan only from a regular file owned by its reader or root that no one else can write, and stages imports from the recovery copy whose hash matched the plan."
+    script: "supply-config-migration/plan-file-ownership.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-340", "THR-349"]
+    needs: ["root", "ruby", "fail2zig executable"]
+    cases:
+      - "accepted: owner-only file reaches the parser"
+      - "refused: group-writable plan"
+      - "refused: other-writable plan"
+      - "refused: plan owned by another user"
+      - "refused: symbolic link to a plan"
+      - "refused: FIFO, without blocking"
+    also_proven_by: "zig build test-cli-entry -Dtest-filter=\"migrate cutover\" (staging reads the hash-checked recovery copy)"
+
+  - id: "CTL-082"
+    control: "The admin client sends nothing until the socket is not a symlink, its directory is owned by root or the socket's owner and writable by no one else, and the listener runs as the socket's owner or root."
+    script: "operator-surfaces/client-socket-identity.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-140", "THR-144"]
+    needs: ["root", "ruby", "setpriv", "installed and running fail2zig service"]
+    cases:
+      - "accepted: root client to the installed daemon"
+      - "accepted: fail2zig group member to the installed daemon"
+      - "refused: user outside the fail2zig group"
+      - "refused: socket in a directory other users can write"
+      - "refused: symbolic link to the real socket"
+      - "refused: directory owned by another user"
+      - "refused: listener is not the socket's owner"
+    also_proven_by: null
+
+  - id: "CTL-083"
+    control: "The daemon sends readiness to the notification socket systemd provides, and its status line, which every local user can read, follows protection and source state and names jails and causes but no paths."
+    script: "enforcement-storage/status-line-privacy.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-260", "THR-266"]
+    needs: ["root", "ruby", "setpriv", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: readiness reaches systemd through its notification socket"
+      - "accepted: status line names the protection state of a log-only daemon"
+      - "accepted: status line follows a source that pauses while running"
+      - "accepted: status line any user can read carries no log path"
+      - "accepted: administrators still see the path through fail2zig status"
+    also_proven_by: null
+
+  - id: "CTL-084"
+    control: "A watched log is opened without following a symbolic link at its final component, and a log or log directory any user can write is refused; the refused source pauses while other jails keep reading."
+    script: "ingestion-detection/log-path-trust.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-008"]
+    threats: ["THR-030", "THR-034"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon starts with refused logs configured"
+      - "accepted: a root-owned log in a closed directory is read"
+      - "accepted: a group-writable log in a group-writable directory is read"
+      - "refused: a symlink to a protected file"
+      - "refused: a log in a directory any user can write"
+      - "refused: a log file any user can write"
+      - "refused: a log replaced by a symlink after start"
+      - "accepted: a fixed directory is read after a restart"
+      - "accepted: a fixed file is read after a restart"
+    also_proven_by: null
+
+  - id: "CTL-085"
+    control: "The installer refuses an install while the fail2zig service is active, a process runs the installed binary, or a process holds the state file open; a process merely named fail2zig does not block it."
+    script: "supply-config-migration/installer-running-daemon.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-306"]
+    needs: ["root", "ruby", "systemd", "installed fail2zig service", "scripts/install.sh from the same checkout"]
+    cases:
+      - "refused: the installed service is active"
+      - "accepted: a process merely named fail2zig does not block an install"
+      - "refused: a process running the installed binary"
+      - "refused: a process holding the state file open"
+    also_proven_by: null
+
+  - id: "CTL-086"
+    control: "The installer stages only under directories owned by root that others cannot write without the sticky bit, refuses a symbolic link or non-regular file before changing ownership or mode, and refuses while any process runs as the service account."
+    script: "supply-config-migration/installer-path-trust.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-308", "THR-309"]
+    needs: ["root", "ruby", "setpriv", "installed fail2zig service", "scripts/install.sh from the same checkout"]
+    cases:
+      - "accepted: staging under /tmp"
+      - "accepted: staging under /var/tmp"
+      - "refused: staging under a directory another user owns"
+      - "refused: staging under a directory any user can write without the sticky bit"
+      - "refused: staging through a symbolic link"
+      - "accepted: a regular state file can have its mode fixed"
+      - "refused: a state sidecar planted as a link to /etc/passwd"
+      - "accepted: a container-like process sharing the account's uid in its own mount namespace"
+      - "refused: a process running as the service account"
+    also_proven_by: null
+
+  - id: "CTL-087"
+    control: "The daemon treats an nftables change or object as its own only when family, table and set all match what it installed; a same-named table in another family never changes what it reports."
+    script: "enforcement-storage/nftables-family-ownership.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-231"]
+    needs: ["root", "ruby", "nft", "nsenter", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: an enforcing daemon starts in its own network namespace"
+      - "accepted: the daemon's ban is in its own inet set"
+      - "accepted: protection stays active after foreign-family changes"
+      - "accepted: the ban count is unchanged"
+      - "accepted: an address added in the foreign table is not reported as a ban"
+      - "accepted: a delete in the foreign table leaves the daemon's ban in place"
+    also_proven_by: null
+
+  - id: "CTL-088"
+    control: "File-status lookups pass AT_NO_AUTOMOUNT, so the daemon never mounts an automount point it stats, as stat(2) behaved before the toolchain change."
+    script: "enforcement-storage/metadata-no-automount.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-269"]
+    needs: ["root", "ruby", "strace", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon starts under a system-call trace"
+      - "accepted: the trace saw the daemon's file-status lookups"
+      - "refused: a path lookup without AT_NO_AUTOMOUNT"
+    also_proven_by: null
+
+  - id: "CTL-089"
+    control: "The client escapes daemon- and configuration-supplied text for the terminal in table and plain output and encodes it as JSON strings in JSON output."
+    script: "operator-surfaces/client-output-escaping.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-141"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon starts with a configured path holding an escape sequence"
+      - "refused: plain output carries no raw escape byte or embedded newline"
+      - "accepted: an ordinary configured path prints unchanged"
+      - "accepted: JSON output parses and returns the exact configured bytes"
+    also_proven_by: null
+
+  - id: "CTL-090"
+    control: "Every jail, built-in or custom-rule, excludes the host's own addresses unless ignoreself is off, and every accepted reload re-reads them even when the configuration is unchanged."
+    script: "ingestion-detection/host-self-exclusion.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001", "BND-004"]
+    threats: ["THR-004", "THR-329"]
+    needs: ["root", "ruby", "iproute2", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon reads the namespace's host address at start"
+      - "refused: failures from the host's own address make no decision"
+      - "accepted: ignore list shows the host address as a self entry for the custom-rule jail"
+      - "accepted: the same failures from another address make a decision"
+      - "accepted: a reload with unchanged configuration picks up the new address and reports it applied"
+      - "refused: failures from the address assigned after start make no decision"
+    also_proven_by: null
+
+  - id: "CTL-091"
+    control: "The daemon counts readiness as delivered only after a READY=1 send to the service manager succeeds, and resends it on each tick until one does."
+    script: "enforcement-storage/readiness-retry.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-268"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon starts with its notification socket missing"
+      - "refused: a failed first READY send is not counted as delivered"
+      - "accepted: READY=1 arrives once the notification socket exists"
+      - "accepted: the daemon records the late delivery once and stops resending"
+    also_proven_by: null
+
+  - id: "CTL-092"
+    control: "The installer accepts only release tags of the form vMAJOR.MINOR.PATCH, requires exactly one literal checksum entry per asset, and bounds each download's size and per-attempt time."
+    script: "supply-config-migration/installer-release-input.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-303", "THR-310"]
+    needs: ["root", "ruby", "curl", "scripts/install.sh from the same checkout"]
+    cases:
+      - "accepted: a release tag of the published form"
+      - "refused: a pre-release tag"
+      - "refused: a tag carrying shell syntax"
+      - "accepted: a manifest naming the asset exactly once"
+      - "refused: a manifest whose only near match differs by a regular-expression character"
+      - "refused: a manifest naming the asset twice"
+      - "refused: a download larger than its announced size bound"
+      - "refused: a download larger than its bound with no announced size"
+      - "refused: a download that stalls past its time bound"
+    also_proven_by: null
+
+  - id: "CTL-093"
+    control: "A failed read of the host's addresses at start does not stop the daemon: it is logged once, reported in status as unreadable with its cause, and retried with backoff until a read succeeds."
+    script: "ingestion-detection/host-address-retry.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-004"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon becomes ready although it cannot read the host's addresses"
+      - "refused: status never claims the host's addresses were read"
+      - "accepted: status text tells the operator the read is being retried"
+      - "accepted: the failure is logged once while retries continue"
+    also_proven_by: "CTL-090 (the recovery publishes through the same function an unchanged-configuration reload uses)"
+
+  - id: "CTL-094"
+    control: "The support bundle runs nft only from /usr/sbin, keeps warnings from a JSON-format log file, replaces private paths and configured addresses, and appears only when complete without overwriting an existing file."
+    script: "operator-surfaces/support-bundle-safety.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-014"]
+    threats: ["THR-160", "THR-161", "THR-163", "THR-166", "THR-168"]
+    needs: ["root", "ruby", "systemd", "mount", "fail2zig service account"]
+    cases:
+      - "accepted: a bundle is written for a running daemon"
+      - "refused: an nft planted first in the caller's PATH"
+      - "accepted: a warning from the JSON-format log file is kept"
+      - "refused: the private state and socket paths in the bundle"
+      - "refused: the configured ignore address in the bundle"
+      - "refused: overwriting a file that already exists"
+      - "refused: a partial or named file after the write fails"
+    also_proven_by: null
+
+  - id: "CTL-095"
+    control: "Start and reload admit the configuration through one function: a regular file, not a symbolic link, not writable by others or by a non-root group, read from the checked descriptor; a level-only change applies; the log target and every watched path are checked for collisions at start and reload."
+    script: "supply-config-migration/config-admission.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004"]
+    threats: ["THR-320", "THR-324", "THR-325", "THR-326", "THR-327", "THR-330"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon starts on the shipped root:fail2zig 0640 configuration"
+      - "refused: world-writable startup config with a named path and repair"
+      - "refused: a reload while the configuration is writable by a non-root group"
+      - "accepted: a reload while the configuration is writable only by the root group"
+      - "accepted: a reload that changes only the log level applies it"
+      - "accepted: a second reload sent during the first one's storage rebuild applies"
+      - "refused: a reload that adds a watched path equal to the state file"
+      - "refused: a start whose log target is a watched path"
+      - "refused: a start through a symbolic link to the configuration"
+      - "refused: a start on a FIFO instead of a configuration file, without blocking"
+    also_proven_by: null
+
+  - id: "CTL-096"
+    control: "A stored source checkpoint is read only when each field has the expected SQLite storage class; otherwise ingestion stops with InvalidRecord before the source moves."
+    script: "enforcement-storage/checkpoint-storage-class.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-204"]
+    needs: ["root", "ruby", "sqlite3", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a clean restart resumes from the stored checkpoint"
+      - "refused: a checkpoint revision stored as REAL"
+    also_proven_by: null
+
+  - id: "CTL-097"
+    control: "The HTTP listener accepts at most 16 connections per wake-up and retires idle connections on its own timer, so a burst cannot starve a held connection and an idle one is closed without other traffic."
+    script: "operator-surfaces/http-listener-bounds.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-003"]
+    threats: ["THR-124"]
+    needs: ["root", "ruby", "curl", "nsenter", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the health route answers inside the daemon's namespace"
+      - "refused: an idle connection kept open past the read deadline with no other traffic"
+      - "accepted: a held connection is served after a burst of 40 requests"
+    also_proven_by: null
+
+  - id: "CTL-098"
+    control: "A root support-bundle run reads only the journal as root; a forked child drops to the fail2zig account, verified, before any configuration, state or log read, and the root process only writes the returned bytes."
+    script: "operator-surfaces/support-bundle-privsep.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-014"]
+    threats: ["THR-160", "THR-163"]
+    needs: ["root", "ruby", "strace", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a root bundle run completes under a system-call trace"
+      - "refused: the root process opening the configuration or the state file"
+      - "accepted: the child drops groups, gid and uid before its first configuration or state read"
+      - "refused: the child regaining root"
+      - "accepted: the root process only writes and renames the bundle after the fork"
+    also_proven_by: null
+
+  - id: "CTL-111"
+    control: "A migration rollback records the restored database's SHA-256 in staging before the source swap and syncs every staging entry with its directory; a rerun with no marker whose source matches that record completes the swap, and a source matching neither the record nor the snapshot stays rollback_failed."
+    script: "supply-config-migration/rollback-resume.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-351"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "setup: a migration run is planned, staged and activated"
+      - "setup: a rollback killed after the swap and before the marker leaves the restored source and no marker"
+      - "accepted: the rerun recognises the completed swap, writes the marker and asks for the release"
+      - "refused: a source changed after an interrupted swap being taken as restored"
+      - "refused: a source directory the rollback cannot search being recorded as a missing source"
+      - "accepted: once the directory can be searched again the interrupted rollback resumes and completes"
+      - "refused: a rollback on a full staging directory moving the source"
+      - "refused: a rollback that cannot record the restored hash moving the source"
+      - "accepted: once staging can be written the rollback reruns and restores the source"
+    also_proven_by: null
+
+  - id: "CTL-099"
+    control: "Migration activation checks every imported ban against the destination jail's effective exclusions, host addresses and ignoreip included, skips an excluded one inside the activation transaction so it never goes live, and lists every skip with its reason."
+    script: "supply-config-migration/migration-exclusions.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-342"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a plan is made from the fail2ban configuration and database"
+      - "accepted: cutover stages the destination while its daemon is stopped"
+      - "accepted: the resumed cutover activates the imported bans on the running daemon"
+      - "accepted: the ordinary imported ban is live in the kernel"
+      - "refused: an imported ban on an ignoreip address reaching the kernel"
+      - "refused: an imported ban on the host's own address reaching the kernel"
+      - "accepted: migrate status lists both skips with their reasons"
+      - "accepted: migration activation writes an audit line"
+    also_proven_by: null
+
+  - id: "CTL-100"
+    control: "Each built-in service filter takes the banned address only from the field its log producer writes, through a shared field reader that consumes the whole address and refuses a repeated marker in the field; client-controlled text never supplies the peer, and the producers' current documented forms (Apache 2.4 AH codes included) are recognised."
+    script: "ingestion-detection/filter-attribution.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-001"]
+    needs: ["root", "ruby"]
+    cases:
+      - "accepted: <filter> attributes every genuine record to its producer's peer and refuses every ambiguous one (one case per filter, eleven filters, 97 records)"
+    also_proven_by: null
+
+  - id: "CTL-045"
+    control: "A socket peer is classified from kernel credentials; a peer in the socket group that is neither root nor the daemon's uid is a monitor and is refused every mutation, while its queries answer."
+    script: "operator-surfaces/monitor-refused-mutation.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-100", "THR-108"]
+    needs: ["root", "ruby", "setpriv", "installed and running fail2zig service with a jail named sshd"]
+    cases:
+      - "accepted: a monitor peer's status query answers"
+      - "refused: a monitor peer's ban"
+      - "refused: a monitor peer's unban"
+      - "refused: a monitor peer's reload"
+      - "refused: a monitor peer's JSON-mode reload printing a non-JSON reply on stdout"
+      - "accepted: the daemon logged each refusal and its policy is unchanged"
+    also_proven_by: null
+
+  - id: "CTL-068"
+    control: "The installed service runs under its dedicated account with only CAP_NET_ADMIN, CAP_NET_RAW and CAP_DAC_READ_SEARCH, no new privileges, a seccomp filter, and the shipped filesystem and kernel restrictions."
+    script: "enforcement-storage/service-confinement.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-272"]
+    needs: ["root", "ruby", "installed and running fail2zig service", "deploy/fail2zig.service from the same checkout"]
+    cases:
+      - "accepted: the service runs as its dedicated account"
+      - "refused: any capability beyond the shipped three"
+      - "refused: gaining privileges through exec"
+      - "accepted: the manager applies the shipped filesystem and kernel restrictions"
+    also_proven_by: null
+
+  - id: "CTL-065"
+    control: "An enforcing daemon takes an exclusive lock on its network namespace before touching its firewall, so a second enforcing daemon in the same namespace refuses to start and the first keeps its tables."
+    script: "enforcement-storage/namespace-owner-lock.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-263"]
+    needs: ["root", "ruby", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the first enforcing daemon owns the namespace"
+      - "refused: a second enforcing daemon in the same namespace"
+      - "accepted: the first daemon keeps its tables after the refusal"
+    also_proven_by: null
+
+  - id: "CTL-101"
+    control: "A watched log whose first bytes change under the same inode is read again from offset 0 with a recorded loss event when the jail sets on_truncation = \"restart\", and pauses with cause prefix_changed under the default refuse."
+    script: "ingestion-detection/restart-on-prefix-change.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-008"]
+    threats: ["THR-036", "THR-038"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: under restart a changed prefix is read again from the start and recorded as a loss"
+      - "refused: under the default policy a changed prefix is read on without the operator"
+    also_proven_by: null
+
+  - id: "CTL-102"
+    control: "A change to the owned nftables table by any other netlink port invalidates freshness at once; an absent table is re-installed through admission and every live ban replayed from the store without a restart; a destroyed element is restored; a damaged table that is still present keeps refusing."
+    script: "enforcement-storage/firewall-table-recovery.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-234"]
+    needs: ["root", "ruby", "nft", "nsenter", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the daemon's bans are in its own table"
+      - "accepted: after nft delete table, status leaves fresh within 2 s and every ban returns without a restart"
+      - "accepted: after nft flush ruleset, status leaves fresh within 2 s and every ban returns without a restart"
+      - "accepted: after nft destroy table, status leaves fresh within 2 s and every ban returns without a restart"
+      - "accepted: a ban removed with nft destroy element returns without waiting for the audit"
+      - "refused: rebuilding a table whose rules another tool flushed"
+      - "accepted: firewall withdraw writes an audit line"
+    also_proven_by: null
+
+  - id: "CTL-103"
+    control: "Migration revalidates the filter and action files its plan classified and refuses cutover when one changed, and it reads only regular configuration files, from the checked descriptor, within fixed size bounds."
+    script: "supply-config-migration/migration-input-drift.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-341", "THR-352"]
+    needs: ["root", "ruby", "sqlite3", "setpriv", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a plan is made for the stock sshd filter"
+      - "refused: cutover after an overlay present at planning was edited"
+      - "refused: cutover after a filter overlay appeared since planning"
+      - "refused: a FIFO in place of a configuration file, without blocking"
+    also_proven_by: null
+
+  - id: "CTL-104"
+    control: "The admin client refuses a guarded ban when it could not read every host address (more than 256, an interrupted dump, or a failed read), naming the cause, unless the operator passes --force."
+    script: "operator-surfaces/client-guard-discovery.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-147"]
+    needs: ["root", "ruby", "iproute2", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a guarded ban goes through when every host address was read"
+      - "refused: a guarded ban when host address discovery was incomplete"
+      - "accepted: --force lets the operator ban anyway"
+    also_proven_by: null
+
+  - id: "CTL-038"
+    control: "Journal detections require one matching machine ID, root UID, syslog transport and a listed executable, so text that looks like an sshd failure but comes from another program is never counted."
+    script: "ingestion-detection/journal-origin.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-007"]
+    threats: ["THR-020", "THR-021"]
+    needs: ["root", "ruby", "systemd", "systemd-cat", "ssh client and running sshd", "fail2zig service account"]
+    cases:
+      - "accepted: a journal jail with an sshd origin profile starts"
+      - "refused: sshd-shaped lines written by another program"
+      - "accepted: genuine sshd failures from the same host make a decision"
+    also_proven_by: null
+
+  - id: "CTL-105"
+    control: "A failed hostname subject advances without a ban or hold and the failure is cached. A transient hostname exclusion failure keeps the line waiting with the cause and age visible until a definite or unusable answer."
+    script: "ingestion-detection/dns-hold-status.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-009"]
+    threats: ["THR-043", "THR-360"]
+    needs: ["root", "ruby", "iproute2", "systemd", "fail2zig service account", "nsenter", "nft"]
+    cases:
+      - "refused: an unresolved hostname subject holds the line or produces a ban"
+      - "refused: a cached subject failure starts another lookup"
+      - "accepted: a transient exclusion lookup reports why the line is waiting"
+      - "accepted: the hold's age grows and protection stays at its baseline"
+      - "accepted: the table and plain outputs name the exclusion hold"
+      - "accepted: a definite exclusion answer clears an observed hold and the line advances"
+    also_proven_by: null
+
+  - id: "CTL-022"
+    control: "Internal-source records above the committed history consumer position are kept, and held when no usable checkpoint exists, so recidive receives every confirmed ban across an interruption."
+    script: "enforcement-storage/history-consumer-interruption.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-208"]
+    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a ban whose line was read just before a kill is confirmed after the restart"
+      - "accepted: recidive bans after the third confirmed ban although the daemon was killed while consuming history"
+      - "refused: a duplicate or lost sshd ban across the kills"
+    also_proven_by: null
+
+  - id: "CTL-108"
+    control: "Each client request has one elapsed deadline taken at connect; every send and receive is armed with the time left, so a peer that keeps sending slowly cannot hold a command past its timeout."
+    script: "operator-surfaces/client-deadline.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-145"]
+    needs: ["ruby"]
+    cases:
+      - "refused: a peer dribbling one byte a second keeping a 3000 ms command open"
+    also_proven_by: null
+
+  - id: "CTL-109"
+    control: "An installer dry run downloads and verifies the release into a staging directory, validates the visible configuration with the verified binary's --test-config, prints each change, changes nothing installed and removes its staging directory."
+    script: "supply-config-migration/installer-dry-run.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-314"]
+    needs: ["root", "ruby", "bash", "network access to the release host", "an installed fail2zig service"]
+    cases:
+      - "accepted: the dry run prints its changes and validates the configuration with the verified release"
+      - "refused: any installed file, its mode or owner changing"
+      - "refused: the running service being restarted or left without its process"
+      - "refused: a staging directory left behind"
+    also_proven_by: null
+
+  - id: "CTL-073"
+    control: "Read the primary TOML within its size limit and reject unsafe write modes, invalid syntax and out-of-range values during admission."
+    script: "supply-config-migration/config-parsing.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004"]
+    threats: ["THR-332"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the shipped root:fail2zig 0640 configuration validates"
+      - "refused: a start on a world-writable configuration"
+      - "refused: an unknown key, reported at its file, line and column"
+      - "refused: invalid TOML syntax, reported at its location"
+      - "refused: an out-of-range value"
+      - "refused: a configuration over the 16 MiB size limit, without parsing it"
+    also_proven_by: "supply-config-migration/config-admission.rb (world-writable startup refusal and repair)"
+
+  - id: "CTL-040"
+    control: "A file source compares identity and position and pauses or records a loss for recognized discontinuities, subject to the active prefix-reset exception."
+    script: "ingestion-detection/file-source-continuity.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-008"]
+    threats: ["THR-031"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a rename rotation is followed to the old file's end and the new file is read"
+      - "accepted: a log rotated while the daemon is stopped is followed from its checkpoint at the next start"
+      - "refused: a truncation in place being read on under the default policy"
+      - "refused: a log replaced while the daemon is stopped being read on under the default policy"
+      - "accepted: under on_truncation = \"restart\" a truncation is read again from the start and recorded as a loss"
+    also_proven_by: null
+
+  - id: "CTL-046"
+    control: "Bind a source repair to its durable token and target and consult the recorded result on replay."
+    script: "operator-surfaces/source-repair-token.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-005"]
+    threats: ["THR-101", "THR-205"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: the token printed by status resumes the paused source and later failures count"
+      - "accepted: the same command again replays the committed outcome and changes nothing"
+      - "refused: a different token after the repair succeeded"
+      - "refused: the used token for another jail's source"
+      - "refused: status offering a repair command for a source paused on a changed prefix"
+    also_proven_by: null
+
+  - id: "CTL-066"
+    control: "Derive readiness from admitted state and recovery, then report the transition through the configured notification endpoint."
+    script: "enforcement-storage/readiness-lifecycle.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-264"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account"]
+    cases:
+      - "refused: a start that fails admission claiming READY"
+      - "accepted: READY=1 is sent once admission completes, and status answers at that moment"
+      - "accepted: after a restart on a state with 400 decisions, READY=1 comes once with every decision recovered"
+      - "refused: a restart reaches READY without a startup extension and its step, or extends past 30 seconds"
+      - "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1"
+      - "refused: an invalid configuration on SIGHUP announcing a reload"
+      - "accepted: SIGTERM sends STOPPING=1, exits 0 and removes the control socket"
+    also_proven_by: null
+
+  - id: "CTL-066"
+    control: "Derive readiness from admitted state and recovery, then report the transition through the configured notification endpoint."
+    script: "enforcement-storage/readiness-start-refusal.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-013"]
+    threats: ["THR-264"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "setpriv"]
+    cases:
+      - "refused: a daemon without writable state exits before serving"
+      - "accepted: the same fixture serves after state access is restored"
+    also_proven_by: null
+
+  - id: "CTL-071"
+    control: "Select the service and monitor identities and apply the defined ownership and access modes to installed state and configuration."
+    script: "supply-config-migration/installed-permissions.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-305"]
+    needs: ["root", "ruby", "setpriv", "installed fail2zig service", "deploy/fail2zig.service from the same checkout"]
+    cases:
+      - "accepted: the state directory is the service account's, 0750"
+      - "accepted: the state file and its sidecars are owner-only, 0600"
+      - "accepted: the configuration directory is root's with the service group, 0750"
+      - "accepted: the configuration is root's with the service group, 0640"
+      - "accepted: the binary is root's, 0755"
+      - "accepted: the installed unit is root's, 0644, and byte-identical to the shipped unit"
+      - "accepted: the daemon keeps the unit's RuntimeDirectoryMode 0710 under UMask 0077"
+      - "accepted: the control socket is the service account's with group access, 0660"
+      - "refused: a member of the service group reading the state file"
+      - "accepted: a member of the service group reads the configuration (accepted trade RSK-015)"
+      - "refused: a user outside the service group reading the configuration or the state file"
+    also_proven_by: null
+
+  - id: "CTL-112"
+    control: "A finite ban keeps its owner's original deadline across stop and restart on every backend: a stop leaves the kernel rule in place, a restart reconciles it without resetting the listed deadline or the kernel timeout, and the rule leaves the kernel at that deadline."
+    script: "enforcement-storage/ban-deadline-restart.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-354"]
+    needs: ["root", "ruby", "iproute2", "nft", "ipset", "iptables", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: <backend>: a ban is installed in the kernel and listed with its deadline (nftables, ipset, iptables)"
+      - "accepted: <backend>: a stop leaves the ban in the kernel"
+      - "refused: <backend>: a restart resetting the ban's deadline or kernel timeout"
+      - "accepted: <backend>: the ban leaves the kernel at its original deadline"
+    also_proven_by: "enforcement-storage/receipt-checkpoint-restart.rb (confirmed deadline across SIGKILL)"
+
+  - id: "CTL-113"
+    control: "Each start recounts the live-ban counter from the live owner rows; a mismatch is corrected and logged as a warning, a repeat on the next start is logged as an error naming a writer that bypasses the counter triggers, and a clean start clears the streak."
+    script: "enforcement-storage/live-counter-recount.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-355"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "accepted: a clean restart keeps the counter and logs no counter warning"
+      - "refused: a drifted counter surviving the next start"
+      - "accepted: drift again on the next start is logged as a writer bypassing the counter"
+      - "accepted: a clean start after the drift resets the streak without a warning"
+    also_proven_by: null
+
+  - id: "CTL-033"
+    control: "The access-log matchers take the first address field and the sensor matcher checks its two address fields for agreement."
+    script: "ingestion-detection/access-sensor-attribution.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-003"]
+    needs: ["ruby"]
+    cases:
+      - "accepted: nginx-botsearch attributes a probe to the first field when the path, referer and agent carry another address"
+      - "accepted: apache-badbots attributes a listed agent to the first field, IPv6 included"
+      - "refused: a line whose first field is not an address"
+      - "refused: a request field forged with quotes to carry a second request and address"
+      - "refused: a probe path answered 200, which is not a failed probe"
+      - "accepted: a PortSentry record whose two address fields agree"
+      - "refused: a PortSentry record whose address fields disagree"
+      - "refused: a PortSentry record that shows a resolved host name"
+    also_proven_by: null
+
+  - id: "CTL-114"
+    control: "The event loop never waits on the storage worker: an admin or reload request is answered when the worker finishes it, or with a pending reply at its deadline, and every reply carries a request id; a late outcome is audited under that id, and a reload reply says the previous generation was kept only when it rolled back before commit."
+    script: "operator-surfaces/admin-deadline-reply.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-004"]
+    threats: ["THR-107", "THR-321", "THR-322"]
+    needs: ["root", "ruby", "strace", "iproute2", "nft", "systemd", "fail2zig service account"]
+    cases:
+      - "setup: the daemon runs one event loop and one worker thread"
+      - "accepted: a ban held by a slow worker gets a pending reply at its 3 s deadline, with a request id"
+      - "refused: status waiting on the worker while the ban is outstanding"
+      - "accepted: the ban's late outcome is audited under the same request id"
+      - "accepted: a reload held by a slow worker replies pending at its 2 s deadline and never claims the old generation"
+      - "accepted: the reload's late outcome is audited under the same request id"
+      - "refused: SIGTERM waiting for a slow worker's request past a prompt stop"
+    also_proven_by: null
+
+  - id: "CTL-115"
+    control: "A complete file or journal record over the 2,048-byte limit is skipped without matching, committed as rejected-oversized with the checkpoint past it in one transaction, and counted per source; its source keeps detecting. A source pauses only when the next trustworthy boundary is unknown."
+    script: "ingestion-detection/oversized-records.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001", "BND-007"]
+    threats: ["THR-007", "THR-022"]
+    needs: ["root", "ruby", "systemd", "journald", "ssh client and the host's sshd", "fail2zig service account"]
+    cases:
+      - "accepted: a 2,048-byte line including its newline is a record, not oversized"
+      - "refused: a failure hidden in a 2,049-byte line being matched"
+      - "accepted: the source keeps reading after an oversized line, with no pause"
+      - "accepted: another jail decides while this one skips oversized lines"
+      - "accepted: first attachment to a file ending partway through a line reads that line once when it completes"
+      - "refused: a restart reading the completed line a second time"
+      - "refused: an unprivileged user's journal entry over 64 KiB pausing the sshd journal jail"
+      - "accepted: the journal jail decides genuine sshd failures that follow, with the oversized entry counted once"
+    also_proven_by: null
+
+  - id: "CTL-019"
+    control: "A refused record keeps its identity when the file grows. A pipeline unable to retry under a healthy gate requests recovery."
+    script: "ingestion-detection/receipt-identity-on-growth.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-012"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft","sqlite3"]
+    cases:
+      - "accepted: one file record counts once below threshold"
+      - "refused: file growth turns a retried record into a second failure"
+      - "accepted: exactly one new failure completes the retried peer's threshold"
+    also_proven_by: null
+
+  - id: "CTL-032"
+    control: "The SSH matcher validates the peer field in its supported message grammar and rejects ambiguous peers."
+    script: "ingestion-detection/ssh-peer-attribution.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-002"]
+    needs: ["root","ruby","fail2zig executable"]
+    cases:
+      - "accepted: password failure"
+      - "accepted: invalid-user password failure"
+      - "accepted: invalid user"
+      - "accepted: closed authenticating connection"
+      - "accepted: disconnected authenticating user"
+      - "accepted: PAM authentication failure"
+      - "accepted: received disconnect"
+      - "accepted: bad protocol version"
+      - "accepted: authentication limit"
+      - "accepted: IPv6 peer with an address-like user"
+      - "refused: missing peer"
+      - "refused: malformed peer"
+      - "refused: ambiguous peer field"
+    also_proven_by: null
+
+  - id: "CTL-034"
+    control: "An address in the active built-in exclusion list or the custom ignore snapshot is excluded before retry admission."
+    script: "ingestion-detection/exclusion-before-retry.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-005"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    cases:
+      - "accepted: built-in jail tracks an eligible peer and enforces at threshold"
+      - "accepted: custom jail tracks an eligible peer and enforces at threshold"
+      - "refused: built-in exclusion consumes retry capacity or creates a ban"
+      - "refused: custom exclusion consumes retry capacity or creates a ban"
+    also_proven_by: null
+
+  - id: "CTL-035"
+    control: "The decoder rejects overflow before matching and keeps malformed address bytes from becoming a valid peer token."
+    script: "ingestion-detection/decoder-peer-boundary.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001"]
+    threats: ["THR-013"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    cases:
+      - "accepted: a matching record at the encoded limit counts"
+      - "refused: an oversized record with an eligible prefix"
+      - "refused: malformed bytes inside the peer field"
+      - "accepted: a damaged user token leaves three shared-source peers and checkpoints intact across restart"
+    also_proven_by: null
+
+  - id: "CTL-037"
+    control: "Enforcement receives a typed address or scope. Log text has no role as an executable command."
+    script: "ingestion-detection/typed-file-enforcement.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001","BND-007"]
+    threats: ["THR-010","THR-024"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "ip", "nft", "ipset", "iptables", "logger", "journalctl", "strace"]
+    cases:
+      - "accepted: only the connection peer reaches the kernel"
+      - "refused: unrelated user text supplies a scope when the peer is malformed"
+      - "accepted: file records enforce only the typed peer through ipset"
+      - "accepted: file records enforce only the typed peer through iptables"
+      - "accepted: journald records enforce only the typed peer through nftables"
+    also_proven_by: null
+
+  - id: "CTL-039"
+    control: "The journal reader bounds child output and runtime. Empty polls have a one-second floor, and a successful child can write stderr without interrupting the source."
+    script: "ingestion-detection/journal-empty-poll-floor.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-007"]
+    threats: ["THR-023"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","sshd","ip","nft"]
+    cases:
+      - "accepted: an empty journal is polled again without pausing its source"
+      - "refused: a new poll starts less than one second after an empty poll"
+      - "accepted: exit zero with stderr commits the journal entry and keeps the source healthy"
+      - "refused: a stdout journal child holds the worker or survives its read"
+      - "refused: a timeout journal child holds the worker or survives its read"
+      - "refused: a nonzero journal child holds the worker or survives its read"
+    also_proven_by: null
+
+  - id: "CTL-041"
+    control: "Only an administrative reader can request retained matched text through the normal history and scope-detail paths."
+    script: "ingestion-detection/matched-text-access.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-008"]
+    threats: ["THR-033"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft","setpriv"]
+    cases:
+      - "accepted: administrator reads the complete retained line with history"
+      - "accepted: administrator reads the complete retained line with list"
+      - "accepted: monitor can read status on the same socket"
+      - "refused: monitor reads matched text with history"
+      - "refused: monitor reads matched text with list"
+    also_proven_by: null
+
+  - id: "CTL-042"
+    control: "A jail keeps at most eight attached file sources, reports unread matches, and releases drained quiet files without losing their saved positions."
+    script: "ingestion-detection/file-source-slots.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-008"]
+    threats: ["THR-035"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft"]
+    cases:
+      - "refused: a ninth glob match displaces an attached source"
+      - "accepted: rename rotation continues at the old cursor while its successor waits"
+      - "accepted: five quiet minutes free slots for the waiting files"
+      - "accepted: restarting past eight saved positions resumes a renamed copy without rereading it"
+    also_proven_by: null
+
+  - id: "CTL-043"
+    control: "DNS results must match the configured endpoint and question, then the owning request, before a cached result is published."
+    script: "ingestion-detection/dns-reply-identity.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-009"]
+    threats: ["THR-040"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    cases:
+      - "accepted: matching endpoint and question admit the answer addresses"
+      - "refused: reply with wrong port"
+      - "refused: reply with wrong address"
+      - "refused: reply with wrong id"
+      - "refused: reply with wrong name"
+      - "refused: reply with wrong type"
+    also_proven_by: null
+
+  - id: "CTL-044"
+    control: "DNS decoding and requests have independent bounds, and an unusable answer skips the line with no ban or repeated lookup."
+    script: "ingestion-detection/dns-request-bounds.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-009"]
+    threats: ["THR-045", "THR-360"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    cases:
+      - "accepted: 16 addresses fit in one lookup result"
+      - "refused: a lookup admits more than 16 addresses"
+      - "refused: a silent lookup runs past its deadline or stalls another jail"
+    also_proven_by: null
+
+  - id: "CTL-049"
+    control: "The daemon reserves one of eight socket slots for administrators, returns a busy reply at capacity and reclaims stalled socket connections."
+    script: "operator-surfaces/control-socket-limits.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-106"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "setpriv", "nft"]
+    cases:
+      - "refused: service-group peers take the eighth slot or a full socket omits its busy reply"
+      - "refused: an announced frame exceeds one MiB"
+      - "refused: an unfinished frame keeps its slot past the deadline"
+      - "refused: an idle connection keeps its slot past the deadline"
+      - "refused: an unread reply keeps its slot past the drain deadline"
+    also_proven_by: null
+
+  - id: "CTL-055"
+    control: "The client checks an advertised reply length against the 1 MiB limit before allocating or reading its body."
+    script: "operator-surfaces/client-reply-size.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-149"]
+    needs: ["root", "ruby", "fail2zig executable"]
+    cases:
+      - "accepted: a declared one MiB reply can wait for its body"
+      - "refused: a declaration over one MiB waits for its reply body"
+    also_proven_by: null
+
+  - id: "CTL-002"
+    control: "Apply recognized external element changes to the in-memory inventory and schedule reconciliation when membership changes."
+    script: "enforcement-storage/external-element-reconciliation.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-233"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: the acknowledged fixture peer is an owned kernel element"
+      - "refused: an external removal leaves the live owner unprotected until the periodic audit"
+      - "refused: a same-named IPv4 table is treated as the owned inet installation"
+    also_proven_by: null
+
+  - id: "CTL-003"
+    control: "Schedule complete reads periodically and when the event feed loses continuity. Retry failed reads while distinguishing stale from uncertain observations."
+    script: "enforcement-storage/firewall-readback-cadence.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-233", "THR-241"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: nftables renews complete kernel evidence without a mutation"
+      - "accepted: ipset renews complete kernel evidence without a mutation"
+      - "refused: ipset treats retained readback as fresh across helper failure"
+      - "accepted: iptables renews complete kernel evidence without a mutation"
+      - "refused: iptables treats retained readback as fresh across helper failure"
+    also_proven_by: null
+
+  - id: "CTL-005"
+    control: "Limit each durable settlement and its attribution note to the store group width. Verify attribution or refresh the settled rows."
+    script: "enforcement-storage/settled-backend-burst.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-232"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: nftables confirms every effect in a 65-peer burst"
+      - "accepted: ipset confirms every effect in a 65-peer burst"
+      - "accepted: iptables confirms every effect in a 65-peer burst"
+    also_proven_by: null
+
+  - id: "CTL-006"
+    control: "Remove expired keys from the manager’s view after confirmed expiration or removal and settlement."
+    script: "enforcement-storage/confirmed-expiry.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-237"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: nftables confirms both the short and live fixture bans"
+      - "refused: nftables retains the expired peer in the confirmed view"
+      - "accepted: ipset confirms both the short and live fixture bans"
+      - "refused: ipset retains the expired peer in the confirmed view"
+      - "accepted: iptables confirms both the short and live fixture bans"
+      - "refused: iptables retains the expired peer in the confirmed view"
+      - "refused: nftables retains any part of an expired network scope"
+      - "refused: ipset retains any part of an expired network scope"
+    also_proven_by: null
+
+  - id: "CTL-010"
+    control: "Alternate live work with prepared expiry, readback and settlement. Count work across the expiry lifecycle."
+    script: "enforcement-storage/expiry-with-live-work.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-237"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: nftables settles expiries while fresh peers are still arriving"
+      - "accepted: ipset settles expiries while fresh peers are still arriving"
+      - "accepted: iptables settles expiries while fresh peers are still arriving"
+    also_proven_by: null
+
+  - id: "CTL-062"
+    control: "Require matching installation metadata and complete owned structure before treating a namesake table as the daemon’s installation."
+    script: "enforcement-storage/nft-installation-admission.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-230"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "journalctl"]
+    cases:
+      - "accepted: a complete owned installation enforces"
+      - "refused: a second state directory claims the complete installation"
+      - "refused: the running daemon repairs incomplete structure as its own"
+      - "refused: a foreign namesake is accepted at fail-closed startup"
+      - "refused: ipset adopts or modifies a foreign namesake"
+      - "refused: iptables adopts or modifies a foreign namesake"
+    also_proven_by: null
+
+  - id: "CTL-063"
+    control: "Treat an element without a matching durable owner as foreign and degrade the protection view without adopting or deleting it."
+    script: "enforcement-storage/foreign-firewall-membership.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-236"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: nftables reports the fixture peer as owned"
+      - "refused: nftables adopts or deletes a foreign member"
+      - "accepted: ipset reports the fixture peer as owned"
+      - "refused: ipset adopts or deletes a foreign member"
+      - "accepted: iptables reports the fixture peer as owned"
+      - "refused: iptables adopts or deletes a foreign member"
+    also_proven_by: null
+
+  - id: "CTL-016"
+    control: "Publish the accepted generation and its recovery state together, then announce readiness after the recovery checks pass."
+    script: "operator-surfaces/recovered-owner-readiness.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-004"]
+    threats: ["THR-112", "THR-331"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "curl"]
+    cases:
+      - "accepted: readiness follows recovery of the accepted generation"
+      - "refused: a rejected reload replaces the running generation"
+    also_proven_by: null
+
+  - id: "CTL-020"
+    control: "Report the failing source, use the daemon clock for jail status and publish used and allocated pages separately."
+    script: "operator-surfaces/source-and-storage-status.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-003"]
+    threats: ["THR-121"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: source status identifies the paused path while another jail progresses"
+      - "accepted: allocated and used pages agree with independent SQLite reads"
+    also_proven_by: null
+
+  - id: "CTL-047"
+    control: "Record the command, peer UID and response outcome for the audited administrative operations."
+    script: "operator-surfaces/administrative-audit-fields.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-102"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: ban records the caller and response outcome"
+      - "refused: a ban on a log-only jail records the caller and response outcome"
+      - "accepted: unban records the caller and response outcome"
+      - "accepted: reload records the caller and response outcome"
+      - "accepted: firewall withdraw records the caller and response outcome"
+    also_proven_by: null
+
+  - id: "CTL-048"
+    control: "Reject private query kinds for a monitor and redact the sensitive fields of shared socket views."
+    script: "operator-surfaces/monitor-private-projections.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-104"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: the monitor reads shared views with sensitive values redacted"
+      - "refused: a monitor reads list"
+      - "refused: a monitor reads history"
+      - "refused: a monitor reads firewall"
+      - "refused: monitor config discloses a private address or path"
+      - "refused: monitor stats contains the confirmed fixture's private values"
+      - "refused: monitor continuity details disclose the rotated source path"
+    also_proven_by: null
+
+  - id: "CTL-051"
+    control: "Route HTTP GET only to metrics, health and a redacted status projection. Refuse the ban-list route."
+    script: "operator-surfaces/monitor-http-routes.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-003"]
+    threats: ["THR-122", "THR-125"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "curl"]
+    cases:
+      - "accepted: metrics"
+      - "accepted: health"
+      - "accepted: redacted status"
+      - "refused: ban list"
+      - "refused: unknown route"
+      - "refused: non-GET request"
+    also_proven_by: null
+
+  - id: "CTL-052"
+    control: "Bound retained HTTP clients, per-request headers and response bytes, and check the age of each connection when serviced."
+    script: "operator-surfaces/http-request-limits.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-003"]
+    threats: ["THR-123"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "curl"]
+    cases:
+      - "accepted: a complete request within the header limit is served"
+      - "refused: HTTP headers beyond 8 KiB"
+      - "refused: an incomplete HTTP header outlives the read deadline"
+      - "refused: a seventeenth incomplete HTTP request is retained"
+    also_proven_by: null
+
+  - id: "CTL-053"
+    control: "Escape control and direction-changing characters when rendering retained matched lines in the client’s table and plain views."
+    script: "operator-surfaces/retained-text-terminal-escaping.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-142"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: retained details include the fixture line"
+      - "refused: raw control or direction change reaches table output"
+      - "refused: raw control or direction change reaches plain output"
+    also_proven_by: null
+
+  - id: "CTL-054"
+    control: "Check a proposed ban against loopback, collected interface addresses and the available SSH peer before sending it."
+    script: "operator-surfaces/preconnect-ban-protection.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-148"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: the client sends an unprotected ban"
+      - "refused: loopback reaches the daemon"
+      - "refused: interface address reaches the daemon"
+      - "refused: SSH peer reaches the daemon"
+      - "refused: network covering the SSH peer reaches the daemon"
+    also_proven_by: null
+
+  - id: "CTL-056"
+    control: "Use a fresh key to label recognized addresses within one bundle and replace recognized private path tokens."
+    script: "operator-surfaces/bundle-label-isolation.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-014"]
+    threats: ["THR-162"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: equal fixture addresses use one label within each bundle"
+      - "refused: a stable cross-bundle label or an unredacted private value"
+    also_proven_by: null
+
+  - id: "CTL-057"
+    control: "Exclusively create named bundle files with owner-only permissions."
+    script: "operator-surfaces/bundle-exclusive-output.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-014"]
+    threats: ["THR-164"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: a complete named bundle is a private regular file"
+      - "refused: an existing bundle is replaced"
+      - "refused: an output symlink is followed or replaced"
+    also_proven_by: null
+
+  - id: "CTL-058"
+    control: "Discard individual firewall items and cursors before exporting the aggregate readback observation."
+    script: "operator-surfaces/bundle-firewall-aggregate.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-014"]
+    threats: ["THR-167"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: privileged inventory contains entries and a cursor"
+      - "refused: support output contains entries or cursors instead of just aggregate evidence"
+    also_proven_by: null
+
+  - id: "CTL-050"
+    control: "Limit query captures and output and release the coordinator lock before rendering captured data."
+    script: "operator-surfaces/history-response-bound.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-110"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: small detailed history page retains a fixture line"
+      - "refused: detailed history exceeds the one-MiB response bound"
+    also_proven_by: null
+
+  - id: "CTL-059"
+    control: "Check state parent and file ownership, take the exclusive state lock, and compare device and inode before accepting the named state. Create new state and backups owner-only."
+    script: "enforcement-storage/state-path-admission.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-200", "THR-212", "THR-220"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: a new state file is owned by the service with mode 0600"
+      - "refused: a writer in another namespace opens the same state"
+      - "refused: startup accepts a group-accessible state file"
+      - "refused: startup accepts a group-writable state parent"
+      - "refused: an unrelated account owns the state file"
+      - "accepted: restored private state reopens"
+      - "refused: startup replaces the legacy state file"
+      - "refused: startup replaces the foreign state file"
+      - "refused: startup replaces the newer state file"
+    also_proven_by: null
+
+  - id: "CTL-060"
+    control: "Commit receipts, selected outcomes and source progress in the store transaction, then acknowledge the source after successful return."
+    script: "enforcement-storage/receipt-checkpoint-restart.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-202"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: one committed failure stays below threshold"
+      - "refused: restart replays the committed failure as a new occurrence"
+      - "accepted: one fresh occurrence completes the original peer threshold"
+      - "refused: a confirmed decision repeats or disappears on restart"
+      - "refused: a SIGKILL restart gives a confirmed decision a new deadline"
+    also_proven_by: null
+
+  - id: "CTL-061"
+    control: "Decode and validate the stored canonical scope and effect fields before using an owner to reconstruct enforcement."
+    script: "enforcement-storage/stored-scope-validation.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-203"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: valid stored scope reconstructs an absent kernel element"
+      - "refused: malformed canonical scope reconstructs kernel protection"
+    also_proven_by: null
+
+  - id: "CTL-028"
+    control: "Release the old owner binding before reacquisition and advance revision so an older ownership transition cannot settle the new one."
+    script: "enforcement-storage/released-owner-reacquisition.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-207"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: nftables releases and then reacquires the same owner"
+      - "accepted: ipset releases and then reacquires the same owner"
+      - "accepted: iptables releases and then reacquires the same owner"
+    also_proven_by: null
+
+  - id: "CTL-030"
+    control: "Repair only recognized invalid absence evidence in an offline, locked state. Check the candidate set and preserve a verified backup before apply."
+    script: "enforcement-storage/offline-effect-repair-admission.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-206"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "setpriv"]
+    cases:
+      - "refused: effect repair runs alongside the live writer"
+      - "accepted: a healthy offline check and apply leave state and backups alone"
+      - "refused: effect repair upgrades or changes an unsupported schema"
+    also_proven_by: null
+
+  - id: "CTL-014"
+    control: "Persist a jail-retirement intent, settle existing work, then retire in bounded pages before a later admission can reuse the jail."
+    script: "enforcement-storage/jail-retirement-ownership.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-207"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: two jails own one shared and one exclusive effect"
+      - "refused: jail retirement removes a sibling owner or retains an exclusive effect"
+      - "accepted: the retired name can later admit a fresh owner"
+    also_proven_by: null
+
+  - id: "CTL-110"
+    control: "Confirmed-history rows are removed once older than history_retention, and per-address retry rows stop at the tracking limit plus the 65,536-ban pool (131,072 rows with the shipped limits), so state growth under address churn levels off below the 262,144-page capacity."
+    script: "enforcement-storage/confirmed-history-retention.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-221"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: both new confirmations are visible within retention"
+      - "accepted: an eligible old confirmation ages out while the live effect remains"
+      - "accepted: cursorless history still returns the retained item after pruning its prefix"
+    also_proven_by: null
+
+  - id: "CTL-024"
+    control: "Reserve space by admission class from used pages and owed work. Pause intake at capacity while settlement and reclamation retain headroom."
+    script: "enforcement-storage/storage-capacity-admission.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-001", "BND-005"]
+    threats: ["THR-015", "THR-216"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "df"]
+    cases:
+      - "accepted: a private database at capacity starts with existing protection"
+      - "refused: new intake uses reserved settlement headroom"
+      - "accepted: unban remains available at the intake ceiling"
+    also_proven_by: null
+
+  - id: "CTL-021"
+    control: "Preserve the current source cursor and required decision anchors while removing consumed record groups inside the owning transaction."
+    script: "enforcement-storage/retained-record-anchors.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-208"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: a confirmed file decision has a retained record anchor"
+      - "refused: pruning removes a live anchor or leaves the checkpoint at an old group"
+      - "accepted: restart keeps the new checkpoint and resumes subsequent detection"
+    also_proven_by: null
+
+  - id: "CTL-017"
+    control: "Raise the soft descriptor limit up to the lesser of the hard and product limits. Compare the estimated jail workload against admitted capacity."
+    script: "supply-config-migration/descriptor-admission.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-013"]
+    threats: ["THR-267"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: startup raises the soft limit to the configured ceiling"
+      - "accepted: the hard service limit caps the configured ceiling"
+      - "refused: startup admits a plan above its descriptor ceiling"
+    also_proven_by: null
+
+  - id: "CTL-067"
+    control: "Attribute signal-triggered reload to the kernel-supplied sender UID when writing the reload audit event."
+    script: "supply-config-migration/signal-reload-uid.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-013"]
+    threats: ["THR-265"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: SIGHUP audit identifies the non-root sender"
+    also_proven_by: null
+
+  - id: "CTL-064"
+    control: "Reject time below the durable receipt floor at startup and block time-dependent work when the sampled clock is uncertain."
+    script: "supply-config-migration/receipt-clock-startup-floor.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-013"]
+    threats: ["THR-261"]
+    needs: ["root", "ruby", "fail2zig executable", "sqlite3", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: current wall time admits a file receipt"
+      - "refused: startup accepts wall time below the saved receipt floor"
+    also_proven_by: null
+
+  - id: "CTL-075"
+    control: "Commit the policy generation and its integrity-sensitive changes before publishing accepted in-memory settings."
+    script: "supply-config-migration/policy-reload-publication.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004"]
+    threats: ["THR-331"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "journalctl", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: a valid change publishes and reopens its effective policy"
+      - "accepted: reloading the same policy returns noop and keeps the generation"
+      - "refused: a restart-only edit replaces the running generation or ban"
+      - "refused: an invalid reload publishes proposed settings"
+      - "refused: a stopped-time retry edit opens the saved generation"
+    also_proven_by: null
+
+  - id: "CTL-076"
+    control: "Reject startup collisions among the checked database, sidecar, socket and watched paths using path and existing-object identity."
+    script: "supply-config-migration/runtime-path-collisions.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004"]
+    threats: ["THR-334"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "journalctl"]
+    cases:
+      - "accepted: distinct paths start with healthy storage"
+      - "refused: socket equals state"
+      - "refused: socket equals state sidecar"
+      - "refused: watched path aliases the state inode"
+      - "refused: a symlink aliases state and socket"
+      - "refused: a symlink aliases sidecar and socket"
+      - "refused: a symlink aliases state and log target"
+      - "refused: a symlink aliases sidecar and log target"
+      - "refused: a symlink aliases socket and log target"
+    also_proven_by: null
+
+  - id: "CTL-116"
+    control: "With an enforcing jail and no usable firewall backend the daemon refuses to start, unless on_no_backend is log-only, which runs DEGRADED and says so; an explicit backend or the backend recorded for auto is never replaced by another."
+    script: "supply-config-migration/backend-admission-policy.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-006"]
+    threats: ["THR-356", "THR-357"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: a usable explicitly selected backend starts"
+      - "refused: forced unusable ipset never falls back to usable nftables"
+      - "refused: unusable enforcing backends refuse without creating state or socket"
+      - "accepted: explicit log-only fallback reports degraded operation"
+      - "refused: auto replaces an unavailable recorded iptables backend"
+    also_proven_by: null
+
+  - id: "CTL-117"
+    control: "Every admin mutation carries a request id; a repeated id is answered with the outcome recorded for it (applied, partial or uncertain) and is not applied again, and a stale expected revision is refused."
+    script: "operator-surfaces/admin-request-replay.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-358"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: first admin request applies one owner"
+      - "refused: replay repeats a previously applied mutation"
+      - "refused: a fresh request uses a stale expected revision"
+      - "refused: an outcome-write failure applies or consumes the request"
+      - "accepted: a recorded partial disable survives restart and finishes under the same id"
+    also_proven_by: null
+
+  - id: "CTL-118"
+    control: "The daemon serves its admin socket only while the socket's directory is owned by root or the service user and is open to no one else; otherwise it refuses to serve and logs why."
+    script: "operator-surfaces/socket-directory-admission.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-359"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "setpriv", "curl"]
+    cases:
+      - "refused: the daemon serves in a world-open socket directory"
+      - "refused: the daemon serves in a foreign-owned socket directory"
+      - "accepted: after directory restoration the daemon serves again"
+      - "refused: opening a running socket directory leaves new accepts and readiness available"
+      - "accepted: restoring the directory recovers socket admission without restart"
+    also_proven_by: null
+
+  - id: "CTL-119"
+    control: "A scope owned by more than one jail is one kernel rule. Releasing one owner keeps the remaining owner's rule and deadline. Releasing the last owner waits for kernel readback."
+    script: "enforcement-storage/shared-firewall-owners.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-361"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: a network ban lists and reads back as the canonical CIDR"
+      - "refused: nftables releasing one owner changes the remaining finite protection"
+      - "refused: nftables releasing one owner changes the remaining permanent protection"
+      - "refused: ipset releasing one owner changes the remaining finite protection"
+      - "refused: ipset releasing one owner changes the remaining permanent protection"
+      - "refused: iptables releasing one owner changes the remaining finite protection"
+      - "refused: iptables releasing one owner changes the remaining permanent protection"
+    also_proven_by: null
+
+  - id: "CTL-036"
+    control: "A polled source yields so another jail can reach a decision while one input stays busy."
+    script: "ingestion-detection/jail-flood-isolation.rb"
+    area: "ingestion-detection"
+    boundaries: ["BND-001", "BND-007"]
+    threats: ["THR-014", "THR-023"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: a second jail bans a peer during a sustained file flood"
+    also_proven_by: null
+
+  - id: "CTL-013"
+    control: "Retry admission preserves live bans while admitting a new tracked subject or reporting retryable backpressure."
+    script: "enforcement-storage/tracking-pool-admission.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-001"]
+    threats: ["THR-008"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: tracking capacity admits a new peer without evicting existing bans"
+    also_proven_by: null
+
+  - id: "CTL-007"
+    also_covers: ["CTL-014", "CTL-021", "CTL-060", "CTL-075"]
+    control: "After interruption the observed decisions, firewall owners, effective policy and retirement state agree with durable recovery."
+    script: "enforcement-storage/crash-campaign.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-004", "BND-005"]
+    threats: ["THR-202", "THR-207", "THR-208", "THR-213", "THR-331"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "journalctl"]
+    cases:
+      - "refused: crash and restart lose or replay a decision or publish a mixed policy"
+    also_proven_by: null
+
+  - id: "CTL-069"
+    control: "Compare each staged payload with its expected SHA-256 digest before installation."
+    script: "supply-config-migration/installer-payload-checksums.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-302"]
+    needs: ["root", "ruby", "bash", "scripts/install.sh"]
+    cases:
+      - "accepted: matching staged payloads pass manifest verification"
+      - "refused: a staged component has a different digest"
+      - "refused: manifest has a missing entry for the staged asset"
+      - "refused: manifest has a duplicate entry for the staged asset"
+    also_proven_by: null
+
+  - id: "CTL-072"
+    control: "Select a packaged architecture explicitly and stop before acquisition when the host architecture is unsupported."
+    script: "supply-config-migration/installer-architecture-selection.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-312"]
+    needs: ["root", "ruby", "bash", "scripts/install.sh"]
+    cases:
+      - "accepted: x86_64 fetches only its packaged executable"
+      - "accepted: aarch64 fetches only its packaged executable"
+      - "refused: an unsupported architecture starts acquiring files"
+    also_proven_by: null
+
+  - id: "CTL-018"
+    control: "Report custom runtime paths and the service-manager permissions they require."
+    script: "supply-config-migration/installer-custom-runtime-paths.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-313"]
+    needs: ["root", "ruby", "bash", "scripts/install.sh", "fail2zig executable", "systemd", "journalctl", "fail2zig service account"]
+    cases:
+      - "accepted: custom state and socket parents appear in the required unit grant"
+      - "refused: a strict unit starts without grants for custom parents"
+      - "accepted: unit grants allow the configured runtime paths"
+    also_proven_by: null
+
+  - id: "CTL-074"
+    control: "Open rule and ignore inputs under descriptor checks and bound their contents. Apply the zone loader’s ownership, type and size checks to its selected directory chain and file."
+    script: "supply-config-migration/trusted-config-dependencies.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004"]
+    threats: ["THR-328"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: owned rule and ignore files admit detection"
+      - "refused: a group-writable rule file is admitted"
+      - "refused: a group-writable ignore file is admitted"
+      - "refused: a rule document larger than 4096 bytes is admitted"
+    also_proven_by: null
+
+  - id: "CTL-077"
+    control: "Open the source store read-only and create an owner-only bounded SQLite snapshot under a checked private staging directory."
+    script: "supply-config-migration/migration-snapshot-privacy.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-345","THR-346"]
+    needs: ["root", "ruby", "fail2zig executable", "sqlite3"]
+    cases:
+      - "accepted: snapshot preserves committed source rows and restricts output mode"
+      - "refused: snapshot accepts a staging directory open to its group"
+      - "accepted: snapshot includes committed rows still in the source WAL"
+      - "refused: snapshot publishes an image of an unsupported source schema"
+    also_proven_by: null
+
+  - id: "CTL-078"
+    control: "Validate plan content and the covered fingerprints, bind resumed operations to the saved plan digest and record completed run steps."
+    script: "supply-config-migration/migration-plan-fingerprints.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-353","THR-344"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "setpriv"]
+    cases:
+      - "accepted: inspecting a supported source succeeds repeatedly without touching its files"
+      - "refused: inspect accepts incomplete command arguments"
+      - "accepted: a plan matching the source configuration validates"
+      - "refused: a reset-replay plan without a replay window passes validation"
+      - "refused: a covered filter added after planning is accepted"
+      - "refused: changed plan content retains the original fingerprint"
+      - "accepted: an offline resume reuses its stage and rejects a different plan"
+    also_proven_by: null
+
+  - id: "CTL-070"
+    control: "Check visible state users, validate state file access and require the expected lock before upgrading an existing native store."
+    script: "supply-config-migration/installer-native-state-admission.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-012"]
+    threats: ["THR-307"]
+    needs: ["root", "ruby", "bash", "scripts/install.sh", "fail2zig executable", "systemd", "ip", "nft"]
+    cases:
+      - "accepted: the installer recognizes private offline native state"
+      - "refused: the installer accepts a symbolic link as native state"
+    also_proven_by: null
+
+  - id: "CTL-079"
+    control: "Classify supported source actions, stage typed owners and require an authorized run activation before those owners become live."
+    script: "supply-config-migration/migration-activation-gate.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-348", "THR-347"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "ip", "nft", "sqlite3", "setpriv"]
+    cases:
+      - "refused: offline staging installs effects without an authorized destination"
+      - "accepted: resuming the staged run activates the fixture owners"
+      - "refused: a running log-only destination activates staged owners"
+    also_proven_by: null
+
+  - id: "CTL-080"
+    control: "Release only run-owned enforcement after source restoration and the operator’s protection confirmation, preserving superseding claims."
+    script: "supply-config-migration/migration-rollback-confirmation.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-011"]
+    threats: ["THR-348"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "ip", "nft", "iptables", "sqlite3", "setpriv"]
+    cases:
+      - "accepted: offline source restoration leaves destination effects installed"
+      - "refused: release proceeds without verified live source protection"
+      - "accepted: verified iptables rollback preserves a superseding manual owner"
+      - "accepted: iptables ban, reload, unban and disable retain their confirmed kernel meaning"
+    also_proven_by: null
+
+  - id: "CTL-120"
+    control: "Each backend hooks its drop for banned addresses on the input path of the daemon's network namespace for both address families, so a confirmed ban refuses the peer's new connections and its removal restores them."
+    script: "enforcement-storage/traffic-enforcement.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-362"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "ip6tables"]
+    cases:
+      - "accepted: before any ban both IPv4 sources connect on nftables"
+      - "refused: a confirmed nftables ban lets the banned IPv4 source connect"
+      - "accepted: while 192.0.2.142 is banned on nftables, 192.0.2.143 still connects"
+      - "accepted: unban on nftables lets the IPv4 source connect again"
+      - "accepted: before any ban both IPv6 sources connect on nftables"
+      - "refused: a confirmed nftables ban lets the banned IPv6 source connect"
+      - "accepted: while 2001:db8::142 is banned on nftables, 2001:db8::143 still connects"
+      - "accepted: unban on nftables lets the IPv6 source connect again"
+      - "accepted: before any ban both IPv4 sources connect on ipset"
+      - "refused: a confirmed ipset ban lets the banned IPv4 source connect"
+      - "accepted: while 192.0.2.142 is banned on ipset, 192.0.2.143 still connects"
+      - "accepted: unban on ipset lets the IPv4 source connect again"
+      - "accepted: before any ban both IPv6 sources connect on ipset"
+      - "refused: a confirmed ipset ban lets the banned IPv6 source connect"
+      - "accepted: while 2001:db8::142 is banned on ipset, 2001:db8::143 still connects"
+      - "accepted: unban on ipset lets the IPv6 source connect again"
+      - "accepted: before any ban both IPv4 sources connect on iptables"
+      - "refused: a confirmed iptables ban lets the banned IPv4 source connect"
+      - "accepted: while 192.0.2.142 is banned on iptables, 192.0.2.143 still connects"
+      - "accepted: unban on iptables lets the IPv4 source connect again"
+      - "accepted: before any ban both IPv6 sources connect on iptables"
+      - "refused: a confirmed iptables ban lets the banned IPv6 source connect"
+      - "accepted: while 2001:db8::142 is banned on iptables, 2001:db8::143 still connects"
+      - "accepted: unban on iptables lets the IPv6 source connect again"
+      - "refused: with 210 offenders arriving at 4 per second, a ban takes over 10 seconds to reach the kernel or health drops"
+    also_proven_by: null

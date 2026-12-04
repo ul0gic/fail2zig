@@ -1,0 +1,683 @@
+---
+import BaseLayout from '@/layouts/BaseLayout.astro';
+import { pageSchema } from '@/lib/page-schema';
+import { ENGINE_VERSION } from '@/lib/version';
+
+const title = 'Why fail2zig · design choices and tradeoffs';
+const description =
+  'Consider fail2zig for static deployment, compiled filters, direct nftables control and persistent ban state. Review the tradeoffs and migration requirements.';
+const { page, breadcrumbs } = pageSchema(new URL('/why/', Astro.site ?? Astro.url), title, description);
+const choices = [
+  {
+    name: 'Deployment',
+    title: 'One executable to install and update.',
+    benefit:
+      'The daemon, administration and migration tools ship in one static binary. You do not need a Python runtime or a separate database server.',
+    tradeoff:
+      'SQLite and musl are included in the binary. Updating those components means updating fail2zig. Journal input still uses journalctl; iptables and ipset backends need their host tools.',
+    href: '/docs/architecture/zero-dependencies',
+    link: 'Deployment dependencies',
+  },
+  {
+    name: 'Matching',
+    title: 'Filters with a defined set of operations.',
+    benefit:
+      'Built-in filters compile into matching functions. Custom JSON rules support documented patterns, and offline testing lets you check them against sample logs.',
+    tradeoff:
+      'Built-in filter changes require a new build. Arbitrary fail2ban regexes, Python extensions and shell actions do not carry over.',
+    href: '/docs/reference/filters',
+    link: 'Supported filters and rules',
+  },
+  {
+    name: 'Firewall',
+    title: 'Talk directly to nftables.',
+    benefit:
+      'The nftables backend sends structured messages to the Linux kernel. Installing a ban requires neither a shell-action template nor the nft executable.',
+    tradeoff:
+      'Firewall operations are limited to the supported backends and scopes. Custom actions need an alternative, and host INPUT rules do not also protect Docker’s forwarded traffic.',
+    href: '/docs/architecture/netlink-interop',
+    link: 'Firewall backends and scope',
+  },
+  {
+    name: 'Recovery',
+    title: 'Keep ban deadlines through a restart.',
+    benefit:
+      'SQLite stores log positions, pending work, ban deadlines and history. Restarting restores unexpired bans with their original deadlines.',
+    tradeoff:
+      'The state file needs persistent storage, correct permissions and coherent backups. Unusable state prevents startup; a storage failure pauses affected log processing.',
+    href: '/docs/architecture/memory-model',
+    link: 'State and recovery',
+  },
+];
+const installationUrl = `https://github.com/ul0gic/fail2zig/blob/v${ENGINE_VERSION}/docs/operations/installation.md`;
+---
+
+<BaseLayout title={title} description={description} activeNav="/why" jsonLd={[page, breadcrumbs]}>
+  <div class="why-page">
+    <header class="why-hero">
+      <div class="why-wrap">
+        <p class="eyebrow-label">Why fail2zig</p>
+        <h1>The jail model,<br><span>built in Zig.</span></h1>
+        <div class="hero-bottom">
+          <p class="intro">
+            fail2zig keeps familiar concepts from fail2ban: jails, filters, retry thresholds and ban durations. It
+            implements them in a static executable with compiled matchers and SQLite state.
+          </p>
+          <div class="compatibility-summary">
+            <strong>Familiar concepts. Different configuration.</strong>
+            <p>
+              fail2zig uses TOML and its own filters. Migration tools help you inspect what transfers before switching.
+            </p>
+            <a class="why-link" href="#tradeoffs-title">Check the migration steps <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+        <nav class="section-nav" aria-label="Why fail2zig sections">
+          <a href="#security-decisions">Design choices <span aria-hidden="true">↓</span></a
+          ><a href="#protection-title">Failure behavior <span aria-hidden="true">↓</span></a
+          ><a href="#model-title">Security limits <span aria-hidden="true">↓</span></a>
+        </nav>
+      </div>
+    </header>
+
+    <section class="why-section" id="security-decisions" aria-labelledby="decisions-title">
+      <div class="why-wrap">
+        <div class="section-heading">
+          <p class="eyebrow-label">Design choices</p>
+          <h2 id="decisions-title">What these choices mean for your server.</h2>
+          <p class="comparison-intro">
+            Compared with fail2ban’s Python regex filters and configurable shell actions, fail2zig uses compiled
+            matchers, bounded JSON rules and native firewall operations. Its nftables backend talks directly to the
+            kernel. That removes a Python runtime and shell action templates from this path, with fewer extension
+            options.
+            <a class="why-link" href="/threat-model#security-differences"
+              >Compare the security design <span aria-hidden="true">→</span></a
+            >
+          </p>
+        </div>
+        <div class="decision-list">
+          {choices.map((choice) => (
+            <article class="decision">
+              <header>
+                <p class="choice-label">{choice.name}</p>
+                <h3>{choice.title}</h3>
+                <a class="why-link" href={choice.href}>
+                  {choice.link}
+                  <span aria-hidden="true">→</span>
+                </a>
+              </header>
+              <dl class="decision-detail">
+                <div>
+                  <dt>What you get</dt>
+                  <dd>{choice.benefit}</dd>
+                </div>
+                <div>
+                  <dt>What to account for</dt>
+                  <dd>{choice.tradeoff}</dd>
+                </div>
+              </dl>
+            </article>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="why-section raised-section" aria-labelledby="protection-title">
+      <div class="why-wrap failure-layout">
+        <div>
+          <p class="eyebrow-label">Failure behavior</p>
+          <h2 id="protection-title">See when enforcement needs attention.</h2>
+          <p class="section-lede">
+            Source health, storage failures and uncertain firewall changes appear in the daemon’s status. A running
+            process alone does not establish that bans are working.
+          </p>
+          <a class="why-link" href="/features#inspect-title"
+            >Commands for daily checks <span aria-hidden="true">→</span></a
+          >
+        </div>
+        <div class="failure-panel">
+          <p class="panel-label">When something goes wrong</p>
+          <dl>
+            <div>
+              <dt>No usable firewall backend</dt>
+              <dd>
+                Startup fails by default when enforcement is required. An explicitly configured log-only fallback
+                reports degraded operation.
+              </dd>
+            </div>
+            <div>
+              <dt>Required storage fails</dt>
+              <dd>Affected log processing pauses and existing bans are retained. Status reports the cause.</dd>
+            </div>
+            <div>
+              <dt>A firewall change is uncertain</dt>
+              <dd>The result remains marked as uncertain instead of being reported as an installed ban.</dd>
+            </div>
+          </dl>
+          <p class="panel-note">
+            Verify packet blocking from a controlled external connection. Status and firewall inspection do not test the
+            complete network path.
+          </p>
+          <a class="why-link" href="/docs/guides/migration-from-fail2ban#verify-protection"
+            >Verify enforcement <span aria-hidden="true">→</span></a
+          >
+        </div>
+      </div>
+    </section>
+
+    <section class="why-section" aria-labelledby="model-title">
+      <div class="why-wrap security-layout">
+        <div>
+          <p class="eyebrow-label">Security limits</p>
+          <h2 id="model-title">A static binary still needs a trusted host.</h2>
+          <p class="section-lede">
+            The kernel, service logs, configuration and state storage remain part of the security boundary. Zig’s
+            runtime checks do not prove memory safety for the whole process, including embedded SQLite C.
+          </p>
+          <div class="security-links">
+            <a class="why-link" href="/threat-model">Read the threat model <span aria-hidden="true">→</span></a
+            ><a class="why-link" href="/docs/architecture/trusted-computing-base"
+              >Code and host dependencies <span aria-hidden="true">→</span></a
+            >
+          </div>
+          <p class="model-note">
+            The threat model documents design analysis and remaining risks; it is not an independent security audit.
+          </p>
+        </div>
+        <ul class="security-notes">
+          <li>
+            <h3>Protect the logs and configuration</h3>
+            <p>
+              A compromised service can forge authoritative log entries and cause false bans. Restrict access to the
+              binary, configuration and state directory.
+            </p>
+          </li>
+          <li>
+            <h3>Account for daemon privileges</h3>
+            <p>
+              The HTTP listener shares the daemon’s privileges. Disable HTTP monitoring when unused; socket
+              administration remains available.
+            </p>
+          </li>
+          <li>
+            <h3>Keep other defenses in place</h3>
+            <p>
+              Log-based bans complement secure authentication, updates and firewall policy. They do not provide
+              volumetric DDoS protection or inspect web request bodies.
+            </p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="why-section raised-section" aria-labelledby="tradeoffs-title">
+      <div class="why-wrap">
+        <div class="section-heading">
+          <p class="eyebrow-label">Before switching</p>
+          <h2 id="tradeoffs-title">Check the fit with your existing setup.</h2>
+          <p class="section-lede">
+            A matching filter name does not guarantee the same detection behavior. Keep your current setup available
+            while you compare.
+          </p>
+        </div>
+        <ol class="evaluation-steps">
+          <li>
+            <span class="step-number" aria-hidden="true">01</span>
+            <h3>Check your log formats</h3>
+            <p>
+              Find the filter for each service and test representative log lines. Confirm the source and timestamp
+              settings.
+            </p>
+            <a class="why-link" href="/integrations">Browse integrations <span aria-hidden="true">→</span></a>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">02</span>
+            <h3>Review migration differences</h3>
+            <p>
+              Inspect existing fail2ban jails. Resolve unsupported filters and actions; partial matches and journal
+              cursors do not transfer.
+            </p>
+            <a class="why-link" href="/docs/guides/migration-from-fail2ban"
+              >Migration guide <span aria-hidden="true">→</span></a
+            >
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">03</span>
+            <h3>Observe, then enforce</h3>
+            <p>
+              Compare decisions in log-only mode. Follow the migration guide to switch enforcement and check that bans
+              block the intended traffic.
+            </p>
+            <a class="why-link" href="/docs/guides/migration-from-fail2ban#verify-protection"
+              >Verification steps <span aria-hidden="true">→</span></a
+            >
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="why-close" aria-labelledby="evaluate-title">
+      <div class="why-wrap close-layout">
+        <div>
+          <p class="eyebrow-label">Get started</p>
+          <h2 id="evaluate-title">Try it with your server’s logs.</h2>
+          <p>Follow the installation guide, or review the migration steps for your existing fail2ban setup.</p>
+        </div>
+        <div class="close-actions">
+          <a class="why-button primary" href={installationUrl}>Installation guide <span aria-hidden="true">↗</span></a
+          ><a class="why-button" href="/docs/guides/migration-from-fail2ban"
+            >Migration guide <span aria-hidden="true">→</span></a
+          ><a class="why-link source-link" href="https://github.com/ul0gic/fail2zig"
+            >Review the source <span aria-hidden="true">↗</span></a
+          >
+        </div>
+      </div>
+    </section>
+  </div>
+</BaseLayout>
+
+<style>
+.comparison-intro {
+  max-width: 84ch;
+  margin-top: var(--space-6);
+  color: var(--fg-body);
+  font-size: var(--text-lg);
+  line-height: 1.7;
+}
+.comparison-intro .why-link {
+  display: flex;
+  width: fit-content;
+  margin-top: var(--space-4);
+}
+.why-page {
+  font-size: var(--text-base);
+  line-height: 1.65;
+}
+.why-wrap {
+  max-width: 1280px;
+  padding-inline: var(--space-8);
+  margin-inline: auto;
+}
+.why-page :is(h1, h2, h3, p, dl, dd) {
+  margin: 0;
+}
+.why-page p {
+  color: var(--fg-body);
+}
+.why-page :is(section, h2) {
+  scroll-margin-top: 96px;
+}
+.why-page a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}
+.why-page h2 {
+  font-size: var(--text-display-3);
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+  max-width: 30ch;
+}
+.why-page h3 {
+  font-size: var(--text-2xl);
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+}
+.why-page .eyebrow-label {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  margin-bottom: var(--space-4);
+}
+.why-hero {
+  padding-top: var(--space-16);
+  border-bottom: 1px solid var(--line-strong);
+}
+.why-hero h1 {
+  font-size: var(--text-display-1);
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+.why-hero h1 span {
+  color: var(--accent);
+}
+.hero-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+  gap: var(--space-16);
+  margin-top: var(--space-8);
+  align-items: start;
+}
+.intro {
+  font-size: var(--text-xl);
+  max-width: 55ch;
+}
+.compatibility-summary {
+  border-left: 2px solid var(--accent);
+  padding-left: var(--space-6);
+}
+.compatibility-summary strong {
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.compatibility-summary p {
+  margin-top: var(--space-2);
+  font-size: var(--text-base);
+}
+.why-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  font-size: var(--text-base);
+  font-weight: 500;
+  margin-top: var(--space-5);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 5px;
+}
+.why-link span {
+  color: var(--accent);
+}
+.why-link:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+.section-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-8);
+  padding-block: var(--space-5);
+  margin-top: var(--space-10);
+  border-top: 1px solid var(--line);
+}
+.section-nav a {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  padding-block: var(--space-2);
+  font-size: var(--text-base);
+}
+.section-nav span,
+.section-nav a:hover {
+  color: var(--accent);
+}
+.why-section {
+  padding-block: var(--space-20);
+}
+.section-heading {
+  margin-bottom: var(--space-10);
+}
+.section-lede {
+  margin-top: var(--space-5) !important;
+  max-width: 62ch;
+}
+.decision-list {
+  border-top: 2px solid var(--accent);
+}
+.decision {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: var(--space-16);
+  padding-block: var(--space-8);
+  border-bottom: 1px solid var(--line-strong);
+}
+.why-page .choice-label {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  margin-bottom: var(--space-3);
+}
+.decision h3 {
+  max-width: 25ch;
+}
+.decision-detail {
+  display: grid;
+  gap: var(--space-5);
+}
+.decision-detail dt {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--fg);
+  margin-bottom: var(--space-1-5);
+}
+.decision-detail dd {
+  color: var(--fg-body);
+}
+.decision-detail > div:last-child {
+  padding: var(--space-4) var(--space-5);
+  border-left: 2px solid var(--line-strong);
+  background: var(--bg-elev);
+}
+.raised-section {
+  background: var(--bg-elev);
+  border-block: 1px solid var(--line);
+}
+.failure-layout,
+.security-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-16);
+  align-items: start;
+}
+.failure-panel {
+  padding: var(--space-8);
+  background: var(--bg-band);
+  border: 1px solid var(--line-strong);
+  border-top: 3px solid var(--accent);
+}
+.why-page .panel-label {
+  font-size: var(--text-xs);
+  color: var(--accent);
+  font-weight: 600;
+  padding-bottom: var(--space-5);
+}
+.failure-panel dl > div {
+  border-top: 1px solid var(--line);
+  padding-block: var(--space-5);
+}
+.failure-panel dt {
+  font-size: var(--text-lg);
+  font-weight: 500;
+  margin-bottom: var(--space-2);
+}
+.failure-panel dd {
+  font-size: var(--text-base);
+  color: var(--fg-body);
+}
+.panel-note {
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--line);
+  font-size: var(--text-sm);
+}
+.security-notes {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.security-notes li {
+  border-top: 1px solid var(--line-strong);
+  padding-block: var(--space-6);
+}
+.security-notes li:first-child {
+  border-top: 2px solid var(--accent);
+}
+.security-notes li:last-child {
+  padding-bottom: 0;
+}
+.security-notes h3 {
+  font-size: var(--text-xl);
+}
+.security-notes p {
+  margin-top: var(--space-3);
+}
+.security-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-6);
+}
+.model-note {
+  font-size: var(--text-sm);
+  margin-top: var(--space-6) !important;
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--line);
+}
+.evaluation-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-10);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.evaluation-steps li {
+  padding-top: var(--space-5);
+  border-top: 2px solid var(--accent);
+}
+.step-number {
+  display: block;
+  color: var(--accent);
+  font: var(--text-xs) / 1.5 var(--mono);
+  margin-bottom: var(--space-4);
+}
+.evaluation-steps h3 {
+  font-size: var(--text-xl);
+}
+.evaluation-steps p {
+  margin-top: var(--space-3);
+}
+.why-close {
+  padding-block: var(--space-16);
+  background: var(--bg-band);
+}
+.close-layout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10);
+}
+.close-layout p:not(.eyebrow-label) {
+  margin-top: var(--space-4);
+  max-width: 58ch;
+}
+.close-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  max-width: 450px;
+}
+.why-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  min-height: 48px;
+  padding: var(--space-3) var(--space-5);
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.why-button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--nav-bg);
+  font-weight: 600;
+}
+.why-button:hover {
+  border-color: var(--fg);
+}
+.why-button.primary:hover {
+  background: var(--fg);
+}
+.source-link {
+  margin-top: var(--space-1);
+}
+@media (max-width: 1100px) {
+  .hero-bottom,
+  .decision,
+  .failure-layout,
+  .security-layout {
+    gap: var(--space-10);
+  }
+  .close-layout {
+    flex-direction: column;
+    align-items: start;
+    gap: var(--space-8);
+  }
+  .close-actions {
+    max-width: none;
+  }
+  .source-link {
+    align-self: center;
+    margin: 0 0 0 var(--space-2);
+  }
+}
+@media (max-width: 800px) {
+  .why-hero {
+    padding-top: var(--space-12);
+  }
+  .why-section {
+    padding-block: var(--space-12);
+  }
+  .hero-bottom,
+  .failure-layout,
+  .security-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-8);
+  }
+  .hero-bottom .intro {
+    font-size: var(--text-lg);
+  }
+  .compatibility-summary {
+    max-width: 62ch;
+  }
+  .decision {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-6);
+  }
+  .decision h3 {
+    max-width: none;
+  }
+  .evaluation-steps {
+    gap: var(--space-6);
+  }
+}
+@media (max-width: 540px) {
+  .why-wrap {
+    padding-inline: var(--space-5);
+  }
+  .why-hero h1 {
+    font-size: var(--text-display-2);
+  }
+  .section-nav {
+    gap: var(--space-1) var(--space-6);
+  }
+  .section-nav a {
+    font-size: var(--text-sm);
+  }
+  .failure-panel {
+    padding: var(--space-6) var(--space-5);
+  }
+  .evaluation-steps {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-8);
+  }
+  .evaluation-steps li {
+    position: relative;
+    padding-left: var(--space-10);
+  }
+  .step-number {
+    position: absolute;
+    left: 0;
+    top: 23px;
+  }
+  .close-actions,
+  .why-button {
+    width: 100%;
+  }
+  .source-link {
+    margin: var(--space-2) 0 0;
+  }
+  .why-close {
+    padding-block: var(--space-12);
+  }
+}
+</style>

@@ -43,13 +43,18 @@ pub const Stored = struct {
             },
             .rejected => |r| blk: {
                 if (r.receipt) |observed| if (observed.us != receipt.us) return error.InvalidNativeTime;
-                break :blk .{ .kind = switch (r.reason) {
-                    .missing => .missing,
-                    .malformed => .malformed,
-                    .out_of_range => .range,
-                    .unsupported_precision => .precision,
-                    .future => .future,
-                }, .original_us = if (r.original) |original| original.us else null, .inferred_year = r.inferred_year };
+                break :blk .{
+                    .kind = switch (r.reason) {
+                        .missing => .missing,
+                        // Why: An oversized record has no parsed timestamp; its record disposition carries the framing reason.
+                        .malformed, .oversized => .malformed,
+                        .out_of_range => .range,
+                        .unsupported_precision => .precision,
+                        .future => .future,
+                    },
+                    .original_us = if (r.original) |original| original.us else null,
+                    .inferred_year = r.inferred_year,
+                };
             },
         };
         _ = try stored.outcome(receipt);

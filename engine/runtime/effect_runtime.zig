@@ -35,8 +35,9 @@ pub fn propagateFirewall(comptime T: type, cause: firewall.Error) firewall.Error
 pub fn transientReadback(cause: anyerror) bool {
     return cause == error.Changed or cause == error.DumpInterrupted or cause == error.Timeout or cause == error.Incomplete;
 }
+// Why: The runtime re-installs a lost table by itself, so status and publication treat it as recovering, like a transient readback.
 pub fn transientCause(cause: anyerror) bool {
-    return transientReadback(cause);
+    return transientReadback(cause) or cause == error.InstallationLost;
 }
 const max_readback_wait_turns: u16 = 255;
 // Why: With events subscribed, an audit starts this long before the verify interval ends, so a dump at the ceiling finishes inside it.
@@ -161,8 +162,6 @@ pub const Manager = struct {
     events_healthy: bool = false,
     events_dirty: bool = false,
     last_generation: ?u32 = null,
-    own_ports: [64]u32 = @as([64]u32, @splat(0)),
-    own_port_cursor: u8 = 0,
     view_revision: u64 = 0,
     last_readback_wall_us: ?i64 = null,
     legacy_targets_attempted: ?[32]u8 = null,
@@ -420,6 +419,7 @@ pub const Manager = struct {
     }
     fn stepInner(self: *Manager, bindings: []const Binding) !Step {
         return stepInnerUnguarded(self, bindings) catch |failure| {
+            if (failure == error.InstallationLost) return self.installationLost();
             if (!transientReadback(failure)) std.log.warn("native: effect runtime stopped at cursor {d} of {d}: {s}", .{ self.cursor, self.count, @errorName(failure) });
             self.dropInventory();
             self.status.ready = false;
@@ -660,7 +660,6 @@ pub const Manager = struct {
             if (!self.events_subscribed) self.dropInventory();
             return .{ .wait = self.waitDue() };
         }
-        if (comptime build_options.diag) self.store.diagKernelCheck(held.snapshot.entries.len, held.start_us, held.end_us);
         self.status = .{ .ready = true, .confirmed = self.status.confirmed };
         self.last_verified_ns = self.monotonic(self.monotonic_context);
         if (comptime build_options.diag) diag_mod.verified();
@@ -696,6 +695,7 @@ pub const Manager = struct {
     pub const evaluateInventory = EffectInventoryMethods.evaluateInventory;
     pub const readback = EffectInventoryMethods.readback;
     pub const unownedElementSeen = EffectInventoryMethods.unownedElementSeen;
+    pub const installationLost = EffectInventoryMethods.installationLost;
 
     const EffectRetirementMethods = @import("effect_retirement.zig").Methods(@This());
     pub const reconcileJailRetirement = EffectRetirementMethods.reconcileJailRetirement;
@@ -743,8 +743,6 @@ pub const Manager = struct {
     const EffectEventsMethods = @import("effect_events.zig").Methods(@This());
     pub const drainEvents = EffectEventsMethods.drainEvents;
     pub const discardEvents = EffectEventsMethods.discardEvents;
-    pub const rememberOwnPort = EffectEventsMethods.rememberOwnPort;
-    pub const ownPort = EffectEventsMethods.ownPort;
     pub const loseEvents = EffectEventsMethods.loseEvents;
 };
 

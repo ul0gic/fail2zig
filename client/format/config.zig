@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Renders the daemon's effective configuration as JSON, plain key lines or a global summary and jail table.
-// Holds: Configuration strings, jail names and lists print as the daemon sent them; no field in this file passes through renderDiagnostic.
+// Holds: Configuration strings, jail names and lists pass through writeEscaped or renderDiagnostic; JSON output is the daemon's payload.
 
 const std = @import("std");
+const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
+const renderDiagnostic = @import("shared.zig").renderDiagnostic;
+const writeEscaped = @import("shared.zig").writeEscaped;
 const OutputFormat = @import("shared.zig").OutputFormat;
 const Color = @import("shared.zig").Color;
 const repeatChar = @import("shared.zig").repeatChar;
@@ -101,17 +104,21 @@ fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !voi
         try writer.writeAll("(paths and addresses redacted for monitor access)\n");
         try color.off(writer);
     }
-    try writer.print("  generation       {s}\n", .{c.generation orelse "-"});
+    try writeGlobalRow(writer, "  generation       ", c.generation);
     if (c.global) |g| {
-        try writer.print("  log_level        {s}\n", .{g.log_level orelse "-"});
-        try writer.print("  firewall         {s}\n", .{g.firewall orelse "-"});
+        try writeGlobalRow(writer, "  log_level        ", g.log_level);
+        try writeGlobalRow(writer, "  firewall         ", g.firewall);
         try writer.print("  metrics          {s}", .{boolStr(g.metrics_enabled)});
-        if (g.metrics_enabled orelse false) try writer.print(" ({s}:{d})", .{ g.metrics_bind orelse "-", g.metrics_port orelse 0 });
+        if (g.metrics_enabled orelse false) {
+            try writer.writeAll(" (");
+            try writeEscaped(writer, g.metrics_bind orelse "-");
+            try writer.print(":{d})", .{g.metrics_port orelse 0});
+        }
         try writer.writeAll("\n");
-        try writer.print("  socket_path      {s}\n", .{g.socket_path orelse "-"});
-        try writer.print("  state_file       {s}\n", .{g.state_file orelse "-"});
-        try writer.print("  dns_server       {s}\n", .{g.dns_server orelse "-"});
-        try writer.print("  timezone_root    {s}\n", .{g.timezone_root orelse "-"});
+        try writeGlobalRow(writer, "  socket_path      ", g.socket_path);
+        try writeGlobalRow(writer, "  state_file       ", g.state_file);
+        try writeGlobalRow(writer, "  dns_server       ", g.dns_server);
+        try writeGlobalRow(writer, "  timezone_root    ", g.timezone_root);
     }
     const jails = c.jails orelse &.{};
     try writer.writeAll("\n");
@@ -141,19 +148,26 @@ fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !voi
     try repeatChar(writer, '-', name_col + 9 + filter_col + source_col + 30 + action_col);
     try writer.writeAll("\n");
     for (jails) |j| {
-        try writeCell(writer, j.name orelse "-", name_col);
+        var shown: [diagnostic_max_bytes]u8 = undefined;
+        try writeCell(writer, renderDiagnostic(&shown, j.name orelse "-"), name_col);
         try color.on(writer, if (j.enabled orelse false) Color.green else Color.yellow);
         try padRightPrint(writer, if (j.enabled orelse false) "enabled" else "disabled", 9);
         try color.off(writer);
-        try writeCell(writer, j.filter orelse "-", filter_col);
-        try writeCell(writer, j.source orelse "-", source_col);
+        try writeCell(writer, renderDiagnostic(&shown, j.filter orelse "-"), filter_col);
+        try writeCell(writer, renderDiagnostic(&shown, j.source orelse "-"), source_col);
         try padRightPrint(writer, formatOptU32Local(j.maxretry), 10);
         try padRightPrint(writer, formatDurationU64(j.findtime), 10);
         try padRightPrint(writer, if (j.bantime_permanent orelse false) "permanent" else formatDurationU64(j.bantime), 10);
-        try writeCell(writer, j.banaction orelse "-", action_col);
+        try writeCell(writer, renderDiagnostic(&shown, j.banaction orelse "-"), action_col);
         try writer.writeAll("\n");
     }
     try writer.print("Total: {d} jails\n", .{jails.len});
+}
+
+fn writeGlobalRow(writer: *std.Io.Writer, label: []const u8, value: ?[]const u8) !void {
+    try writer.writeAll(label);
+    try writeEscaped(writer, value orelse "-");
+    try writer.writeAll("\n");
 }
 
 fn formatDurationU64(opt: ?u64) []const u8 {

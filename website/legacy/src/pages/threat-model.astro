@@ -1,0 +1,1437 @@
+---
+import BaseLayout from '@/layouts/BaseLayout.astro';
+import { threatCategories, THREAT_MODEL_VERSION } from '@/lib/threat-model';
+import { pageSchema } from '@/lib/page-schema';
+
+const sourceRoot = `https://github.com/ul0gic/fail2zig/blob/v${THREAT_MODEL_VERSION}`;
+const title = 'STRIDE threat model · fail2zig';
+const description =
+  'The fail2zig STRIDE threat model: security differences from fail2ban, trust boundaries, 18 threats, controls and residual risks.';
+const { page, breadcrumbs } = pageSchema(new URL('/threat-model/', Astro.site ?? Astro.url), title, description);
+const threatCount = threatCategories.reduce((count, category) => count + category.threats.length, 0);
+const comparisons = [
+  {
+    name: 'Log matching',
+    fail2ban: 'Python regular expressions define detection patterns.',
+    fail2zig: 'Compiled built-in matchers and bounded JSON rules produce typed addresses.',
+    benefit:
+      'Removes arbitrary regex execution from detection. Record and work limits constrain parsing; sustained load can still exhaust resources.',
+    source: 'https://github.com/fail2ban/fail2ban/blob/master/man/jail.conf.5',
+    sourceLabel: 'fail2ban filter reference',
+    threats: ['D-02', 'E-02'],
+  },
+  {
+    name: 'Firewall actions',
+    fail2ban:
+      'Command actions run through a shell; the shipped nftables action invokes the nft tool. Python actions are also supported.',
+    fail2zig: 'Native firewall operations; nftables uses netlink directly, without a shell or the nft executable.',
+    benefit:
+      'Removes shell action templates from enforcement. iptables and ipset still use argv-based subprocesses; arbitrary custom actions do not carry over.',
+    source: 'https://github.com/fail2ban/fail2ban/blob/master/config/action.d/nftables.conf',
+    sourceLabel: 'fail2ban nftables action',
+    threats: ['D-05', 'E-01'],
+  },
+  {
+    name: 'Runtime deployment',
+    fail2ban: 'Requires a Python runtime, with optional packages for selected backends and features.',
+    fail2zig: 'One static executable contains the daemon, client and migration tools, including SQLite and musl.',
+    benefit:
+      'No Python environment to install or maintain. Embedded dependencies still need security updates through a new fail2zig binary; native code is not automatically memory-safe.',
+    source: 'https://github.com/fail2ban/fail2ban/blob/master/README.md#installation',
+    sourceLabel: 'fail2ban runtime requirements',
+    threats: ['E-01', 'E-04'],
+  },
+];
+const assets = [
+  ['Firewall protection', 'Owned rules must block the intended addresses without banning legitimate users.'],
+  [
+    'State and configuration',
+    'Log positions, ban owners and deadlines must survive recovery; only authorized users may change policy.',
+  ],
+  ['Operator access and availability', 'Administrators must retain access, and resource pressure must be visible.'],
+  ['Operational data', 'Addresses, log content and host paths need access controls.'],
+];
+
+const assumptions = [
+  [
+    'A.01',
+    'Trusted kernel',
+    'The Linux kernel and selected host tools are trusted; kernel compromise is outside this model.',
+  ],
+  [
+    'A.02',
+    'Protected installation',
+    'Operators protect the binary, configuration, and filesystem from unauthorized replacement; the daemon does not re-verify its binary.',
+  ],
+  [
+    'A.03',
+    'Authoritative service logs',
+    'The recorded source IP drives decisions. fail2zig cannot distinguish a forged service log from a truthful one.',
+  ],
+  [
+    'A.04',
+    'Trusted administrators',
+    'Root operators can disable or misconfigure protection; their deliberate actions are outside the adversary model.',
+  ],
+];
+const adversaries = [
+  ['AD-01', 'Remote attacker', 'Sends crafted requests or floods to monitored services, without local code execution.'],
+  [
+    'AD-02',
+    'Log-injection attacker',
+    'Influences service-logged fields through requests; a more specific form of the remote attacker.',
+  ],
+  [
+    'AD-03',
+    'Local unprivileged user',
+    'Has local shell access without root or daemon-UID authority; may reach loopback HTTP or have read-only monitoring access.',
+  ],
+  ['AD-04', 'Compromised service', 'Can fabricate log content after gaining execution in a monitored service.'],
+];
+const boundaries = [
+  {
+    id: 'TB-01',
+    title: 'Network → service',
+    text: 'Untrusted requests enter the monitored service.',
+    threats: ['S-02', 'D-01', 'D-02', 'E-02'],
+  },
+  {
+    id: 'TB-02',
+    title: 'Service → recorded logs',
+    text: 'Service interpretation becomes the evidence used for ban decisions.',
+    threats: ['S-02', 'T-03', 'E-02'],
+  },
+  {
+    id: 'TB-03',
+    title: 'Logs → daemon',
+    text: 'Attacker-influenced records cross into parsing, stored work and ban decisions.',
+    threats: ['I-03', 'D-01', 'D-02', 'E-01'],
+  },
+  {
+    id: 'TB-04',
+    title: 'Daemon → kernel',
+    text: 'CAP_NET_ADMIN authorizes changes to firewall state.',
+    threats: ['D-05'],
+  },
+  {
+    id: 'TB-05',
+    title: 'Local client → IPC',
+    text: 'Peer credentials determine access to daemon administration.',
+    threats: ['S-01', 'I-02', 'D-03', 'E-03'],
+  },
+  {
+    id: 'TB-06',
+    title: 'HTTP caller → telemetry',
+    text: 'Bind restrictions limit access to read-only operational state; they do not authenticate callers.',
+    threats: ['I-01', 'D-04'],
+  },
+];
+const failures = [
+  [
+    'No usable firewall backend',
+    'Exit with a cause by default. Explicit on_no_backend = "log-only" permits DEGRADED observation.',
+    'D-05',
+  ],
+  [
+    'Corrupted persisted state',
+    'Refuse corrupt or incompatible state. Restore a coherent backup and resolve lost log continuity before processing resumes.',
+    'T-02',
+  ],
+  ['Unsafe configuration permissions', 'Refuse unsafe write permissions before startup proceeds.', 'T-01'],
+  [
+    'Native resource limit reached',
+    'Pause affected processing or report degraded health. Keep stored records, active ban ownership and unresolved firewall work.',
+    'D-01',
+  ],
+  ['Unknown configuration key', 'Reject the configuration with line and column information.', 'T-01'],
+  [
+    'Firewall operation fails',
+    'Report failed, partial or uncertain effects. nftables confirms installation through kernel acknowledgements; ipset and iptables use readback.',
+    'D-05',
+  ],
+];
+const exclusions = [
+  ['Kernel compromise', 'The Linux kernel and its security boundaries are trusted.'],
+  ['Physical host access', 'Physical protection and disk integrity belong to the host security model.'],
+  ['Service compromise', 'fail2zig cannot repair a compromised service or authenticate the truth of its logs.'],
+  [
+    'Volumetric network attacks',
+    'Packet floods require kernel or upstream network defenses; detection here begins at the application log.',
+  ],
+  [
+    'Web application protection',
+    'Request-body inspection, SQL injection prevention, XSS, and CSRF defenses belong to the application or WAF.',
+  ],
+  ['Host side channels', 'Timing, cache, and microarchitectural side-channel defenses are outside this model.'],
+  [
+    'Toolchain compromise',
+    'Build provenance does not establish that the compiler, libc, or build inputs are free of compromise.',
+  ],
+];
+---
+
+<BaseLayout title={title} description={description} activeNav="/threat-model" jsonLd={[page, breadcrumbs]}>
+  <div class="threat-page">
+    <header class="tm-hero tm-wrap">
+      <div class="hero-copy">
+        <p class="kicker">Security / STRIDE threat model</p>
+        <h1>Untrusted logs.<br><span>Privileged decisions.</span></h1>
+        <p class="lede">
+          fail2zig turns service logs into kernel firewall rules. Our STRIDE model examines how an attacker could
+          interfere with that path, what the daemon does to resist it, and where protection still depends on the host.
+        </p>
+        <div class="metadata">
+          <span>Coverage: v{THREAT_MODEL_VERSION}</span><span>Daemon · client · state</span>
+        </div>
+        <div class="hero-actions">
+          <a href="#threat-register" class="action primary">Read the STRIDE register ↓</a>
+          <a href="#security-differences" class="action">Compare with fail2ban ↓</a>
+        </div>
+      </div>
+      <nav class="stride-overview" aria-label="STRIDE overview">
+        <p class="overview-label">Six categories · {threatCount} threat entries</p>
+        {threatCategories.map((category) => (
+          <a href={`#${category.slug}`}>
+            <span class="overview-letter" aria-hidden="true">
+              {category.letter}
+            </span>
+            <span>
+              <strong>{category.name}</strong>
+              <small>{category.question}</small>
+            </span>
+            <span class="overview-arrow" aria-hidden="true">
+              ↗
+            </span>
+          </a>
+        ))}
+      </nav>
+    </header>
+
+    <nav class="page-nav" aria-label="Threat model sections">
+      <div class="tm-wrap">
+        <a href="#security-differences">Security differences</a><a href="#scope">Scope & assumptions</a>
+        <a href="#data-flow">Trust boundaries</a><a href="#threat-register">STRIDE register</a>
+        <a href="#failure-behavior">Failure behavior</a><a href="#review-history">Evidence & disclosure</a>
+      </div>
+    </nav>
+
+    <section class="tm-section tm-wrap" id="security-differences" aria-labelledby="differences-title">
+      <div class="section-intro">
+        <p class="kicker">Compared with fail2ban</p>
+        <h2 id="differences-title">Fewer interpreters between a log line and a ban.</h2>
+        <p>
+          fail2zig keeps the jail model and narrows how detection and enforcement run. These choices remove runtime
+          components and execution paths, with a smaller set of supported extensions.
+        </p>
+      </div>
+      <div class="comparison-list">
+        {comparisons.map((item) => (
+          <article class="comparison-row">
+            <h3>{item.name}</h3>
+            <dl>
+              <div>
+                <dt>fail2ban</dt>
+                <dd>
+                  {item.fail2ban}{' '}
+                  <a class="source-link" href={item.source}>
+                    {item.sourceLabel} ↗
+                  </a>
+                </dd>
+              </div>
+              <div class="our-design">
+                <dt>fail2zig</dt>
+                <dd>{item.fail2zig}</dd>
+              </div>
+              <div class="design-effect">
+                <dt>Benefit & limit</dt>
+                <dd>
+                  {item.benefit}
+                  <span class="related-threats">
+                    {item.threats.map((id) => (
+                      <a class="ref" href={`#${id}`}>
+                        {id} →
+                      </a>
+                    ))}
+                  </span>
+                </dd>
+              </div>
+            </dl>
+          </article>
+        ))}
+      </div>
+      <p class="comparison-note">
+        These are architectural differences, not a comparative security audit. Both tools depend on trustworthy service
+        logs and correct host configuration. See the
+        <a href={`${sourceRoot}/docs/architecture.md`}>fail2zig runtime architecture ↗</a> and
+        <a href="https://github.com/fail2ban/fail2ban/blob/master/man/jail.conf.5">fail2ban action reference ↗</a>.
+      </p>
+    </section>
+
+    <section class="tm-section tm-wrap" id="scope" aria-labelledby="scope-title">
+      <div class="section-intro">
+        <p class="kicker">Scope</p>
+        <h2 id="scope-title">What the model protects.</h2>
+        <p>
+          The enforcing daemon needs firewall privileges. An all-log-only configuration can run unprivileged. In either
+          mode, the daemon relies on trusted host components and service records.
+        </p>
+      </div>
+      <dl class="asset-list">
+        {assets.map(([name, detail]) => (
+          <div>
+            <dt>{name}</dt>
+            <dd>{detail}</dd>
+          </div>
+        ))}
+      </dl>
+      <div class="scope-columns">
+        <div>
+          <h3 class="column-title">What we trust</h3>
+          <dl class="compact-list">
+            {assumptions.map(([id, title, description]) => (
+              <div id={id}>
+                <dt>
+                  <a class="ref" href={`#${id}`}>
+                    {id}
+                  </a>
+                  <span>{title}</span>
+                </dt>
+                <dd>{description}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+        <div>
+          <h3 class="column-title">Who we model</h3>
+          <dl class="compact-list">
+            {adversaries.map(([id, title, description]) => (
+              <div id={id}>
+                <dt>
+                  <a class="ref" href={`#${id}`}>
+                    {id}
+                  </a>
+                  <span>{title}</span>
+                </dt>
+                <dd>{description}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="tm-band" id="data-flow" aria-labelledby="boundaries-title">
+      <div class="tm-section tm-wrap">
+        <div class="section-intro">
+          <p class="kicker">Architecture</p>
+          <h2 id="boundaries-title">Where trust changes hands.</h2>
+          <p>
+            The numbered transitions connect the data flow to the threat register. The administrative and telemetry
+            interfaces form separate boundaries into the daemon.
+          </p>
+        </div>
+        <figure class="flow-figure">
+          <figcaption>Detection and enforcement path</figcaption>
+          <ol class="flow-path">
+            <li>
+              <span class="flow-origin">Untrusted network</span><strong>Attacker</strong>
+              <p>Crafted requests and floods</p>
+            </li>
+            <li>
+              <a class="ref" href="#TB-01">TB-01 →</a><strong>Service</strong>
+              <p>sshd, nginx, postfix</p>
+            </li>
+            <li>
+              <a class="ref" href="#TB-02">TB-02 →</a><strong>Recorded logs</strong>
+              <p>Files or journal output</p>
+            </li>
+            <li>
+              <a class="ref" href="#TB-03">TB-03 →</a><strong>fail2zig</strong>
+              <p>Store records → detect → enforce</p>
+            </li>
+            <li>
+              <a class="ref" href="#TB-04">TB-04 →</a><strong>Kernel firewall</strong>
+              <p>Selected enforcement backend</p>
+            </li>
+          </ol>
+          <div class="control-paths">
+            <p>
+              <a class="ref" href="#TB-05">TB-05</a><strong>Local client → IPC</strong
+              ><span>Socket permissions + peer credentials</span>
+            </p>
+            <p>
+              <a class="ref" href="#TB-06">TB-06</a><strong>HTTP caller → telemetry</strong
+              ><span>Loopback by default; listener can be disabled</span>
+            </p>
+          </div>
+          <p class="flow-note">
+            Trusted configuration governs the daemon (<a href="#A.02">A.02</a>). nftables uses direct netlink; ipset and
+            iptables use argv-based subprocesses. Configuration and persistent state remain separate trusted inputs to
+            the daemon.
+          </p>
+        </figure>
+        <div class="boundary-list">
+          {boundaries.map((boundary) => (
+            <article id={boundary.id}>
+              <a class="ref" href={`#${boundary.id}`}>
+                {boundary.id}
+              </a>
+              <div>
+                <h3>{boundary.title}</h3>
+                <p>{boundary.text}</p>
+              </div>
+              <nav aria-label={`${boundary.id} related threats`}>
+                {boundary.threats.map((id) => (
+                  <a href={`#${id}`}>{id}</a>
+                ))}
+              </nav>
+            </article>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="tm-section tm-wrap" id="threat-register" aria-labelledby="register-title">
+      <div class="section-intro">
+        <p class="kicker">STRIDE / {threatCategories.length} categories / {threatCount} threats</p>
+        <h2 id="register-title">Threats, controls, and remaining risk.</h2>
+        <p>
+          Each threat names its control, remaining risk and affected trust boundary or assumption. “Mitigated” means a
+          control addresses the threat; it does not mean the risk is eliminated.
+        </p>
+      </div>
+      <dl class="status-key">
+        <div>
+          <dt class="status mitigated">Mitigated</dt>
+          <dd>A control addresses the threat; stated limits still apply.</dd>
+        </div>
+        <div>
+          <dt class="status partial">Partial</dt>
+          <dd>Controls exist, with an identified gap remaining.</dd>
+        </div>
+        <div>
+          <dt class="status accepted">Accepted</dt>
+          <dd>An explicit trust assumption or accepted limitation.</dd>
+        </div>
+      </dl>
+      <div class="register-layout">
+        <nav class="stride-nav" aria-label="STRIDE categories">
+          {threatCategories.map((category) => (
+            <a href={`#${category.slug}`}>
+              <span>{category.letter}</span>
+              {category.name}
+              <small>{category.threats.length}</small>
+            </a>
+          ))}
+        </nav>
+        <div class="register-entries">
+          {threatCategories.map((category) => (
+            <section class="stride-category" id={category.slug} aria-labelledby={`${category.slug}-title`}>
+              <header class="category-heading">
+                <span class="category-letter" aria-hidden="true">
+                  {category.letter}
+                </span>
+                <h3 id={`${category.slug}-title`}>{category.name}</h3>
+                <a href="#threat-register">All categories ↑</a>
+              </header>
+              <div class="threats">
+                {category.threats.map((threat) => (
+                  <article class="threat-entry" id={threat.id} aria-labelledby={`${threat.id}-title`}>
+                    <header class="threat-heading">
+                      <div>
+                        <a class="ref" href={`#${threat.id}`}>
+                          {threat.id}
+                        </a>
+                        <h4 id={`${threat.id}-title`}>{threat.title}</h4>
+                      </div>
+                      <span class:list={['status', threat.status.toLowerCase()]}>{threat.status}</span>
+                    </header>
+                    <p class="boundary-ref">
+                      {threat.boundary.startsWith('A.') ? 'Assumption' : 'Boundary'}
+                      <a href={`#${threat.boundary}`}>{threat.boundary}</a>
+                    </p>
+                    <dl class="threat-description">
+                      <div>
+                        <dt>Mitigation</dt>
+                        <dd>{threat.mitigation}</dd>
+                      </div>
+                      <div>
+                        <dt>Residual risk</dt>
+                        <dd>{threat.risk}</dd>
+                      </div>
+                    </dl>
+                    <details class="implementation">
+                      <summary>Implementation details</summary>
+                      <div>
+                        <p set:html={threat.details} />
+                        <a class="source-link" href={`${sourceRoot}/docs/security/threat-model.md`}>
+                          Engine threat model ↗
+                        </a>
+                        {['S-01', 'I-01', 'I-02', 'E-02'].includes(threat.id) && (
+                          <a class="source-link" href={`${sourceRoot}/RELEASE_NOTES.md`}>
+                            v{THREAT_MODEL_VERSION} security changes ↗
+                          </a>
+                        )}
+                      </div>
+                    </details>
+                  </article>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="tm-band" id="failure-behavior" aria-labelledby="failure-title">
+      <div class="tm-section tm-wrap">
+        <div class="section-intro">
+          <p class="kicker">Operational behavior</p>
+          <h2 id="failure-title">When a control reaches its limit.</h2>
+          <p>
+            Startup refusal, explicit degradation, and state recovery are different outcomes. These are the behaviors an
+            operator should expect.
+          </p>
+        </div>
+        <div class="failure-list">
+          {failures.map(([condition, behavior, id]) => (
+            <div>
+              <h3>{condition}</h3>
+              <p>{behavior}</p>
+              <a class="ref" href={`#${id}`} aria-label={`Related threat ${id}`}>
+                {id} ↗
+              </a>
+            </div>
+          ))}
+        </div>
+        <div class="exclusions">
+          <h3>Outside fail2zig’s protection</h3>
+          <dl>
+            {exclusions.map(([title, description]) => (
+              <div>
+                <dt>{title}</dt>
+                <dd>{description}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="tm-section tm-wrap" id="review-history" aria-labelledby="review-title">
+      <div class="section-intro">
+        <p class="kicker">Evidence</p>
+        <h2 id="review-title">Read the model alongside the implementation.</h2>
+        <p>
+          This page organizes the risks using STRIDE. The engine document groups threats by system surface. The v0.4.9
+          release adds restrictions on ban-data access and corrects SSH source-address extraction. This is design
+          analysis, not an independent security audit.
+        </p>
+      </div>
+      <div class="evidence-list">
+        <article>
+          <h3>Threats and controls</h3>
+          <p>
+            The engine model names assets, controls and accepted risks, with references to the architecture and manuals.
+          </p>
+          <a href={`${sourceRoot}/docs/security/threat-model.md`}>Engine threat model ↗</a>
+        </article>
+        <article>
+          <h3>Runtime and privileges</h3>
+          <p>Inspect parsing, storage, firewall confirmation and the authority retained by the shipped service.</p>
+          <a href={`${sourceRoot}/docs/architecture.md`}>Runtime architecture ↗</a>
+          <a href={`${sourceRoot}/deploy/fail2zig.service`}>Service unit ↗</a>
+        </article>
+        <article>
+          <h3>Release and artifact verification</h3>
+          <p>
+            Release notes describe security changes. Checksums and provenance support artifact verification; they do not
+            prove the source or toolchain is safe.
+          </p>
+          <a href={`${sourceRoot}/RELEASE_NOTES.md`}>v{THREAT_MODEL_VERSION} release notes ↗</a>
+          <a href="/docs/guides/verifying-zero-dependencies">Verify a release →</a>
+        </article>
+      </div>
+      <p class="advisories">
+        Published findings and disclosure records:
+        <a href="https://github.com/ul0gic/fail2zig/security/advisories">GitHub security advisories ↗</a>.
+      </p>
+    </section>
+
+    <section class="tm-band" id="disclosure" aria-labelledby="disclosure-title">
+      <div class="tm-section tm-wrap disclosure">
+        <div>
+          <p class="kicker">Responsible disclosure</p>
+          <h2 id="disclosure-title">Report a vulnerability privately.</h2>
+          <p>
+            Include the affected version, configuration, input and steps to reproduce the issue. Use GitHub’s private
+            advisory form so maintainers can assess it and coordinate a fix.
+          </p>
+          <div class="hero-actions">
+            <a class="action primary" href="https://github.com/ul0gic/fail2zig/security/advisories/new"
+              >File a private advisory ↗</a
+            ><a class="action" href="https://github.com/ul0gic/fail2zig/blob/main/SECURITY.md"
+              >Read the security policy ↗</a
+            >
+          </div>
+        </div>
+        <dl class="disclosure-terms">
+          <div>
+            <dt>48 hours</dt>
+            <dd>Acknowledge valid reports.</dd>
+          </div>
+          <div>
+            <dt>14 days</dt>
+            <dd>Initial assessment, best effort.</dd>
+          </div>
+          <div>
+            <dt>Coordinated disclosure</dt>
+            <dd>Fix before disclosure for high-severity issues, or an agreed 90-day timeline.</dd>
+          </div>
+          <div>
+            <dt>Reporter credit</dt>
+            <dd>Credit unless declined. No bounty; no legal action for good-faith reporting within scope.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+  </div>
+</BaseLayout>
+
+<style>
+.threat-page {
+  color: var(--fg-body);
+  font-size: var(--text-lg);
+  line-height: 1.7;
+}
+.tm-wrap {
+  max-width: 1280px;
+  margin-inline: auto;
+  padding-inline: var(--space-8);
+}
+.threat-page :is(section, article, dl > div)[id] {
+  scroll-margin-top: 90px;
+}
+.threat-page :is(h1, h2, h3, h4) {
+  color: var(--fg);
+  font-weight: var(--heading-weight);
+  line-height: 1.2;
+  margin: 0;
+}
+.threat-page h2 {
+  font-size: var(--text-display-3);
+  letter-spacing: -0.025em;
+}
+.threat-page p {
+  margin: 0;
+}
+.threat-page a {
+  text-underline-offset: 4px;
+}
+.threat-page a:hover {
+  color: var(--accent);
+}
+.threat-page :global(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}
+.tm-hero {
+  padding-block: var(--space-16) var(--space-12);
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  align-items: start;
+  gap: var(--space-16);
+}
+.kicker {
+  color: var(--accent);
+  font: 500 var(--text-sm) / 1.5 var(--sans);
+  margin-bottom: var(--space-4) !important;
+}
+.tm-hero h1 {
+  font-size: var(--text-display-1);
+  letter-spacing: -0.035em;
+  max-width: 24ch;
+}
+.tm-hero h1 span {
+  color: var(--accent);
+}
+.tm-hero .lede {
+  max-width: 72ch;
+  font-size: var(--text-lg);
+  line-height: 1.65;
+  margin-top: var(--space-6);
+}
+.metadata {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin-top: var(--space-6);
+  font: var(--text-xs) / 1.6 var(--mono);
+  color: var(--fg-body);
+}
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-8);
+}
+.action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: var(--space-3) var(--space-5);
+  border: 1px solid var(--line-strong);
+  color: var(--fg-strong);
+  font: 500 var(--text-sm) / 1.5 var(--mono);
+  text-decoration: none;
+}
+.action.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+}
+.action.primary:hover {
+  background: var(--fg-strong);
+  color: var(--bg);
+  border-color: var(--fg-strong);
+}
+.page-nav {
+  border-block: 1px solid var(--line);
+  background: var(--bg-band);
+}
+.page-nav > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-8);
+  padding-block: var(--space-5);
+}
+.page-nav a {
+  color: var(--fg-strong);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+.tm-section {
+  padding-block: var(--space-16);
+}
+.tm-band {
+  background: var(--bg-elev);
+  border-block: 1px solid var(--line);
+}
+.section-intro {
+  margin-bottom: var(--space-8);
+}
+.section-intro > p:last-child {
+  max-width: 78ch;
+  margin-top: var(--space-4);
+}
+.scope-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-16);
+}
+.column-title {
+  font-size: var(--text-xl);
+  color: var(--accent) !important;
+  margin-bottom: var(--space-5) !important;
+}
+dl {
+  margin: 0;
+}
+dd {
+  margin: 0;
+}
+.compact-list > div {
+  border-top: 1px solid var(--line);
+  padding-block: var(--space-5);
+}
+.compact-list dt {
+  display: flex;
+  gap: var(--space-4);
+  align-items: baseline;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.ref {
+  font: var(--text-2xs) / 1.6 var(--mono);
+  color: var(--accent);
+  white-space: nowrap;
+  text-decoration: none;
+}
+.compact-list dd {
+  font-size: var(--text-base);
+  margin-top: var(--space-2);
+}
+.flow-figure {
+  margin: 0 0 var(--space-8);
+  padding: var(--space-6);
+  border: 1px solid var(--line-strong);
+  position: relative;
+  background: var(--bg);
+}
+figcaption {
+  color: var(--fg-strong);
+  font-size: var(--text-base);
+  font-weight: 600;
+  margin-bottom: var(--space-6);
+}
+.flow-path {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-path li {
+  padding: 0 var(--space-4);
+  border-left: 1px dashed var(--line-strong);
+  min-width: 0;
+}
+.flow-path li:first-child {
+  border: 0;
+  padding-left: 0;
+}
+.flow-path li:last-child {
+  padding-right: 0;
+}
+.flow-path strong {
+  display: block;
+  color: var(--fg-strong);
+  font-size: var(--text-lg);
+  margin-top: var(--space-3);
+}
+.flow-path p {
+  font-size: var(--text-sm);
+  margin-top: var(--space-2);
+}
+.flow-origin {
+  font: var(--text-2xs) / 1.6 var(--mono);
+  color: var(--fg-body);
+}
+.control-paths {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-6);
+  margin-top: var(--space-8);
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-5);
+}
+.control-paths p {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-1) var(--space-4);
+  font-size: var(--text-base);
+}
+.control-paths strong {
+  font-weight: 500;
+  color: var(--fg-strong);
+}
+.control-paths span {
+  grid-column: 2;
+  font-size: var(--text-sm);
+}
+.flow-note {
+  font-size: var(--text-sm);
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-4);
+  margin-top: var(--space-5) !important;
+}
+.flow-note a,
+.advisories a {
+  color: var(--accent);
+}
+.boundary-list article {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 200px;
+  gap: var(--space-5);
+  padding: var(--space-5) 0;
+  border-bottom: 1px solid var(--line);
+}
+.boundary-list h3 {
+  font-size: var(--text-lg);
+}
+.boundary-list p {
+  font-size: var(--text-base);
+  margin-top: var(--space-1-5);
+}
+.boundary-list nav {
+  display: flex;
+  gap: var(--space-2) var(--space-4);
+  flex-wrap: wrap;
+  align-content: start;
+  justify-content: flex-end;
+}
+.boundary-list nav a {
+  font: var(--text-2xs) / 1.6 var(--mono);
+  color: var(--accent);
+}
+.status-key {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-8);
+  padding-bottom: var(--space-8);
+}
+.status-key dd {
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+  max-width: 34ch;
+}
+.status {
+  display: inline-block;
+  font: var(--text-2xs) / 1.5 var(--mono);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line-strong);
+  white-space: nowrap;
+  width: fit-content;
+  height: fit-content;
+}
+.status.mitigated {
+  color: var(--safe);
+  border-color: color-mix(in oklch, var(--safe) 40%, transparent);
+}
+.status.partial {
+  color: var(--accent);
+  border-color: color-mix(in oklch, var(--accent) 40%, transparent);
+}
+.status.accepted {
+  color: var(--fg-body);
+}
+.register-layout {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: var(--space-12);
+  align-items: start;
+}
+.stride-nav {
+  position: sticky;
+  top: 84px;
+  border-top: 2px solid var(--accent);
+  padding-top: var(--space-2);
+}
+.stride-nav a {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  font-size: var(--text-base);
+  text-decoration: none;
+  color: var(--fg-strong);
+}
+.stride-nav span {
+  font: 500 var(--text-lg) / 1.4 var(--mono);
+  color: var(--accent);
+}
+.stride-nav small {
+  font: var(--text-2xs) / 1.4 var(--mono);
+  color: var(--fg-body);
+  margin-left: auto;
+}
+.stride-category + .stride-category {
+  margin-top: var(--space-12);
+}
+.category-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding-bottom: var(--space-5);
+  border-bottom: 2px solid var(--accent);
+}
+.category-letter {
+  color: var(--accent);
+  font: 500 var(--text-3xl) / 1.2 var(--mono);
+}
+.category-heading h3 {
+  font-size: var(--text-2xl);
+  letter-spacing: -0.02em;
+}
+.category-heading > a {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--fg-body);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.threat-entry {
+  padding-block: var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+.threat-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-5);
+}
+.threat-heading > div {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+}
+.threat-heading h4 {
+  font-size: var(--text-xl);
+}
+.boundary-ref {
+  font: var(--text-2xs) / 1.5 var(--mono);
+  color: var(--fg-body);
+  margin-top: var(--space-2) !important;
+}
+.boundary-ref a {
+  color: var(--accent);
+}
+.threat-description {
+  margin-top: var(--space-5);
+  max-width: 1000px;
+}
+.threat-description > div {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+}
+.threat-description dt {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--fg-strong);
+  padding-top: var(--space-0-5);
+}
+.threat-description dd {
+  font-size: var(--text-base);
+}
+.implementation {
+  margin-top: var(--space-4);
+  max-width: 1000px;
+  font-size: var(--text-base);
+}
+.implementation summary {
+  color: var(--fg-body);
+  cursor: pointer;
+  width: fit-content;
+  font-size: var(--text-sm);
+  padding-block: var(--space-1);
+}
+.implementation summary:hover {
+  color: var(--accent);
+}
+.implementation > div {
+  margin-top: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border-left: 2px solid var(--line-strong);
+  background: var(--bg-band);
+}
+.implementation :global(code) {
+  font-family: var(--mono);
+  font-size: 0.86em;
+  color: var(--fg-strong);
+  overflow-wrap: anywhere;
+  background: var(--bg-elev);
+  padding: 1px var(--space-1);
+}
+.failure-list > div {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr) 64px;
+  gap: var(--space-6);
+  padding: var(--space-5) 0;
+  border-top: 1px solid var(--line);
+}
+.failure-list h3 {
+  font-size: var(--text-lg);
+  line-height: 1.5;
+}
+.failure-list p {
+  font-size: var(--text-base);
+}
+.failure-list .ref {
+  text-align: right;
+}
+.exclusions {
+  margin-top: var(--space-12);
+}
+.exclusions h3 {
+  font-size: var(--text-2xl);
+  margin-bottom: var(--space-6);
+}
+.exclusions dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5) var(--space-12);
+}
+.exclusions dt {
+  color: var(--fg-strong);
+  font-weight: 500;
+  font-size: var(--text-base);
+}
+.exclusions dd {
+  font-size: var(--text-base);
+  margin-top: var(--space-1);
+}
+.advisories {
+  font-size: var(--text-base);
+  margin-top: var(--space-4) !important;
+}
+.disclosure {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: var(--space-16);
+}
+.disclosure h2 + p {
+  margin-top: var(--space-5);
+}
+.disclosure-terms > div {
+  padding: var(--space-4) 0;
+  border-top: 1px solid var(--line);
+}
+.disclosure-terms dt {
+  color: var(--fg-strong);
+  font-weight: 500;
+  font-size: var(--text-base);
+}
+.disclosure-terms dd {
+  font-size: var(--text-base);
+  margin-top: var(--space-1);
+}
+.stride-overview {
+  border-top: 2px solid var(--accent);
+  background: var(--bg-band);
+  padding: var(--space-6);
+}
+.overview-label {
+  font: var(--text-2xs) / 1.5 var(--mono);
+  padding-bottom: var(--space-4);
+  color: var(--fg-body);
+}
+.stride-overview a {
+  display: grid;
+  grid-template-columns: 24px 1fr auto;
+  gap: var(--space-4);
+  align-items: center;
+  padding-block: var(--space-4);
+  border-top: 1px solid var(--line);
+  text-decoration: none;
+}
+.overview-letter {
+  color: var(--accent);
+  font: 500 var(--text-2xl) / 1 var(--mono);
+}
+.stride-overview strong {
+  display: block;
+  color: var(--fg);
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.stride-overview small {
+  display: block;
+  color: var(--fg-body);
+  font-size: var(--text-xs);
+  margin-top: var(--space-1);
+}
+.overview-arrow {
+  color: var(--accent);
+}
+.stride-overview a:hover strong {
+  color: var(--accent);
+}
+.comparison-list {
+  border-top: 2px solid var(--accent);
+}
+.comparison-row {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: var(--space-12);
+  padding-block: var(--space-8);
+  border-bottom: 1px solid var(--line-strong);
+}
+.comparison-row h3 {
+  font-size: var(--text-xl);
+}
+.comparison-row dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-6) var(--space-8);
+}
+.comparison-row dt {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--fg);
+  margin-bottom: var(--space-2);
+}
+.comparison-row dd {
+  font-size: var(--text-base);
+}
+.our-design {
+  border-left: 2px solid var(--accent);
+  padding-left: var(--space-6);
+}
+.our-design dt {
+  color: var(--accent);
+}
+.design-effect {
+  grid-column: 1 / -1;
+  background: var(--bg-elev);
+  padding: var(--space-5) var(--space-6);
+}
+.source-link {
+  display: block;
+  width: fit-content;
+  margin-top: var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--fg-strong);
+}
+.related-threats {
+  display: flex;
+  gap: var(--space-5);
+  margin-top: var(--space-3);
+}
+.comparison-note {
+  margin-top: var(--space-6) !important;
+  font-size: var(--text-base);
+  max-width: 90ch;
+}
+.comparison-note a {
+  color: var(--fg-strong);
+}
+.asset-list {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-6);
+  margin-bottom: var(--space-12);
+}
+.asset-list > div {
+  border-top: 2px solid var(--accent);
+  padding-top: var(--space-5);
+}
+.asset-list dt {
+  color: var(--fg);
+  font-weight: 500;
+  margin-bottom: var(--space-2);
+}
+.asset-list dd {
+  font-size: var(--text-base);
+}
+.evidence-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-8);
+  margin-bottom: var(--space-8);
+}
+.evidence-list article {
+  border-top: 2px solid var(--accent);
+  padding-top: var(--space-6);
+}
+.evidence-list h3 {
+  font-size: var(--text-xl);
+}
+.evidence-list p {
+  margin-top: var(--space-4);
+  font-size: var(--text-base);
+}
+.evidence-list a {
+  display: block;
+  width: fit-content;
+  margin-top: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--fg-strong);
+}
+.threat-page :global(code) {
+  overflow-wrap: anywhere;
+  font: 0.85em / 1.5 var(--mono);
+}
+.threat-page a:active {
+  text-decoration-thickness: 2px;
+}
+@media (min-width: 641px) and (max-width: 800px) {
+  .tm-hero {
+    grid-template-columns: 1fr;
+  }
+  .stride-overview {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 var(--space-6);
+  }
+  .overview-label {
+    grid-column: 1 / -1;
+  }
+  .asset-list {
+    grid-template-columns: 1fr 1fr;
+  }
+  .evidence-list {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 1000px) {
+  .scope-columns {
+    gap: var(--space-8);
+  }
+  .tm-hero {
+    gap: var(--space-8);
+  }
+  .register-layout {
+    grid-template-columns: 1fr;
+    gap: var(--space-8);
+  }
+  .stride-nav {
+    position: static;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0 var(--space-6);
+  }
+  .comparison-row {
+    grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+  .flow-path {
+    grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+  .flow-path li,
+  .flow-path li:first-child {
+    padding: 0 0 var(--space-4) var(--space-5);
+    border-left: 2px solid var(--line-strong);
+  }
+  .flow-path li:first-child {
+    border-color: var(--accent);
+  }
+  .flow-path strong {
+    margin-top: var(--space-1);
+  }
+  .flow-path p {
+    margin-top: var(--space-1);
+  }
+  .boundary-list article {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+  .boundary-list nav {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+  .failure-list > div {
+    grid-template-columns: 200px minmax(0, 1fr) 56px;
+    gap: var(--space-4);
+  }
+  .disclosure {
+    grid-template-columns: 1fr;
+    gap: var(--space-8);
+  }
+}
+@media (max-width: 640px) {
+  .tm-wrap {
+    padding-inline: var(--space-5);
+  }
+  .tm-hero {
+    padding-block: var(--space-10) var(--space-8);
+    grid-template-columns: 1fr;
+    gap: var(--space-10);
+  }
+  .tm-hero .lede {
+    font-size: var(--text-lg);
+  }
+  .metadata {
+    font-size: var(--text-2xs);
+  }
+  .tm-section {
+    padding-block: var(--space-12);
+  }
+  .scope-columns,
+  .status-key,
+  .control-paths,
+  .exclusions dl {
+    grid-template-columns: 1fr;
+    gap: var(--space-6);
+  }
+  .status-key > div {
+    display: grid;
+    grid-template-columns: 100px minmax(0, 1fr);
+    gap: var(--space-3);
+  }
+  .status-key dd {
+    margin: 0;
+  }
+  .page-nav > div {
+    gap: var(--space-3) var(--space-5);
+  }
+  .stride-nav {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .comparison-row dl,
+  .asset-list,
+  .evidence-list {
+    grid-template-columns: 1fr;
+  }
+  .comparison-row .design-effect {
+    grid-column: auto;
+  }
+  .our-design {
+    padding: var(--space-4);
+  }
+  .hero-actions .action {
+    width: 100%;
+  }
+  .stride-nav a {
+    font-size: var(--text-xs);
+    gap: var(--space-2);
+  }
+  .stride-nav small {
+    display: none;
+  }
+  .flow-figure {
+    padding: var(--space-5);
+  }
+  .category-heading {
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+  .category-heading h3 {
+    font-size: var(--text-2xl);
+  }
+  .category-heading > a {
+    flex-basis: 100%;
+    margin-left: var(--space-8);
+  }
+  .threat-heading {
+    align-items: flex-start;
+    gap: var(--space-3);
+  }
+  .threat-heading > div {
+    flex-direction: column;
+    gap: var(--space-1-5);
+  }
+  .threat-heading h4 {
+    font-size: var(--text-lg);
+  }
+  .threat-description > div {
+    grid-template-columns: 1fr;
+    gap: var(--space-1);
+    margin-top: var(--space-4);
+  }
+  .threat-description dd {
+    font-size: var(--text-base);
+  }
+  .failure-list > div {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-2) var(--space-4);
+  }
+  .failure-list p {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .failure-list a {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .implementation > div {
+    padding: var(--space-3);
+  }
+}
+@media (max-width: 380px) {
+  .threat-page :is(section, article, dl > div)[id] {
+    scroll-margin-top: 110px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .action {
+    transition:
+      background-color 120ms,
+      border-color 120ms;
+  }
+}
+</style>

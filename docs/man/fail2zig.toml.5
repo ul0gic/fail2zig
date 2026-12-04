@@ -1,4 +1,4 @@
-.TH FAIL2ZIG.TOML 5 "2026-10-21" "fail2zig 0.4.8" "File Formats"
+.TH FAIL2ZIG.TOML 5 "2026-12-04" "fail2zig 0.4.13" "File Formats"
 .
 .SH NAME
 fail2zig.toml \- fail2zig daemon configuration file
@@ -32,6 +32,29 @@ Validate the configuration without starting the daemon:
 .nf
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
 .fi
+.PP
+The daemon admits the file by the same rules at start and at every
+.BR "fail2zig reload" ,
+and reads it only from the descriptor it checked. A path ending in a symbolic link
+is refused with
+.BR ConfigSymlink ;
+point
+.B \-\-config
+at the link's target. Anything other than a regular file, such as a FIFO, device or
+socket, is refused with
+.B ConfigNotRegularFile
+without waiting for a writer. A file writable by other users is refused with
+.BR ConfigWorldWritable ,
+and one writable by a group other than root with
+.BR ConfigGroupWritable ;
+a group-writable file whose group is root is accepted.
+A file larger than 16 MiB is refused with
+.BR FileTooLarge .
+A file not owned by root is accepted with the warning
+.BR "config: <path> is owned by uid <uid>, not root" .
+The installer installs the file as
+.B root:fail2zig
+with mode 0640, which passes every rule.
 .
 .SH GLOBAL SECTION
 .TP
@@ -43,6 +66,13 @@ String. One of
 .BR err .
 Default:
 .IR info .
+A change applies on
+.BR "fail2zig reload" ,
+which reports
+.B applied
+even when the level is the only change; the new level takes effect at once and
+.B fail2zig config
+shows it.
 .TP
 .B log_format
 String.
@@ -79,6 +109,30 @@ file on
 so a log rotation tool can move the old file away and signal the daemon. A
 change is restart-only. Default:
 .IR stderr .
+.IP
+The socket, the state database, the log file and every jail's
+.B logpath
+must name different files, compared by resolved path and by device and inode.
+The log file must not be the socket, the state database or its
+.BR \-wal ,
+.B \-shm
+or
+.B \-journal
+file; a
+.B logpath
+must not be the socket, the state database or the log file; the socket must not
+be the state database or one of its sidecar files. The daemon checks this before
+it opens the log file and refuses to start with
+.BR "config: <first> and <second> are the same file; refusing to start" .
+A reload checks the proposed file, including a newly added jail's
+.BR logpath ,
+and is
+.B rejected
+with
+.BR "config: <first> and <second> are the same file" .
+A log file or
+.B logpath
+whose parent directory does not exist yet is not treated as a collision.
 .TP
 .B pid_file
 String (absolute path). Deprecated compatibility key; an explicit setting logs
@@ -178,6 +232,8 @@ retry state, the 65,536-ban live capacity, effect ownership and firewall readbac
 The plan for 65,536 live bans is charged about 337 MiB with two enforcing jails and
 about 438 MiB with sixteen, so a ceiling below the plan makes startup refuse with
 .BR NativeMemoryAdmission .
+The charge is a worst case: on x86_64, 65,536 bans over sixteen jails measured about
+215 MiB resident. Raise the ceiling for configurations of more than about twenty jails.
 Minimum: 1. Default: 512.
 .TP
 .B native_fd_ceiling
@@ -280,9 +336,12 @@ Default:
 .IR fail-closed .
 .TP
 .B dns_server
-String (IP address literal). Optional. The resolver used by native rules that
-resolve a host name. Resolution is bounded and is never an arbitrary command.
-Unset by default.
+String (IP address literal). Optional. The only resolver the daemon asks, for
+host-name rule subjects and host-name exclusions in jails with
+.BR rule_files ;
+the system resolver is not used. Queries are plain DNS without DNSSEC validation,
+and an answer from this endpoint that matches the query is trusted to ban or
+exclude its addresses. Unset by default, in which case no name is looked up.
 .TP
 .B dns_port
 Integer (1\(en65535). Port of
@@ -336,21 +395,24 @@ Integer. Number of failures within
 .B findtime
 required to trigger a ban. Minimum: 1. Default: 5.
 The daemon holds at most 65,536 live bans across all enabled jails, in one shared pool,
-and tracks up to 65,536 further subjects that have not yet reached
+and tracks further subjects that have not reached
 .BR maxretry ,
 including subjects whose ban has expired and that retirement has not yet removed.
 A subject that is banned stops counting against tracking capacity. Together the two
-pools never exceed 131,072 stored subjects.
+pools never exceed 131,072 stored subjects. The tracking limit of 65,536 is checked
+when a new subject is added; a ban that expires turns into a tracked subject without
+that check, so the tracked count can briefly exceed 65,536.
 .IP
-When the tracking pool is full and a new subject must be tracked, the daemon evicts the
-idle tracked subject with the oldest last activity in the same commit and tracks the new
-one. An idle subject has no live ban; a subject whose ban has
+When 65,536 or more subjects are tracked, or 131,072 are stored, and a new subject must
+be tracked, the daemon considers the 16 idle tracked subjects with the oldest last
+activity in the same commit, evicts the first whose firewall rule is confirmed removed,
+and tracks the new one. An idle subject has no live ban; a subject whose ban has
 expired and that retirement has not yet removed counts as idle. A subject with a live ban
 is never evicted. Each eviction adds one to the jail's
 .B fail2zig_jail_pool_evictions_total
 counter, and the daemon logs at most one warning per jail every 60 seconds:
 .BI "native: jail=" name " tracking pool full: evicted " n " idle subjects in the last 60 s" .
-When no idle subject can be evicted, or when 65,536 bans are live and a failure would ban
+When none of those 16 can be evicted, or when 65,536 bans are live and a failure would ban
 another subject, the failure is refused as retryable backpressure
 .RB ( RetryCapacity )
 until a ban expires or a subject is retired.
@@ -476,19 +538,35 @@ reports
 with a reason naming the jail and the address.
 .TP
 .B ignoreself
-Boolean. Adds every IPv4 and IPv6 address of the host's interfaces, loopback included, to
-the jail's effective ignore list, where
+Boolean. Excludes every IPv4 and IPv6 address of the host's interfaces, loopback included,
+in the jail, whether it uses a built-in filter or
+.BR rule_files .
 .B fail2zig ignore list
 shows them with source
-.BR self .
+.B self
+for every jail that excludes them.
 The daemon reads the addresses from the kernel at start and at every
-.BR "fail2zig reload" ;
-an address assigned after that counts as
-.B self
-from the next reload. If the kernel cannot be read, the daemon logs a warning and the jail
-has no
-.B self
-entries until the next reload. These entries do not count against the 128-entry ignore
+.B fail2zig reload
+that is not rejected and needs no restart, including one whose configuration is
+unchanged; an address assigned after that is excluded from the next reload. When the
+addresses changed, the reload reports the reason
+.I "host addresses changed: <count> found; ignoreself jails exclude them"
+with outcome
+.B applied
+and the daemon logs them. If a reload cannot read the kernel, every jail keeps the last
+addresses read, the daemon logs a warning naming the cause, and the reload reports the
+reason
+.IR "host addresses could not be refreshed: <cause>; the last known host addresses stay excluded" .
+If the read fails at start, no host address is excluded until a read succeeds. The
+daemon logs the failure once and retries on its own, 1 s later and then with the wait
+doubled after each failure up to 60 s; while it fails,
+.B fail2zig status
+shows
+.IR "Host addresses: unreadable (<cause>); retrying" .
+When a retry or a reload reads the addresses, every jail with
+.B ignoreself
+excludes them at once and the daemon logs the recovery.
+These entries do not count against the 128-entry ignore
 limit. A change is applied live by
 .BR "fail2zig reload" .
 Default:
@@ -544,7 +622,7 @@ and spelling; an explicit empty list is rejected. Custom journal rules require
 an explicit nonempty list. Each explicit path must be a root-owned regular
 executable without group/other write permission.
 .PP
-Existing explicit profiles retain the 0.4.0 journal selectors for sshd and
+Explicit profiles select the journal names sshd and
 sshd-session. Automatic profiles that discover sshd-auth also select that name.
 The effective paths and query are part of saved source identity. Changed SSH
 layouts or switching profile modes may cause RetryGenerationMismatch on restart;
@@ -718,14 +796,25 @@ than deleting state. Use
 to evaluate one rule without starting the daemon.
 .TP
 .B logpath
-String array of log file paths. Write absolute paths: unlike
+String array of up to 8 log file paths or glob patterns
+.RB ( * ,
+.B ?
+and
+.B [...]
+in any component). A jail reads at most 8 files across all entries; matches beyond
+that are reported as limited in
+.B fail2zig status
+and left unread. Write absolute paths: unlike
 .BR rule_files ,
 .B journal_executables
 and
 .BR ignore_file ,
 entries are not checked for being absolute; validation rejects only an empty entry,
 one at or above the system path limit, or one containing a NUL byte. Missing files are
-warned about but are not fatal — they may appear after the daemon starts.
+warned about but are not fatal — they may appear after the daemon starts. An entry
+naming the socket, the state database or the daemon's log file is refused at start
+and at reload; see
+.BR log_target .
 .TP
 .B source
 Overrides defaults.source. Journald and internal jails do not need logpath.
@@ -839,20 +928,23 @@ whose source is journald or internal. The diagnostics are
 and
 .BR TruncationPolicyNotAllowedInDefaults .
 .IP
-Three events are covered: a file truncated in place below its committed offset,
+The policy covers a file truncated in place below its committed offset, a change
+to the saved prefix on the same inode,
 a rotated-out file that was removed while it still held unread bytes, and a log
 replaced by a different file when its previous file exists nowhere in its
 directory (for example deleted and recreated by its writer). With
 .BR refuse ,
-the source is paused until
+the source pauses. A changed prefix appears as
+.BR prefix_changed .
+Status explains that repair does not apply. For the other three losses
 .B fail2zig repair-source
-acknowledges the loss; the daemon still starts and the other jails enforce. A
+acknowledges the loss. The daemon still starts and the other jails enforce. A
 source whose path is absent stays paused and
 .B repair-source
 does not acknowledge it. With
 .BR restart ,
 the source resumes without pausing: at offset 0 of the same file after a
-truncation, at the current file's committed offset after a removed rotated
+truncation or a changed prefix, at the current file's committed offset after a removed rotated
 file, or at offset 0 of the replacement after a replaced log. A rotated file that
 still exists in the directory is followed, never skipped. Each resumption records a
 durable continuity-loss event, shown by
@@ -960,8 +1052,8 @@ also excluded, because
 .B ignoreself
 defaults to true.
 .
-.SS PortSentry v2.0.7 history file (v0.4.3)
-This v0.4.3 integration targets the upstream PortSentry v2.0.7 history
+.SS PortSentry v2.0.7 history file
+This integration targets the upstream PortSentry v2.0.7 history
 file at
 .IR /var/log/portsentry.log .
 It does not support the legacy PortSentry 1.2 format, including a same-named
@@ -1032,9 +1124,6 @@ Full reference:
 .UE
 .
 .SH HISTORY
-The fail2zig.toml format was introduced in fail2zig 0.1.0.
-Quoted native duration strings were added in fail2zig 0.4.0. Backend aliases
-and positioned configuration diagnostics from 0.3.0 remain supported.
 The
 .B on_truncation
 jail key was added in fail2zig 0.4.7.

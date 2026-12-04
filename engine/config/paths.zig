@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Checks that the socket, state file and log paths do not alias, and opens and exclusively locks the state file.
+// Does:  Checks that the socket, state file, daemon log file and watched log paths do not alias, and opens and locks the state file.
 // Holds: The state file is opened NOFOLLOW and must be a regular euid-owned file with no group or other bits, locked before it is read.
 
 const std = @import("std");
@@ -39,6 +39,50 @@ fn same(a: std.mem.Allocator, left: []const u8, right: []const u8) !bool {
     };
     return one.dev == two.dev and one.ino == two.ino;
 }
+// Does:  Names the configured pair that resolves to one file; suffix is the SQLite sidecar ending appended to second, or empty.
+pub const Collision = struct {
+    first: []const u8 = "",
+    second: []const u8 = "",
+    suffix: []const u8 = "",
+};
+
+// Does:  Reports whether left and second plus suffix resolve to one file; a missing parent directory counts as no collision.
+fn collides(a: std.mem.Allocator, left: []const u8, second: []const u8, suffix: []const u8) !bool {
+    const right = try std.mem.concat(a, u8, &.{ second, suffix });
+    defer a.free(right);
+    return same(a, left, right) catch |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+}
+
+fn refuse(a: std.mem.Allocator, first: []const u8, second: []const u8, suffix: []const u8, out: *Collision) !void {
+    if (!try collides(a, first, second, suffix)) return;
+    out.* = .{ .first = first, .second = second, .suffix = suffix };
+    return error.NativePathAlias;
+}
+
+// Does:  Refuses a configuration whose socket, state database, daemon log file or any watched log path resolve to the same file.
+pub fn checkCollisions(a: std.mem.Allocator, cfg: *const config.Config, out: *Collision) !void {
+    const socket = cfg.global.socket_path;
+    const state = cfg.global.state_file;
+    // Why: SQLite keeps -wal, -shm and -journal files beside the database, so nothing else may alias any of them either.
+    const sidecars = [_][]const u8{ "-wal", "-shm", "-journal" };
+    try refuse(a, socket, state, "", out);
+    for (sidecars) |suffix| try refuse(a, socket, state, suffix, out);
+    const log_file: ?[]const u8 = if (std.mem.eql(u8, cfg.global.log_target, "stderr")) null else cfg.global.log_target;
+    if (log_file) |log| {
+        try refuse(a, log, socket, "", out);
+        try refuse(a, log, state, "", out);
+        for (sidecars) |suffix| try refuse(a, log, state, suffix, out);
+    }
+    for (cfg.jails) |jail| for (jail.logpath) |path| {
+        try refuse(a, path, socket, "", out);
+        try refuse(a, path, state, "", out);
+        if (log_file) |log| try refuse(a, path, log, "", out);
+    };
+}
+
 pub fn validate(a: std.mem.Allocator, cfg: *const config.Config) !void {
     try config.validate(cfg);
     const socket = cfg.global.socket_path;
@@ -51,22 +95,10 @@ pub fn validate(a: std.mem.Allocator, cfg: *const config.Config) !void {
     defer parent.close(shared.runtime.io());
     const parent_stat = try sys.fstat(parent.handle);
     if (parent_stat.uid != std.os.linux.geteuid() or parent_stat.mode & 0o022 != 0) return error.UnsafeNativeSocket;
-    if (try same(a, socket, cfg.global.state_file)) return error.NativePathAlias;
-    // Why: SQLite keeps -wal, -shm and -journal files beside the database, so the socket must not alias any of them either.
-    for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
-        const sidecar = try std.fmt.allocPrint(a, "{s}{s}", .{ cfg.global.state_file, suffix });
-        defer a.free(sidecar);
-        if (try same(a, socket, sidecar)) return error.NativePathAlias;
-    }
-    for (cfg.jails) |jail| for (jail.logpath) |path| {
-        for ([_][]const u8{ socket, cfg.global.state_file }) |target| {
-            const aliases = same(a, path, target) catch |err| switch (err) {
-                error.FileNotFound => false,
-                else => return err,
-            };
-            if (aliases) return error.NativePathAlias;
-        }
-    };
+    // Why: Start never creates the state file's directory, so a missing one is refused here, before the backend and listeners.
+    _ = try sys.fstatat(std.posix.AT.FDCWD, std.fs.path.dirname(cfg.global.state_file) orelse ".", 0);
+    var collision: Collision = .{};
+    return checkCollisions(a, cfg, &collision);
 }
 const StateOpen = enum { existing, absent };
 

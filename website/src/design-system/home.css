@@ -1,0 +1,369 @@
+/* Does:  Styles the home page: the hero and its ban example, coverage, the stages, security facts and questions. */
+/* Holds: Sections share the page width, the section rhythm and the section-head grid; hover styles apply only where the pointer can hover. */
+
+.hero {
+  padding-block: var(--space-20) var(--space-24);
+}
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-16);
+}
+
+.hero h1 {
+  margin-top: var(--space-6);
+  font-size: var(--text-display-1);
+  line-height: 1.05;
+  letter-spacing: -0.04em;
+}
+
+.hero-accent {
+  color: var(--accent);
+}
+
+.hero-summary {
+  max-width: 52ch;
+  margin-top: var(--space-6);
+  color: var(--fg-body);
+  font-size: var(--text-lg);
+  line-height: 1.6;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  margin-top: var(--space-8);
+}
+
+.hero-meta {
+  margin-top: var(--space-8);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+}
+
+.trace {
+  min-width: 0;
+}
+
+.trace-log {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-4) var(--space-2);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.trace-log li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-4);
+}
+
+.trace-time,
+.trace-count {
+  color: var(--fg-dim);
+}
+
+.trace-line {
+  color: var(--fg-body);
+  overflow-wrap: anywhere;
+}
+
+.trace-terminal {
+  container-type: inline-size;
+}
+
+.trace-command,
+.trace-output,
+.trace-output > span {
+  display: block;
+}
+
+.trace-columns {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.trace-output {
+  color: var(--fg-body);
+}
+
+.trace-row {
+  position: relative;
+  isolation: isolate;
+}
+
+.trace-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 calc(-1 * var(--space-4));
+  z-index: -1;
+  background: color-mix(in oklch, var(--safe) 12%, transparent);
+  box-shadow: inset 2px 0 0 var(--safe);
+}
+
+.trace-confirmed {
+  color: var(--safe);
+  font-weight: 500;
+}
+
+.trace-stacked {
+  display: none;
+}
+
+/* Why: fail2zig list prints the stacked form when the terminal is narrower than its 50-column table. */
+@container (width < 50ch) {
+  .trace-table {
+    display: none;
+  }
+
+  .trace-stacked {
+    display: block;
+  }
+}
+
+.trace figcaption {
+  max-width: 60ch;
+  margin-top: var(--space-4);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.section-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  margin-top: var(--space-10);
+}
+
+.filter-groups {
+  display: grid;
+  grid-template-rows: repeat(4, auto);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-flow: column;
+  column-gap: var(--space-12);
+}
+
+/* Why: The first column matches the section head's label column so each class lines up under the eyebrow. */
+.filter-group {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-1) var(--space-12);
+  padding-block: var(--space-4);
+  border-bottom: 1px solid var(--line);
+}
+
+.filter-group:nth-child(4n + 1) {
+  border-top: 1px solid var(--line);
+}
+
+.filter-group h3 {
+  font-size: var(--text-lg);
+  letter-spacing: -0.01em;
+}
+
+.filter-group p {
+  color: var(--fg-body);
+}
+
+.stages {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-10);
+}
+
+.stage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--accent);
+}
+
+.stage-number {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+}
+
+.stage p {
+  flex: 1;
+  color: var(--fg-body);
+  line-height: 1.6;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-10) var(--space-16);
+}
+
+.fact {
+  padding-left: var(--space-5);
+  border-left: 1px solid var(--accent);
+}
+
+.fact dt {
+  font-size: var(--text-lg);
+  font-weight: var(--heading-weight);
+  letter-spacing: -0.01em;
+}
+
+.fact dd {
+  max-width: 52ch;
+  margin-top: var(--space-2);
+  color: var(--fg-body);
+  line-height: 1.6;
+}
+
+/* Why: The list starts where the section head's headline starts, past its 180px label column and gap. */
+.questions {
+  max-width: 80ch;
+  margin-left: calc(180px + var(--space-12));
+  border-top: 1px solid var(--line);
+}
+
+.question {
+  border-bottom: 1px solid var(--line);
+}
+
+.question summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-6);
+  padding-block: var(--space-5);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.question summary::-webkit-details-marker {
+  display: none;
+}
+
+.question-mark {
+  flex: none;
+  color: var(--accent);
+  font-family: var(--mono);
+}
+
+.question[open] .question-mark {
+  transform: rotate(45deg);
+}
+
+.answer {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+  padding-bottom: var(--space-6);
+}
+
+.answer p {
+  max-width: 68ch;
+  color: var(--fg-body);
+  line-height: 1.65;
+}
+
+@media (max-width: 1100px) {
+  .hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .stages {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .questions {
+    margin-left: 0;
+  }
+
+  .filter-groups {
+    grid-template-rows: none;
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-flow: row;
+  }
+
+  .filter-group:nth-child(5) {
+    border-top: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .hero {
+    padding-block: var(--space-12) var(--space-16);
+  }
+
+  .stages,
+  .facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .filter-group {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .question summary:hover {
+    color: var(--accent);
+  }
+}
+
+/* Why: The ban example plays once, about 3 seconds, so it needs no pause control; reduced motion shows it complete. */
+@media (prefers-reduced-motion: no-preference) {
+  .trace-log li,
+  .trace-command,
+  .trace-output {
+    animation: trace-arrive var(--duration-enter) var(--ease-out) backwards;
+  }
+
+  /* Why: Failures arrive about 600ms apart so the three read as a sequence before the ban lands. */
+  .trace-log li:nth-child(1) {
+    animation-delay: 300ms;
+  }
+
+  .trace-log li:nth-child(2) {
+    animation-delay: 900ms;
+  }
+
+  .trace-log li:nth-child(3) {
+    animation-delay: 1500ms;
+  }
+
+  .trace-command {
+    animation-delay: 2100ms;
+  }
+
+  .trace-output {
+    animation-delay: 2400ms;
+  }
+
+  .trace-row::before {
+    animation: trace-settle var(--duration-enter) var(--ease-out) 2800ms backwards;
+  }
+}
+
+@keyframes trace-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(var(--space-1));
+  }
+}
+
+@keyframes trace-settle {
+  from {
+    opacity: 0;
+  }
+}

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Stages a configuration reload from a request or signal and applies it on the worker as one durable generation commit.
-// Holds: Live state changes only after commitReloadGeneration succeeds; a failure before it leaves the published generation in place.
+// Does:  Stages a configuration reload from a request or signal without waiting and applies it on the worker as one generation commit.
+// Holds: Live state changes only after commitReloadGeneration succeeds, except a host address refresh, which never empties a known list.
 
 const std = @import("std");
 const shared = @import("shared");
-const sys = shared.sys;
 const config = @import("../config/config.zig");
+const paths = @import("../config/paths.zig");
 const retry = @import("../detect/retry.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const durable = @import("../store/store.zig");
@@ -17,12 +17,13 @@ const diag_mod = @import("../diag/diag.zig");
 const reload_mod = @import("../runtime/reload.zig");
 const log_level = @import("../platform/log_level.zig");
 const audit = @import("../platform/audit.zig");
+const ipc = @import("../net/ipc.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
+const SelfAddresses = shared.self_addresses.SelfAddresses;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
-        const ReloadKind = Coordinator.ReloadKind;
         const ReloadOutcome = Coordinator.ReloadOutcome;
         const ReloadRequest = Coordinator.ReloadRequest;
         const bindDecay = Coordinator.bindDecay;
@@ -32,6 +33,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const includeJail = Coordinator.includeJail;
         const resolvedSource = Coordinator.resolvedSource;
         const wallClockEffect = Coordinator.wallClockEffect;
+        const IgnoreMethods = @import("ignore.zig").Methods(Coordinator);
         pub fn jailReservationCost(jail: *const config.JailConfig, source: config.LogSource) !resource.Cost {
             var plan: resource.Plan = .{ .live = .{} };
             try includeJail(&plan, jail, source, try resource.currentEnvironment());
@@ -39,7 +41,14 @@ pub fn Methods(comptime Coordinator: type) type {
             for (plan.workspaces) |workspace| cost = try cost.plus(workspace);
             return cost;
         }
-        pub fn stageReload(self: *Coordinator, wait_ms: u64) ReloadOutcome {
+        pub const ReloadOrigin = struct { request_id: [32]u8, ticket: ?ipc.Ticket, peer_uid: u32 };
+        pub const Staged = union(enum) { finished: ReloadOutcome, staged };
+        // Does:  Reads and classifies the configuration, then hands a live or unchanged one to the worker; the outcome is delivered later.
+        pub fn stageReload(self: *Coordinator, origin: ReloadOrigin) Staged {
+            const outcome = stageReloadInner(self, origin) orelse return .staged;
+            return .{ .finished = outcome };
+        }
+        fn stageReloadInner(self: *Coordinator, origin: ReloadOrigin) ?ReloadOutcome {
             const arena = self.allocator.create(std.heap.ArenaAllocator) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
             arena.* = std.heap.ArenaAllocator.init(self.allocator);
             var keep_arena = false;
@@ -48,16 +57,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.allocator.destroy(arena);
             };
             var diag: config.Diagnostic = .{};
-            const file = std.Io.Dir.cwd().openFile(shared.runtime.io(), self.config_path, .{}) catch |err| return ReloadOutcome.single(.rejected, "config: open: {s}", .{@errorName(err)});
-            defer file.close(shared.runtime.io());
-            const stat = sys.fstat(file.handle) catch |err| return ReloadOutcome.single(.rejected, "config: stat: {s}", .{@errorName(err)});
-            config.Config.checkConfigPerms(stat.mode, stat.gid) catch |err| return ReloadOutcome.single(.rejected, "config: {s}", .{@errorName(err)});
-            var file_reader = file.reader(shared.runtime.io(), &.{});
-            const bytes = file_reader.interface.allocRemaining(arena.allocator(), .limited(16 * 1024 * 1024 + 1)) catch |err| return ReloadOutcome.single(.rejected, "config: read: {s}", .{switch (err) {
-                error.StreamTooLong => "FileTooBig",
-                error.ReadFailed => @errorName(file_reader.err orelse err),
-                else => @errorName(err),
-            }});
+            const bytes = config.Config.readFile(arena.allocator(), self.config_path, &diag) catch |err|
+                return ReloadOutcome.single(.rejected, "config: {s}: {s}", .{ self.config_path, @errorName(err) });
             const proposed = arena.allocator().create(config.Config) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
             proposed.* = config.Config.parseDiag(arena.allocator(), bytes, &diag) catch |err| return ReloadOutcome.single(
                 .rejected,
@@ -72,66 +73,79 @@ pub fn Methods(comptime Coordinator: type) type {
                 out.reason_count = 2;
                 return out;
             };
+            var collision: paths.Collision = .{};
+            paths.checkCollisions(arena.allocator(), proposed, &collision) catch |err| return if (err == error.NativePathAlias)
+                ReloadOutcome.single(.rejected, "config: {s} and {s}{s} are the same file", .{ collision.first, collision.second, collision.suffix })
+            else
+                ReloadOutcome.single(.rejected, "config: path collision check failed: {s}", .{@errorName(err)});
             const digest = reload_mod.digestBytes(bytes);
             const classified = self.inspectPublicationLocked(ReloadClassificationInput{ .proposed = proposed }, classifyReloadLocked);
             const current_generation = classified.generation;
             const classification = classified.classification;
-            var out = ReloadOutcome{ .kind = switch (classification.kind) {
+            const out = ReloadOutcome{ .kind = switch (classification.kind) {
                 .noop => .noop,
                 .live => .applied,
                 .restart_required => .restart_required,
                 .rejected => .rejected,
             }, .generation = current_generation, .reasons = classification.reasons, .reason_count = classification.reason_count };
-            // Why: The worker re-reads each custom jail's ignore_file, so an unchanged configuration with one is still applied there.
-            if (classification.kind != .live and !(classification.kind == .noop and self.hasAllowlistFiles())) return out;
+            // Why: The worker re-reads the host addresses and each custom jail's ignore_file, so an unchanged configuration goes there too.
+            if (classification.kind != .live and classification.kind != .noop) return out;
             const request = self.allocator.create(ReloadRequest) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
-            request.* = .{ .config_digest = digest, .proposed = proposed, .arena = arena };
+            request.* = .{ .config_digest = digest, .proposed = proposed, .arena = arena, .request_id = origin.request_id, .ticket = origin.ticket, .peer_uid = origin.peer_uid };
             keep_arena = true;
             self.mutex.lockUncancelable(shared.runtime.io());
-            if (self.reload_request != null) {
+            if (self.reload_active != null) {
                 self.mutex.unlock(shared.runtime.io());
                 self.freeRequest(request);
                 return ReloadOutcome.single(.rejected, "reload already in progress", .{});
             }
-            self.reload_request = request;
-            var timer = shared.clock.Timer.start() catch null;
-            while (!request.done) {
-                const elapsed_ms: u64 = if (timer) |*t| t.read() / std.time.ns_per_ms else wait_ms;
-                if (elapsed_ms >= wait_ms) break;
-                self.reload_wake.waitTimeout(shared.runtime.io(), &self.mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds((wait_ms - elapsed_ms) * std.time.ns_per_ms) } }) catch {};
-            }
-            if (!request.done) {
-                // Why: A request the worker never took is withdrawn unchanged; once taken, the worker finishes it and frees it.
-                if (self.reload_request == request) {
-                    self.reload_request = null;
-                    self.mutex.unlock(shared.runtime.io());
-                    self.freeRequest(request);
-                    return ReloadOutcome.single(.rejected, "worker did not accept the reload within {d} ms; no state was changed", .{wait_ms});
-                }
-                request.abandoned = true;
+            self.reload_reply_timer = self.armReplyDeadline(reload_wait_ms, Coordinator.onReloadDeadline) catch |failure| {
                 self.mutex.unlock(shared.runtime.io());
-                return ReloadOutcome.single(.uncertain, "worker is still applying the reload; inspect status generation", .{});
-            }
-            out = request.outcome.?;
+                self.freeRequest(request);
+                return ReloadOutcome.single(.rejected, "reply deadline timer unavailable: {s}; no state was changed", .{@errorName(failure)});
+            };
+            self.reload_active = request;
+            self.reload_request = request;
             self.mutex.unlock(shared.runtime.io());
-            self.freeRequest(request);
-            return out;
+            return null;
         }
+        pub const reload_wait_ms: u64 = 2000;
         pub fn applyReload(self: *Coordinator, request: *ReloadRequest) void {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.reload) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-            const outcome = self.applyReloadInner(request) catch |err| if (err == error.StorageCapacity)
-                ReloadOutcome.single(.rejected, "state file at capacity (StorageCapacity); new generation not admitted; current generation retained; retry when fail2zig status shows intake open", .{})
-            else
-                ReloadOutcome.single(.rejected, "reload failed before publication: {s}; current generation retained", .{@errorName(err)});
+            const was_clean = self.storeClean();
+            const outcome = self.applyReloadInner(request) catch |err| switch (err) {
+                error.StorageRebuilding => if (deferReload(self, request)) return else recoveringRefusal(),
+                // Why: A failed commit or rollback leaves the store flagged for reopen, so whether the generation landed is unknown.
+                else => if (was_clean and !self.storeClean()) ReloadOutcome.single(
+                    .uncertain,
+                    "reload commit result uncertain after {s}; storage reopens before the next change; run fail2zig status to see the generation in force",
+                    .{@errorName(err)},
+                ) else if (err == error.StorageCapacity)
+                    ReloadOutcome.single(.rejected, "state file at capacity (StorageCapacity); nothing was committed and the running generation is kept; retry when fail2zig status shows intake open", .{})
+                else
+                    ReloadOutcome.single(.rejected, "reload rolled back before commit: {s}; nothing was committed and the running generation is kept", .{@errorName(err)}),
+            };
+            std.log.info("native reload: outcome={s} request={s}", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(request.request_id, .lower) });
+            // Why: The event loop frees the request once done is set and the mutex is released, so the worker touches nothing after this.
             self.mutex.lockUncancelable(shared.runtime.io());
             request.outcome = outcome;
             request.done = true;
-            const abandoned = request.abandoned;
-            self.reload_wake.broadcast(shared.runtime.io());
             self.mutex.unlock(shared.runtime.io());
-            if (abandoned) self.freeRequest(request);
-            std.log.info("native reload: outcome={s}", .{@tagName(outcome.kind)});
+            self.wakeLoop();
+        }
+        // Does:  Requeues a reload for the worker's next turn while storage rebuilds after a change; false once its deadline reply is sent.
+        // Holds: A requeued request carries the recovery refusal, so a deadline that finds it queued replies with that refusal.
+        fn deferReload(self: *Coordinator, request: *ReloadRequest) bool {
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
+            if (request.deadline_replied or self.reload_request != null) return false;
+            request.outcome = recoveringRefusal();
+            self.reload_request = request;
+            return true;
+        }
+        fn recoveringRefusal() ReloadOutcome {
+            return ReloadOutcome.single(.rejected, "reload refused: storage is still recovering from the previous change; retry", .{});
         }
         pub fn notifyReloadReady(self: *Coordinator) void {
             if (!self.reload_ready_pending or !self.readinessReport().ready) return;
@@ -143,6 +157,14 @@ pub fn Methods(comptime Coordinator: type) type {
             return false;
         }
         pub fn applyReloadInner(self: *Coordinator, request: *ReloadRequest) !ReloadOutcome {
+            const proposed = request.proposed;
+            // Why: Another reload can publish between staging and this turn, so the proposal is classified again against current state.
+            const classified = self.inspectPublicationLocked(ReloadClassificationInput{ .proposed = proposed }, classifyReloadLocked);
+            const classification = &classified.classification;
+            // Why: A host address refresh writes no durable state, so an unchanged configuration needs no mutation admission.
+            if (classification.kind == .noop and !self.hasAllowlistFiles()) return refreshHostAddresses(self, classified.generation);
+            // Why: A rebuild after a change turns healthy without a retry, so the reload waits for it instead of being refused.
+            if (self.gate.rebuilding()) return error.StorageRebuilding;
             try self.gate.admitMutation();
             if (self.notifier) |notifier| {
                 _ = notifier.reloading() catch {};
@@ -151,17 +173,8 @@ pub fn Methods(comptime Coordinator: type) type {
             defer self.notifyReloadReady();
             const now = self.clock.wallUs();
             const generation = reload_mod.generationId(request.config_digest, now);
-            const proposed = request.proposed;
-            // Why: Another reload can publish between staging and this turn, so the proposal is classified again against current state.
-            const classified = self.inspectPublicationLocked(ReloadClassificationInput{ .proposed = proposed }, classifyReloadLocked);
-            const classification = &classified.classification;
-            if (classification.kind != .live and !(classification.kind == .noop and self.hasAllowlistFiles())) return .{
-                .kind = switch (classification.kind) {
-                    .noop => .noop,
-                    .live => unreachable,
-                    .restart_required => .restart_required,
-                    .rejected => .rejected,
-                },
+            if (classification.kind == .restart_required or classification.kind == .rejected) return .{
+                .kind = if (classification.kind == .rejected) .rejected else .restart_required,
                 .generation = classified.generation,
                 .reasons = classification.reasons,
                 .reason_count = classification.reason_count,
@@ -220,7 +233,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 count += 1;
             }
-            var outcome = ReloadOutcome{ .kind = .applied, .generation = generation };
             var custom_policies: [max_jails]?Coordinator.PreparedCustomPolicy = @as([max_jails]?Coordinator.PreparedCustomPolicy, @splat(null));
             defer for (&custom_policies) |*value| if (value.*) |*prepared| prepared.deinit(self);
             var custom_updates: [max_jails]durable.Store.ConfigConsumerUpdate = undefined;
@@ -237,9 +249,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                 }
             }
-            var fresh_self = self.readSelfAddresses();
+            var outcome = ReloadOutcome{ .kind = .applied, .generation = generation };
+            var fresh_self = readHostAddresses(self, &outcome);
             defer if (fresh_self) |*list| list.deinit(self.allocator);
-            const fresh_own: []const shared.IpAddress = if (fresh_self) |list| list.addresses else &.{};
+            const host_changed = if (fresh_self) |list| !sameAddresses(list.addresses, self.selfAddressList()) else false;
+            const fresh_own: []const shared.IpAddress = if (fresh_self) |list| list.addresses else self.selfAddressList();
             var next_lists: [max_jails]?*ignore_set.EffectiveIgnore = @as([max_jails]?*ignore_set.EffectiveIgnore, @splat(null));
             defer for (next_lists) |pending| if (pending) |list| list.deinit(self.allocator);
             var next_deadlines: [max_jails]?Coordinator.PreparedIgnoreDeadlines = @as([max_jails]?Coordinator.PreparedIgnoreDeadlines, @splat(null));
@@ -248,9 +262,11 @@ pub fn Methods(comptime Coordinator: type) type {
             for (self.jails, 0..) |*jail, i| {
                 if (jail.retiring or namedIn(removed, jail.name)) continue;
                 const changed = namedIn(classification.ignoreSlice(), jail.name);
-                const jail_cfg = findConfigJail(proposed, jail.name);
-                const own = if (jail_cfg) |value| config.resolveJailFromConfig(value, proposed.defaults).ignoreself else false;
-                if (!changed and !own) continue;
+                const host_moved = host_changed and !sameAddresses(
+                    IgnoreMethods.hostExclusion(proposed, jail.name, fresh_own),
+                    IgnoreMethods.hostExclusion(proposed, jail.name, self.selfAddressList()),
+                );
+                if (!changed and !host_moved) continue;
                 ignore_changes += @intFromBool(changed);
                 if (ignoreCell(jail) == null) continue;
                 if (changed) next_deadlines[i] = try self.previewIgnoreDeadlines(proposed, jail.name, now);
@@ -284,10 +300,22 @@ pub fn Methods(comptime Coordinator: type) type {
                     next_lists[base + created - 1] = try self.effectiveIgnoreWithDeadlines(proposed, jail.name, fresh_own, next_deadlines[base + created - 1].?.literals, now);
                 }
             }
-            const changes = count + refreshed + ignore_changes + classification.banipSlice().len + classification.decaySlice().len + classification.jails.added_count + removed.len + @intFromBool(classification.retention_changed);
+            const changes = count + refreshed + ignore_changes + classification.banipSlice().len + classification.decaySlice().len + classification.jails.added_count + removed.len +
+                @intFromBool(classification.retention_changed) + @intFromBool(classification.log_level != null);
             if (changes == 0) {
                 outcome.kind = .noop;
                 outcome.generation = self.published_generation;
+                if (host_changed) {
+                    self.mutex.lockUncancelable(shared.runtime.io());
+                    IgnoreMethods.installSelfAddresses(self, fresh_self.?);
+                    fresh_self = null;
+                    self.mutex.unlock(shared.runtime.io());
+                    for (self.jails, 0..) |*jail, i| if (next_lists[i]) |list| {
+                        next_lists[i] = null;
+                        self.replaceIgnoreList(jail, list);
+                    };
+                    reportHostChange(self, &outcome);
+                }
                 return outcome;
             }
             var digest_count: usize = 0;
@@ -357,10 +385,9 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             self.refreshRetirementHook();
             if (fresh_self) |list| {
-                if (self.self_addresses) |*old| old.deinit(self.allocator);
-                self.self_addresses = list;
+                IgnoreMethods.installSelfAddresses(self, list);
                 fresh_self = null;
-            }
+            } else IgnoreMethods.publishHostExclusions(self);
             self.published_health = self.gate.snapshot();
             self.published_generation = generation;
             self.published_config_digest = request.config_digest;
@@ -376,13 +403,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 next_lists[i] = null;
                 self.replaceIgnoreList(jail, list);
             };
+            if (host_changed) reportHostChange(self, &outcome);
             if (committed_revision) |_| {} else |err| {
                 outcome.kind = .partial;
                 if (outcome.reason_count < reload_mod.max_reasons) {
                     var reason: reload_mod.Reason = .{};
                     const written = std.fmt.bufPrint(
                         &reason.bytes,
-                        "generation applied but the mutation revision was not read back: {s}; restart fail2zig before changing bans",
+                        "generation committed but the mutation revision was not read back: {s}; restart fail2zig before changing bans",
                         .{@errorName(err)},
                     ) catch reason.bytes[0..0];
                     reason.len = @intCast(written.len);
@@ -391,6 +419,51 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
             }
             return outcome;
+        }
+        // Does:  Re-reads this host's addresses for an unchanged configuration and publishes them to every ignoreself jail on a change.
+        // Holds: A failed read or rebuild leaves the last known host addresses excluded and says so in the outcome.
+        fn refreshHostAddresses(self: *Coordinator, generation: [32]u8) ReloadOutcome {
+            var outcome = ReloadOutcome{ .kind = .noop, .generation = generation };
+            var fresh = readHostAddresses(self, &outcome) orelse return outcome;
+            if (sameAddresses(fresh.addresses, self.selfAddressList())) {
+                fresh.deinit(self.allocator);
+                return outcome;
+            }
+            IgnoreMethods.publishSelfAddresses(self, fresh) catch |failure| {
+                std.log.warn("native reload: this host's addresses changed but the ignore lists were not rebuilt: {s}; the last known host addresses stay excluded", .{@errorName(failure)});
+                addReason(&outcome, "host addresses could not be refreshed: {s}; the last known host addresses stay excluded", .{@errorName(failure)});
+                return outcome;
+            };
+            reportHostChange(self, &outcome);
+            return outcome;
+        }
+        // Does:  Reads this host's addresses; on failure logs the cause, adds it to the outcome and returns null, keeping the last list.
+        fn readHostAddresses(self: *Coordinator, outcome: *ReloadOutcome) ?SelfAddresses {
+            return shared.self_addresses.read(self.allocator) catch |failure| {
+                std.log.warn("native reload: this host's addresses could not be read: {s}; the last known host addresses stay excluded", .{@errorName(failure)});
+                addReason(outcome, "host addresses could not be refreshed: {s}; the last known host addresses stay excluded", .{@errorName(failure)});
+                return null;
+            };
+        }
+        // Does:  Logs and reports a host address change; the exclusion changed live, so the outcome is applied.
+        fn reportHostChange(self: *Coordinator, outcome: *ReloadOutcome) void {
+            outcome.kind = .applied;
+            const own = self.selfAddressList();
+            std.log.info("native reload: host addresses changed: count={d} addresses={f}", .{ own.len, IgnoreMethods.HostList{ .items = own } });
+            addReason(outcome, "host addresses changed: {d} found; ignoreself jails exclude them", .{own.len});
+        }
+        fn sameAddresses(a: []const shared.IpAddress, b: []const shared.IpAddress) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |left, right| if (!left.eql(right)) return false;
+            return true;
+        }
+        fn addReason(outcome: *ReloadOutcome, comptime fmt: []const u8, args: anytype) void {
+            if (outcome.reason_count == reload_mod.max_reasons) return;
+            var reason: reload_mod.Reason = .{};
+            const written = std.fmt.bufPrint(&reason.bytes, fmt, args) catch reason.bytes[0..0];
+            reason.len = @intCast(written.len);
+            outcome.reasons[outcome.reason_count] = reason;
+            outcome.reason_count += 1;
         }
         pub fn hasAllowlistFiles(self: *Coordinator) bool {
             for (self.jails) |*jail| if (jail.custom_plan != null and self.ignoreFilePath(jail.name) != null) return true;
@@ -426,22 +499,45 @@ pub fn Methods(comptime Coordinator: type) type {
             for (self.live_cfg.jails) |*jail| if (std.mem.eql(u8, jail.name, name)) return jail.ignore_file;
             return null;
         }
-        pub fn auditReload(kind: ReloadKind, peer_uid: u32) void {
-            audit.write(.{ .command = "reload", .target = "-", .jail = null, .peer_uid = peer_uid, .outcome = @tagName(kind) });
+        pub fn auditReload(outcome: []const u8, peer_uid: u32, request_id: [32]u8) void {
+            const id = std.fmt.bytesToHex(request_id, .lower);
+            audit.write(.{ .command = "reload", .target = "-", .jail = null, .peer_uid = peer_uid, .outcome = outcome, .request = &id });
         }
-        pub fn reloadResponse(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, peer_uid: u32) !shared.Response {
-            var outcome = self.stageReload(2000);
-            auditReload(outcome.kind, peer_uid);
+        // Does:  Stages a socket reload and returns deferred, or answers now when it is refused before reaching the worker.
+        pub fn reloadSubmit(self: *Coordinator, a: std.mem.Allocator, peer: ipc.Peer) !ipc.Reply {
+            const request_id = peer.request_id orelse newRequestId();
+            switch (self.stageReload(.{ .request_id = request_id, .ticket = peer.ticket, .peer_uid = peer.uid })) {
+                .staged => return .deferred,
+                .finished => |outcome| {
+                    auditReload(@tagName(outcome.kind), peer.uid, request_id);
+                    return .{ .now = try self.reloadReply(a, outcome, request_id) };
+                },
+            }
+        }
+        pub fn newRequestId() [32]u8 {
+            var id: [32]u8 = undefined;
+            shared.runtime.io().random(&id);
+            return id;
+        }
+        // Does:  Renders the reload_v1 reply; a zero generation is shown as the generation the daemon runs, never as one not committed.
+        pub fn reloadReply(self: *Coordinator, a: std.mem.Allocator, reported: ReloadOutcome, request_id: [32]u8) !shared.Response {
+            var outcome = reported;
             if (std.mem.allEqual(u8, &outcome.generation, 0)) {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 outcome.generation = self.published_generation;
                 self.mutex.unlock(shared.runtime.io());
             }
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            defer out.deinit(a);
             {
-                var aw: std.Io.Writer.Allocating = .fromArrayList(a, out);
-                defer out.* = aw.toArrayList();
+                var aw: std.Io.Writer.Allocating = .fromArrayList(a, &out);
+                defer out = aw.toArrayList();
                 const w = &aw.writer;
-                try w.print("{{\"schema_version\":1,\"outcome\":\"{s}\",\"generation\":\"{s}\",\"reasons\":[", .{ @tagName(outcome.kind), &std.fmt.bytesToHex(outcome.generation, .lower) });
+                try w.print("{{\"schema_version\":1,\"outcome\":\"{s}\",\"request_id\":\"{s}\",\"generation\":\"{s}\",\"reasons\":[", .{
+                    @tagName(outcome.kind),
+                    &std.fmt.bytesToHex(request_id, .lower),
+                    &std.fmt.bytesToHex(outcome.generation, .lower),
+                });
                 for (outcome.reasonSlice(), 0..) |reason, i| {
                     if (i > 0) try w.writeByte(',');
                     try std.json.Stringify.encodeJsonString(reason.slice(), .{}, w);
@@ -452,7 +548,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .applied, .noop => .{ .ok = .{ .payload = try out.toOwnedSlice(a) } },
                 .rejected => .{ .err = .{ .code = 409, .message = try out.toOwnedSlice(a) } },
                 .restart_required => .{ .err = .{ .code = 412, .message = try out.toOwnedSlice(a) } },
-                .uncertain => .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } },
+                .uncertain, .pending => .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } },
                 .partial => .{ .err = .{ .code = 507, .message = try out.toOwnedSlice(a) } },
             };
         }
