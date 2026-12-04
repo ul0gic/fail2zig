@@ -45,8 +45,6 @@
 }
 
 .release-tag {
-  align-self: flex-end;
-  margin-bottom: var(--space-1-5);
   padding: 1px var(--space-1-5);
   border: 1px solid var(--release-line);
   color: var(--release);

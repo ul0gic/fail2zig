@@ -77,6 +77,7 @@
 
   --radius: 2px;
   --page-width: 1280px;
+  --docs-width: 1520px;
   --chrome-width: 1440px;
   --gutter: var(--space-8);
   --header-height: 56px;

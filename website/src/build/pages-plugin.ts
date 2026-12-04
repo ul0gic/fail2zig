@@ -8,6 +8,8 @@ import type { Plugin } from 'vite';
 import { homePage } from '../pages/home/page.ts';
 import { notFoundPage } from '../pages/not-found/page.ts';
 import { whyPage } from '../pages/why/page.ts';
+import { publicUrl } from '../site.ts';
+import { docDefinitions, securityOverviewUrl } from './docs-manifest.ts';
 import { withMetadata } from './metadata.ts';
 
 const pages = [
@@ -28,6 +30,17 @@ if (notFound?.name !== 'not-found') {
   throw new Error('The missing-page template must be the last page');
 }
 const missing = notFound;
+
+// Why: Crawlers read one URL list (sitemaps.org protocol 0.9); the missing page is served for every unknown path, so it is left out.
+function sitemap(): string {
+  const locations = [
+    ...pages.filter((page) => page !== missing).map((page) => page.url),
+    securityOverviewUrl,
+    ...docDefinitions.map((definition) => definition.url),
+  ];
+  const entries = locations.map((url) => `  <url><loc>${publicUrl(url)}</loc></url>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
+}
 
 export function pagesPlugin(): Plugin {
   return {
@@ -78,6 +91,7 @@ export function pagesPlugin(): Plugin {
           delete bundle[page.source];
           this.emitFile({ type: 'asset', fileName: page.output, source: entry.source });
         }
+        this.emitFile({ type: 'asset', fileName: 'sitemap.xml', source: sitemap() });
       },
     },
   };

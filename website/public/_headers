@@ -1,0 +1,4 @@
+# Why: Cloudflare serves .md as text/markdown, which some browsers download; plain text opens in the tab.
+/docs/*.md
+  Content-Type: text/plain; charset=utf-8
+  X-Content-Type-Options: nosniff

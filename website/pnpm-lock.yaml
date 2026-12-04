@@ -187,7 +187,7 @@ importers:
     dependencies:
       '@lightstart/light':
         specifier: github:ul0gic/lightstart#feaeb396e7a52b2cd87ba379dbc8e66db9844686
-        version: https://codeload.github.com/ul0gic/lightstart/tar.gz/feaeb396e7a52b2cd87ba379dbc8e66db9844686(typescript@7.0.2)
+        version: https://codeload.github.com/ul0gic/lightstart/tar.gz/feaeb396e7a52b2cd87ba379dbc8e66db9844686
     devDependencies:
       '@biomejs/biome':
         specifier: 2.6.10
@@ -195,9 +195,15 @@ importers:
       '@types/node':
         specifier: 26.6.11
         version: 26.6.11
+      beautiful-mermaid:
+        specifier: 1.1.3
+        version: 1.1.3
       knip:
         specifier: 6.50.0
         version: 6.50.0
+      marked:
+        specifier: 18.4.0
+        version: 18.4.0
       typescript:
         specifier: 7.0.2
         version: 7.0.2
@@ -300,7 +306,6 @@ packages:
       eslint: ^9.17.0
       eslint-plugin-lit: ^2.3.1
       globals: ^15.14.0
-      typescript: ^6.0.3 || ^7.0.0
     peerDependenciesMeta:
       '@lightstart/cli':
         optional: true
@@ -319,8 +324,6 @@ packages:
       eslint-plugin-lit:
         optional: true
       globals:
-        optional: true
-      typescript:
         optional: true
 
   '@napi-rs/wasm-runtime@1.2.7':
@@ -791,9 +794,19 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  beautiful-mermaid@1.1.3:
+    resolution: {integrity: sha512-TItrtrAyHp1vwFfFVYauWGrquouk/6SS21Aq3RsxindSYZODcN4xYrPZD6BiZRU+o5mKJzDPz9MUSMvELdylyg==}
+
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
+
+  elkjs@0.11.1:
+    resolution: {integrity: sha512-zxxR9k+rx5ktMwT/FwyLdPCrq7xN6e4VGGHH8hA01vVYKjTFik7nHOxBnAYtrgYUB1RpAiLvA1/U2YraWxyKKg==}
+
+  entities@7.0.1:
+    resolution: {integrity: sha512-TWrgLOFUQTH994YUyl1yT4uyavY5nNB5muff+RtWaqNVCAK408b5ZnnbNAUEWLTCpum9w6arT70i1XdQ4UeOPA==}
+    engines: {node: '>=0.12'}
 
   fd-package-json@2.0.0:
     resolution: {integrity: sha512-jKmm9YtsNXN789RS/0mSzOC1NUq9mkVd65vbSSVsKdjGvYXBuE4oWe2QOEoFeRmJg+lPuZxpmrfFclNhoRMneQ==}
@@ -906,6 +919,11 @@ packages:
   lightningcss@1.33.0:
     resolution: {integrity: sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA==}
     engines: {node: '>= 12.0.0'}
+
+  marked@18.4.0:
+    resolution: {integrity: sha512-evbvoaiBPFO2lk2kSkIbrwjPMuX/HjKyefPdZbtwccsJWY91xlLF/SzB5hRsAOwStztmKC09i+IGsUcTYMt//A==}
+    engines: {node: '>= 20'}
+    hasBin: true
 
   nanoid@3.3.20:
     resolution: {integrity: sha512-uKdg2G3GNCKQn9byYOpxbGqrT2fGO5KRt5J/8b3pok8rT6qxGWF6hxMyJiEYtAf+FVyYuD9hRaDqX5uPFYJ4ZQ==}
@@ -1107,7 +1125,7 @@ snapshots:
       tslib: 2.9.1
     optional: true
 
-  '@lightstart/light@https://codeload.github.com/ul0gic/lightstart/tar.gz/feaeb396e7a52b2cd87ba379dbc8e66db9844686(typescript@7.0.2)':
+  '@lightstart/light@https://codeload.github.com/ul0gic/lightstart/tar.gz/feaeb396e7a52b2cd87ba379dbc8e66db9844686':
     optionalDependencies:
       typescript: 7.0.2
 
@@ -1361,7 +1379,16 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
+  beautiful-mermaid@1.1.3:
+    dependencies:
+      elkjs: 0.11.1
+      entities: 7.0.1
+
   detect-libc@2.1.2: {}
+
+  elkjs@0.11.1: {}
+
+  entities@7.0.1: {}
 
   fd-package-json@2.0.0:
     dependencies:
@@ -1458,6 +1485,8 @@ snapshots:
       lightningcss-linux-x64-musl: 1.33.0
       lightningcss-win32-arm64-msvc: 1.33.0
       lightningcss-win32-x64-msvc: 1.33.0
+
+  marked@18.4.0: {}
 
   nanoid@3.3.20: {}
 
