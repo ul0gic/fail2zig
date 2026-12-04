@@ -3,7 +3,7 @@
 
 import { html, nothing } from '@lightstart/light/html/core';
 
-const entries = [
+export const questionEntries = [
   {
     question: 'Is it a drop-in replacement for fail2ban?',
     answer:
@@ -31,7 +31,7 @@ const entries = [
   {
     question: 'Which systems does it run on?',
     answer:
-      'Releases are static executables for x86_64 and AArch64 Linux. Live qualification runs on Debian 13 x86_64. AArch64 builds pass cross-build and emulated checks, which do not qualify live kernel enforcement.',
+      'Releases are static executables for x86_64 and AArch64 Linux. Live qualification runs on Debian 13 x86_64. The AArch64 executable is cross-built and checked to be static, but never run, so it has no live kernel enforcement qualification.',
     link: { href: '/docs/operations/installation/', label: 'Installation and release targets' },
   },
   {
@@ -51,7 +51,7 @@ export function questions() {
           <h2 id="questions-title">Before you switch.</h2>
         </div>
         <div class="questions">
-          ${entries.map(
+          ${questionEntries.map(
             ({ question, answer, link }) => html`
               <details class="question">
                 <summary><span>${question}</span><span class="question-mark" aria-hidden="true">+</span></summary>
