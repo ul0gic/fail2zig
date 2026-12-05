@@ -440,14 +440,14 @@ pub const MessageBuilder = struct {
         const aligned = nlmsgAlign(total);
         if (self.offset + aligned > self.buf.len) return error.BufferTooSmall;
 
-        const hdr_ptr: *linux.nlmsghdr = @ptrCast(@alignCast(&self.buf[self.offset]));
-        hdr_ptr.* = .{
+        const header: linux.nlmsghdr = .{
             .len = @intCast(total),
             .type = @fromBackingInt(@intCast(msg_type)),
             .flags = flags,
             .seq = seq,
             .pid = pid,
         };
+        @memcpy(self.buf[self.offset..][0..@sizeOf(linux.nlmsghdr)], mem.asBytes(&header));
 
         if (payload.len > 0) {
             @memcpy(
@@ -483,8 +483,8 @@ pub const MessageIterator = struct {
 
     pub fn next(self: *MessageIterator) ?View {
         if (self.offset + NLMSG_HDRLEN > self.buf.len) return null;
-        const hdr: *const linux.nlmsghdr = @ptrCast(@alignCast(&self.buf[self.offset]));
-        const len: usize = @intCast(hdr.len);
+        const hdr = mem.bytesToValue(linux.nlmsghdr, self.buf[self.offset..][0..@sizeOf(linux.nlmsghdr)]);
+        const len: usize = hdr.len;
         if (len < NLMSG_HDRLEN) return null;
         if (self.offset + len > self.buf.len) return null;
 
@@ -494,7 +494,7 @@ pub const MessageIterator = struct {
             self.offset + aligned
         else
             self.buf.len;
-        return .{ .hdr = hdr.*, .payload = payload };
+        return .{ .hdr = hdr, .payload = payload };
     }
 };
 
