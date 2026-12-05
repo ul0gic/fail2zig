@@ -38,7 +38,7 @@ pub fn Methods(comptime Store: type) type {
             const detections = try validateRecord(&record);
             try self.beginIntakeWrite(budget.record_pages);
             errdefer self.rollback();
-            const step = try self.commitRecordStep(&record, detections);
+            const step = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, false);
             if (step.result == .already_committed) {
                 try self.commitTransaction();
                 return .already_committed;

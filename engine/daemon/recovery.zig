@@ -580,7 +580,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 return .behind;
             };
             var wait = progress.wait;
-            if (wait) |cause| if (progress.pages != 0 and cause == error.ReserveBackpressure and self.store.retry_detail_budget.split) {
+            if (wait) |cause| if (cause == error.RetryInFreshTransaction) {
                 // Why: Earlier events spent this transaction's allowance. The next turn can admit the remaining event immediately.
                 wait = null;
                 self.last_history_ms = null;

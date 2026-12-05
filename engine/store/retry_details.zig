@@ -45,7 +45,7 @@ pub const Releases = struct {
     }
 };
 
-pub const Budget = struct { examined: u8 = 0, bytes: usize = 0, deferred_replacement: bool = false, split: bool = false };
+pub const Budget = struct { examined: u8 = 0, bytes: usize = 0, deferred_replacement: bool = false };
 pub const Walk = struct {
     version: ?i64 = null,
     next: i64 = std.math.minInt(i64),
@@ -141,10 +141,7 @@ pub fn Methods(comptime Store: type) type {
                 } else self.noteRetryDetailRelease(id);
             }
             if (count < application_history.max_details) return;
-            if (self.retry_detail_budget.deferred_replacement) {
-                self.retry_detail_budget.split = true;
-                return error.ReserveBackpressure;
-            }
+            if (self.retry_detail_budget.deferred_replacement) return error.RetryInFreshTransaction;
             const hints = self.retry_detail_releases.mark();
             const walk = &self.retry_detail_walk;
             if (walk.pending() or hints.count != 0 or hints.overflow or walk.version != try self.integer(version_sql)) {

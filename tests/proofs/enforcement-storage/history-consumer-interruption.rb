@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves recidive still receives every confirmed ban when the daemon is killed while the history consumer is behind.
+# Does:  Checks which confirmations recidive counts and how it recovers its place after interruption or a capacity wait.
 # Holds: Each daemon enforces in a network namespace the proof creates and deletes; the host firewall and service are untouched.
 
 require "securerandom"
@@ -109,11 +109,7 @@ Proof.run "CTL-022" do
       bantime = 600
     TOML
     sql = ->(query) { fixture_sql(state, query).strip }
-    sequence = lambda do
-      bytes = [sql.call("SELECT hex(payload) FROM consumer_checkpoints WHERE jail='@history' AND source='confirmed-effects';")].pack("H*")
-      raise "unexpected history checkpoint format" unless bytes.bytesize == 112 && bytes.start_with?("F2ZHIST1")
-      bytes.unpack1("@56Q<")
-    end
+    sequence = -> { fixture_history_sequence(state) }
     # Why: Seed the saved file checkpoint and the owned kernel set before appending a stopped-state fixture.
     require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start prefix fixture")
     seed = "192.0.2.78"
@@ -174,5 +170,56 @@ Proof.run "CTL-022" do
       sequence.call >= Integer(second[0]) && result.call == second.take(2).join("|") && counts.call == %w[C6130001|1 C6130002|1]
     end
     [true, "recidive waited at sequence #{first.first}, resumed through #{second.first}, and counted each distinct subject once"]
+  end
+
+  [0, 1].each do |limit|
+    holds "accepted: one native detection counts once with history_max_matches=#{limit}" do
+      f = firewall_fixture("nftables", name: "origins-#{limit}")
+      cfg = f.fetch(:config)
+      state = "#{File.dirname(cfg)}/state.sqlite"
+      peer, manual, configured, log_only = %w[192.0.2.87 192.0.2.88 192.0.2.89 192.0.2.90]
+      config = File.read(cfg).sub("[global]\n", "[global]\nhistory_max_matches = #{limit}\n")
+                             .sub("[jails.live]\n", "[jails.live]\nbanip = [\"#{configured}\"]\n")
+                             .sub("[jails.short]\n", "[jails.short]\nenforce = false\n")
+      File.write(cfg, config + <<~TOML)
+
+        [jails.recidive]
+        filter = "recidive"
+        source = "internal"
+        maxretry = 1
+        bantime = "1h"
+        history_max_matches = 0
+      TOML
+      require_success(f.fetch(:launch).call(f.fetch(:unit)), "start private recurrence fixture")
+      client = f.fetch(:client)
+      require_success(client.call("ban", manual, "--jail", "live"), "install manual ban")
+      firewall_failures(f.fetch(:short), [log_only])
+      firewall_failures(f.fetch(:live), [peer])
+      history = -> { proof_json(client.call("history", "--limit", "16", "--details"), "read confirmed history").fetch("items") }
+      sql = ->(query) { fixture_sql(state, query).strip }
+      expected_origins = { peer => "detection", manual => "manual", configured => "config" }
+      evidence = {}
+      wait_until(20, "all three origins in history and the kernel, plus the log-only source cursor") do
+        evidence = history.call.select { |event| event.fetch("jail") == "live" }.to_h { |event| [event.fetch("scope").fetch("address"), event] }
+        evidence.keys.sort == expected_origins.keys.sort && firewall_peers(f) == expected_origins.keys.sort &&
+          sql.call("SELECT count(*) FROM retry_decisions d JOIN source_cursors c USING(jail,source,occurrence) WHERE d.jail='short' AND d.subject=x'C000025A' AND d.enforce=0;") == "1"
+      end
+      source = evidence.fetch(peer)
+      # Why: Once history covers recidive's own confirmation, the internal source must still point to the original file ban.
+      own = nil
+      wait_until(20, "the history checkpoint to cover the confirmed events") do
+        events = history.call
+        own = events.find { |event| event.fetch("jail") == "recidive" && event.fetch("scope").fetch("address") == peer }
+        (!source.fetch("native_retry") || own) && fixture_history_sequence(state) >= events.map { |event| event.fetch("sequence") }.max
+      end
+      decisions = sql.call("SELECT hex(subject),decisions FROM retry_states WHERE jail='recidive' ORDER BY subject;")
+      cursor = sql.call("SELECT occurrence FROM source_cursors WHERE jail='recidive' AND source='confirmed-effects';")
+      expected_text = limit.zero? ? [] : ["Failed password for root from #{peer} port 43210 ssh2"]
+      actual = evidence.transform_values { |event| [event.fetch("origin"), event.fetch("native_retry")] }
+      expected = expected_origins.to_h { |address, origin| [address, [origin, address == peer]] }
+      [actual == expected && source.fetch("matches") == expected_text && own&.fetch("native_retry") && own.fetch("matches").empty? &&
+       decisions == "C0000257|1" && cursor == source.fetch("event_id_hex"),
+       "origins and native flags=#{actual.inspect}, source matches=#{source.fetch('matches').length}, own event=#{!own.nil?}, recidive rows=#{decisions.inspect}, cursor matches source=#{cursor == source.fetch('event_id_hex')}"]
+    end
   end
 end

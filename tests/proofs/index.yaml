@@ -309,7 +309,7 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-011"]
     threats: ["THR-342"]
-    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "util-linux", "fail2zig service account"]
     cases:
       - "accepted: a plan is made from the fail2ban configuration and database"
       - "accepted: cutover stages the destination while its daemon is stopped"
@@ -319,6 +319,7 @@ proofs:
       - "refused: an imported ban on the host's own address reaching the kernel"
       - "accepted: migrate status lists both skips with their reasons"
       - "accepted: migration activation writes an audit line"
+      - "refused: a confirmed imported ban contributes a recidive count"
     also_proven_by: null
 
   - id: "CTL-100"
@@ -472,6 +473,8 @@ proofs:
       - "accepted: recidive bans after the third confirmed ban although the daemon was killed while consuming history"
       - "refused: a duplicate or lost sshd ban across the kills"
       - "accepted: the first event keeps its checkpoint while the second waits for storage and then resumes once"
+      - "accepted: one native detection counts once with history_max_matches=0"
+      - "accepted: one native detection counts once with history_max_matches=1"
     also_proven_by: null
 
   - id: "CTL-108"

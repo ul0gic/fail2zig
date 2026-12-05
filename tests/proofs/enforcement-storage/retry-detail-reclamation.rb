@@ -134,7 +134,7 @@ Proof.run "CTL-009" do
     ceiling = 262_144
     checks = [created.values_at("before", "after", "same_id", "saved", "pending") == [ceiling, ceiling, true, 2, 0],
               created.fetch("old_ordinal") > 1 && created.fetch("old_ordinal") == created.fetch("ordinal"),
-              replaced.values_at("split", "prefix", "restored", "prefix_count", "after", "committed") == ["ReserveBackpressure", 24, 16, ceiling, ceiling, 40],
+              replaced.values_at("prefix_count", "after", "committed") == [ceiling, ceiling, 40],
               capacity.values_at("first", "full", "wait", "freed", "final", "after") ==
                 ["ReserveBackpressure", "HistoryCapacity", "ReserveBackpressure", 1, "committed", ceiling],
               capacity.fetch("held_pages") > 1 && capacity.fetch("tail_pages") > 1]

@@ -112,7 +112,7 @@ pub const Pipeline = struct {
     }
 
     fn failed(self: *Pipeline, cause: anyerror) void {
-        if (cause == error.ConsumerExpired or cause == error.ConsumerPending or cause == error.EffectExpired or cause == error.ReserveBackpressure or cause == error.RetryCapacity or cause == error.RetryEligibilityPending or cause == error.StorageCapacity) return;
+        if (retainsAdmission(cause)) return;
         if (cause == error.EffectClockReversed) {
             const floor = self.store.admissionClock() catch {
                 self.ready = false;
@@ -131,7 +131,6 @@ pub const Pipeline = struct {
             self.receiptClockFailed(floor);
             return;
         }
-        if (sourceLocalIntervention(cause)) return;
         if (cause == error.ReceiptConflict) {
             self.ready = false;
             return;
@@ -208,7 +207,7 @@ pub const Pipeline = struct {
     }
 
     fn retainsAdmission(cause: anyerror) bool {
-        return cause == error.ConsumerExpired or cause == error.ConsumerPending or cause == error.EffectExpired or cause == error.ReserveBackpressure or cause == error.RetryCapacity or cause == error.RetryEligibilityPending or cause == error.StorageCapacity or sourceLocalIntervention(cause);
+        return cause == error.ConsumerExpired or cause == error.ConsumerPending or cause == error.EffectExpired or cause == error.RetryInFreshTransaction or commitBlocked(cause) or sourceLocalIntervention(cause);
     }
 
     pub fn acknowledgeBatch(batch: []const records.Record, acknowledged: *usize, context: ?*anyopaque) anyerror!void {
@@ -218,15 +217,10 @@ pub const Pipeline = struct {
         try self.admit();
         self.beginDiagnostics();
         while (acknowledged.* < batch.len) {
-            var count: usize = 0;
-            self.acknowledgeFrame(batch[acknowledged.*..], &count) catch |failure| {
-                acknowledged.* += count;
-                if (failure == error.ReserveBackpressure and count != 0 and self.store.retry_detail_budget.split) continue;
+            self.acknowledgeFrame(batch[acknowledged.*..], acknowledged) catch |failure| {
                 if (self.gate != null and !retainsAdmission(failure)) self.park();
                 return failure;
             };
-            acknowledged.* += count;
-            return;
         }
     }
 
@@ -254,9 +248,9 @@ pub const Pipeline = struct {
             return self.frameFailed(if (retainsAdmission(first)) broken else first);
         }
         self.store.commitBatch(&frame) catch |failure| return self.frameFailed(failure);
-        acknowledged.* = staged;
+        acknowledged.* += staged;
         if (self.gate) |gate| for (0..frame.records) |_| gate.committed();
-        if (refusal) |cause| return cause;
+        if (refusal) |cause| if (cause != error.RetryInFreshTransaction) return cause;
     }
 
     fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, record: records.Record) !void {

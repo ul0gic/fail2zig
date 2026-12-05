@@ -57,7 +57,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn closeBatchRecord(self: *Store, frame: *Frame, record: store.Record) Error!store.CommitResult {
             if (frame.open == null) return error.InvalidRecord;
             const detections = try Store.validateRecord(&record);
-            const step = try self.commitRecordStep(&record, detections);
+            const step = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, frame.records != 0);
             if (step.result == .already_committed) return .already_committed;
             try self.assertIntake();
             if (frame.previous == null) frame.previous = try self.previousRange(&record);

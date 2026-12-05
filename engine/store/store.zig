@@ -144,12 +144,19 @@ pub const Error = application_history.Error || action_outcome.Error || retry.Err
     IgnoreCapacity,
     InvalidIgnoreEntry,
     ReserveBackpressure,
+    RetryInFreshTransaction,
     MaintenanceWorkExhausted,
     LiveOwnerCounterInvalid,
     CustomLegacyProofRequired,
     CustomLegacyIdentityMismatch,
     StorageCapacity,
 };
+
+pub fn recordRefusal(cause: Error, has_prefix: bool) Error {
+    // Why: Retrying the first record with the same allowance would repeat its refusal.
+    if (cause == error.RetryInFreshTransaction and !has_prefix) return error.ReserveBackpressure;
+    return cause;
+}
 
 pub const OpenStage = enum {
     path_validation,

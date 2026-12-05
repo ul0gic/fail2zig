@@ -49,23 +49,26 @@ pub fn Methods(comptime Store: type) type {
             if (output.len == 0 or output.len > effect_history.max_page) return error.InvalidHistoryPage;
             var token = try historyHead(self, installation, after);
             if (expected_revision) |wanted_revision| if (wanted_revision != token.stream_revision) return error.StaleHistoryPage;
+            // Why: Native retry decisions survive disabled text retention, and legacy confirmations can carry only the copied detail.
+            const native_retry_column = ",EXISTS(SELECT 1 FROM retry_decision_details r WHERE r.effect_decision_id=e.decision_id AND r.jail=e.jail" ++
+                " UNION ALL SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id)";
             var row = try self.statement(if (self.schema_version >= store.load_repair_schema)
                 self.originSql(
                     "SELECT s.sequence,e.event_id,e.scope_key,e.canonical_scope,e.jail,e.decision_id,e.confirmed_us,",
                     "e.origin",
-                    ",EXISTS(SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
+                    native_retry_column ++ " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
                 )
             else if (self.schema_version >= 19)
                 self.originSql(
                     "SELECT s.sequence,e.event_id,e.scope_key,n.canonical_scope,e.jail,e.decision_id,e.confirmed_us,",
                     "e.origin",
-                    ",EXISTS(SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
+                    native_retry_column ++ " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
                 )
             else if (self.schema_version >= 17)
                 self.originSql(
                     "SELECT s.sequence,e.event_id,e.scope_key,n.scope,e.jail,e.decision_id,e.confirmed_us,",
                     "e.origin",
-                    ",EXISTS(SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
+                    native_retry_column ++ " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
                 )
             else
                 self.originSql("SELECT s.sequence,e.event_id,e.scope_key,n.scope,e.jail,e.decision_id,e.confirmed_us,", "e.origin", " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;"));
@@ -415,7 +418,7 @@ pub fn Methods(comptime Store: type) type {
             if (!try historyEventEligibleTx(self, event)) return .unchanged;
             const saved = try RecordSavepoint.begin(self);
             const changed = writeHistoryRecordTx(self, binding, event, batch) catch |failure| switch (failure) {
-                error.StorageCapacity, error.RetryCapacity, error.ReserveBackpressure => {
+                error.StorageCapacity, error.RetryCapacity, error.ReserveBackpressure, error.RetryInFreshTransaction => {
                     try saved.rollback(self);
                     return .{ .waiting = failure };
                 },
@@ -482,7 +485,7 @@ pub fn Methods(comptime Store: type) type {
                 .unchanged => {},
                 .effect_changed => effect_changed.* = true,
                 .waiting => |cause| {
-                    progress.wait = cause;
+                    progress.wait = store.recordRefusal(cause, i != 0 or progress.pages != 0);
                     if (i == 0) return;
                     checkpoint = try effect_history.advancePrefix(previous, page, events[0..i]);
                     prefix_bytes = try checkpoint.encode();
