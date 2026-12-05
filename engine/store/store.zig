@@ -884,13 +884,13 @@ pub const Store = struct {
     pub const confirmedEffectPage = HistoryMethods.confirmedEffectPage;
     pub const retainedMatchesForEventsTx = HistoryMethods.retainedMatchesForEventsTx;
     pub const retainedMatchesForOwnersTx = HistoryMethods.retainedMatchesForOwnersTx;
-    pub const historyEventEligible = HistoryMethods.historyEventEligible;
     pub const resetHistory = HistoryMethods.resetHistory;
     pub const validateConfirmedEffectPage = HistoryMethods.validateConfirmedEffectPage;
     pub const canonicalHistoryManifest = HistoryMethods.canonicalHistoryManifest;
     pub const bootstrapConfirmedHistory = HistoryMethods.bootstrapConfirmedHistory;
     pub const max_history_commit_pages = HistoryMethods.max_history_commit_pages;
     pub const HistoryCommit = HistoryMethods.HistoryCommit;
+    pub const HistoryProgress = HistoryMethods.HistoryProgress;
     pub const commitConfirmedHistory = HistoryMethods.commitConfirmedHistory;
     pub const commitConfirmedHistoryGroup = HistoryMethods.commitConfirmedHistoryGroup;
 

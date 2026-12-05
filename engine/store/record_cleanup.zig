@@ -22,7 +22,7 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         const SourceMaintenance = Store.SourceMaintenance;
         const ReceiptIdentity = store.ReceiptIdentity;
-        pub const InternalSource = struct { jail: []const u8, generation: [32]u8 };
+        pub const InternalSource = recurrence.Binding;
         pub const RecordCleanup = enum { idle, deleted, scanned };
         pub const max_cleanup_groups = 256;
         // Why: An interrupted write rolls back the whole transaction (sqlite3.h), so a group starts only while this many callbacks remain.

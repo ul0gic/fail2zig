@@ -8,9 +8,11 @@ const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const consumers = @import("../detect/consumer.zig");
 const detection = @import("../detect/detection_record.zig");
+const recurrence = @import("../detect/recurrence.zig");
 const retry = @import("../detect/retry.zig");
 const effects = @import("../effect/effect.zig");
 const effect_history = @import("../effect/effect_history.zig");
+const budget = @import("budget.zig");
 const store = @import("store.zig");
 const Error = store.Error;
 
@@ -206,7 +208,8 @@ pub fn Methods(comptime Store: type) type {
             return allocator.dupe(u8, evidence) catch error.OutOfMemory;
         }
 
-        pub fn historyEventEligible(self: *Store, event: effect_history.Event) Error!bool {
+        // Does:  Says whether a confirmed event is newer than every history reset for its address; runs in the open transaction.
+        fn historyEventEligibleTx(self: *Store, event: effect_history.Event) Error!bool {
             try event.validate();
             if (self.schema_version < 20) return true;
             if (event.scope.canonical.subject.kind != .host) return error.InvalidHistoryReset;
@@ -214,8 +217,6 @@ pub fn Methods(comptime Store: type) type {
                 .v4 => .{ .v4 = event.scope.canonical.subject.address[0..4].* },
                 .v6 => .{ .v6 = event.scope.canonical.subject.address },
             };
-            try self.beginRead();
-            errdefer self.rollback();
             var row = try self.statement("SELECT max(through_sequence) FROM history_reset_watermarks WHERE family=?1 AND subject=?2 AND ((scope=1 AND jail=?3) OR (scope=2 AND jail=''));");
             defer row.deinit();
             try Store.bindSubjectAt(&row, &subject, 1);
@@ -223,7 +224,6 @@ pub fn Methods(comptime Store: type) type {
             if (!try row.row()) return error.InvalidHistoryReset;
             const through = try row.optionalSigned(0);
             if (try row.row()) return error.InvalidHistoryReset;
-            try self.commitTransaction();
             if (through) |value| {
                 if (value < 0) return error.InvalidHistoryReset;
                 return event.sequence > @as(u64, @intCast(value));
@@ -355,16 +355,21 @@ pub fn Methods(comptime Store: type) type {
         }
         pub const max_history_commit_pages = 4;
         pub const HistoryCommit = struct { batch: consumers.Batch, token: effect_history.PageToken };
+        // Does:  Where a group stopped: the page being written and how many of its events were handled before a failure.
+        pub const HistoryProgress = struct { page: usize = 0, events: usize = 0 };
 
         pub fn commitConfirmedHistory(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, token: effect_history.PageToken) Error!void {
-            if (!try self.commitConfirmedHistoryGroup(manifest, &.{.{ .batch = batch, .token = token }}, null)) return error.MaintenanceWorkExhausted;
+            var progress = HistoryProgress{};
+            if (!try self.commitConfirmedHistoryGroup(manifest, &.{.{ .batch = batch, .token = token }}, null, &progress)) return error.MaintenanceWorkExhausted;
         }
 
-        pub fn commitConfirmedHistoryGroup(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!bool {
+        // Does:  Commits a group of history pages and, for an internal source, the record of every event it counts, in one transaction.
+        // Holds: A counted event's record and the checkpoint that passes it commit together or not at all.
+        pub fn commitConfirmedHistoryGroup(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource, progress: *HistoryProgress) Error!bool {
             if (pages.len == 0 or pages.len > max_history_commit_pages) return error.InvalidHistoryTransition;
             try self.beginWrite();
             errdefer self.rollback();
-            commitHistoryPagesTx(self, manifest, pages, internal) catch |failure| {
+            commitHistoryPagesTx(self, manifest, pages, internal, progress) catch |failure| {
                 if (failure != error.Interrupted) return failure;
                 const prior_rollback = self.rollback_error_code;
                 self.rollback_error_code = null;
@@ -383,13 +388,44 @@ pub fn Methods(comptime Store: type) type {
             return true;
         }
 
-        fn commitHistoryPagesTx(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!void {
-            for (pages) |page| try commitConfirmedHistoryTx(self, manifest, page.batch, page.token);
+        fn commitHistoryPagesTx(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource, progress: *HistoryProgress) Error!void {
+            var effect_changed = false;
+            for (pages, 0..) |page, index| {
+                progress.* = .{ .page = index };
+                try commitConfirmedHistoryTx(self, manifest, page.batch, page.token, internal, progress, &effect_changed);
+            }
             if (internal) |source| try self.releaseHistoryRecords(source);
-            try self.commitTransaction();
+            try self.commitEffectTransaction(effect_changed);
         }
 
-        fn commitConfirmedHistoryTx(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, token: effect_history.PageToken) Error!void {
+        // Does:  Writes the record of one event the internal source counts; false when it is not counted or was counted before.
+        fn countEventTx(self: *Store, binding: InternalSource, event: effect_history.Event, batch: consumers.Batch) Error!bool {
+            if (!try recurrence.counts(binding, event, batch.prepared_us)) return false;
+            if (!try historyEventEligibleTx(self, event)) return false;
+            const key = try recurrence.Key.init(event);
+            // Why: Each counted event is new work, so it meets the capacity line; the checkpoint beside it is owed and does not.
+            try self.admitIntake(budget.record_pages);
+            const revision = try self.revision(binding.jail);
+            const receipt = self.reserveReceiptStep(recurrence.identity(binding, event, &key), .{ .us = batch.prepared_us }, revision) catch |failure| switch (failure) {
+                error.ReceiptAlreadyCommitted => return false,
+                else => return failure,
+            };
+            const record = try recurrence.record(binding, event, &key, receipt.time, revision, .{ .prepared_us = batch.prepared_us, .context = batch.clock_context, .read = batch.clock });
+            const step = try self.commitRecordStep(&record, try Store.validateRecord(&record));
+            if (step.result == .already_committed) return false;
+            if (try self.previousRange(&record)) |range| try self.releasePreviousRecords(range);
+            return step.effect_changed;
+        }
+
+        fn commitConfirmedHistoryTx(
+            self: *Store,
+            manifest: consumers.Manifest,
+            batch: consumers.Batch,
+            token: effect_history.PageToken,
+            internal: ?InternalSource,
+            progress: *HistoryProgress,
+            effect_changed: *bool,
+        ) Error!void {
             const next = try checkHistoryBatch(manifest, batch, token.installation);
             try validateConfirmedEffectPageTx(self, token);
             try self.checkManifestBatch(manifest, batch, false, true);
@@ -406,6 +442,10 @@ pub fn Methods(comptime Store: type) type {
             const page = try self.confirmedEffectPageTx(installation, token.after_sequence, token.stream_revision, events[0..size]);
             for (events[0..page.count]) |event| if (event.confirmed_us > batch.prepared_us) return error.InvalidHistoryEvent;
             try effect_history.validateTransition(previous, next, page, events[0..page.count]);
+            if (internal) |binding| for (events[0..page.count]) |event| {
+                if (try countEventTx(self, binding, event, batch)) effect_changed.* = true;
+                progress.events += 1;
+            };
             try self.writeConsumerBatch(batch);
             try self.fault(.before_consumer_input_commit);
             try self.commitConsumerClock(batch);
