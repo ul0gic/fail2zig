@@ -9,7 +9,6 @@ const file = @import("../source/durable_file_source.zig");
 const file_session = @import("../source/file_session.zig");
 const journal = @import("../source/journal_transport.zig");
 const journal_session = @import("../source/journal_session.zig");
-const repair = @import("../source/source_repair.zig");
 const consumer = @import("../detect/consumer.zig");
 const runtime = @import("consumer_runtime.zig");
 const effect = @import("../effect/effect.zig");
@@ -205,7 +204,7 @@ pub fn fileCost(options: FileOptions) !Component {
     const pending_bytes = 64 + store.Limits.source_bytes * 2 + store.Limits.cursor_bytes;
     const arrays = try add(
         try mul(try capacity(options.source_capacity), @sizeOf(file.FileSource) + @sizeOf(Retained)),
-        try mul(options.source_capacity, @sizeOf(repair.Repair) + @sizeOf(?store.Store.PendingSource)),
+        try mul(options.source_capacity, @sizeOf(file_session.SourceSlot)),
     );
     const per_source = 4 * store.Limits.source_bytes + pending_bytes;
     const specs = try add(try mul(try capacity(options.spec_count), @sizeOf(Spec)), try mul(options.spec_count, store.Limits.source_bytes));

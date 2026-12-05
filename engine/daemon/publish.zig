@@ -417,7 +417,8 @@ pub fn Methods(comptime Coordinator: type) type {
             var logged = false;
             if (jail.session.? == .file) {
                 const session = jail.session.?.file;
-                for (session.repair_states[0..@min(session.repair_count, session.sources.sources.items.len)], 0..) |*state, index| {
+                for (session.slots[0..@min(session.repair_count, session.sources.sources.items.len)], 0..) |*slot, index| {
+                    const state = &slot.repair;
                     const facts = session.pausedSource(index) orelse continue;
                     logged = true;
                     const cause = @errorName(state.snapshot().last_cause orelse error.SourceInterventionRequired);
@@ -482,7 +483,8 @@ pub fn Methods(comptime Coordinator: type) type {
                         if (presence == .unknown or presence == .failed) signature.presence_known = false;
                     }
                     const tracked = @min(session.repair_count, session.sources.sources.items.len);
-                    for (session.sources.sources.items[0..tracked], session.repair_states[0..tracked], 0..) |*file, *state, index| {
+                    for (session.sources.sources.items[0..tracked], session.slots[0..tracked], 0..) |*file, *slot, index| {
+                        const state = &slot.repair;
                         const snapshot = state.snapshot();
                         if (snapshot.phase == .intervention) signature.causes[index] = snapshot.last_cause orelse error.SourceInterventionRequired;
                         if (file.acknowledgedCheckpoint()) |saved| signature.files[index] = .{
@@ -558,7 +560,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .file => |session| {
                     var paused_seen = false;
                     const count = @min(session.repair_count, session.sources.sources.items.len);
-                    for (session.sources.sources.items[0..count], session.repair_states[0..count], 0..) |*source, *state, index| {
+                    for (session.sources.sources.items[0..count], session.slots[0..count], 0..) |*source, *slot, index| {
+                        const state = &slot.repair;
                         const facts = session.pausedSource(index);
                         var newest: files.LossEvent = undefined;
                         const events = try self.store.continuitySummary(jail.name, source.path, &newest);
