@@ -855,6 +855,18 @@ proofs:
       - "refused: a declaration over one MiB waits for its reply body"
     also_proven_by: null
 
+  - id: "CTL-001"
+    control: "Require a successful batch-end acknowledgement with no earlier operation error before settling an atomic nftables batch."
+    script: "enforcement-storage/nft-install-acknowledgement.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-232"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "strace"]
+    cases:
+      - "accepted: one host is acknowledged and confirmed without another full readback"
+      - "refused: an element rejected by a full kernel set gets a durable confirmation"
+    also_proven_by: null
+
   - id: "CTL-002"
     control: "Apply recognized external element changes to the in-memory inventory and schedule reconciliation when membership changes."
     script: "enforcement-storage/external-element-reconciliation.rb"

@@ -16,10 +16,8 @@ const presentIn = @import("effect_runtime.zig").Manager.presentIn;
 
 pub fn Methods(comptime Manager: type) type {
     return struct {
-        pub fn installPending(self: *Manager, bindings: []const Binding, sampled: effect.Clock, indices: []usize, stale: []const usize) !?Step {
+        pub fn installPending(self: *Manager, bindings: []const Binding, sampled: effect.Clock, indices: []usize, stale: []const usize) !Step {
             var tokens: [firewall.max_install_messages]firewall.DispatchToken = undefined;
-            var n = indices.len;
-            if (n < 2) return null;
             if (stale.len != 0) {
                 const held = &self.inventory.?;
                 self.counters.redispatched += stale.len;
@@ -30,7 +28,7 @@ pub fn Methods(comptime Manager: type) type {
             }
             const dispatch_clock = try self.clock();
             var pending: usize = 0;
-            for (indices[0..n]) |index| {
+            for (indices) |index| {
                 const entry = self.live[index];
                 if (entry.status != .pending) continue;
                 if (entry.desired == .finite and !entry.desired.live(dispatch_clock.prepared_us)) continue;
@@ -39,58 +37,60 @@ pub fn Methods(comptime Manager: type) type {
                 pending += 1;
             }
             if (pending == 0) return .progress;
-            n = pending;
+            const selected = indices[0..pending];
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.dispatch) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             const sent_ns = self.monotonic(self.monotonic_context);
             const prior_mutation_ns = self.last_mutation_ns;
             const prior_mutation_wall_us = self.last_mutation_wall_us;
-            for (indices[0..n]) |index| self.markers[index] = .{ .sent_ns = sent_ns, .sent_wall_us = dispatch_clock.prepared_us };
+            for (selected) |index| self.markers[index] = .{ .sent_ns = sent_ns, .sent_wall_us = dispatch_clock.prepared_us };
             // Why: The mutation time is recorded before sending, so no inventory read that began earlier counts as current afterwards.
             self.last_mutation_ns = sent_ns;
             self.last_mutation_wall_us = dispatch_clock.prepared_us;
-            const outcome = self.inspector.installBatch(tokens[0..n], .{ .wall_us = dispatch_clock.prepared_us }, &self.inventory.?.snapshot) catch |failure| {
-                self.recordFirewallDirect(.effect_dispatch, failure);
-                if (!transientReadback(failure)) {
-                    std.log.warn("native: batch install of {d} effects refused: {s}", .{ n, @errorName(failure) });
-                    return error.EffectBackendUncertain;
-                }
-                for (indices[0..n]) |index| self.markers[index] = null;
+            const outcome = self.inspector.installBatch(tokens[0..pending], .{ .wall_us = dispatch_clock.prepared_us }, &self.inventory.?.snapshot) catch |failure| {
+                for (selected) |index| self.markers[index] = null;
                 self.last_mutation_ns = prior_mutation_ns;
                 self.last_mutation_wall_us = prior_mutation_wall_us;
+                if (failure == error.ExpiredIntent) return .progress;
+                self.recordFirewallDirect(.effect_dispatch, failure);
+                if (!transientReadback(failure)) {
+                    std.log.warn("native: batch install of {d} effects refused: {s}", .{ pending, @errorName(failure) });
+                    return error.EffectBackendUncertain;
+                }
                 return self.deferReadback();
             };
-            const consumed = outcome.consumed;
-            for (indices[consumed..n]) |index| self.markers[index] = null;
+            const attempted = selected[0..outcome.consumed];
+            for (selected[attempted.len..]) |index| self.markers[index] = null;
             switch (outcome.result) {
                 .uncertain => |failure| {
-                    self.recordFirewallFailure(failure);
                     if (failure.mutation == .not_started) {
-                        for (indices[0..consumed]) |index| self.markers[index] = null;
+                        for (attempted) |index| self.markers[index] = null;
                         self.last_mutation_ns = prior_mutation_ns;
                         self.last_mutation_wall_us = prior_mutation_wall_us;
+                        if (failure.cause == error.ExpiredIntent) return .progress;
                     }
+                    self.recordFirewallFailure(failure);
                     if (!transientReadback(failure.cause)) {
-                        std.log.warn("native: batch install of {d} effects uncertain at {s}: {s}", .{ consumed, @tagName(failure.stage), @errorName(failure.cause) });
+                        std.log.warn("native: batch install of {d} effects uncertain at {s}: {s}", .{ attempted.len, @tagName(failure.stage), @errorName(failure.cause) });
                         return error.EffectBackendUncertain;
                     }
                     return self.deferReadback();
                 },
                 .acknowledged => |acked| {
-                    for (indices[0..consumed]) |index| self.markers[index] = null;
-                    self.applyAcknowledged(indices[0..consumed]) catch |failure| {
-                        std.log.warn("native: acknowledged batch of {d} effects could not enter the view: {s}", .{ consumed, @errorName(failure) });
+                    for (attempted) |index| self.markers[index] = null;
+                    self.applyAcknowledged(attempted) catch |failure| {
+                        std.log.warn("native: acknowledged batch of {d} effects could not enter the view: {s}", .{ attempted.len, @errorName(failure) });
                         return failure;
                     };
-                    self.settleBatch(bindings, indices[0..consumed], dispatch_clock.prepared_us, acked.acked_wall_us, .desired, self.tokenFingerprint(indices[0..consumed])) catch |failure| {
-                        std.log.warn("native: acknowledged batch of {d} effects could not be settled: {s}", .{ consumed, @errorName(failure) });
+                    self.settleBatch(bindings, attempted, dispatch_clock.prepared_us, acked.acked_wall_us, .desired, self.tokenFingerprint(attempted)) catch |failure| {
+                        std.log.warn("native: acknowledged batch of {d} effects could not be settled: {s}", .{ attempted.len, @errorName(failure) });
                         return failure;
                     };
-                    self.refreshSettled(bindings, indices[0..consumed]) catch |failure| {
-                        std.log.warn("native: settled batch of {d} effects could not be re-read: {s}", .{ consumed, @errorName(failure) });
+                    self.refreshSettled(bindings, attempted) catch |failure| {
+                        std.log.warn("native: settled batch of {d} effects could not be re-read: {s}", .{ attempted.len, @errorName(failure) });
                         return failure;
                     };
-                    for (indices[0..consumed]) |index| if (self.live[index].status == .applied and self.confirmed[index]) {
+                    for (attempted) |index| if (self.live[index].status == .applied and self.confirmed[index]) {
                         self.status.confirmed += 1;
                     };
                     self.counters.install_batches += 1;
@@ -101,13 +101,13 @@ pub fn Methods(comptime Manager: type) type {
                 .verified => |verified| {
                     var snapshot = verified.snapshot;
                     const after_ns = self.monotonic(self.monotonic_context);
-                    for (indices[0..consumed]) |index| self.markers[index] = null;
+                    for (attempted) |index| self.markers[index] = null;
                     {
                         errdefer snapshot.deinit();
                         try self.validateAndCaptureObservation(&snapshot, .effect, verified.observed_wall_us, .effect_verify);
                     }
                     self.keepInventory(snapshot, verified.observed_start_wall_us, verified.observed_wall_us, after_ns);
-                    try self.settleBatch(bindings, indices[0..consumed], dispatch_clock.prepared_us, verified.observed_wall_us, .desired, verified.snapshot.fingerprint);
+                    try self.settleBatch(bindings, attempted, dispatch_clock.prepared_us, verified.observed_wall_us, .desired, verified.snapshot.fingerprint);
                     self.counters.install_batches += 1;
                     if (!try self.evaluateInventory()) return self.deferReadback();
                     return .progress;

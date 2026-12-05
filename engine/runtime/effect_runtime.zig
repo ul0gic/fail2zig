@@ -653,7 +653,11 @@ pub const Manager = struct {
         if (live_pick) |index| {
             self.live_selections +|= 1;
             self.status.ready = false;
-            if (live_pending > 1) if (try self.installPending(bindings, sampled, install_indices[0..install_count], stale_indices[0..stale_count])) |outcome| return outcome;
+            // Why: A previously applied mismatch needs dated evidence, and an older scoped install must keep its turn.
+            const single_install = install_count == 1 and install_indices[0] == index and
+                self.events_healthy and self.live[index].status == .pending and !self.matched[index];
+            if (install_count > 1 or single_install)
+                return self.installPending(bindings, sampled, install_indices[0..install_count], stale_indices[0..stale_count]);
             self.cursor = index;
             return .progress;
         }

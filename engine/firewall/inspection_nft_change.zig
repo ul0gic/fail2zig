@@ -20,7 +20,6 @@ const ScopedRuleMetadata = @import("inspection.zig").ScopedRuleMetadata;
 const Snapshot = @import("inspection.zig").Snapshot;
 const hostScope = @import("inspection.zig").hostScope;
 const legacyAddress = @import("inspection.zig").legacyAddress;
-const max_install_messages = @import("inspection.zig").max_install_messages;
 const max_withdraw_messages = @import("inspection.zig").max_withdraw_messages;
 const install_batch_bytes = @import("inspection.zig").install_batch_bytes;
 const withdraw_batch_bytes = @import("inspection.zig").withdraw_batch_bytes;
@@ -195,11 +194,13 @@ pub fn Methods(comptime Inspector: type) type {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             const sock = self.installSocket() catch |err| return netlinkError(err);
-            const batch_bytes = self.allocator.alignedAlloc(u8, .@"4", install_batch_bytes) catch return error.OutOfMemory;
-            defer self.allocator.free(batch_bytes);
-            const related = self.allocator.alloc(u32, 2 * max_install_messages + 2) catch return error.OutOfMemory;
-            defer self.allocator.free(related);
             var payload_buf: [512]u8 align(4) = undefined;
+            // Why: Each host needs at most a delete and an insert between the netlink batch begin and end.
+            const message_count = 2 * tokens.len + 2;
+            const batch_bytes = self.allocator.alignedAlloc(u8, .@"4", @min(install_batch_bytes, message_count * payload_buf.len)) catch return error.OutOfMemory;
+            defer self.allocator.free(batch_bytes);
+            const related = self.allocator.alloc(u32, message_count) catch return error.OutOfMemory;
+            defer self.allocator.free(related);
             var batch = nl.Batch.init(batch_bytes);
             related[0] = sock.nextSeq();
             batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
