@@ -65,7 +65,7 @@ pub const legacy_capture_bytes = max_jails * 64 + (legacy_item_bound + 1) * @siz
 const config_capture_bytes = query_v1.max_response_bytes + (query_v1.max_response_bytes / 2) * @sizeOf([]const u8) + max_jails * @sizeOf(query_v1.JailConfig) + capture_padding;
 const match_capture_bytes = query_v1.max_items_per_page * retry.max_evidence_text_bytes;
 const history_capture_bytes = match_capture_bytes + query_v1.max_items_per_page * 64 + capture_padding;
-const scopes_capture_bytes = max_jails * 64 + max_jails * @sizeOf(query_v1.JailScopes) + query_v1.max_items_per_page * @sizeOf(query_v1.ScopeItem) + max_jails * native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
+const scopes_capture_bytes = max_jails * 64 + max_jails * @sizeOf(query_v1.JailScopes) + query_v1.max_items_per_page * @sizeOf(query_v1.ScopeItem) + native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
 const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
 // Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
 const scopes_page_attempts: usize = 3;
@@ -379,6 +379,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (!live_fills) ban = try self.captureBan(memory, jails[i].name);
                 }
                 const expired_count = if (live_fills) 0 else try readExpired(reader, ban, now, &expired);
+                // Why: Expired rows hold their own values, and only the newest allocation can be returned, so this precedes any match text.
+                if (!live_fills) allocator.free(ban.entries);
                 const total = live + expired_count;
                 if (start > total) return error.InvalidatedCursor;
                 const take = @min(storage.len - filled, total - start);
