@@ -151,8 +151,8 @@ has an equivalent, and the tools report what does not transfer.
 
 ### Which systems are supported?
 
-Releases are static executables for five Linux targets. Live qualification is on
-Debian 13 x86_64 only. See [installation](../operations/installation.md) for what
+Releases are static executables for x86_64 and aarch64 Linux. Live qualification
+is on Debian 13 x86_64 only. See [installation](../operations/installation.md) for what
 that does and does not establish, including the
 [SELinux and AppArmor](../operations/installation.md#selinux-and-apparmor) position.
 
