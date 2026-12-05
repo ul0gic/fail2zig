@@ -66,7 +66,11 @@ pub fn Methods(comptime Manager: type) type {
             if (self.staged_epoch != self.store.effect_publication_epoch or try self.store.dataVersion() != self.staged_data_version) return restartView(self);
             self.counters.rebuilds_completed += 1;
             const keep_inventory = self.view_authority == authority and self.inventoryFreshForRetirement();
+            var next_expiry_us: ?i64 = null;
             for (self.staged[0..self.staged_count], 0..) |entry, index| {
+                if (entry.desired == .finite and entry.status != .expired and entry.status != .absent and entry.status != .superseded) {
+                    next_expiry_us = if (next_expiry_us) |prior| @min(prior, entry.desired.finite) else entry.desired.finite;
+                }
                 const carried = self.findLive(entry.scope_key);
                 const same = carried != null and std.mem.eql(u8, &self.live[carried.?].intent_id, &entry.intent_id);
                 self.staged_markers[index] = if (same) self.markers[carried.?] else null;
@@ -80,6 +84,7 @@ pub fn Methods(comptime Manager: type) type {
             std.mem.swap([]bool, &self.matched, &self.staged_matched);
             std.mem.swap([]?i64, &self.owner_deadline_us, &self.staged_owner_deadline_us);
             self.count = self.staged_count;
+            self.next_expiry_us = next_expiry_us;
             self.cached_epoch = self.staged_epoch;
             self.view_authority = authority;
             self.staged_authority = .none;

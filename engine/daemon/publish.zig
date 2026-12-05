@@ -819,10 +819,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var expiry_current = self.effects == null;
             if (self.effects) |manager| {
                 expiry_current = !self.store.reopen_required and manager.cached_epoch != null and manager.cached_epoch.? == self.store.effect_publication_epoch;
-                if (expiry_current) for (manager.live[0..manager.count]) |entry| {
-                    if (entry.status == .expired or entry.status == .absent or entry.status == .superseded) continue;
-                    if (entry.desired == .finite) next_expiry = if (next_expiry) |prior| @min(prior, entry.desired.finite) else entry.desired.finite;
-                };
+                if (expiry_current) next_expiry = manager.next_expiry_us;
             }
             self.mutex.lockUncancelable(shared.runtime.io());
             var wall_floor = snapshot.receipt_clock_floor_us;

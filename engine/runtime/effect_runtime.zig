@@ -128,6 +128,8 @@ pub const Manager = struct {
     staged_epoch: u64 = 0,
     staged_data_version: i64 = 0,
     cached_epoch: ?u64 = null,
+    // Does:  Holds the earliest finite lease end among the live view's unfinished effects, fixed when that view is published.
+    next_expiry_us: ?i64 = null,
     view_authority: ViewAuthority = .none,
     staged_authority: ViewAuthority = .none,
     cursor: usize = 0,
