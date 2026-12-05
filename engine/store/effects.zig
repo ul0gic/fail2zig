@@ -311,9 +311,22 @@ pub fn Methods(comptime Store: type) type {
 
         pub fn decodeEffect(self: *Store, row: *Stmt, installation: effects.Installation) Error!effects.Entry {
             var owners: [effects.max_page]effects.Owner = undefined;
-            return (try decodeEffectWithOwners(self, row, installation, &owners)).entry;
+            return (try decodeEffectWithOwners(self, row, installation, try effectFloor(self), &owners)).entry;
         }
-        fn decodeEffectWithOwners(self: *Store, row: *Stmt, installation: effects.Installation, owner_rows: *[effects.max_page]effects.Owner) Error!EffectWithOwners {
+        // Does:  Reads the effect clock floor, or null when its row or value is missing; one read serves every row of a transaction.
+        fn effectFloor(self: *Store) Error!?i64 {
+            var row = try self.statement("SELECT floor_us FROM effect_clock WHERE singleton=1;");
+            defer row.deinit();
+            if (!try row.row()) return null;
+            return row.optionalSigned(0);
+        }
+        fn decodeEffectWithOwners(
+            self: *Store,
+            row: *Stmt,
+            installation: effects.Installation,
+            floor: ?i64,
+            owner_rows: *[effects.max_page]effects.Owner,
+        ) Error!EffectWithOwners {
             const scope_key = try effectBlob(row, 0, 32);
             const scope = try self.decodeStoredScope(row, 1);
             if (!std.mem.eql(u8, &scope_key, &try scope.key(installation))) return error.InvalidEffect;
@@ -341,10 +354,7 @@ pub fn Methods(comptime Store: type) type {
             if (status == .applied and desired == .absent) return error.InvalidEffect;
             if (status == .absent and desired != .absent) return error.InvalidEffect;
             if (status == .superseded) return error.InvalidEffect;
-            var floor_row = try self.statement("SELECT floor_us FROM effect_clock WHERE singleton=1;");
-            defer floor_row.deinit();
-            if (!try floor_row.row()) return error.InvalidEffect;
-            const effect_floor = try floor_row.optionalSigned(0) orelse return error.InvalidEffect;
+            const effect_floor = floor orelse return error.InvalidEffect;
             if (created > effect_floor or (dispatched != null and dispatched.? > effect_floor) or (observed != null and observed.? > effect_floor)) return error.InvalidEffect;
 
             const owner_count = try self.readOwners(scope_key, owner_rows);
@@ -386,7 +396,7 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             try row.blob(1, &key);
             if (!try row.row()) return null;
-            return try decodeEffectWithOwners(self, &row, installation, owners);
+            return try decodeEffectWithOwners(self, &row, installation, try effectFloor(self), owners);
         }
         pub fn effectPage(self: *Store, after: ?effects.Hash, expected_revision: ?u64, output: []effects.Entry) Error!effects.Page {
             return self.effectPageWithOwners(after, expected_revision, output, {});
@@ -414,6 +424,7 @@ pub fn Methods(comptime Store: type) type {
             const after_key = after orelse (@as([32]u8, @splat(0)));
             if (after != null) try row.blob(1, &after_key);
             try row.int(if (after == null) 1 else 2, @intCast(output.len + 1));
+            const floor = try effectFloor(self);
             var count: usize = 0;
             var more = false;
             while (try row.row()) {
@@ -422,7 +433,7 @@ pub fn Methods(comptime Store: type) type {
                     break;
                 }
                 var owners: [effects.max_page]effects.Owner = undefined;
-                const found = try decodeEffectWithOwners(self, &row, installation, &owners);
+                const found = try decodeEffectWithOwners(self, &row, installation, floor, &owners);
                 output[count] = found.entry;
                 if (comptime @TypeOf(visitor) != void) visitor.visit(count, found.owners);
                 count += 1;
