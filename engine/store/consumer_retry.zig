@@ -536,7 +536,7 @@ pub fn Methods(comptime Store: type) type {
                 self.deletedRows(.retry_states);
                 if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
                 try self.removeRetryProjectionRowTx(victim_jail.slice(), &subject);
-                try self.changeRetryJailSummaryTx(victim_jail.slice(), 0, 0);
+                try self.changeRetryJailSummaryTx(victim_jail.slice(), 0, 0, true);
                 try self.retry_evictions.note(jail, now_us);
                 return .{ .evicted = subject, .last_processed_us = last_processed_us };
             }
@@ -651,7 +651,8 @@ pub fn Methods(comptime Store: type) type {
             try row.done();
             if (new_row) self.insertedRows(.retry_states, 1);
             try self.syncRetryProjectionRowTx(record.jail, &subject);
-            try self.changeRetryJailSummaryTx(record.jail, if (previous) |prior| prior.decisions else 0, next.state.decisions);
+            const prior_lease: retry.Lease = if (previous) |prior| prior.lease else .absent;
+            try self.changeRetryJailSummaryTx(record.jail, if (previous) |prior| prior.decisions else 0, next.state.decisions, !prior_lease.eql(next.state.lease));
             try self.fault(.after_retry_state);
             if (next.decision) |decision| {
                 const context = prepared_context orelse return error.InvalidActionContext;

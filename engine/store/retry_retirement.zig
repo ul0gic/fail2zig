@@ -234,7 +234,7 @@ pub fn Methods(comptime Store: type) type {
             self.deletedRows(.retry_states);
             if (self.api.changes(self.db) != 1) return error.StaleMaintenance;
             try self.removeRetryProjectionRowTx(fence.jail, &candidate.subject);
-            try self.changeRetryJailSummaryTx(fence.jail, 0, 0);
+            try self.changeRetryJailSummaryTx(fence.jail, 0, 0, true);
             return .retired;
         }
     };

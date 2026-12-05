@@ -35,7 +35,6 @@ pub const RecordSavepoint = struct {
 
 pub const Frame = struct {
     records: u16 = 0,
-    effect_changed: bool = false,
     broken: bool = false,
     cause: ?Error = null,
     open: ?RecordSavepoint = null,
@@ -57,14 +56,13 @@ pub fn Methods(comptime Store: type) type {
         pub fn closeBatchRecord(self: *Store, frame: *Frame, record: store.Record) Error!store.CommitResult {
             if (frame.open == null) return error.InvalidRecord;
             const detections = try Store.validateRecord(&record);
-            const step = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, frame.records != 0);
-            if (step.result == .already_committed) return .already_committed;
+            const result = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, frame.records != 0);
+            if (result == .already_committed) return .already_committed;
             try self.assertIntake();
             if (frame.previous == null) frame.previous = try self.previousRange(&record);
             try RecordSavepoint.release(self);
             frame.open = null;
             frame.records += 1;
-            frame.effect_changed = frame.effect_changed or step.effect_changed;
             return .committed;
         }
 
@@ -81,7 +79,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             if (frame.broken or frame.open != null) return error.DatabaseFailure;
             if (frame.previous) |range| try self.releasePreviousRecords(range);
-            try self.commitEffectTransaction(frame.effect_changed);
+            try self.commitRecordTransaction();
         }
     };
 }

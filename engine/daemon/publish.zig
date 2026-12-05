@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const shared = @import("shared");
-const retry = @import("../detect/retry.zig");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
@@ -97,23 +96,16 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.mutex.unlock(shared.runtime.io());
                 return;
             }
-            var count: usize = 0;
-            if (!enforces) {
-                if (self.decision_scratch.len == 0) self.decision_scratch = try self.allocator.alloc(durable.Store.ActiveDecision, retry.max_pool_subjects);
-                if (jail.retry_revision == summary.revision) {
-                    for (jail.active) |decision| if (decision.lease.live(now)) {
-                        self.decision_scratch[count] = decision;
-                        count += 1;
-                    };
-                } else count = self.store.retryLiveDecisions(jail.name, now, self.decision_scratch) catch |failure| {
+            const active: []durable.Store.ActiveDecision = if (enforces) &.{} else if (jail.retry_revision == summary.revision)
+                try unexpiredDecisions(self.allocator, jail.active, now)
+            else
+                self.store.retryLiveDecisions(jail.name, now, self.allocator) catch |failure| {
                     if (failure == error.RetryEligibilityPending) {
                         self.retryPublicationPending(jail);
                         return;
                     }
                     return failure;
                 };
-            }
-            const active = try self.allocator.dupe(durable.Store.ActiveDecision, self.decision_scratch[0..count]);
             var next_expiry: ?i64 = null;
             var prior: usize = 0;
             for (active) |decision| {
@@ -138,6 +130,19 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.next_expiry_us = next_expiry;
             jail.revision = revision;
             jail.healthy = healthy;
+        }
+
+        fn unexpiredDecisions(allocator: std.mem.Allocator, previous: []const durable.Store.ActiveDecision, now: i64) ![]durable.Store.ActiveDecision {
+            var count: usize = 0;
+            for (previous) |decision| count += @intFromBool(decision.lease.live(now));
+            if (count == 0) return &.{};
+            const active = try allocator.alloc(durable.Store.ActiveDecision, count);
+            var i: usize = 0;
+            for (previous) |decision| if (decision.lease.live(now)) {
+                active[i] = decision;
+                i += 1;
+            };
+            return active;
         }
 
         pub fn retryPublicationPending(self: *Coordinator, jail: ?*Jail) void {

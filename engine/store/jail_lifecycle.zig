@@ -259,7 +259,7 @@ pub fn Methods(comptime Store: type) type {
                     }
                     if (count != 0 and phase != .policy_summaries) {
                         if (phase == .retry_states) self.deletedRows(.retry_states);
-                        try self.changeRetryJailSummaryTx(jail, decisions, 0);
+                        try self.changeRetryJailSummaryTx(jail, decisions, 0, true);
                     }
                     if (count < max_rows) page.next.phase = switch (phase) {
                         .retry_states => .retry_retired,

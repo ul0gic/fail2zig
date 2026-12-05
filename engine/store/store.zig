@@ -608,6 +608,11 @@ pub const Store = struct {
         self.startup_operation = false;
     }
 
+    // Holds: A record transaction publishes only the owner changes left after savepoint rollback.
+    pub fn commitRecordTransaction(self: *Store) Error!void {
+        return self.commitEffectTransaction(self.noted_count != 0);
+    }
+
     // Holds: Effect views are invalidated before COMMIT and never restored here, so a failed COMMIT leaves them invalid.
     pub fn commitEffectTransaction(self: *Store, changed: bool) Error!void {
         if (changed) if (self.effect_invalidation) |hook| hook.invalidate(hook.context);
@@ -1150,7 +1155,6 @@ pub const Store = struct {
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
 
     const RecordCommitMethods = @import("record_commit.zig").Methods(@This());
-    pub const RecordStep = RecordCommitMethods.RecordStep;
     pub const commitRecord = RecordCommitMethods.commitRecord;
     pub const validateRecord = RecordCommitMethods.validateRecord;
     pub const commitRecordStep = RecordCommitMethods.commitRecordStep;

@@ -32,19 +32,18 @@ pub fn Methods(comptime Store: type) type {
             if (record.native_detection) |*value| return @as(*const [1]detection.Outcome, @ptrCast(value));
             return &.{};
         }
-        pub const RecordStep = struct { result: CommitResult, effect_changed: bool };
         pub fn commitRecord(self: *Store, record: Record) Error!CommitResult {
             try self.usable();
             const detections = try validateRecord(&record);
             try self.beginIntakeWrite(budget.record_pages);
             errdefer self.rollback();
-            const step = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, false);
-            if (step.result == .already_committed) {
+            const result = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, false);
+            if (result == .already_committed) {
                 try self.commitTransaction();
                 return .already_committed;
             }
             if (try self.previousRange(&record)) |range| try self.releasePreviousRecords(range);
-            try self.commitEffectTransaction(step.effect_changed);
+            try self.commitRecordTransaction();
             return .committed;
         }
         pub fn validateRecord(record: *const Record) Error![]const detection.Outcome {
@@ -64,7 +63,7 @@ pub fn Methods(comptime Store: type) type {
             if (record.consumers) |batch| try batch.validate();
             return detections;
         }
-        pub fn commitRecordStep(self: *Store, record: *const Record, detections: []const detection.Outcome) Error!RecordStep {
+        pub fn commitRecordStep(self: *Store, record: *const Record, detections: []const detection.Outcome) Error!CommitResult {
             const schema = try self.integer("PRAGMA user_version;");
             if (schema < 2 or schema > latest_schema) return error.UnsupportedSchema;
             self.schema_version = schema;
@@ -154,7 +153,7 @@ pub fn Methods(comptime Store: type) type {
                         const supplied = source_generation orelse return error.OccurrenceConflict;
                         if (!std.mem.eql(u8, &supplied, &ordered.generation)) return error.OccurrenceConflict;
                     };
-                    return .{ .result = .already_committed, .effect_changed = false };
+                    return .already_committed;
                 }
             }
             {
@@ -351,16 +350,7 @@ pub fn Methods(comptime Store: type) type {
                 const count = try self.retryDecisions(record.jail, record.source, record.occurrence, &decisions);
                 for (decisions[0..count]) |decision| if (decision.enforce and !decision.lease.live(now)) return error.EffectExpired;
             }
-            return .{ .result = .committed, .effect_changed = if (record.native_retry != null) try hasEnforcingDecision(self, record.*) else false };
-        }
-        fn hasEnforcingDecision(self: *Store, record: Record) Error!bool {
-            var row = try self.statement("SELECT EXISTS(SELECT 1 FROM retry_decisions WHERE jail=?1 AND source=?2 AND occurrence=?3 AND enforce=1);");
-            defer row.deinit();
-            try row.text(1, record.jail);
-            try row.text(2, record.source);
-            try row.text(3, record.occurrence);
-            if (!try row.row()) return error.DatabaseFailure;
-            return try row.signed(0) == 1;
+            return .committed;
         }
     };
 }
