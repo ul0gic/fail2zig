@@ -115,8 +115,7 @@ pub fn Methods(comptime Store: type) type {
             for (transitions) |change| try transitionJailGenerationTx(self, change, now);
             for (ignores) |change| try self.applyConfigDeadlines(.ignoreip, change.jail, change.entries, record.committed_us, change.deadlines);
             if (self.rekeyed_owners) _ = try self.commitEffectClock(clock);
-            try bumpAdminRevisionTx(self);
-            const mutation_revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
+            const mutation_revision = try bumpAdminRevisionTx(self);
             var pinned = record;
             pinned.mutation_revision = @intCast(mutation_revision);
             pinned.published = true;
@@ -139,7 +138,7 @@ pub fn Methods(comptime Store: type) type {
             w.writeByte(']') catch return error.InvalidAdminRequest;
             return stream.buffered();
         }
-        fn bumpAdminRevisionTx(self: *Store) Error!void {
+        fn bumpAdminRevisionTx(self: *Store) Error!i64 {
             const current = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (current < 0 or current == std.math.maxInt(i64)) return error.DatabaseFailure;
             var update = try self.statement("UPDATE admin_revision SET mutation_revision=?1 WHERE id=1;");
@@ -147,6 +146,7 @@ pub fn Methods(comptime Store: type) type {
             try update.int(1, current + 1);
             try update.done();
             if (self.api.changes(self.db) != 1) return error.DatabaseFailure;
+            return current + 1;
         }
 
         pub const ConfigGenerationRecord = struct {
@@ -293,7 +293,7 @@ pub fn Methods(comptime Store: type) type {
             if (self.schema_version < 22) return error.AdminStorageRequired;
             if (@backingInt(record.kind) >= @backingInt(AdminKind.ignore_add) and self.schema_version < @import("store.zig").latest_schema) return error.AdminStorageRequired;
             if (record.admission_revision) |value| if (value > std.math.maxInt(i64)) return error.InvalidAdminRequest;
-            if (record.outcome != .rejected) try bumpAdminRevisionTx(self);
+            if (record.outcome != .rejected) _ = try bumpAdminRevisionTx(self);
             const mutation_revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (mutation_revision < 0) return error.DatabaseFailure;
             {
@@ -362,7 +362,7 @@ pub fn Methods(comptime Store: type) type {
                     return null;
                 }
             }
-            try bumpAdminRevisionTx(self);
+            _ = try bumpAdminRevisionTx(self);
             const revision = try self.integer("SELECT mutation_revision FROM admin_revision WHERE id=1;");
             if (revision < 0) return error.DatabaseFailure;
             var update = try self.statement("UPDATE admin_requests SET outcome=?3,mutation_revision=?4,committed_us=?5,detail=?6 WHERE request_id=?1 AND kind=2 AND subject=CAST(?2 AS BLOB) AND outcome=?7;");

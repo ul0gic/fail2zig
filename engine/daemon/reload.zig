@@ -11,7 +11,6 @@ const retry = @import("../detect/retry.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
-const native_banip = @import("../config/banip.zig");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const reload_mod = @import("../runtime/reload.zig");
@@ -482,11 +481,9 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn classifyReloadLocked(self: *Coordinator, input: ReloadClassificationInput) ReloadClassificationSnapshot {
             var counts: [max_jails]reload_mod.RuntimeCount = undefined;
             for (self.jails, 0..) |jail, i| counts[i] = .{ .jail = jail.name, .runtime_only = jail.ignore_runtime_only };
-            var found: native_banip.BanListConflict = undefined;
-            const conflict: ?native_banip.BanListConflict = if (native_banip.findConflict(input.proposed, &found)) found else null;
             return .{
                 .generation = self.published_generation,
-                .classification = reload_mod.classifyWithRuntime(self.live_cfg, input.proposed, retry.max_pool_subjects, counts[0..self.jails.len], conflict),
+                .classification = reload_mod.classifyWithRuntime(self.live_cfg, input.proposed, retry.max_pool_subjects, counts[0..self.jails.len]),
             };
         }
         pub fn replaceLiveConfigLocked(self: *Coordinator, arena: ?*std.heap.ArenaAllocator, proposed: *const config.Config) ?*std.heap.ArenaAllocator {
