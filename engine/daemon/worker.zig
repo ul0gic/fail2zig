@@ -213,6 +213,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.history_caught_up = try self.consumeHistory() != .behind;
                 } else self.history_page = null;
             }
+            const effect_epoch = self.store.effect_publication_epoch;
+            // Why: A record committed below can create effect work after this turn's effect slice ran, so that turn must not sleep first.
+            defer if (self.effects != null and self.store.effect_publication_epoch != effect_epoch) {
+                self.effect_backlog = true;
+            };
             for (self.jails) |*jail| {
                 if (jail.retiring) continue;
                 const admitted = jail.session.?.poll() catch |failure| {
