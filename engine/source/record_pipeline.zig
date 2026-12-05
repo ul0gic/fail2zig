@@ -217,10 +217,17 @@ pub const Pipeline = struct {
         if (batch.len == 0) return;
         try self.admit();
         self.beginDiagnostics();
-        self.acknowledgeFrame(batch, acknowledged) catch |failure| {
-            if (self.gate != null and !retainsAdmission(failure)) self.park();
-            return failure;
-        };
+        while (acknowledged.* < batch.len) {
+            var count: usize = 0;
+            self.acknowledgeFrame(batch[acknowledged.*..], &count) catch |failure| {
+                acknowledged.* += count;
+                if (failure == error.ReserveBackpressure and count != 0 and self.store.retry_detail_budget.split) continue;
+                if (self.gate != null and !retainsAdmission(failure)) self.park();
+                return failure;
+            };
+            acknowledged.* += count;
+            return;
+        }
     }
 
     fn acknowledgeFrame(self: *Pipeline, batch: []const records.Record, acknowledged: *usize) !void {

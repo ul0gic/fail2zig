@@ -13,6 +13,7 @@ pub const core = struct {
     pub const native_retry = @import("detect/retry.zig");
     pub const record_pipeline = @import("source/record_pipeline.zig");
     pub const record_store = @import("store/store.zig");
+    pub const store_budget = @import("store/budget.zig");
     pub const source_record = @import("source/source_record.zig");
     pub const source_time_policy = @import("source/source_time_policy.zig");
 };

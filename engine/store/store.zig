@@ -18,6 +18,7 @@ const effect_history = @import("../effect/effect_history.zig");
 const application_history = @import("../effect/application_history.zig");
 const action_outcome = @import("../effect/action_outcome.zig");
 const budget = @import("budget.zig");
+const retry_details = @import("retry_details.zig");
 pub const latest_schema: i64 = 29;
 pub const load_repair_schema: i64 = 24;
 pub const load_repair = @import("load_repair_migration.zig");
@@ -416,7 +417,11 @@ pub const Store = struct {
     reclaim_turn: bool = false,
     prune_batch: u8 = attribution_batch,
     prune_after: ?effects.Hash = null,
-    retry_detail_rest: u8 = 0,
+    retry_detail_walk: retry_details.Walk = .{},
+    retry_detail_releases: retry_details.Releases = .{},
+    retry_detail_budget: retry_details.Budget = .{},
+    retry_detail_outer: ?retry_details.Releases.Mark = null,
+    retry_detail_startup: retry_details.Releases.Mark = .{},
     maintenance_operation: ?@import("../platform/storage_health.zig").MaintenanceOperation = null,
     history_overload_notice_us: ?i64 = null,
     escalation_jitter_context: ?*anyopaque = null,
@@ -516,6 +521,8 @@ pub const Store = struct {
             try self.exec("BEGIN IMMEDIATE;");
         }
         self.admission = class;
+        self.retry_detail_outer = self.retry_detail_releases.mark();
+        self.retry_detail_budget = .{};
         self.retry_admission_work_left = 256;
         if (comptime build_options.diag) self.diagMarkChanges();
         self.row_tallies = .{};
@@ -537,6 +544,7 @@ pub const Store = struct {
         };
         if (comptime build_options.diag) self.diagCommitted();
         self.startup_admission = false;
+        self.retry_detail_outer = null;
         const changed = self.startup_rebind_effects_changed;
         self.startup_rebind_effects_changed = false;
         if (changed) {
@@ -563,6 +571,7 @@ pub const Store = struct {
         self.retry_admission_work_left = 256;
         self.row_tallies = .{};
         try self.exec("SAVEPOINT native_startup_operation;");
+        self.retry_detail_startup = self.retry_detail_releases.mark();
         self.startup_operation = true;
         self.noted_count = 0;
         self.noted_ambiguous = false;
@@ -583,6 +592,7 @@ pub const Store = struct {
         if (!self.startup_admission) {
             try self.assertIntake();
             try self.exec("COMMIT;");
+            self.retry_detail_outer = null;
             if (comptime build_options.diag) self.diagCommitted();
             return;
         }
@@ -895,8 +905,10 @@ pub const Store = struct {
     pub const commitConfirmedHistoryGroup = HistoryMethods.commitConfirmedHistoryGroup;
 
     const HistoryRetentionMethods = @import("history_retention.zig").Methods(@This());
-    pub const pruneRetryDecisionDetailsTx = HistoryRetentionMethods.pruneRetryDecisionDetailsTx;
-    pub const pruneRetryDecisionDetailsOne = HistoryRetentionMethods.pruneRetryDecisionDetailsOne;
+    const RetryDetailMethods = retry_details.Methods(@This());
+    pub const noteRetryDetailRelease = RetryDetailMethods.noteRetryDetailRelease;
+    pub const reserveRetryDetailTx = RetryDetailMethods.reserveRetryDetailTx;
+    pub const reclaimRetryDetails = RetryDetailMethods.reclaimRetryDetails;
     pub const JailRetentionLimit = HistoryRetentionMethods.JailRetentionLimit;
     pub const RetentionUpdate = HistoryRetentionMethods.RetentionUpdate;
     pub const RetentionPolicy = HistoryRetentionMethods.RetentionPolicy;
@@ -1191,6 +1203,12 @@ pub const Store = struct {
         return failure == error.Interrupted and !self.reopen_required and self.api.get_autocommit(self.db) != 0;
     }
     pub fn rollback(self: *Store) void {
+        if (self.startup_admission and self.startup_operation) {
+            self.retry_detail_releases.restore(self.retry_detail_startup);
+        } else if (self.retry_detail_outer) |saved| {
+            self.retry_detail_releases.restore(saved);
+            self.retry_detail_outer = null;
+        }
         self.work_remaining = 1000;
         self.row_tallies = .{};
         self.admission = .obligation;

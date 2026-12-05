@@ -76,10 +76,13 @@ pub fn Methods(comptime Store: type) type {
             if (self.effect_invalidation) |hook| if (hook.retirement_pending) |notify| notify(hook.context, key, owners[0..count], lease);
             return .{ .installation = installation, .scope = scope, .scope_key = key, .revision = effect_revision, .desired = lease, .intent_id = id, .status = .pending, .intent_us = now };
         }
+        const OwnerWrite = struct { entry: effects.Entry, released_decision: ?effects.Hash = null };
         pub fn setOwnerTx(self: *Store, change: effects.OwnerChange, now: i64) Error!effects.Entry {
-            return self.setOwnerReservedTx(change, now, 0);
+            const written = try self.setOwnerReservedTx(change, now, 0);
+            if (written.released_decision) |decision| self.noteRetryDetailRelease(decision);
+            return written.entry;
         }
-        pub fn setOwnerReservedTx(self: *Store, change: effects.OwnerChange, now: i64, targets: i64) Error!effects.Entry {
+        pub fn setOwnerReservedTx(self: *Store, change: effects.OwnerChange, now: i64, targets: i64) Error!OwnerWrite {
             const jail = detection.Name.init(change.jail) catch return error.InvalidEffect;
             if (change.expected_revision >= std.math.maxInt(i64) or change.decided_us > now or (change.lease == .finite and change.lease.finite <= change.decided_us)) return error.InvalidEffect;
             if (change.lease != .absent and !change.lease.live(now)) return error.EffectExpired;
@@ -92,6 +95,7 @@ pub fn Methods(comptime Store: type) type {
             const count = try self.readOwners(key, &owners);
             var owner_revision: u64 = 0;
             var replaced: ?effects.Owner = null;
+            var released_decision: ?effects.Hash = null;
             for (owners[0..count]) |owner| if (std.mem.eql(u8, owner.jail.slice(), jail.slice())) {
                 owner_revision = owner.revision;
                 if (!std.mem.eql(u8, &owner.generation, &change.generation)) {
@@ -102,9 +106,9 @@ pub fn Methods(comptime Store: type) type {
                 }
                 if (std.mem.eql(u8, &owner.decision_id, &change.decision_id)) {
                     const replay = effects.Lease.eql(owner.lease, change.lease) and owner.decided_us == change.decided_us and owner.origin == change.origin;
-                    if (replay) return previous orelse error.InvalidEffect;
+                    if (replay) return .{ .entry = previous orelse return error.InvalidEffect };
                     if (change.origin != .config or owner.origin != .config) return error.InvalidEffect;
-                }
+                } else released_decision = owner.decision_id;
                 replaced = owner;
             };
             if (owner_revision != change.expected_revision) return error.StaleEffect;
@@ -172,7 +176,8 @@ pub fn Methods(comptime Store: type) type {
                 self.insertedRows(.effect_owner_revisions, 1);
             }
             try self.fault(.after_effect_owner);
-            return self.replaceEffectIntent(installation, change.scope, key, effect_revision, change.decision_id, now);
+            const entry = try self.replaceEffectIntent(installation, change.scope, key, effect_revision, change.decision_id, now);
+            return .{ .entry = entry, .released_decision = released_decision };
         }
         pub fn setOwner(self: *Store, change: effects.OwnerChange, clock: effects.Clock) Error!effects.Entry {
             try self.beginIntakeWrite(budget.ban_pages);

@@ -17,58 +17,6 @@ const latest_schema = store.latest_schema;
 pub fn Methods(comptime Store: type) type {
     return struct {
         const HistoryRetention = Store.HistoryRetention;
-        pub fn pruneRetryDecisionDetailsTx(self: *Store) Error!usize {
-            // Why: This scan may cover the whole retained table before finding no eligible row, so it runs with 5000 callbacks, not 1000.
-            const prior_work = self.work_remaining;
-            if (self.runtime_limits) self.work_remaining = 5000;
-            defer {
-                if (self.runtime_limits) self.work_remaining = prior_work;
-            }
-            const query: [:0]const u8 = if (self.schema_version >= 21)
-                "SELECT d.rowid,length(CAST(d.jail AS BLOB))+length(CAST(d.source AS BLOB))+length(CAST(d.occurrence AS BLOB))+length(d.subject)+coalesce(length(d.effect_decision_id),0)+coalesce(length(CAST(d.evidence AS BLOB)),0)+24 FROM retry_decision_details d WHERE d.effect_decision_id IS NULL OR (NOT EXISTS(SELECT 1 FROM effect_owners o WHERE o.jail=d.jail AND o.decision_id=d.effect_decision_id) AND NOT EXISTS(SELECT 1 FROM confirmed_effect_events e WHERE e.jail=d.jail AND e.decision_id=d.effect_decision_id) AND NOT EXISTS(SELECT 1 FROM action_targets a WHERE a.action_id=d.effect_decision_id AND a.status IN(1,2,5))) ORDER BY d.rowid LIMIT 32;"
-            else
-                "SELECT d.rowid,length(CAST(d.jail AS BLOB))+length(CAST(d.source AS BLOB))+length(CAST(d.occurrence AS BLOB))+length(d.subject)+coalesce(length(d.effect_decision_id),0)+coalesce(length(CAST(d.evidence AS BLOB)),0)+24 FROM retry_decision_details d WHERE d.effect_decision_id IS NULL OR (NOT EXISTS(SELECT 1 FROM effect_owners o WHERE o.jail=d.jail AND o.decision_id=d.effect_decision_id) AND NOT EXISTS(SELECT 1 FROM confirmed_effect_events e WHERE e.jail=d.jail AND e.decision_id=d.effect_decision_id)) ORDER BY d.rowid LIMIT 32;";
-            var ids: [32]i64 = undefined;
-            var count: usize = 0;
-            var bytes: usize = 0;
-            {
-                var rows = try self.statement(query);
-                defer rows.deinit();
-                while (try rows.row()) {
-                    const id = try rows.signed(0);
-                    const row_bytes = try rows.signed(1);
-                    if (id <= 0 or row_bytes <= 0) return error.InvalidApplicationHistoryRow;
-                    const size = std.math.cast(usize, row_bytes) orelse return error.StorageLimit;
-                    if (size > 2 * 1024 * 1024) return error.StorageLimit;
-                    if (size > 2 * 1024 * 1024 - bytes) break;
-                    ids[count] = id;
-                    count += 1;
-                    bytes += size;
-                }
-            }
-            if (count == 0) return 0;
-            self.deletedRows(.retry_decision_details);
-            var remove = try self.statement("DELETE FROM retry_decision_details WHERE rowid=?1;");
-            defer remove.deinit();
-            for (ids[0..count]) |id| {
-                try remove.int(1, id);
-                try remove.done();
-                if (self.api.changes(self.db) != 1) return error.InvalidApplicationHistoryRow;
-                try remove.reset();
-            }
-            try self.fault(.after_retry_detail_prune);
-            return count;
-        }
-
-        pub fn pruneRetryDecisionDetailsOne(self: *Store) Error!bool {
-            if (self.schema_version < 17) return false;
-            try self.beginWrite();
-            errdefer self.rollback();
-            const deleted = try self.pruneRetryDecisionDetailsTx();
-            try self.commitTransaction();
-            return deleted != 0;
-        }
-
         pub const JailRetentionLimit = struct { jail: []const u8, max_matches: ?u16 };
         pub const RetentionUpdate = struct { global_max_matches: u16, jails: []const JailRetentionLimit };
         pub const RetentionPolicy = struct { generation: i64, max_matches: i64, published: bool, sweep_cursor: i64, retry_cursor: ?i64 = null, subject_cursor: ?i64 = null };
@@ -480,12 +428,13 @@ pub fn Methods(comptime Store: type) type {
                     break :blk from;
                 };
                 const over = events >= history_overload_events;
-                var candidate = try self.statement("SELECT e.event_id,e.confirmed_us,EXISTS(SELECT 1 FROM effect_intents p INDEXED BY effect_intents_pending WHERE p.scope_key=e.scope_key AND p.status IN(1,2)),EXISTS(SELECT 1 FROM action_targets a WHERE a.action_id=e.decision_id AND a.scope_key=e.scope_key AND a.jail=e.jail AND a.status IN(1,2,5)) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence=?1;");
+                var candidate = try self.statement("SELECT e.event_id,e.confirmed_us,EXISTS(SELECT 1 FROM effect_intents p INDEXED BY effect_intents_pending WHERE p.scope_key=e.scope_key AND p.status IN(1,2)),EXISTS(SELECT 1 FROM action_targets a WHERE a.action_id=e.decision_id AND a.scope_key=e.scope_key AND a.jail=e.jail AND a.status IN(1,2,5)),e.decision_id FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence=?1;");
                 defer candidate.deinit();
                 try candidate.int(1, retained_from);
                 if (!try candidate.row()) return error.HistoryGap;
                 const event_id = try Store.effectBlob(&candidate, 0, 32);
                 if ((!over and try candidate.signed(1) > cutoff) or try candidate.signed(2) != 0 or try candidate.signed(3) != 0) break;
+                const decision_id = try Store.effectBlob(&candidate, 4, 32);
                 {
                     var detail = try self.statement("SELECT sequence,event_id,family,subject,evidence_bytes FROM confirmed_event_details WHERE event_id=?1;");
                     defer detail.deinit();
@@ -511,6 +460,7 @@ pub fn Methods(comptime Store: type) type {
                 try event.done();
                 self.deletedRows(.confirmed_effect_events);
                 if (self.api.changes(self.db) != 1) return error.HistoryGap;
+                self.noteRetryDetailRelease(decision_id);
                 try self.fault(.after_history_event_delete);
                 var stream = try self.statement("UPDATE confirmed_history_stream SET retained_from=?1,revision=revision+1 WHERE id=1 AND retained_from=?2;");
                 defer stream.deinit();

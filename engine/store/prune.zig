@@ -213,16 +213,14 @@ pub fn Methods(comptime Store: type) type {
                 }
                 if (pass == 0) break;
             }
-            for ([_][:0]const u8{
-                "DELETE FROM effect_owner_revisions WHERE scope_key=?1;",
-                "DELETE FROM effect_owners WHERE scope_key=?1;",
-                "DELETE FROM effect_intents WHERE scope_key=?1;",
-                "DELETE FROM native_effects WHERE scope_key=?1;",
-            }) |sql| {
-                var final = try self.statement(sql);
+            inline for ([_]store.TalliedTable{ .effect_owner_revisions, .effect_owners, .effect_intents, .native_effects }) |table| {
+                const result = if (table == .effect_owners) " RETURNING decision_id;" else ";";
+                var final = try self.statement("DELETE FROM " ++ @tagName(table) ++ " WHERE scope_key=?1" ++ result);
                 defer final.deinit();
                 try final.blob(1, &scope_key);
-                try final.done();
+                if (table == .effect_owners) {
+                    while (try final.row()) self.noteRetryDetailRelease(try Store.effectBlob(&final, 0, 32));
+                } else try final.done();
             }
             // Why: changes() reports only the last statement, the native_effects delete, which must remove the scope's one row.
             if (self.api.changes(self.db) != 1) return error.InvalidEffect;

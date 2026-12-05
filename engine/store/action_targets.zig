@@ -191,6 +191,7 @@ pub fn Methods(comptime Store: type) type {
             if (self.api.changes(self.db) != 1) return error.StaleActionTarget;
             try self.fault(.before_action_target_settlement_commit);
             _ = try self.commitEffectClock(clock);
+            if (settlement != .uncertain) self.noteRetryDetailRelease(action_id);
             try self.commitTransaction();
         }
 
