@@ -74,7 +74,7 @@ pub fn Methods(comptime Store: type) type {
             try self.fault(.after_effect_intent);
             self.noteEffectChange(key);
             if (self.effect_invalidation) |hook| if (hook.retirement_pending) |notify| notify(hook.context, key, owners[0..count], lease);
-            return .{ .installation = installation, .scope = scope, .scope_key = key, .revision = effect_revision, .desired = lease, .intent_id = id, .status = .pending, .intent_us = now };
+            return .{ .scope = scope, .scope_key = key, .revision = effect_revision, .desired = lease, .intent_id = id, .status = .pending, .intent_us = now };
         }
         const OwnerWrite = struct { entry: effects.Entry, released_decision: ?effects.Hash = null };
         pub fn setOwnerTx(self: *Store, change: effects.OwnerChange, now: i64) Error!effects.Entry {

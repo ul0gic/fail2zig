@@ -190,7 +190,7 @@ pub fn Methods(comptime Store: type) type {
                                 .keep_ignore_deadlines = intent.keep_ignore_deadlines,
                                 .owner_generation = owner.generation,
                                 .owner_revision = owner.revision,
-                                .token = prior.token(),
+                                .token = prior.token(installation.id),
                             };
                             blocked = true;
                             break;

@@ -472,7 +472,7 @@ const Gen = struct {
         return self.evidence_buffer[0..length];
     }
     fn observation(self: *Gen, entry: effects.Entry) effects.Observation {
-        return .{ .installation = entry.installation.id, .scope_key = entry.scope_key, .fingerprint = effects.hashParts("fail2zig-load-fixture-observation-v1", &.{&entry.intent_id}), .observed_us = self.clock.now, .qualification = .complete_owned, .state = entry.desired };
+        return .{ .installation = self.installation.id, .scope_key = entry.scope_key, .fingerprint = effects.hashParts("fail2zig-load-fixture-observation-v1", &.{&entry.intent_id}), .observed_us = self.clock.now, .qualification = .complete_owned, .state = entry.desired };
     }
 
     fn ban(self: *Gen, jail_index: usize, subject: detection.Subject, evidence_bytes: usize) !void {
@@ -504,7 +504,7 @@ const Gen = struct {
             self.stats.kept_existing += 1;
             return;
         }
-        _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(entry.token(), self.clock.now, self.observation(entry), self.clock.value()));
+        _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(entry.token(self.installation.id), self.clock.now, self.observation(entry), self.clock.value()));
         try self.settleActionTargets(key, jail.name);
         if (entry.desired == .finite) {
             try self.leases.append(.{ .key = key, .deadline = entry.desired.finite });
@@ -606,7 +606,7 @@ const Gen = struct {
                 self.stats.kept_existing += 1;
                 continue;
             }
-            items[count] = .{ .token = entry.token(), .state = entry.desired };
+            items[count] = .{ .token = entry.token(self.installation.id), .state = entry.desired };
             count += 1;
             sampled = i;
         }
@@ -661,7 +661,7 @@ const Gen = struct {
             const entry = try self.stored("Store.readEffect", self.store.readEffect(lease.key, self.installation)) orelse return error.FixtureMissingEffect;
             const next = try self.stored("Store.prepareExpiry", self.store.prepareExpiry(lease.key, entry.revision, self.clock.value()));
             if (next.status != .pending) continue;
-            _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(next.token(), self.clock.now, self.observation(next), self.clock.value()));
+            _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(next.token(self.installation.id), self.clock.now, self.observation(next), self.clock.value()));
             self.stats.expired += 1;
         }
     }
@@ -1910,7 +1910,7 @@ fn poolOrder(log: *PoolLog, allocator: std.mem.Allocator, dir: []const u8) !void
     try log.memory(gen, "release-pending");
     try poolOwnerProbe(log, gen, "release-pending", subjects[7]);
     try log.memory(gen, "release-pending-oracle-overhead");
-    _ = try gen.store.settleOutcome(entry.token(), gen.clock.now, gen.observation(entry), gen.clock.value());
+    _ = try gen.store.settleOutcome(entry.token(gen.installation.id), gen.clock.now, gen.observation(entry), gen.clock.value());
     try log.memory(gen, "release-settled");
     try poolOwnerProbe(log, gen, "release-settled", subjects[7]);
     try log.memory(gen, "release-settled-oracle-overhead");
@@ -2335,7 +2335,7 @@ const HistoryAttach = struct {
             for (items, &tokens) |item, *token| {
                 const entry = try gen.stored("Store.readEffect", gen.store.readEffect(item.key, gen.installation)) orelse return error.FixtureMissingEffect;
                 if (entry.desired != .absent) return error.FixtureExpiryNotAbsent;
-                token.* = entry.token();
+                token.* = entry.token(gen.installation.id);
             }
             var identity: [16]u8 = undefined;
             std.mem.writeInt(i64, identity[0..8], gen.clock.now, .little);

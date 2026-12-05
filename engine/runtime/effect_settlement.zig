@@ -18,7 +18,7 @@ pub fn Methods(comptime Manager: type) type {
             if (indices.len == 0 or indices.len > items.len) return error.InvalidEffect;
             for (indices, 0..) |index, k| {
                 const entry = self.live[index];
-                items[k] = .{ .token = entry.token(), .state = if (state == .desired) entry.desired else null };
+                items[k] = .{ .token = entry.token(self.installation.id), .state = if (state == .desired) entry.desired else null };
             }
             // Why: A kernel batch can exceed one SQLite work budget, so each smaller commit uses the original kernel proof.
             var offset: usize = 0;
@@ -98,7 +98,7 @@ pub fn Methods(comptime Manager: type) type {
                 entry,
                 marker.sent_wall_us,
                 .{
-                    .installation = entry.installation.id,
+                    .installation = self.installation.id,
                     .scope_key = entry.scope_key,
                     .fingerprint = held.snapshot.fingerprint,
                     .observed_us = held.end_us,
@@ -118,7 +118,7 @@ pub fn Methods(comptime Manager: type) type {
                 entry,
                 held.start_us,
                 .{
-                    .installation = entry.installation.id,
+                    .installation = self.installation.id,
                     .scope_key = entry.scope_key,
                     .fingerprint = held.snapshot.fingerprint,
                     .observed_us = held.end_us,
@@ -177,7 +177,7 @@ pub fn Methods(comptime Manager: type) type {
                 entry,
                 held.start_us,
                 .{
-                    .installation = entry.installation.id,
+                    .installation = self.installation.id,
                     .scope_key = entry.scope_key,
                     .fingerprint = held.snapshot.fingerprint,
                     .observed_us = held.end_us,
@@ -198,7 +198,7 @@ pub fn Methods(comptime Manager: type) type {
             const pre = self.store.effect_publication_epoch;
             {
                 errdefer self.writeFailed(pre);
-                _ = try self.store.settleOutcome(entry.token(), dispatch_us, observed, try self.clock());
+                _ = try self.store.settleOutcome(entry.token(self.installation.id), dispatch_us, observed, try self.clock());
             }
             if (try self.attributeCommit(bindings, index, pre) == .unchanged) {
                 std.log.warn("native: settlement of view index {d} changed no row at epoch {d}", .{ index, pre });

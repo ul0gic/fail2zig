@@ -202,7 +202,7 @@ pub fn Methods(comptime Store: type) type {
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
             if (!std.mem.eql(u8, &installation.id, &request.token.installation)) return false;
             const entry = try self.readEffect(request.token.scope_key, installation) orelse return false;
-            if (entry.status != .dispatched or !std.meta.eql(entry.token(), request.token)) return false;
+            if (entry.status != .dispatched or !std.meta.eql(entry.token(installation.id), request.token)) return false;
             var row = try self.statement("SELECT o.generation,o.revision,o.lease_kind,o.deadline_us,EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.generation=o.generation AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind AND h.deadline_us IS o.deadline_us AND h.decided_us=o.decided_us) FROM effect_owners o WHERE o.scope_key=?1 AND o.jail=?2;");
             defer row.deinit();
             try row.blob(1, &request.token.scope_key);

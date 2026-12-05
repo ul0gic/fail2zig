@@ -372,7 +372,6 @@ pub fn Methods(comptime Store: type) type {
             }
             if (!effects.Lease.eql(aggregate, desired)) return error.InvalidEffect;
             return .{ .entry = .{
-                .installation = installation,
                 .scope = scope,
                 .scope_key = scope_key,
                 .revision = @intCast(effect_revision),

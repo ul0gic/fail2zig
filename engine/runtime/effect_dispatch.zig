@@ -161,7 +161,7 @@ pub fn Methods(comptime Manager: type) type {
                     entry,
                     held.start_us,
                     .{
-                        .installation = entry.installation.id,
+                        .installation = self.installation.id,
                         .scope_key = entry.scope_key,
                         .fingerprint = held.snapshot.fingerprint,
                         .observed_us = held.end_us,
@@ -250,7 +250,7 @@ pub fn Methods(comptime Manager: type) type {
                             entry,
                             held.start_us,
                             .{
-                                .installation = entry.installation.id,
+                                .installation = self.installation.id,
                                 .scope_key = entry.scope_key,
                                 .fingerprint = held.snapshot.fingerprint,
                                 .observed_us = held.end_us,
@@ -271,7 +271,7 @@ pub fn Methods(comptime Manager: type) type {
                         entry,
                         dispatch_clock.prepared_us,
                         .{
-                            .installation = entry.installation.id,
+                            .installation = self.installation.id,
                             .scope_key = entry.scope_key,
                             .fingerprint = self.inventory.?.snapshot.fingerprint,
                             .observed_us = verified.observed_wall_us,

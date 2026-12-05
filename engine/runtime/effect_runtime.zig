@@ -557,7 +557,7 @@ pub const Manager = struct {
                         continue;
                     }
                     if (settle_count < settle_tokens.len) {
-                        settle_tokens[settle_count] = entry.token();
+                        settle_tokens[settle_count] = entry.token(self.installation.id);
                         settle_count += 1;
                     }
                     settle_ready += 1;
