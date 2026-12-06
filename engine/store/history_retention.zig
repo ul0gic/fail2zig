@@ -27,7 +27,7 @@ pub fn Methods(comptime Store: type) type {
         pub const history_overload_events: i64 = @divTrunc(effects.max_confirmed_events * 9, 10);
         const overload_notice_us: i64 = 60 * 1_000_000;
 
-        fn readRetentionPolicy(self: *Store) Error!RetentionPolicy {
+        pub fn readRetentionPolicy(self: *Store) Error!RetentionPolicy {
             var row = try self.statement(if (self.schema_version >= 27)
                 "SELECT generation,max_matches,state,sweep_cursor,retry_evidence_sweep_cursor,history_subject_sweep_cursor FROM retention_policy WHERE id=1;"
             else
@@ -48,12 +48,15 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn effectiveHistoryLimitTx(self: *Store, jail: []const u8) Error!u16 {
-            _ = detection.Name.init(jail) catch return error.InvalidApplicationHistoryQuery;
-            const policy = try readRetentionPolicy(self);
+            const name = detection.Name.init(jail) catch return error.InvalidApplicationHistoryQuery;
+            return historyLimitForJailTx(self, &name, try readRetentionPolicy(self));
+        }
+
+        pub fn historyLimitForJailTx(self: *Store, jail: *const detection.Name, policy: RetentionPolicy) Error!u16 {
             if (self.schema_version < 27) return @intCast(policy.max_matches);
             var row = try self.statement("SELECT max_matches FROM history_jail_limits WHERE jail=?1;");
             defer row.deinit();
-            try row.text(1, jail);
+            try row.text(1, jail.slice());
             const override = if (try row.row()) try row.optionalSigned(0) else null;
             if (override) |value| if (value < 0 or value > 1024) return error.InvalidApplicationHistoryRow;
             return @intCast(@min(policy.max_matches, override orelse policy.max_matches));
@@ -137,27 +140,22 @@ pub fn Methods(comptime Store: type) type {
             return true;
         }
 
-        pub fn retainDetailDeferredTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64) Error!void {
-            try accountRetainedDetailTx(self, family, subject, bytes, sequence, false);
-        }
-        pub fn refreshRetainedSubjectTx(self: *Store, subject: detection.Subject) Error!void {
-            const policy = try readRetentionPolicy(self);
-            switch (subject) {
-                .v4 => |value| try updateCandidateTx(self, 4, &value, policy),
-                .v6 => |value| try updateCandidateTx(self, 6, &value, policy),
-            }
-        }
-        fn accountRetainedDetailTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64, local: bool) Error!void {
-            const policy = try readRetentionPolicy(self);
+        // Holds: The write transaction refreshes each touched subject's candidate before committing its new totals.
+        pub fn retainDetailDeferredTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64, policy_generation: i64) Error!void {
             var row = try self.statement("INSERT INTO retained_subject_summaries(family,subject,detail_count,evidence_bytes,earliest_sequence,earliest_evidence_sequence,evaluated_generation,candidate_sequence) VALUES(?1,?2,1,coalesce(?3,0),?4,CASE WHEN ?3 IS NOT NULL THEN ?4 END,?5,NULL) ON CONFLICT(family,subject) DO UPDATE SET detail_count=detail_count+1,evidence_bytes=evidence_bytes+excluded.evidence_bytes,earliest_sequence=min(earliest_sequence,excluded.earliest_sequence),earliest_evidence_sequence=CASE WHEN earliest_evidence_sequence IS NULL THEN excluded.earliest_evidence_sequence WHEN excluded.earliest_evidence_sequence IS NULL THEN earliest_evidence_sequence ELSE min(earliest_evidence_sequence,excluded.earliest_evidence_sequence) END;");
             defer row.deinit();
             try row.int(1, family);
             try row.blob(2, subject);
             if (bytes) |value| try row.int(3, value) else try self.check(self.api.bind_null(row.ptr, 3));
             try row.int(4, sequence);
-            try row.int(5, policy.generation);
+            try row.int(5, policy_generation);
             try row.done();
-            if (local) try updateCandidateTx(self, family, subject, policy) else try updateGlobalCandidateTx(self, family, subject, policy);
+        }
+        pub fn refreshRetainedSubjectTx(self: *Store, subject: detection.Subject, policy: RetentionPolicy) Error!void {
+            switch (subject) {
+                .v4 => |value| try updateCandidateTx(self, 4, &value, policy),
+                .v6 => |value| try updateCandidateTx(self, 6, &value, policy),
+            }
         }
         fn updateGlobalCandidateTx(self: *Store, family: i64, subject: []const u8, policy: RetentionPolicy) Error!void {
             var row = try self.statement("UPDATE retained_subject_summaries SET candidate_sequence=CASE WHEN detail_count>?3 THEN earliest_sequence WHEN evidence_bytes>" ++ retained_evidence_limit ++ " THEN earliest_evidence_sequence END,evaluated_generation=?4 WHERE family=?1 AND subject=?2;");
@@ -620,7 +618,7 @@ pub fn Methods(comptime Store: type) type {
                 const scope = try self.decodeStoredScope(&row, 11);
                 const host = effects.Scope.fromCanonical(scope.canonical) catch return error.InvalidApplicationHistoryRow;
                 if (!std.mem.eql(u8, &try host.key(installation), &try Store.effectBlob(&row, 12, 32))) return error.InvalidApplicationHistoryRow;
-                if (try self.effectiveHistoryLimitTx(jail.slice()) == 0 and sequence <= (fence orelse -1)) {
+                if (try historyLimitForJailTx(self, &jail, policy) == 0 and sequence <= (fence orelse -1)) {
                     try deleteRetainedDetailTx(self, detail, policy);
                     return null;
                 }
@@ -670,7 +668,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
                 self.insertedRows(.confirmed_event_details, 1);
             }
-            try accountRetainedDetailTx(self, recovered_family, recovered_subject[0..recovered_len], detail.bytes, sequence, false);
+            try retainDetailDeferredTx(self, recovered_family, recovered_subject[0..recovered_len], detail.bytes, sequence, policy.generation);
             detail.family = recovered_family;
             detail.subject = recovered_subject;
             detail.subject_len = recovered_len;

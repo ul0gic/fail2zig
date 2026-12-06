@@ -52,7 +52,14 @@ pub fn Methods(comptime Store: type) type {
             observed_state[9] = @backingInt(status);
             return effects.hashParts("fail2zig-native-effect-observation-v1", &.{ &intent_id, &stamps, &fingerprint, &observed_state });
         }
-        fn settleTx(self: *Store, token: effects.Token, dispatch_us: i64, observation: effects.Observation, clock: effects.Clock) Error!SettledIntent {
+        fn settleTx(
+            self: *Store,
+            token: effects.Token,
+            dispatch_us: i64,
+            observation: effects.Observation,
+            clock: effects.Clock,
+            retention_policy: *?Store.RetentionPolicy,
+        ) Error!SettledIntent {
             var owner_rows: [effects.max_page]effects.Owner = undefined;
             const owned = try checkedEffectToken(self, token, &owner_rows);
             const entry = owned.entry;
@@ -126,7 +133,7 @@ pub fn Methods(comptime Store: type) type {
                 var subjects: [effects.max_page]detection.Subject = undefined;
                 var subject_count: usize = 0;
                 for (owned.owners) |owner| if (owner.lease.live(now)) {
-                    if (try confirmOwnerTx(self, token, owner, observation.observed_us)) |subject| {
+                    if (try confirmOwnerTx(self, token, owner, observation.observed_us, retention_policy)) |subject| {
                         var seen = false;
                         for (subjects[0..subject_count]) |previous| if (std.meta.eql(subject, previous)) {
                             seen = true;
@@ -138,7 +145,9 @@ pub fn Methods(comptime Store: type) type {
                         }
                     }
                 };
-                for (subjects[0..subject_count]) |subject| try self.refreshRetainedSubjectTx(subject);
+                if (retention_policy.*) |policy| {
+                    for (subjects[0..subject_count]) |subject| try self.refreshRetainedSubjectTx(subject, policy);
+                }
             } else if (status == .applied) {
                 for (owned.owners) |owner| if (owner.lease.live(now)) {
                     const event_id = effects.hashParts("fail2zig-native-confirmed-owner-v1", &.{ &token.installation, &token.scope_key, owner.jail.slice(), &owner.decision_id });
@@ -233,7 +242,8 @@ pub fn Methods(comptime Store: type) type {
                 try self.commitTransaction();
                 return null;
             }
-            const settled = try settleTx(self, token, dispatch_us, observation, clock);
+            var retention_policy: ?Store.RetentionPolicy = null;
+            const settled = try settleTx(self, token, dispatch_us, observation, clock, &retention_policy);
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
             const final = try self.commitEffectClock(clock);
@@ -249,7 +259,8 @@ pub fn Methods(comptime Store: type) type {
             ) or !std.mem.eql(u8, &observation.scope_key, &token.scope_key)) return error.IncompleteEffectObservation;
             try self.beginWrite();
             errdefer self.rollback();
-            const settled = try settleTx(self, token, dispatch_us, observation, clock);
+            var retention_policy: ?Store.RetentionPolicy = null;
+            const settled = try settleTx(self, token, dispatch_us, observation, clock, &retention_policy);
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
             const final = try self.commitEffectClock(clock);
@@ -261,6 +272,7 @@ pub fn Methods(comptime Store: type) type {
             if (tokens.len == 0 or tokens.len > max_expiry_batch) return error.InvalidEffect;
             try self.beginWrite();
             errdefer self.rollback();
+            var retention_policy: ?Store.RetentionPolicy = null;
             for (tokens) |token| {
                 const observation = effects.Observation{
                     .installation = token.installation,
@@ -270,7 +282,7 @@ pub fn Methods(comptime Store: type) type {
                     .qualification = .complete_owned,
                     .state = .absent,
                 };
-                const settled = try settleTx(self, token, observed_us, observation, clock);
+                const settled = try settleTx(self, token, observed_us, observation, clock, &retention_policy);
                 if (settled.entry.desired != .absent or settled.settlement != .verified) return error.InvalidEffect;
             }
             try self.advanceEffectSnapshot();
@@ -285,6 +297,7 @@ pub fn Methods(comptime Store: type) type {
             if (items.len == 0 or items.len > max_install_batch) return error.InvalidEffect;
             try self.beginWrite();
             errdefer self.rollback();
+            var retention_policy: ?Store.RetentionPolicy = null;
             for (items) |item| {
                 const observation = effects.Observation{
                     .installation = item.token.installation,
@@ -294,7 +307,7 @@ pub fn Methods(comptime Store: type) type {
                     .qualification = .complete_owned,
                     .state = item.state,
                 };
-                _ = try settleTx(self, item.token, dispatch_us, observation, clock);
+                _ = try settleTx(self, item.token, dispatch_us, observation, clock, &retention_policy);
             }
             try self.advanceEffectSnapshot();
             try self.fault(.before_effect_receipt_commit);
@@ -302,7 +315,13 @@ pub fn Methods(comptime Store: type) type {
             try self.commitEffectTransaction(true);
             return items.len;
         }
-        fn confirmOwnerTx(self: *Store, token: effects.Token, owner: effects.Owner, observed_us: i64) Error!?detection.Subject {
+        fn confirmOwnerTx(
+            self: *Store,
+            token: effects.Token,
+            owner: effects.Owner,
+            observed_us: i64,
+            retention_policy: *?Store.RetentionPolicy,
+        ) Error!?detection.Subject {
             var retained_subject: ?detection.Subject = null;
             const jail = owner.jail.slice();
             // Why: Stored event ids are recomputed from this domain string and compared, so changing it fails every existing confirmation.
@@ -351,7 +370,12 @@ pub fn Methods(comptime Store: type) type {
                     if (!try head.row() or !std.mem.eql(u8, &try effectBlob(&head, 1, 32), &event_id)) return error.HistoryGap;
                     sequence = try head.signed(0);
                 }
-                if (try self.effectiveHistoryLimitTx(jail) != 0) {
+                const policy = retention_policy.* orelse load_policy: {
+                    const saved = try self.readRetentionPolicy();
+                    retention_policy.* = saved;
+                    break :load_policy saved;
+                };
+                if (try self.historyLimitForJailTx(&owner.jail, policy) != 0) {
                     var detail = try self.statement("INSERT INTO confirmed_event_details(event_id,source,occurrence,decided_us,ordinal,evidence,family,subject,sequence,confirmed_us,evidence_bytes) SELECT ?1,source,occurrence,decided_us,ordinal,evidence,family,subject,?4,?5,CASE WHEN evidence IS NULL THEN NULL ELSE length(CAST(evidence AS BLOB)) END FROM retry_decision_details WHERE jail=?2 AND effect_decision_id=?3 RETURNING family,subject,evidence_bytes;");
                     defer detail.deinit();
                     try detail.blob(1, &event_id);
@@ -372,7 +396,7 @@ pub fn Methods(comptime Store: type) type {
                             6 => if (stored.len == 16) .{ .v6 = subject } else return error.InvalidApplicationHistoryRow,
                             else => return error.InvalidApplicationHistoryRow,
                         };
-                        try self.retainDetailDeferredTx(family, subject[0..stored.len], bytes, sequence);
+                        try self.retainDetailDeferredTx(family, subject[0..stored.len], bytes, sequence, policy.generation);
                     }
                 }
                 var summary = try self.statement("INSERT OR REPLACE INTO confirmed_policy_summaries(jail,family,subject,confirmed_count,latest_confirmed_us) SELECT d.jail,d.family,d.subject,coalesce(s.confirmed_count,0)+1,max(coalesce(s.latest_confirmed_us,?3),?3) FROM retry_decision_details d LEFT JOIN confirmed_policy_summaries s ON s.jail=d.jail AND s.family=d.family AND s.subject=d.subject WHERE d.jail=?1 AND d.effect_decision_id=?2;");
