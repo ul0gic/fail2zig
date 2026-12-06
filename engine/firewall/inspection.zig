@@ -17,6 +17,8 @@ const timingTransport = @import("inspection_entries.zig").timingTransport;
 const entryScope = @import("inspection_entries.zig").entryScope;
 const entryIndex = @import("inspection_entries.zig").entryIndex;
 const findEntry = @import("inspection_entries.zig").findEntry;
+const Claim = @import("inspection_entries.zig").Claim;
+const claimEntry = @import("inspection_entries.zig").claim;
 const sameEntries = @import("inspection_entries.zig").sameEntries;
 const effectMatches = @import("inspection_entries.zig").effectMatches;
 const entryLess = @import("inspection_entries.zig").entryLess;
@@ -246,8 +248,8 @@ pub const Snapshot = struct {
         self.allocator.free(self.entries.ptr[0..@max(self.capacity, self.entries.len)]);
         self.* = undefined;
     }
-    pub fn find(self: *const Snapshot, scope: CanonicalScope) Error!?usize {
-        return entryIndex(self.entries, scope);
+    pub fn claim(self: *const Snapshot, scope: CanonicalScope, effect_id: [32]u8) Error!Claim {
+        return claimEntry(self.entries, scope, effect_id);
     }
     pub fn page(self: *const Snapshot, offset: usize) Error![]const Entry {
         if (offset > self.entries.len) return error.Incomplete;
@@ -274,6 +276,9 @@ pub const Snapshot = struct {
         self.entries = room;
         return true;
     }
+    fn precedes(candidate: Entry, held: Entry) bool {
+        return entryLess({}, held, candidate);
+    }
     pub fn upsertHosts(self: *Snapshot, batch: []HostBatchEntry, added: []bool) Error!void {
         if (batch.len > max_install_messages or added.len != batch.len) return error.LimitExceeded;
         for (batch, 0..) |candidate, index| {
@@ -291,7 +296,7 @@ pub const Snapshot = struct {
         var existing: usize = 0;
         var additions: usize = 0;
         for (batch) |candidate| {
-            while (existing < len and entryLess({}, self.entries[existing], candidate.entry)) existing += 1;
+            existing += std.sort.partitionPoint(Entry, self.entries[existing..len], candidate.entry, precedes);
             if (existing == len or entryLess({}, candidate.entry, self.entries[existing])) {
                 added[candidate.original] = true;
                 additions += 1;

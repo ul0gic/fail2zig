@@ -22,10 +22,10 @@ pub fn Methods(comptime Manager: type) type {
             if (installed.len > self.owned_marks.capacity()) return error.LimitExceeded;
             self.owned_marks.setRangeValue(.{ .start = 0, .end = installed.len }, false);
             for (self.live[0..self.count]) |entry| {
-                const index = try snapshot.find(entry.scope.canonical) orelse continue;
-                const found = installed[index];
-                if (found.scope != null and (found.effect_id == null or !std.mem.eql(u8, &found.effect_id.?, &entry.scope_key))) continue;
-                self.owned_marks.set(index);
+                switch (try snapshot.claim(entry.scope.canonical, entry.scope_key)) {
+                    .owned => |index| self.owned_marks.set(index),
+                    .absent, .foreign => {},
+                }
             }
             for (0..installed.len) |index| if (!self.owned_marks.isSet(index)) return error.UnownedInstalledEffect;
         }

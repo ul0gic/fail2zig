@@ -100,10 +100,20 @@ pub fn entryIndex(entries: []const Entry, scope: CanonicalScope) Error!?usize {
     }
     return null;
 }
+pub const Claim = union(enum) { absent, owned: usize, foreign };
+// Holds: A host element belongs to whichever effect names its address; a scoped element only to the effect whose id it carries.
+pub fn claim(entries: []const Entry, scope: CanonicalScope, effect_id: [32]u8) Error!Claim {
+    const index = try entryIndex(entries, scope) orelse return .absent;
+    const entry = entries[index];
+    if (entry.scope != null and (entry.effect_id == null or !mem.eql(u8, &entry.effect_id.?, &effect_id))) return .foreign;
+    return .{ .owned = index };
+}
 pub fn findEntry(entries: []const Entry, scope: CanonicalScope, effect_id: [32]u8) Error!?Entry {
-    const entry = entries[try entryIndex(entries, scope) orelse return null];
-    if (entry.scope != null and (entry.effect_id == null or !mem.eql(u8, &entry.effect_id.?, &effect_id))) return error.ForeignState;
-    return entry;
+    return switch (try claim(entries, scope, effect_id)) {
+        .absent => null,
+        .foreign => error.ForeignState,
+        .owned => |index| entries[index],
+    };
 }
 // Why: An element whose remaining timeout fits in window_ns can expire between the two reads, so its absence is not a change.
 pub fn sameEntries(before: []const Entry, after: []const Entry, except: ?CanonicalScope, window_ns: u64, transport: Transport) bool {

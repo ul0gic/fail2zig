@@ -381,9 +381,7 @@ pub const Manager = struct {
         } };
     }
     pub fn presentIn(held: *const Inventory, entry: effect.Entry) !bool {
-        const found = try held.snapshot.find(entry.scope.canonical) orelse return false;
-        const installed = held.snapshot.entries[found];
-        return installed.scope == null or (installed.effect_id != null and std.mem.eql(u8, &installed.effect_id.?, &entry.scope_key));
+        return try held.snapshot.claim(entry.scope.canonical, entry.scope_key) == .owned;
     }
     pub fn waitDue(self: *Manager) u64 {
         const base = self.monotonic(self.monotonic_context) orelse 0;
