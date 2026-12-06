@@ -141,7 +141,6 @@ pub const Lease = native_lease.Lease;
 pub const Status = enum(u8) { pending = 1, dispatched, applied, absent, superseded, expired };
 pub const Token = struct { installation: [16]u8, scope_key: Hash, intent_id: Hash, revision: u64 };
 pub const Entry = struct {
-    installation: Installation,
     scope: Scope,
     scope_key: Hash,
     revision: u64,
@@ -149,8 +148,8 @@ pub const Entry = struct {
     intent_id: Hash,
     status: Status,
     intent_us: i64,
-    pub fn token(self: Entry) Token {
-        return .{ .installation = self.installation.id, .scope_key = self.scope_key, .intent_id = self.intent_id, .revision = self.revision };
+    pub fn token(self: Entry, installation: [16]u8) Token {
+        return .{ .installation = installation, .scope_key = self.scope_key, .intent_id = self.intent_id, .revision = self.revision };
     }
 };
 pub const Owner = struct {

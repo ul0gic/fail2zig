@@ -38,7 +38,7 @@ pub fn Methods(comptime Manager: type) type {
             for (tokens) |token_value| {
                 const index = self.findLive(token_value.scope_key) orelse return error.StaleEffect;
                 const entry = self.live[index];
-                if (!std.meta.eql(entry.token(), token_value)) return error.StaleEffect;
+                if (!std.meta.eql(entry.token(self.installation.id), token_value)) return error.StaleEffect;
                 if (try self.settlementReadback(entry, sampled)) |outcome| return outcome;
                 if (self.events_subscribed) {
                     hosts[host_count] = firewall.legacyAddress(entry.scope.canonical) catch continue;

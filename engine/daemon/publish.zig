@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const shared = @import("shared");
-const retry = @import("../detect/retry.zig");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
@@ -97,23 +96,16 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.mutex.unlock(shared.runtime.io());
                 return;
             }
-            var count: usize = 0;
-            if (!enforces) {
-                if (self.decision_scratch.len == 0) self.decision_scratch = try self.allocator.alloc(durable.Store.ActiveDecision, retry.max_pool_subjects);
-                if (jail.retry_revision == summary.revision) {
-                    for (jail.active) |decision| if (decision.lease.live(now)) {
-                        self.decision_scratch[count] = decision;
-                        count += 1;
-                    };
-                } else count = self.store.retryLiveDecisions(jail.name, now, self.decision_scratch) catch |failure| {
+            const active: []durable.Store.ActiveDecision = if (enforces) &.{} else if (jail.retry_revision == summary.revision)
+                try unexpiredDecisions(self.allocator, jail.active, now)
+            else
+                self.store.retryLiveDecisions(jail.name, now, self.allocator) catch |failure| {
                     if (failure == error.RetryEligibilityPending) {
                         self.retryPublicationPending(jail);
                         return;
                     }
                     return failure;
                 };
-            }
-            const active = try self.allocator.dupe(durable.Store.ActiveDecision, self.decision_scratch[0..count]);
             var next_expiry: ?i64 = null;
             var prior: usize = 0;
             for (active) |decision| {
@@ -138,6 +130,19 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.next_expiry_us = next_expiry;
             jail.revision = revision;
             jail.healthy = healthy;
+        }
+
+        fn unexpiredDecisions(allocator: std.mem.Allocator, previous: []const durable.Store.ActiveDecision, now: i64) ![]durable.Store.ActiveDecision {
+            var count: usize = 0;
+            for (previous) |decision| count += @intFromBool(decision.lease.live(now));
+            if (count == 0) return &.{};
+            const active = try allocator.alloc(durable.Store.ActiveDecision, count);
+            var i: usize = 0;
+            for (previous) |decision| if (decision.lease.live(now)) {
+                active[i] = decision;
+                i += 1;
+            };
+            return active;
         }
 
         pub fn retryPublicationPending(self: *Coordinator, jail: ?*Jail) void {
@@ -417,7 +422,8 @@ pub fn Methods(comptime Coordinator: type) type {
             var logged = false;
             if (jail.session.? == .file) {
                 const session = jail.session.?.file;
-                for (session.repair_states[0..@min(session.repair_count, session.sources.sources.items.len)], 0..) |*state, index| {
+                for (session.slots[0..@min(session.repair_count, session.sources.sources.items.len)], 0..) |*slot, index| {
+                    const state = &slot.repair;
                     const facts = session.pausedSource(index) orelse continue;
                     logged = true;
                     const cause = @errorName(state.snapshot().last_cause orelse error.SourceInterventionRequired);
@@ -482,7 +488,8 @@ pub fn Methods(comptime Coordinator: type) type {
                         if (presence == .unknown or presence == .failed) signature.presence_known = false;
                     }
                     const tracked = @min(session.repair_count, session.sources.sources.items.len);
-                    for (session.sources.sources.items[0..tracked], session.repair_states[0..tracked], 0..) |*file, *state, index| {
+                    for (session.sources.sources.items[0..tracked], session.slots[0..tracked], 0..) |*file, *slot, index| {
+                        const state = &slot.repair;
                         const snapshot = state.snapshot();
                         if (snapshot.phase == .intervention) signature.causes[index] = snapshot.last_cause orelse error.SourceInterventionRequired;
                         if (file.acknowledgedCheckpoint()) |saved| signature.files[index] = .{
@@ -558,7 +565,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .file => |session| {
                     var paused_seen = false;
                     const count = @min(session.repair_count, session.sources.sources.items.len);
-                    for (session.sources.sources.items[0..count], session.repair_states[0..count], 0..) |*source, *state, index| {
+                    for (session.sources.sources.items[0..count], session.slots[0..count], 0..) |*source, *slot, index| {
+                        const state = &slot.repair;
                         const facts = session.pausedSource(index);
                         var newest: files.LossEvent = undefined;
                         const events = try self.store.continuitySummary(jail.name, source.path, &newest);
@@ -819,10 +827,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var expiry_current = self.effects == null;
             if (self.effects) |manager| {
                 expiry_current = !self.store.reopen_required and manager.cached_epoch != null and manager.cached_epoch.? == self.store.effect_publication_epoch;
-                if (expiry_current) for (manager.live[0..manager.count]) |entry| {
-                    if (entry.status == .expired or entry.status == .absent or entry.status == .superseded) continue;
-                    if (entry.desired == .finite) next_expiry = if (next_expiry) |prior| @min(prior, entry.desired.finite) else entry.desired.finite;
-                };
+                if (expiry_current) next_expiry = manager.next_expiry_us;
             }
             self.mutex.lockUncancelable(shared.runtime.io());
             var wall_floor = snapshot.receipt_clock_floor_us;

@@ -309,7 +309,7 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-011"]
     threats: ["THR-342"]
-    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
+    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "util-linux", "fail2zig service account"]
     cases:
       - "accepted: a plan is made from the fail2ban configuration and database"
       - "accepted: cutover stages the destination while its daemon is stopped"
@@ -319,6 +319,7 @@ proofs:
       - "refused: an imported ban on the host's own address reaching the kernel"
       - "accepted: migrate status lists both skips with their reasons"
       - "accepted: migration activation writes an audit line"
+      - "refused: a confirmed imported ban contributes a recidive count"
     also_proven_by: null
 
   - id: "CTL-100"
@@ -466,11 +467,14 @@ proofs:
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-208"]
-    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account"]
+    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account", "sqlite3", "df", "candidate f2z-load-fixture"]
     cases:
       - "accepted: a ban whose line was read just before a kill is confirmed after the restart"
       - "accepted: recidive bans after the third confirmed ban although the daemon was killed while consuming history"
       - "refused: a duplicate or lost sshd ban across the kills"
+      - "accepted: the first event keeps its checkpoint while the second waits for storage and then resumes once"
+      - "accepted: one native detection counts once with history_max_matches=0"
+      - "accepted: one native detection counts once with history_max_matches=1"
     also_proven_by: null
 
   - id: "CTL-108"
@@ -855,6 +859,18 @@ proofs:
       - "refused: a declaration over one MiB waits for its reply body"
     also_proven_by: null
 
+  - id: "CTL-001"
+    control: "Require a successful batch-end acknowledgement with no earlier operation error before settling an atomic nftables batch."
+    script: "enforcement-storage/nft-install-acknowledgement.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-232"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "strace"]
+    cases:
+      - "accepted: one host is acknowledged and confirmed without another full readback"
+      - "refused: an element rejected by a full kernel set gets a durable confirmation"
+    also_proven_by: null
+
   - id: "CTL-002"
     control: "Apply recognized external element changes to the in-memory inventory and schedule reconciliation when membership changes."
     script: "enforcement-storage/external-element-reconciliation.rb"
@@ -1231,6 +1247,42 @@ proofs:
       - "accepted: a private database at capacity starts with existing protection"
       - "refused: new intake uses reserved settlement headroom"
       - "accepted: unban remains available at the intake ceiling"
+    also_proven_by: null
+
+  - id: "CTL-009"
+    control: "Reclaim eligible completed rows through indexed bounded selections, publish progress after commit and yield on exhausted transaction work."
+    script: "enforcement-storage/retry-detail-reclamation.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-215"]
+    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account", "sqlite3", "candidate f2z-load-fixture"]
+    cases:
+      - "accepted: log-only source progress and a text-disabled confirmation keep their durable facts"
+      - "refused: an eligible legacy row or a surviving owner, event or unsettled target is mistaken for the other"
+      - "accepted: indexed pages revisit a rolled-back deletion and yield CPU work while a source record commits"
+      - "accepted: at the detail cap log-only and kept owners advance, replacements reuse slots and only a fully held pass refuses"
+    also_proven_by: null
+
+  - id: "CTL-009"
+    control: "Startup preserves legacy activity evidence before bounded retry-detail cleanup can reclaim it."
+    script: "enforcement-storage/legacy-custom-detail-rebind.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-215"]
+    needs: ["root", "ruby", "systemd", "fail2zig service account", "sqlite3", "fail2zig 0.4.8 executable"]
+    cases:
+      - "refused: startup preserves a legacy retry detail that is the only evidence of a used custom jail"
+    also_proven_by: null
+
+  - id: "CTL-025"
+    control: "Select eligible retry detail before consumed history under pressure and account for each released row in its class."
+    script: "enforcement-storage/retry-detail-shedding.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-015", "THR-216"]
+    needs: ["root", "ruby", "fail2zig service account", "candidate f2z-load-fixture"]
+    cases:
+      - "accepted: pressure counts the released retry detail before shedding eligible consumed history"
     also_proven_by: null
 
   - id: "CTL-021"

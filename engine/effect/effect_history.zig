@@ -134,6 +134,17 @@ pub fn validateTransition(before: Checkpoint, after: Checkpoint, page: Page, eve
     const expected = try advance(before, page, events);
     if (!std.mem.eql(u8, &try expected.encode(), &try after.encode())) return error.InvalidHistoryTransition;
 }
+
+// Does:  Folds only the accepted prefix of a validated page into the previous checkpoint.
+pub fn advancePrefix(before: Checkpoint, page: Page, events: []const Event) Error!Checkpoint {
+    if (events.len == 0 or events.len > page.count) return error.InvalidHistoryPage;
+    var prefix = page;
+    prefix.count = events.len;
+    prefix.token.last_sequence = events[events.len - 1].sequence;
+    prefix.more = prefix.token.last_sequence < prefix.token.head_sequence;
+    return advance(before, prefix, events);
+}
+
 fn advance(before: Checkpoint, page: Page, events: []const Event) Error!Checkpoint {
     try before.validate();
     try page.validate();

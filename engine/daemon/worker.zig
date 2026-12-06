@@ -70,6 +70,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
                 self.mutex.unlock(shared.runtime.io());
                 self.effect_backlog = false;
+                const detail_before = if (self.store_open) self.store.retry_detail_walk.next else null;
                 tick(self) catch |failure| pending: {
                     if (failure == error.NativeStartupStopped and stopRequested(self)) break :pending;
                     if (failure == error.RetryEligibilityPending) {
@@ -103,7 +104,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.worker_observation.complete(observationMs(), self.observationWall());
                 self.mutex.unlock(shared.runtime.io());
                 self.stop_mutex.lockUncancelable(shared.runtime.io());
-                if (!self.stopping and !self.effect_backlog) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(if (comptime build_options.diag) self.clock.loopWaitNs(tick_wait_ns) else tick_wait_ns) } }) catch {};
+                const detail_advanced = self.store_open and self.store.retry_detail_walk.advancedWhileWaiting(detail_before);
+                if (!self.stopping and !self.effect_backlog and !detail_advanced) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(if (comptime build_options.diag) self.clock.loopWaitNs(tick_wait_ns) else tick_wait_ns) } }) catch {};
                 const stopped = self.stopping;
                 self.stop_mutex.unlock(shared.runtime.io());
                 if (stopped) {
@@ -213,6 +215,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.history_caught_up = try self.consumeHistory() != .behind;
                 } else self.history_page = null;
             }
+            const effect_epoch = self.store.effect_publication_epoch;
+            // Why: A record committed below can create effect work after this turn's effect slice ran, so that turn must not sleep first.
+            defer if (self.effects != null and self.store.effect_publication_epoch != effect_epoch) {
+                self.effect_backlog = true;
+            };
             for (self.jails) |*jail| {
                 if (jail.retiring) continue;
                 const admitted = jail.session.?.poll() catch |failure| {
@@ -256,13 +263,18 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
             }
             if (slow_due) self.gates.slow += 1;
-            if (slow_due and self.fairness.maintenanceDue(now_ms)) {
+            if ((slow_due and self.fairness.maintenanceDue(now_ms)) or (self.store.retry_detail_walk.demanded and self.store.intake_closed)) {
                 self.gates.due += 1;
                 self.fairness.maintained(now_ms);
                 maintenanceTurn(self) catch |failure| switch (failure) {
                     error.MaintenancePinned, error.StaleMaintenance => {},
                     else => return failure,
                 };
+            } else if (self.store.retry_detail_walk.demanded and !self.store.intake_closed) {
+                self.store.maintenance_operation = .retry_details;
+                const page = try self.store.reclaimRetryDetails();
+                self.store.maintenance_operation = null;
+                self.maintenance_progress = page.pending or page.removed != 0;
             }
             if (slow_due) reportMaintenanceGates(self, now_ms);
             if (slow_due) {
@@ -435,7 +447,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn reclaimUnderPressure(self: *Coordinator) !void {
             const now_ms = monotonic(self);
-            if (self.reclaim_ms) |last| if (now_ms -| last < health.Fairness.maintenance_interval_ms) return;
+            if (self.reclaim_ms) |last| if (!self.store.retry_detail_walk.demanded and now_ms -| last < health.Fairness.maintenance_interval_ms) return;
             self.reclaim_ms = now_ms;
             const effects_usable = if (self.effects) |manager| !manager.status.uncertain else true;
             defer self.store.maintenance_operation = null;
@@ -489,7 +501,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const caught_up = if (self.history_page) |page| page.after_sequence == page.head_sequence and page.last_sequence == page.head_sequence else self.history_consumer == null;
             const effects_usable = if (self.effects) |manager| !manager.status.uncertain and !self.store.reopen_required else true;
             const now_ms = monotonic(self);
-            const step_idle = !self.store.intake_closed and std.meta.eql(self.maintenance_idle, try maintenanceMark(self)) and now_ms -| self.maintenance_idle_since_ms < maintenance_idle_ms;
+            const step_idle = !self.store.intake_closed and !self.store.retry_detail_walk.demanded and std.meta.eql(self.maintenance_idle, try maintenanceMark(self)) and now_ms -| self.maintenance_idle_since_ms < maintenance_idle_ms;
             var record_idle = false;
             // Why: The mark is taken after this turn's own writes, so only changes made elsewhere end the idle period.
             defer if (record_idle or step_idle) {

@@ -278,24 +278,26 @@ fn endNested(buf: []u8, header_offset: usize, cur_offset: usize) netlink.Error!u
     return cur_offset;
 }
 
+fn writeFamilyHeader(buf: []u8, family: u8) netlink.Error!usize {
+    const header: netlink.nfgenmsg = .{ .nfgen_family = family };
+    const bytes = mem.asBytes(&header);
+    if (buf.len < bytes.len) return error.BufferTooSmall;
+    @memcpy(buf[0..bytes.len], bytes);
+    return bytes.len;
+}
+
 pub fn buildTablePayload(
     buf: []u8,
     family: u8,
     table_name: []const u8,
 ) netlink.Error![]const u8 {
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = family, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, family);
     offset = try appendStringNul(buf, offset, NFTA_TABLE.NAME, table_name);
     return buf[0..offset];
 }
 
 pub fn buildSetQueryPayload(buf: []u8, table_name: []const u8, set_name: []const u8) netlink.Error![]const u8 {
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const header = netlink.nfgenmsg{ .nfgen_family = netlink.NFPROTO.INET, .version = 0, .res_id = 0 };
-    @memcpy(buf[0..@sizeOf(netlink.nfgenmsg)], mem.asBytes(&header));
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
     offset = try appendStringNul(buf, offset, NFTA_SET_ELEM_LIST.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_SET_ELEM_LIST.SET, set_name);
     return buf[0..offset];
@@ -318,10 +320,7 @@ pub fn buildSetPayload(
     key_len: u32,
     default_timeout_ms: u64,
 ) netlink.Error![]const u8 {
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = family, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, family);
     offset = try appendStringNul(buf, offset, NFTA_SET.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_SET.NAME, set_name);
     offset = try appendU32BE(buf, offset, NFTA_SET.FLAGS, NFT_SET_TIMEOUT);
@@ -373,10 +372,7 @@ pub fn buildChainPayload(
     chain_type: []const u8,
     policy: u32,
 ) netlink.Error![]const u8 {
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = family, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, family);
 
     offset = try appendStringNul(buf, offset, NFTA_CHAIN.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_CHAIN.NAME, chain_name);
@@ -402,10 +398,7 @@ pub fn buildDropRulePayload(
     saddr_offset: u32,
     saddr_len: u32,
 ) netlink.Error![]const u8 {
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = family, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, family);
 
     offset = try appendStringNul(buf, offset, NFTA_RULE.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
@@ -597,10 +590,7 @@ pub fn buildScopedDropRulePayload(
     const part = try scopeRulePart(scope, part_index);
     // Why: NFT_USERDATA_MAXLEN is 256.
     if (userdata.len == 0 or userdata.len > 256) return error.InvalidRulePart;
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = netlink.NFPROTO.INET, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
     offset = try appendStringNul(buf, offset, NFTA_RULE.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
     const expressions = try beginNested(buf, offset, NFTA_RULE.EXPRESSIONS);
@@ -648,10 +638,8 @@ pub fn buildScopedDropRulePayload(
 }
 
 pub fn buildRuleDeletePayload(buf: []u8, table_name: []const u8, chain_name: []const u8, handle: u64) netlink.Error![]const u8 {
-    if (handle == 0 or buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = netlink.NFPROTO.INET, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    if (handle == 0) return error.BufferTooSmall;
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
     offset = try appendStringNul(buf, offset, NFTA_RULE.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
     offset = try appendU64BE(buf, offset, NFTA_RULE.HANDLE, handle);
@@ -666,10 +654,7 @@ fn buildSetElemPayload(
     key_bytes: []const u8,
     timeout_ms: u64,
 ) netlink.Error![]const u8 {
-    if (buf.len < @sizeOf(netlink.nfgenmsg)) return error.BufferTooSmall;
-    const ng: *netlink.nfgenmsg = @ptrCast(@alignCast(&buf[0]));
-    ng.* = .{ .nfgen_family = family, .version = 0, .res_id = 0 };
-    var offset: usize = @sizeOf(netlink.nfgenmsg);
+    var offset = try writeFamilyHeader(buf, family);
     offset = try appendStringNul(buf, offset, NFTA_SET_ELEM_LIST.TABLE, table_name);
     offset = try appendStringNul(buf, offset, NFTA_SET_ELEM_LIST.SET, set_name);
 

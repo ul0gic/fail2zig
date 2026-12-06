@@ -6,7 +6,8 @@
 const std = @import("std");
 pub const Ip = @import("shared").IpAddress;
 pub const version: u16 = 1;
-pub const field_cap = 8;
+pub const field_cap = 16;
+pub const capture_cap = 8;
 pub const segment_cap = 24;
 pub const scratch_bytes = 32 * 1024;
 pub const name_cap = 32;
@@ -228,6 +229,7 @@ pub const Program = struct {
             const colon = std.mem.indexOfScalar(u8, token, ':') orelse return error.InvalidRule;
             const name = token[0..colon];
             const kind = std.meta.stringToEnum(Capture, token[colon + 1 ..]) orelse return error.InvalidRule;
+            if (names.count == capture_cap) return error.InvalidRule;
             names.add(name, .{ .text = "" }) catch return error.InvalidRule;
             var delimiter: ?u8 = null;
             if (close + 1 < template.len and !space(template[close + 1])) {

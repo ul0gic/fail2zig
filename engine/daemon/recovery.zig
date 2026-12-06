@@ -11,10 +11,8 @@ const effect_runtime = @import("../runtime/effect_runtime.zig");
 const consumer_runtime = @import("../runtime/consumer_runtime.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const history = @import("../effect/effect_history.zig");
-const recurrence = @import("../detect/recurrence.zig");
 const durable = @import("../store/store.zig");
 const sessions = @import("../source/file_session.zig");
-const pipeline = @import("../source/record_pipeline.zig");
 const journal_sessions = @import("../source/journal_session.zig");
 const health = @import("../platform/storage_health.zig");
 const recovery = @import("../source/recovery.zig");
@@ -542,10 +540,6 @@ pub fn Methods(comptime Coordinator: type) type {
             return null;
         }
 
-        fn historyWaits(cause: anyerror) bool {
-            return pipeline.Pipeline.commitBlocked(cause) and cause != error.RetryEligibilityPending;
-        }
-
         pub fn consumeHistory(self: *Coordinator) !HistoryStep {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.history) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
@@ -554,11 +548,11 @@ pub fn Methods(comptime Coordinator: type) type {
             var commits: [durable.Store.max_history_commit_pages]durable.Store.HistoryCommit = undefined;
             var events: [history.max_page]history.Event = undefined;
             var count: usize = 0;
-            var wait: ?anyerror = null;
             while (count < self.history_commit_pages) {
                 prepared[count] = if (count == 0) owner.* else prepared[count - 1];
                 const next = &prepared[count];
-                var page = try self.store.confirmedEffectPage(owner.installation, next.live.last_sequence, null, &events);
+                const now = self.clock.wallUs();
+                const page = try self.store.confirmedEffectPage(owner.installation, next.live.last_sequence, null, &events);
                 if (page.count == 0) {
                     if (count != 0) break;
                     try self.store.validateConfirmedEffectPage(page.token);
@@ -566,58 +560,50 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.history_wait = null;
                     return .caught_up;
                 }
-                const now = self.clock.wallUs();
-                var stage = try next.prepare(page, events[0..page.count], now);
+                const stage = try next.prepare(page, events[0..page.count], now);
                 defer stage.release();
-                if (recidiveJail(self)) |jail| {
-                    const processed = for (events[0..page.count], 0..) |event, index| {
-                        _ = recurrence.consume(&self.store, .{ .jail = jail.name, .generation = jail.session.?.generation(), .policy = jail.policy, .suppress_enforcement = self.suppress_enforcement, .decay = jail.decay }, event, now, .{ .prepared_us = now, .context = self, .read = processingClock }) catch |failure| {
-                            if (!historyWaits(failure)) return failure;
-                            wait = failure;
-                            break index;
-                        };
-                    } else page.count;
-                    if (wait != null) {
-                        stage.release();
-                        if (processed == 0) break;
-                        page = try self.store.confirmedEffectPage(owner.installation, next.live.last_sequence, null, events[0..processed]);
-                        if (page.count != processed) return error.InvalidHistoryPage;
-                        stage = try next.prepare(page, events[0..page.count], now);
-                    }
-                }
                 commits[count] = .{ .batch = try stage.batch(.{ .prepared_us = now, .context = self, .read = processingClock }), .token = page.token };
-                // Why: Only the prepared copy advances here; owner.live takes it after commitConfirmedHistoryGroup succeeds.
                 stage.publish();
                 count += 1;
-                if (wait != null or !page.more) break;
+                if (!page.more) break;
             }
+            const internal: ?durable.Store.InternalSource = if (recidiveJail(self)) |jail| .{
+                .jail = jail.name,
+                .generation = jail.session.?.generation(),
+                .policy = jail.policy,
+                .suppress_enforcement = self.suppress_enforcement,
+                .decay = jail.decay,
+            } else null;
+            const progress = try self.store.commitConfirmedHistoryGroup(owner.manifest(), commits[0..count], internal) orelse {
+                self.history_commit_pages = @intCast(@max(@as(usize, 1), count / 2));
+                self.history_page = null;
+                return .behind;
+            };
+            var wait = progress.wait;
+            if (wait) |cause| if (cause == error.RetryInFreshTransaction) {
+                // Why: Earlier events spent this transaction's allowance. The next turn can admit the remaining event immediately.
+                wait = null;
+                self.last_history_ms = null;
+                self.history_caught_up = false;
+                self.effect_backlog = true;
+            };
             if (wait) |cause| if (self.history_wait == null) std.log.warn(
                 "native: recidive history consumption waits: {s}; processed events keep their checkpoint and the rest resume when room returns",
                 .{@errorName(cause)},
             );
             self.history_wait = wait;
-            if (count == 0) {
-                self.history_page = null;
-                return .waiting;
-            }
-            const internal: ?durable.Store.InternalSource = if (recidiveJail(self)) |jail| .{ .jail = jail.name, .generation = jail.session.?.generation() } else null;
-            if (!try self.store.commitConfirmedHistoryGroup(owner.manifest(), commits[0..count], internal)) {
-                self.history_commit_pages = @intCast(@max(@as(usize, 1), count / 2));
-                self.history_page = null;
-                return .behind;
-            }
-            owner.live = prepared[count - 1].live;
-            owner.revision = prepared[count - 1].revision;
+            self.history_page = null;
+            owner.live = progress.checkpoint orelse return .waiting;
+            owner.revision = prepared[progress.pages - 1].revision;
             owner.ready = true;
             self.maintenance_idle = null;
             if (self.readiness_progress_started_ns != null and !self.notified_ready) {
                 const head = self.readiness_history_head orelse commits[0].token.head_sequence;
                 self.readiness_history_head = head;
-                for (commits[0..count]) |page| if (page.token.last_sequence <= head) {
+                for (commits[0..progress.pages]) |page| if (@min(page.token.last_sequence, owner.live.last_sequence) <= head) {
                     self.readiness_history_pages +|= 1;
                 };
             }
-            self.history_page = null;
             return if (wait != null) .waiting else .behind;
         }
 

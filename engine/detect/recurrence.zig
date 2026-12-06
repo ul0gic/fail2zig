@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Turns confirmed native bans from other jails into candidate detections for a jail that counts repeat offenders.
-// Holds: The consuming jail's own events are never counted, and each event commits at most one receipt, keyed by its event id.
+// Holds: The consuming jail's own events are never counted, and an event's record and receipt are keyed by its event id.
 
 const std = @import("std");
 const config = @import("../config/config.zig");
@@ -9,6 +9,7 @@ const detection = @import("detection_record.zig");
 const effects = @import("../effect/effect.zig");
 const history = @import("../effect/effect_history.zig");
 const retry = @import("retry.zig");
+const native_time = @import("../time/time.zig");
 const durable = @import("../store/store.zig");
 
 pub const source_id = "confirmed-effects";
@@ -22,55 +23,78 @@ pub const Binding = struct {
     decay: retry.EscalationDecay = .{},
 };
 
-// Does:  Returns false for an event this jail does not count, and true once its receipt is committed, now or earlier.
-pub fn consume(store: *durable.Store, binding: Binding, event: history.Event, now: i64, clock: effects.Clock) !bool {
+// Does:  The subject and key text of one counted event; its receipt identity and record borrow from it.
+pub const Key = struct {
+    subject: detection.Subject,
+    occurrence: [64]u8,
+    cursor_buffer: [20]u8 = undefined,
+    cursor_len: u8 = 0,
+
+    pub fn init(event: history.Event) !Key {
+        if (event.scope.canonical.subject.kind != .host) return error.InvalidHistoryEvent;
+        var key = Key{
+            .subject = switch (event.scope.canonical.subject.family) {
+                .v4 => .{ .v4 = event.scope.canonical.subject.address[0..4].* },
+                .v6 => .{ .v6 = event.scope.canonical.subject.address },
+            },
+            .occurrence = std.fmt.bytesToHex(event.event_id, .lower),
+        };
+        key.subject.validate() catch return error.InvalidHistoryEvent;
+        // Why: A u64 sequence prints in at most 20 decimal digits, the length of cursor_buffer.
+        key.cursor_len = @intCast((std.fmt.bufPrint(&key.cursor_buffer, "{d}", .{event.sequence}) catch return error.InvalidHistoryEvent).len);
+        return key;
+    }
+    pub fn cursor(self: *const Key) []const u8 {
+        return self.cursor_buffer[0..self.cursor_len];
+    }
+};
+
+// Does:  Says whether this jail counts the event: a native ban confirmed by another jail, not later than now.
+pub fn counts(binding: Binding, event: history.Event, now: i64) !bool {
     try event.validate();
     if (event.confirmed_us > now) return error.InvalidHistoryEvent;
-    if (!event.native_retry or std.mem.eql(u8, event.jail.slice(), binding.jail)) return false;
-    if (!try store.historyEventEligible(event)) return false;
-    if (event.scope.canonical.subject.kind != .host) return error.InvalidHistoryEvent;
-    const subject: detection.Subject = switch (event.scope.canonical.subject.family) {
-        .v4 => .{ .v4 = event.scope.canonical.subject.address[0..4].* },
-        .v6 => .{ .v6 = event.scope.canonical.subject.address },
-    };
-    subject.validate() catch return error.InvalidHistoryEvent;
-    const occurrence = std.fmt.bytesToHex(event.event_id, .lower);
-    var cursor_buffer: [32]u8 = undefined;
-    const cursor = try std.fmt.bufPrint(&cursor_buffer, "{d}", .{event.sequence});
-    const revision = try store.revision(binding.jail);
-    const identity = durable.ReceiptIdentity{
+    return event.native_retry and !std.mem.eql(u8, event.jail.slice(), binding.jail);
+}
+
+pub fn identity(binding: Binding, event: history.Event, key: *const Key) durable.ReceiptIdentity {
+    return .{
         .jail = binding.jail,
         .source = source_id,
-        .occurrence = &occurrence,
-        .cursor = cursor,
+        .occurrence = &key.occurrence,
+        .cursor = key.cursor(),
         .raw_hash = event.event_id,
         .generation = binding.generation,
     };
-    const receipt = store.beginReceipt(identity, .{ .us = now }, revision) catch |failure| switch (failure) {
-        error.ReceiptAlreadyCommitted => return true,
-        else => return failure,
-    };
-    _ = try store.commitRecord(.{
+}
+
+// Does:  Builds the candidate record for one counted event from its reserved receipt time and the jail's checkpoint revision.
+pub fn record(binding: Binding, event: history.Event, key: *const Key, receipt: native_time.Timestamp, revision: u64, clock: effects.Clock) !durable.Record {
+    return .{
         .jail = binding.jail,
-        .source = identity.source,
-        .occurrence = identity.occurrence,
-        .cursor = identity.cursor,
-        .raw_hash = identity.raw_hash,
+        .source = source_id,
+        .occurrence = &key.occurrence,
+        .cursor = key.cursor(),
+        .raw_hash = event.event_id,
         .receipt = .{ .time = receipt, .generation = binding.generation },
         .native_time_outcome = .{ .eligible = .{ .timestamp = .{ .us = event.confirmed_us }, .receipt = receipt, .original = .{ .us = event.confirmed_us }, .origin = .event } },
         .native_detection = .{
             .kind = .candidate,
             .generation = binding.generation,
-            .filter = try detection.Name.init(config.internal_filter),
-            .pattern = try detection.Name.init(pattern_id),
+            .filter = detection.Name.init(config.internal_filter) catch return error.InvalidRecord,
+            .pattern = detection.Name.init(pattern_id) catch return error.InvalidRecord,
             .pattern_index = 0,
-            .subject = subject,
+            .subject = key.subject,
         },
-        .native_retry = .{ .generation = binding.generation, .policy = binding.policy, .processing_us = now, .suppress_enforcement = binding.suppress_enforcement, .decay = binding.decay },
+        .native_retry = .{
+            .generation = binding.generation,
+            .policy = binding.policy,
+            .processing_us = clock.prepared_us,
+            .suppress_enforcement = binding.suppress_enforcement,
+            .decay = binding.decay,
+        },
         .effects_clock = if (binding.policy.enforce and !binding.suppress_enforcement) clock else null,
         .expected_revision = revision,
         .disposition = "time-eligible-event",
-        .checkpoint = &occurrence,
-    });
-    return true;
+        .checkpoint = &key.occurrence,
+    };
 }

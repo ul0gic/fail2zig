@@ -52,7 +52,7 @@ pub fn Methods(comptime Store: type) type {
                 try update.done();
                 if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
                 try self.syncRetryProjectionRowTx(jail, &subject);
-                try self.changeRetryJailSummaryTx(jail, 0, 0);
+                try self.changeRetryJailSummaryTx(jail, 0, 0, true);
             }
             try self.commitTransaction();
             return releasable;

@@ -174,7 +174,7 @@ line	outcome	reason	identity	event_time_us	time	pattern
 1	match	matched	203.0.113.9	1794711595839230	time-eligible-receipt	-
 ```
 
-A record must be an object of at most eight fields. Field names follow the name
+A record must be an object of at most 16 fields. Field names follow the name
 rule above, and values are strings of at most 256 bytes or non-negative integers.
 Nested objects, arrays, booleans, null and negative or fractional numbers make the
 record invalid. `subject` names a string field.
@@ -233,7 +233,7 @@ distinct name that cannot be resolved can delay the jail by up to 4 seconds. See
 | Predicates per rule            | 8             |
 | Captures per template          | 8             |
 | Segments per template          | 24            |
-| Fields per JSON record         | 8             |
+| Fields per JSON record         | 16            |
 | Name length                    | 32 bytes      |
 | Value length                   | 256 bytes     |
 | Rule files per jail            | 8             |

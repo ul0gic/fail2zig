@@ -488,7 +488,6 @@ pub const Coordinator = struct {
     published_confirmations: u64 = 0,
     confirmations_epoch: ?u64 = null,
     confirmations_count: u64 = 0,
-    decision_scratch: []durable.Store.ActiveDecision = &.{},
     owner_scratch: []durable.Store.OperatorOwner = &.{},
     owner_active: []durable.Store.OperatorOwner = &.{},
     owner_scratch_confirmed: []bool = &.{},
@@ -1530,7 +1529,6 @@ pub const Coordinator = struct {
             self.allocator.destroy(arena);
         }
         if (self.self_addresses) |*list| list.deinit(self.allocator);
-        self.allocator.free(self.decision_scratch);
         if (self.owner_scratch.len != 0) self.allocator.free(self.owner_scratch);
         if (self.owner_active.len != 0) self.allocator.free(self.owner_active);
         if (self.owner_scratch_confirmed.len != 0) self.allocator.free(self.owner_scratch_confirmed);

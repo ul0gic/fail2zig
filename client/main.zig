@@ -498,7 +498,7 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
                     json.endObject() catch return walkOutOfMemory(stderr);
                 } else std.json.Stringify.value(entry, .{}, writer) catch return walkOutOfMemory(stderr);
                 if (payload_writer.written().len > max_list_payload_bytes) {
-                    stderr.writeAll("error: list exceeds its 64 MiB client bound; page the bans with the scopes command and --cursor\n") catch {};
+                    stderr.writeAll("error: list exceeds its 64 MiB client bound; narrow it with --jail or --origin\n") catch {};
                     return .client_error;
                 }
             }
@@ -520,7 +520,7 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
         @memcpy(cursor_buffer[0..next.len], next);
         cursor = cursor_buffer[0..next.len];
     }
-    stderr.print("error: list exceeds {d} pages; page the bans with the scopes command and --cursor\n", .{page_bound}) catch {};
+    stderr.print("error: list exceeds {d} pages; narrow it with --jail\n", .{page_bound}) catch {};
     return .client_error;
 }
 

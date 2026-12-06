@@ -20,6 +20,9 @@ const usage =
     \\       f2z-load-fixture attach <state-dir> jail=NAME[,NAME...] count=N [address_start=N normalize=1|0 seed=N evidence=N sync=full|off]
     \\       f2z-load-fixture pool-contract <out-dir> [resource=1]
     \\       f2z-load-fixture history-attach <state-dir> jail=NAME [rounds=1..64]
+    \\       f2z-load-fixture retry-detail-proof <empty-private-dir>
+    \\       f2z-load-fixture retry-detail-capacity <empty-private-dir>
+    \\       f2z-load-fixture retry-detail-shedding <empty-private-dir>
     \\keys: seed count interval_ms bantime_s gap_ms evidence jails churn retention_s max_matches retention=shipped|skip sync=full|off profile=1 (per-statement SQLite VM steps on stderr) audit=full|skip (skip the final-state audit)
     \\attach appends count bans to the daemon state fail2zig.sqlite in state-dir, round-robin over up to 16 existing jails under each jail's own generation and policy (bantime_s is ignored),
     \\with addresses 198.19.0.0/16 from address_start (address_start + count <= 65536); normalize=1 runs the history consumer and retention to the head, normalize=0 leaves the backlog declared
@@ -130,6 +133,10 @@ const Profile = struct {
         for (rows.items[0..@min(rows.items.len, 40)]) |row| try printRow(writer, row.sql, row.stat, total_ns);
         try writer.writeAll("capacity counts:\n");
         for (rows.items) |row| if (capacityCount(row.sql)) try printRow(writer, row.sql, row.stat, total_ns);
+        clear();
+    }
+    fn clear() void {
+        const m = &(map orelse return);
         var keys = m.keyIterator();
         while (keys.next()) |key| allocator.free(key.*);
         m.deinit();
@@ -290,6 +297,7 @@ const HistoryProgress = struct { restored_sequence: u64 = 0, base_backlog: u64 =
 const AttachReport = struct {
     schedule: Schedule = .{},
     history: HistoryProgress = .{},
+    owed_pages: ?u64 = null,
     timings: Timings = .{},
     base_live_native_effects: i64 = 0,
     base_live_effect_owners: i64 = 0,
@@ -464,7 +472,7 @@ const Gen = struct {
         return self.evidence_buffer[0..length];
     }
     fn observation(self: *Gen, entry: effects.Entry) effects.Observation {
-        return .{ .installation = entry.installation.id, .scope_key = entry.scope_key, .fingerprint = effects.hashParts("fail2zig-load-fixture-observation-v1", &.{&entry.intent_id}), .observed_us = self.clock.now, .qualification = .complete_owned, .state = entry.desired };
+        return .{ .installation = self.installation.id, .scope_key = entry.scope_key, .fingerprint = effects.hashParts("fail2zig-load-fixture-observation-v1", &.{&entry.intent_id}), .observed_us = self.clock.now, .qualification = .complete_owned, .state = entry.desired };
     }
 
     fn ban(self: *Gen, jail_index: usize, subject: detection.Subject, evidence_bytes: usize) !void {
@@ -496,7 +504,7 @@ const Gen = struct {
             self.stats.kept_existing += 1;
             return;
         }
-        _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(entry.token(), self.clock.now, self.observation(entry), self.clock.value()));
+        _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(entry.token(self.installation.id), self.clock.now, self.observation(entry), self.clock.value()));
         try self.settleActionTargets(key, jail.name);
         if (entry.desired == .finite) {
             try self.leases.append(.{ .key = key, .deadline = entry.desired.finite });
@@ -598,7 +606,7 @@ const Gen = struct {
                 self.stats.kept_existing += 1;
                 continue;
             }
-            items[count] = .{ .token = entry.token(), .state = entry.desired };
+            items[count] = .{ .token = entry.token(self.installation.id), .state = entry.desired };
             count += 1;
             sampled = i;
         }
@@ -653,7 +661,7 @@ const Gen = struct {
             const entry = try self.stored("Store.readEffect", self.store.readEffect(lease.key, self.installation)) orelse return error.FixtureMissingEffect;
             const next = try self.stored("Store.prepareExpiry", self.store.prepareExpiry(lease.key, entry.revision, self.clock.value()));
             if (next.status != .pending) continue;
-            _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(next.token(), self.clock.now, self.observation(next), self.clock.value()));
+            _ = try self.stored("Store.settleOutcome", self.store.settleOutcome(next.token(self.installation.id), self.clock.now, self.observation(next), self.clock.value()));
             self.stats.expired += 1;
         }
     }
@@ -768,6 +776,7 @@ const Gen = struct {
     }
     fn recordEnd(self: *Gen) !void {
         const report = &self.report;
+        report.owed_pages = try self.store.owedPages();
         report.history.head = std.math.cast(u64, try self.store.integer("SELECT head FROM confirmed_history_stream WHERE id=1;")) orelse return error.FixtureUnexpectedValue;
         report.history.checkpoint = self.consumer.live.last_sequence;
         report.history.backlog = report.history.head -| report.history.checkpoint;
@@ -1325,6 +1334,8 @@ fn writeAttach(ws: anytype, gen: *Gen, publication: *const Publication) !void {
     try ws.write(gen.stats.bans);
     try ws.objectField("batch_records");
     try ws.write(batch_records);
+    try ws.objectField("intake_pages");
+    try ws.write(.{ .capacity = engine.core.store_budget.capacity_pages, .record = engine.core.store_budget.record_pages, .owed = report.owed_pages });
     try ws.objectField("jails");
     try ws.beginArray();
     for (gen.jails.items) |jail| {
@@ -1899,7 +1910,7 @@ fn poolOrder(log: *PoolLog, allocator: std.mem.Allocator, dir: []const u8) !void
     try log.memory(gen, "release-pending");
     try poolOwnerProbe(log, gen, "release-pending", subjects[7]);
     try log.memory(gen, "release-pending-oracle-overhead");
-    _ = try gen.store.settleOutcome(entry.token(), gen.clock.now, gen.observation(entry), gen.clock.value());
+    _ = try gen.store.settleOutcome(entry.token(gen.installation.id), gen.clock.now, gen.observation(entry), gen.clock.value());
     try log.memory(gen, "release-settled");
     try poolOwnerProbe(log, gen, "release-settled", subjects[7]);
     try log.memory(gen, "release-settled-oracle-overhead");
@@ -2324,7 +2335,7 @@ const HistoryAttach = struct {
             for (items, &tokens) |item, *token| {
                 const entry = try gen.stored("Store.readEffect", gen.store.readEffect(item.key, gen.installation)) orelse return error.FixtureMissingEffect;
                 if (entry.desired != .absent) return error.FixtureExpiryNotAbsent;
-                token.* = entry.token();
+                token.* = entry.token(gen.installation.id);
             }
             var identity: [16]u8 = undefined;
             std.mem.writeInt(i64, identity[0..8], gen.clock.now, .little);
@@ -2442,6 +2453,212 @@ fn runHistoryAttach(allocator: std.mem.Allocator, dir: []const u8, arguments: []
     return 0;
 }
 
+// Does:  Observes retry-detail rollback and SQLite work limits on one open Store.
+fn runRetryDetailProof(allocator: std.mem.Allocator, dir: []const u8) !u8 {
+    const gen = try poolNew(allocator, dir, "retry-detail-proof");
+    defer gen.destroy();
+    _ = try poolJail(gen, "proof", poolPolicy(2, 64, false, false));
+    try poolPrepare(gen);
+    const db = &gen.store;
+    try db.exec("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<128) " ++
+        "INSERT INTO retry_decision_details(jail,source,occurrence,family,subject,ordinal,decided_us) " ++
+        "SELECT 'proof',CASE WHEN i<=96 THEN 'legacy' ELSE 'budget' END,printf('%d',i),4,x'C0000209',1,1 FROM n;");
+    // Why: One delete fits the production VM allowance. A window of 32 must yield while summing these rows for each deletion.
+    try db.exec("CREATE TABLE proof_work(i INTEGER); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<15000) " ++
+        "INSERT INTO proof_work SELECT i FROM n; CREATE TRIGGER proof_delete_work AFTER DELETE ON retry_decision_details " ++
+        "WHEN OLD.source='budget' BEGIN SELECT sum(i) FROM proof_work; END;");
+    const path = try std.fmt.allocPrint(allocator, "{s}/retry-detail-proof.jsonl", .{dir});
+    defer allocator.free(path);
+    const file = try std.Io.Dir.cwd().createFile(shared.runtime.io(), path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(shared.runtime.io());
+    var log = PoolLog{ .file = file, .timer = try shared.clock.Timer.start() };
+    Profile.install(@ptrCast(db.db), allocator);
+    defer Profile.clear();
+    const first = try db.reclaimRetryDetails();
+    _ = sqlite3_trace_v2(@ptrCast(db.db), 0, null, null);
+    var profiles = Profile.map.?.iterator();
+    while (profiles.next()) |profile| {
+        const sql = profile.key_ptr.*;
+        if (!std.mem.startsWith(u8, sql, "SELECT") or std.mem.indexOf(u8, sql, "FROM retry_decision_details d") == null) continue;
+        try log.emit(.{ .event = "selection", .sql = sql, .calls = profile.value_ptr.calls, .vm_steps = profile.value_ptr.steps, .fullscan = profile.value_ptr.fullscan });
+        const explain = try allocator.printSentinel("EXPLAIN QUERY PLAN {s}", .{sql}, 0);
+        defer allocator.free(explain);
+        var plan = try db.statement(explain);
+        defer plan.deinit();
+        while (try plan.row()) try log.emit(.{ .event = "plan", .detail = try plan.bytes(3) });
+    }
+    const next_row = "SELECT coalesce(min(rowid),0) FROM retry_decision_details;";
+    try log.emit(.{ .event = "first", .removed = first.removed, .next = try db.integer(next_row), .visited = db.retry_detail_budget.examined });
+    db.fail_at = .after_retry_detail_prune;
+    const rejected = if (db.reclaimRetryDetails()) |_| "accepted" else |failure| @errorName(failure);
+    db.fail_at = null;
+    try log.emit(.{ .event = "rollback", .outcome = rejected, .next = try db.integer(next_row), .autocommit = db.api.get_autocommit(db.db) });
+    const retried = try db.reclaimRetryDetails();
+    try log.emit(.{ .event = "retried", .removed = retried.removed, .next = try db.integer(next_row) });
+    _ = try db.reclaimRetryDetails();
+    const before = try db.integer(next_row);
+    const yielded = try db.reclaimRetryDetails();
+    try log.emit(.{ .event = "budget", .before = before, .after = try db.integer(next_row), .removed = yielded.removed, .pending = yielded.pending, .autocommit = db.api.get_autocommit(db.db), .window = db.retry_detail_walk.size });
+    var input = try PoolInput.init(0, 1, poolSubject(1, false));
+    _ = try input.commit(gen);
+    const resumed = try db.reclaimRetryDetails();
+    try log.emit(.{ .event = "resumed", .removed = resumed.removed, .next = try db.integer(next_row), .records = try db.integer("SELECT count(*) FROM records WHERE jail='proof' AND occurrence='pool-1';") });
+    for (0..64) |_| {
+        if (!(try db.reclaimRetryDetails()).pending) break;
+    } else return error.FixtureUnboundedMaintenance;
+    Profile.clear();
+    Profile.install(@ptrCast(db.db), allocator);
+    const idle = try db.reclaimRetryDetails();
+    _ = sqlite3_trace_v2(@ptrCast(db.db), 0, null, null);
+    var idle_profiles = Profile.map.?.iterator();
+    var detail_queries: u64 = 0;
+    while (idle_profiles.next()) |item| {
+        if (std.mem.indexOf(u8, item.key_ptr.*, "retry_decision_details") != null) detail_queries += item.value_ptr.calls;
+    }
+    try log.emit(.{ .event = "idle", .detail_queries = detail_queries, .pending = idle.pending });
+    return 0;
+}
+
+fn detailProofLog(allocator: std.mem.Allocator, dir: []const u8) !PoolLog {
+    const path = try allocator.print("{s}/result.jsonl", .{dir});
+    defer allocator.free(path);
+    return .{ .file = try std.Io.Dir.cwd().createFile(shared.runtime.io(), path, .{ .exclusive = true, .permissions = .fromMode(0o600) }), .timer = try shared.clock.Timer.start() };
+}
+
+fn retryDetailShedding(allocator: std.mem.Allocator, dir: []const u8) !u8 {
+    const gen = try poolNew(allocator, dir, "shedding");
+    defer gen.destroy();
+    var log = try detailProofLog(allocator, dir);
+    defer log.file.close(shared.runtime.io());
+    const db = &gen.store;
+    const jail = try gen.addJail("proof", gen.finite());
+    _ = try db.setRetentionPolicy(0);
+    for (0..16) |_| {
+        if (try db.historyRetentionStep(.{ .max_matches = 0 }, gen.clock.now) == .idle) break;
+    } else return error.FixtureUnboundedMaintenance;
+    try gen.ban(jail, poolSubject(1, false), 0);
+    try gen.consume(null);
+    try db.exec("INSERT INTO retry_decision_details(jail,source,occurrence,family,subject,ordinal,decided_us) VALUES('proof','legacy','release',4,x'C0000209',1,1);");
+    const history_count = "SELECT count(*) FROM confirmed_effect_events;";
+    const detail_count = "SELECT count(*) FROM retry_decision_details WHERE source='legacy';";
+    try log.emit(.{ .event = "before", .history = try db.integer(history_count), .legacy = try db.integer(detail_count), .checkpoint = gen.consumer.live.last_sequence });
+    var counts = durable.Store.ShedCounts{};
+    for (0..256) |_| {
+        const outcome = try db.shedStep(gen.clock.now, true, &counts) orelse break;
+        if (outcome == .progress) {
+            try log.emit(.{ .event = @tagName(outcome.progress), .history = try db.integer(history_count), .legacy = try db.integer(detail_count), .counts = counts });
+            if (counts.consumed_events != 0) break;
+        }
+    } else return error.FixtureUnboundedMaintenance;
+    return 0;
+}
+
+fn retryDetailCapacity(allocator: std.mem.Allocator, dir: []const u8) !u8 {
+    const gen = try poolNew(allocator, dir, "capacity");
+    defer gen.destroy();
+    var log = try detailProofLog(allocator, dir);
+    defer log.file.close(shared.runtime.io());
+    const db = &gen.store;
+    const enforcing = try poolJail(gen, "enforcing", poolPolicy(1, 65536, false, true));
+    const log_only = try poolJail(gen, "audit", poolPolicy(1, 65536, false, false));
+    try poolPrepare(gen);
+    try db.exec("PRAGMA synchronous=OFF;");
+    // Why: Pruned confirmations leave these expired owners as the sole holders of their decisions.
+    for (1..41) |address| try gen.ban(enforcing, poolSubject(address, false), 0);
+    gen.clock.advanceMs(61_000);
+    try gen.expireDue();
+    try gen.consume(null);
+    for (0..64) |_| {
+        if (try db.integer("SELECT count(*) FROM confirmed_effect_events;") == 0) break;
+        _ = try db.historyRetentionStep(.{ .age_us = 0, .max_matches = gen.options.max_matches }, gen.clock.now);
+    } else return error.FixtureUnboundedHistory;
+    // Why: Genuine retained events keep old slots while their terminal targets can make room for new target pairs at the detail cap.
+    const kept = poolSubject(100, false);
+    for (0..128) |index| {
+        if (index != 0) {
+            gen.clock.advanceMs(61_000);
+            try gen.expireDue();
+        }
+        try gen.ban(enforcing, kept, 0);
+    }
+    try db.exec("DELETE FROM action_targets WHERE status NOT IN(1,2,5) AND NOT EXISTS(SELECT 1 FROM effect_owners o WHERE o.decision_id=action_id AND o.jail=action_targets.jail);");
+    const count_sql = "SELECT count(*) FROM retry_decision_details;";
+    const cap: i64 = 262_144;
+    var left = cap - try db.integer(count_sql);
+    const scope = try (try effects.Scope.host(kept)).key(gen.installation);
+    const scope_hex = std.fmt.bytesToHex(scope, .lower);
+    var serial: i64 = 1;
+    while (left > 0) {
+        const n = @min(left, 1024);
+        const query = try allocator.printSentinel("WITH RECURSIVE n(i) AS (VALUES({d}) UNION ALL SELECT i+1 FROM n WHERE i<{d}) " ++
+            "INSERT INTO retry_decision_details(jail,source,occurrence,family,subject,ordinal,decided_us,effect_decision_id) " ++
+            "SELECT 'enforcing','legacy',printf('%d',i),4,x'C6130064',1,1,CAST(printf('%032d',i) AS BLOB) FROM n; " ++
+            "WITH RECURSIVE n(i) AS (VALUES({d}) UNION ALL SELECT i+1 FROM n WHERE i<{d}) " ++
+            "INSERT INTO action_targets(action_id,kind,scope_key,jail,required,restored,status,intent_us) " ++
+            "SELECT CAST(printf('%032d',i) AS BLOB),2,x'{s}','enforcing',0,0,1,1 FROM n;", .{ serial, serial + n - 1, serial, serial + n - 1, &scope_hex }, 0);
+        defer allocator.free(query);
+        try db.exec(query);
+        serial += n;
+        left -= n;
+    }
+    gen.closeStore();
+    try gen.openStore();
+    try db.exec("PRAGMA synchronous=OFF;");
+    const initial = try db.integer(count_sql);
+    var logged = try PoolInput.init(log_only, 301, poolSubject(201, false));
+    _ = try logged.commit(gen);
+    var owners: [2]durable.Store.OperatorOwner = undefined;
+    if (try db.operatorOwnersForScope(scope, gen.clock.now, &owners) != 1) return error.FixtureMissingEffect;
+    const old = owners[0];
+    if (!try db.releaseRetryDecision("enforcing", kept, gen.clock.now)) return error.FixtureMissingEffect;
+    var keeping = try PoolInput.init(enforcing, 302, kept);
+    _ = try keeping.commit(gen);
+    if (try db.operatorOwnersForScope(scope, gen.clock.now, &owners) != 1) return error.FixtureMissingEffect;
+    const saved = try db.integer("SELECT count(*) FROM retry_decisions d JOIN source_cursors c USING(jail,source,occurrence) WHERE (d.jail='audit' AND d.occurrence='pool-301') OR (d.jail='enforcing' AND d.occurrence='pool-302');");
+    try log.emit(.{ .event = "creation", .before = initial, .after = try db.integer(count_sql), .old_ordinal = old.ordinal, .ordinal = owners[0].ordinal, .same_id = std.mem.eql(u8, &old.decision_id, &owners[0].decision_id), .saved = saved, .pending = try db.integer("SELECT count(*) FROM pending_receipts;") });
+    // Why: Twenty-four replacements leave eight checks for a record containing sixteen. Its first eight must roll back with the rest.
+    var frame = try db.beginBatch();
+    for (1..25) |address| {
+        var next = try PoolInput.init(enforcing, 1_000 + address, poolSubject(address, false));
+        _ = try next.stage(gen, &frame);
+    }
+    var combined = HistoryAttach{ .gen = gen, .log = &log, .rounds = 1 };
+    var keys: [16]effects.Hash = undefined;
+    const split = if (combined.stage(&frame, 3000, 25, &keys)) |_| "accepted" else |failure| @errorName(failure);
+    const prefix = frame.records;
+    try db.commitBatch(&frame);
+    const restored = try db.integer("SELECT count(*) FROM retry_states WHERE jail='enforcing' AND subject BETWEEN x'C6130019' AND x'C6130028' AND decisions=1;");
+    const prefix_count = try db.integer(count_sql);
+    var fresh = try db.beginBatch();
+    try combined.stage(&fresh, 3000, 25, &keys);
+    try db.commitBatch(&fresh);
+    try log.emit(.{ .event = "replacement", .split = split, .prefix = prefix, .restored = restored, .prefix_count = prefix_count, .after = try db.integer(count_sql), .committed = try db.integer("SELECT count(*) FROM retry_states WHERE jail='enforcing' AND family=4 AND subject BETWEEN x'C6130001' AND x'C6130028' AND decisions=2;") });
+    var newcomer = try PoolInput.init(enforcing, 2000, poolSubject(200, false));
+    const first = if (newcomer.commit(gen)) |_| "accepted" else |failure| @errorName(failure);
+    var pages: usize = 0;
+    while (pages < 20_000) : (pages += 1) {
+        if (!(try db.reclaimRetryDetails()).pending) break;
+    } else return error.FixtureUnboundedMaintenance;
+    const full = if (newcomer.commit(gen)) |_| "accepted" else |failure| @errorName(failure);
+    // Why: A separate writer releases the last of the prepared targets after the completed all-held pass.
+    var other = try durable.Store.openRuntime(allocator, gen.path);
+    defer other.close();
+    const release = try allocator.printSentinel("DELETE FROM action_targets WHERE action_id=CAST(printf('%032d',{d}) AS BLOB);", .{serial - 1}, 0);
+    defer allocator.free(release);
+    try other.exec(release);
+    const wait = if (newcomer.commit(gen)) |_| "accepted" else |failure| @errorName(failure);
+    var removed: u64 = 0;
+    var searched: usize = 0;
+    while (searched < 20_000) : (searched += 1) {
+        const page = try db.reclaimRetryDetails();
+        removed += page.removed;
+        if (removed != 0 or !page.pending) break;
+    } else return error.FixtureUnboundedMaintenance;
+    const final = try newcomer.commit(gen);
+    try log.emit(.{ .event = "capacity", .first = first, .full = full, .wait = wait, .held_pages = pages, .tail_pages = searched + 1, .freed = removed, .final = @tagName(final), .after = try db.integer(count_sql) });
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     shared.runtime.set(init.io);
     var gpa: std.heap.DebugAllocator(.{}) = .init;
@@ -2456,6 +2673,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (std.mem.eql(u8, argv[1], "pool-contract")) return runPoolContract(allocator, argv[2], argv[3..]);
     if (std.mem.eql(u8, argv[1], "history-attach")) return runHistoryAttach(allocator, argv[2], argv[3..]);
+    if (std.mem.eql(u8, argv[1], "retry-detail-proof") and argv.len == 3) return runRetryDetailProof(allocator, argv[2]);
+    if (std.mem.eql(u8, argv[1], "retry-detail-capacity") and argv.len == 3) return retryDetailCapacity(allocator, argv[2]);
+    if (std.mem.eql(u8, argv[1], "retry-detail-shedding") and argv.len == 3) return retryDetailShedding(allocator, argv[2]);
     const shape = std.meta.stringToEnum(Shape, argv[1]) orelse {
         try stderr.writeAll(usage);
         return 2;

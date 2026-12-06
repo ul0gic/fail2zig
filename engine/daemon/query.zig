@@ -65,7 +65,7 @@ pub const legacy_capture_bytes = max_jails * 64 + (legacy_item_bound + 1) * @siz
 const config_capture_bytes = query_v1.max_response_bytes + (query_v1.max_response_bytes / 2) * @sizeOf([]const u8) + max_jails * @sizeOf(query_v1.JailConfig) + capture_padding;
 const match_capture_bytes = query_v1.max_items_per_page * retry.max_evidence_text_bytes;
 const history_capture_bytes = match_capture_bytes + query_v1.max_items_per_page * 64 + capture_padding;
-const scopes_capture_bytes = max_jails * 64 + max_jails * @sizeOf(query_v1.JailScopes) + query_v1.max_items_per_page * @sizeOf(query_v1.ScopeItem) + max_jails * native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
+const scopes_capture_bytes = max_jails * 64 + max_jails * @sizeOf(query_v1.JailScopes) + query_v1.max_items_per_page * @sizeOf(query_v1.ScopeItem) + native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
 const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
 // Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
 const scopes_page_attempts: usize = 3;
@@ -317,11 +317,11 @@ pub fn Methods(comptime Coordinator: type) type {
             };
         }
         // Holds: Every return to the mutex checks the fence first, so a page never joins rows from two publications.
-        fn copyScopes(self: *Coordinator, memory: *CaptureMemory, body: []const u8, parse_arena: std.mem.Allocator, fence: *const CaptureFence) !query_v1.ScopesView {
+        fn copyScopes(self: *Coordinator, memory: *CaptureMemory, query: query_v1.Query, fence: *const CaptureFence) !query_v1.ScopesView {
             const allocator = memory.fixed.allocator();
             const jails = try allocator.alloc(query_v1.JailScopes, fence.count);
             for (jails, fence.names[0..fence.count]) |*jail, name| jail.* = .{ .name = try memory.text(name.slice()), .items = &.{}, .count = 0 };
-            const window = query_v1.scopesWindow(parse_arena, body) orelse return .{ .jails = jails };
+            const window = query_v1.scopesWindow(query);
             var selected: ?usize = null;
             if (window.jail) |name| {
                 for (jails, 0..) |jail, i| if (std.mem.eql(u8, jail.name, name)) {
@@ -379,6 +379,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (!live_fills) ban = try self.captureBan(memory, jails[i].name);
                 }
                 const expired_count = if (live_fills) 0 else try readExpired(reader, ban, now, &expired);
+                // Why: Expired rows hold their own values, and only the newest allocation can be returned, so this precedes any match text.
+                if (!live_fills) allocator.free(ban.entries);
                 const total = live + expired_count;
                 if (start > total) return error.InvalidatedCursor;
                 const take = @min(storage.len - filled, total - start);
@@ -465,11 +467,11 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         // Does:  Copies a scopes page; a cursorless request whose publication moved mid-copy is recopied from a fresh fence.
         // Holds: Each attempt starts from an empty capture and a fence taken under the mutex, so a page holds one publication's rows.
-        fn copyScopesPage(self: *Coordinator, memory: *CaptureMemory, body: []const u8, parse_arena: std.mem.Allocator, fence: *CaptureFence, generation: *[32]u8) !query_v1.ScopesView {
+        fn copyScopesPage(self: *Coordinator, memory: *CaptureMemory, query: query_v1.Query, fence: *CaptureFence, generation: *[32]u8) !query_v1.ScopesView {
             var attempt: usize = 1;
             while (true) : (attempt += 1) {
-                return copyScopes(self, memory, body, parse_arena, fence) catch |err| {
-                    if (err != error.InvalidatedCursor or attempt == scopes_page_attempts or query_v1.requestedCursor(parse_arena, body)) return err;
+                return copyScopes(self, memory, query, fence) catch |err| {
+                    if (err != error.InvalidatedCursor or attempt == scopes_page_attempts or query.cursor != null) return err;
                     memory.reset();
                     self.mutex.lockUncancelable(shared.runtime.io());
                     defer self.mutex.unlock(shared.runtime.io());
@@ -480,30 +482,21 @@ pub fn Methods(comptime Coordinator: type) type {
             }
         }
         pub fn queryResponse(self: *Coordinator, a: std.mem.Allocator, body: []const u8, peer_class: query_v1.PeerClass) !shared.Response {
-            return queryResponseInner(self, a, body, peer_class) catch |failure| switch (failure) {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            const query = switch (try query_v1.admit(arena_state.allocator(), body, peer_class)) {
+                .query => |admitted| admitted,
+                .failure => |failure| return .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
+            };
+            return queryResponseInner(self, a, query, peer_class) catch |failure| switch (failure) {
                 error.ResponseTooLarge => .{ .err = .{ .code = 413, .message = try a.dupe(u8, "response exceeds 1 MiB") } },
-                error.InvalidatedCursor => conflict: {
-                    var arena_state = std.heap.ArenaAllocator.init(a);
-                    defer arena_state.deinit();
-                    const message = query_v1.conflictMessage(query_v1.requestedCursor(arena_state.allocator(), body));
-                    break :conflict .{ .err = .{ .code = 409, .message = try a.dupe(u8, message) } };
-                },
+                error.InvalidatedCursor => .{ .err = .{ .code = 409, .message = try a.dupe(u8, query_v1.conflictMessage(query.cursor != null)) } },
                 error.HistoryUnavailable => .{ .err = .{ .code = 503, .message = try a.dupe(u8, "query source is not available") } },
                 else => return failure,
             };
         }
-        fn queryResponseInner(self: *Coordinator, a: std.mem.Allocator, body: []const u8, peer_class: query_v1.PeerClass) !shared.Response {
-            var arena_state = std.heap.ArenaAllocator.init(a);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            const requested_kind = query_v1.requestedKind(arena, body);
-            if (peer_class == .monitor and requested_kind != null and query_v1.requiresAdmin(requested_kind.?)) {
-                const result = try query_v1.handle(a, body, peer_class, @as([32]u8, @splat(0)), .{});
-                return switch (result) {
-                    .payload => |bytes| .{ .ok = .{ .payload = bytes } },
-                    .failure => |failure| .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
-                };
-            }
+        fn queryResponseInner(self: *Coordinator, a: std.mem.Allocator, query: query_v1.Query, peer_class: query_v1.PeerClass) !shared.Response {
+            const requested_kind = query.kind;
             if (requested_kind == .stats) {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 var snapshot = self.published_stats;
@@ -528,14 +521,14 @@ pub fn Methods(comptime Coordinator: type) type {
                     snapshot.backend = if (self.startup_backend) |backend| @tagName(backend) else null;
                 }
                 self.mutex.unlock(shared.runtime.io());
-                const result = try query_v1.handle(a, body, peer_class, generation, .{ .stats = snapshot });
+                const result = try query_v1.handle(a, query, peer_class, generation, .{ .stats = snapshot });
                 return switch (result) {
                     .payload => |bytes| .{ .ok = .{ .payload = bytes } },
                     .failure => |failure| .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
                 };
             }
             const firewall_request = requested_kind == .firewall;
-            const requested_details = (requested_kind == .history or requested_kind == .scopes) and query_v1.requestedDetails(arena, body);
+            const requested_details = query.details;
             const history_details = requested_kind == .history and requested_details;
             const capture_needed = requested_kind == .config or requested_kind == .scopes or history_details;
             var memory: ?CaptureMemory = if (capture_needed) try CaptureMemory.init(
@@ -562,12 +555,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     } } else .{ .unavailable = self.firewall_observation_unavailable };
                 } else if (requested_kind == .config) config_view = try copyConfig(self, &memory.?, peer_class == .monitor);
             }
-            if (requested_kind == .scopes) scopes_view = try copyScopesPage(self, &memory.?, body, arena, &fence.?, &generation);
+            if (requested_kind == .scopes) scopes_view = try copyScopesPage(self, &memory.?, query, &fence.?, &generation);
             var status_query = StatusQuery{ .coordinator = self, .redact = peer_class == .monitor };
             var history_query = HistoryQuery{ .coordinator = self, .generation = generation, .details = history_details, .memory = if (history_details) &memory.? else null };
             const result = try query_v1.handle(
                 a,
-                body,
+                query,
                 peer_class,
                 generation,
                 .{

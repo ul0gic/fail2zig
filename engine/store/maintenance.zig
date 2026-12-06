@@ -100,6 +100,18 @@ pub fn Methods(comptime Store: type) type {
                     counts.detail_rows +|= details;
                     return .{ .progress = .history_details };
                 }
+            }
+            self.maintenance_operation = .retry_details;
+            const retry = try self.reclaimRetryDetails();
+            if (retry.removed != 0) {
+                counts.detail_rows +|= retry.removed;
+                return .{ .progress = .retry_details };
+            }
+            if (retry.pending and !retry.reached_fence) {
+                self.retry_detail_walk.demanded = true;
+                return .{ .wait = .retry_details };
+            }
+            if (self.schema_version >= store.load_repair_schema) {
                 self.maintenance_operation = .history_prefix;
                 const consumed = try self.shedHistoryPage(.prefix, now_us) orelse return .{ .wait = .history_prefix };
                 if (consumed != 0) {
@@ -117,7 +129,8 @@ pub fn Methods(comptime Store: type) type {
             return .{ .progress = .obsolete_rows };
         }
         fn maintenanceStepInner(self: *Store, request: MaintenanceRequest) Error!health.MaintenanceOutcome {
-            if (request.shed) |counts| if (self.intake_closed) if (try self.shedStep(request.now_us, request.spent_scopes, counts)) |outcome| return outcome;
+            const shedding = self.intake_closed and request.shed != null;
+            if (request.shed) |counts| if (shedding) if (try self.shedStep(request.now_us, request.spent_scopes, counts)) |outcome| return outcome;
             const history_pending = self.history_retention_rest;
             if (request.history_caught_up) self.history_retention_rest = false;
             if (request.history_caught_up and !history_pending) {
@@ -133,11 +146,7 @@ pub fn Methods(comptime Store: type) type {
                 }
             }
             self.maintenance_operation = .retry_details;
-            if (self.retry_detail_rest != 0) {
-                self.retry_detail_rest -= 1;
-            } else if (try self.pruneRetryDecisionDetailsOne()) {
-                return .{ .progress = .retry_details };
-            } else self.retry_detail_rest = 63;
+            const detail_page = if (shedding) @import("retry_details.zig").Page{} else try self.reclaimRetryDetails();
             const serviced = self.reclaim_turn;
             self.reclaim_turn = false;
             if (serviced) if (try reclaimStep(self)) |outcome| return outcome;
@@ -155,6 +164,8 @@ pub fn Methods(comptime Store: type) type {
                 },
             };
             if (!serviced) if (try reclaimStep(self)) |outcome| return outcome;
+            if (detail_page.removed != 0) return .{ .progress = .retry_details };
+            if (detail_page.pending) return .{ .wait = .retry_details };
             return if (history_pending) .{ .wait = .history_details } else .idle;
         }
         fn reclaimStep(self: *Store) Error!?health.MaintenanceOutcome {

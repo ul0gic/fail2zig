@@ -192,12 +192,13 @@ pub fn Methods(comptime Store: type) type {
             if (try prior.row()) return error.InvalidRetryState;
             try projectionInsertJail(self, jail, id, 0);
         }
-        pub fn changeRetryJailSummaryTx(self: *Store, jail: []const u8, removed: u64, added: u64) Error!void {
+        pub fn changeRetryJailSummaryTx(self: *Store, jail: []const u8, removed: u64, added: u64, invalidate: bool) Error!void {
             try self.requireRetryProjectionMutationTx();
             if (!self.retry_projection_initialized) return;
             var summary = try projectionSummaryTx(self, jail);
             summary.decisions = std.math.sub(u64, summary.decisions, removed) catch return error.InvalidRetryState;
             summary.decisions = std.math.add(u64, summary.decisions, added) catch return error.StorageLimit;
+            if (removed == added and !invalidate) return;
             if (summary.revision == std.math.maxInt(i64)) return error.StorageLimit;
             summary.revision += 1;
             try projectionWriteSummary(self, jail, summary);
@@ -462,8 +463,8 @@ pub fn Methods(comptime Store: type) type {
             return if (a == .v4) std.mem.order(u8, &a.v4, &b.v4) == .lt else std.mem.order(u8, &a.v6, &b.v6) == .lt;
         }
         const LiveCursor = struct { last_processed_us: i64, subject: detection.Subject };
-        const LivePage = struct { count: usize, last: ?LiveCursor };
-        fn projectionLivePage(self: *Store, jail: []const u8, now_us: i64, after: ?LiveCursor, output: []Store.ActiveDecision) Error!LivePage {
+        const ActiveList = std.ArrayList(Store.ActiveDecision);
+        fn projectionLivePage(self: *Store, jail: []const u8, now_us: i64, after: ?LiveCursor, allocator: std.mem.Allocator, active: *ActiveList) Error!?LiveCursor {
             try projectionReadStart(self);
             errdefer self.rollback();
             try projectionClock(self, now_us);
@@ -478,15 +479,15 @@ pub fn Methods(comptime Store: type) type {
                 "SELECT family,subject,last_processed_us,lease_kind,deadline_us FROM temp.retry_admission_rows WHERE jail_id=?1 AND live=1 AND (last_processed_us,family,subject)>(?3,?4,?5) ORDER BY last_processed_us,family,subject LIMIT ?2;");
             defer row.deinit();
             try row.int(1, id);
-            try row.int(2, @intCast(output.len));
+            try row.int(2, max_page);
             if (after) |*previous| {
                 try row.int(3, previous.last_processed_us);
                 try Store.bindSubjectAt(&row, &previous.subject, 4);
             }
-            var count: usize = 0;
+            const start = active.items.len;
             var last: ?LiveCursor = null;
             while (try row.row()) {
-                if (count == output.len) return error.InvalidRetryState;
+                if (active.items.len - start == max_page) return error.InvalidRetryState;
                 const subject = try self.decodeRetrySubject(&row, 0, 1);
                 const narrow = try projectionNarrow(&row, 2);
                 if (!narrow.lease.live(now_us)) return error.InvalidRetryState;
@@ -497,36 +498,29 @@ pub fn Methods(comptime Store: type) type {
                 if (!try main.row()) return error.InvalidRetryState;
                 const ordinal = try projectionInteger(&main, 0);
                 if (ordinal <= 0) return error.InvalidRetryState;
-                output[count] = .{ .subject = subject, .lease = narrow.lease, .ordinal = @intCast(ordinal) };
+                if (active.items.len == active.capacity) {
+                    if (active.items.len == retry.max_pool_subjects) return error.RetryCapacity;
+                    try active.ensureTotalCapacityPrecise(allocator, @min(retry.max_pool_subjects, ActiveList.growCapacity(active.items.len + 1)));
+                }
+                active.appendAssumeCapacity(.{ .subject = subject, .lease = narrow.lease, .ordinal = @intCast(ordinal) });
                 last = .{ .last_processed_us = narrow.last_processed_us, .subject = subject };
-                count += 1;
             }
             try self.commitTransaction();
-            return .{ .count = count, .last = last };
+            return if (active.items.len - start == max_page) last else null;
         }
-        pub fn retryLiveDecisions(self: *Store, jail: []const u8, now_us: i64, output: []Store.ActiveDecision) Error!usize {
+        pub fn retryLiveDecisions(self: *Store, jail: []const u8, now_us: i64, allocator: std.mem.Allocator) Error![]Store.ActiveDecision {
             if (comptime build_options.diag) diag.count(.retry_live_reads, 1);
-            var count: usize = 0;
+            var active: ActiveList = .empty;
+            defer active.deinit(allocator);
             var after: ?LiveCursor = null;
             // Why: Pages are separate read transactions run back to back on this Store, so no mutation through it falls between them.
-            while (true) {
-                if (count == output.len) {
-                    var probe: [1]Store.ActiveDecision = undefined;
-                    if ((try projectionLivePage(self, jail, now_us, after, &probe)).count != 0) return error.RetryCapacity;
-                    break;
-                }
-                const want = @min(max_page, output.len - count);
-                const page = try projectionLivePage(self, jail, now_us, after, output[count..][0..want]);
-                count += page.count;
-                if (page.count < want) break;
-                after = page.last;
-            }
-            std.mem.sort(Store.ActiveDecision, output[0..count], {}, struct {
+            while (try projectionLivePage(self, jail, now_us, after, allocator, &active)) |next| after = next;
+            std.mem.sort(Store.ActiveDecision, active.items, {}, struct {
                 fn less(_: void, a: Store.ActiveDecision, b: Store.ActiveDecision) bool {
                     return subjectLess(a.subject, b.subject);
                 }
             }.less);
-            return count;
+            return active.toOwnedSlice(allocator);
         }
         fn projectionHead(self: *Store, jail: Jail, after: ?RetryAdmissionVictim) Error!?RetryAdmissionVictim {
             var row = try self.statement(if (after == null)

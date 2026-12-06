@@ -188,7 +188,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 const effect_ms = monotonic(self);
                 const observation = self.worker_observation.read(sampled_ms, sampled_wall);
                 var decisions: u64 = 0;
-                var installed: u32 = 0;
                 var unhealthy_sources: u32 = 0;
                 var paused_sources: u32 = 0;
                 var missing_sources: u32 = 0;
@@ -204,12 +203,11 @@ pub fn Methods(comptime Coordinator: type) type {
                         missing_sources += @intFromBool(entry.state == .missing);
                     }
                     decisions +|= jail.summary.decisions;
-                    installed +|= rangeConfirmed(self, &jail, now, self.confirmationKnown(effect_ms));
                 }
                 const known = self.knowledge(effect_ms);
                 const view = protectionView(self, observation, known);
                 const protection: []const u8 = @tagName(view.protection);
-                const active_bans: ?u32 = if (known) |k| (if (k == .none) null else self.published_view.installed_live) else installed;
+                const active_bans: ?u32 = if (known) |k| (if (k == .none) null else self.published_view.installed_live) else 0;
                 generation_hex = std.fmt.bytesToHex(self.published_generation, .lower);
                 const effect_diagnostic = if (self.published_effects) |effects| effects.diagnostic else null;
                 break :blk .{

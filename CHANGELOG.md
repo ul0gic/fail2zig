@@ -13,6 +13,52 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.4.14 — 2026-12-06
+
+**Lower memory and CPU use, a recidive fix, and JSON rule records of up to 16 fields**
+
+A maintenance release. The daemon repeats less work while it runs: on the lab
+host with 5,000 bans it uses about a quarter less memory than 0.4.13, and less
+CPU under steady detections. Recidive no longer misses bans when matched lines
+are not kept, and a custom rule can read a JSON record of up to 16 fields. The
+state format is unchanged from 0.4.10.
+
+### Fixed {fix}
+
+- `recidive` **Recidive counts a ban when matched lines are not kept.** With
+  `history_max_matches = 0`, a ban confirmed by another jail was not counted as
+  an attempt, so recidive never banned the repeat offender. The source jail's
+  own ban was still enforced. Recidive now counts every confirmed detection ban,
+  whatever the matched-line limit.
+- `client` **The `list` size errors name flags that exist.** The two errors for
+  a list too large to print pointed at a `scopes` command and `--cursor`. They
+  now say to narrow the list with `--jail` or `--origin`.
+- `firewall` **Kernel replies are decoded without relying on buffer alignment.**
+  A debug build could stop at start while it probed the firewall. No release
+  build was seen to fail.
+
+### Changed {feat}
+
+- `rules` **A JSON rule record can have 16 fields.** The limit was eight. The
+  other custom-rule limits are unchanged; see the
+  [custom rules reference](docs/reference/custom-rules.md).
+  ([#75](https://github.com/ul0gic/fail2zig/discussions/75))
+
+### Performance {perf}
+
+- `memory` **Lower memory use.** Each tracked ban no longer carries its own copy
+  of the firewall installation record. On the lab host with 5,000 bans, resident
+  memory at the start of a two-minute run was 104,732 KiB instead of 141,120 KiB
+  with 0.4.13, and 117,332 KiB instead of 152,836 KiB at its end.
+- `enforcement` **Less work for each ban.** A single nftables ban is confirmed by
+  the kernel's acknowledgement, as a batch already was, the worker acts on a
+  stored detection without waiting for its next timer, and jail and owner lists
+  are republished only when they change. Over the same run, at five detections a
+  second, the daemon used 26.9 s of CPU instead of 32.9 s.
+- `list` **A `list` page needs less memory.** A page reserved working memory for
+  every jail's configured bans. It now reserves it for one jail at a time: about
+  125 KiB instead of 2.6 MiB a page on a host with 1,024 configured bans.
+
 ## 0.4.13 — 2026-12-04
 
 **Security fixes from the threat model review, and the model published in `docs/security/`**

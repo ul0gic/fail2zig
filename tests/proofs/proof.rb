@@ -460,6 +460,12 @@ class Proof
     require_success(command("sqlite3", "-batch", "-bail", *flags, state, statement), "read or prepare scratch SQLite state")
   end
 
+  def fixture_history_sequence(state)
+    bytes = [fixture_sql(state, "SELECT hex(payload) FROM consumer_checkpoints WHERE jail='@history' AND source='confirmed-effects';").strip].pack("H*")
+    raise "unexpected history checkpoint format" unless bytes.bytesize == 112 && bytes.start_with?("F2ZHIST1")
+    bytes.unpack1("@56Q<")
+  end
+
   def assert_fixture_start_refused(fixture, suffix)
     unit = "#{fixture.fetch(:unit_prefix)}-#{suffix}.service"
     started = fixture.fetch(:launch).call(unit)

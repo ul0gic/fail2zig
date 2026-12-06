@@ -33,6 +33,9 @@ pub fn Methods(comptime Store: type) type {
         pub fn retryRetirementCandidate(self: *Store, jail: []const u8, after: ?detection.Subject) Error!?RetryRetirementCandidate {
             _ = try self.maintenanceRevision();
             try Store.maintenanceKey(jail, "@retired");
+            return nextRetirementCandidate(self, jail, after);
+        }
+        fn nextRetirementCandidate(self: *Store, jail: []const u8, after: ?detection.Subject) Error!?RetryRetirementCandidate {
             // Why: Eligibility is tested by the caller, not in WHERE, so each returned row costs one examination and the scan is bounded.
             var row = try self.statement(if (self.schema_version >= 16)
                 (if (after == null)
@@ -162,7 +165,8 @@ pub fn Methods(comptime Store: type) type {
             var batch = RetirementBatch{};
             var cursor = after;
             while (batch.retired < max and batch.examined < max * retirement_examinations_per_slot) {
-                const candidate = (try self.retryRetirementCandidate(fence.jail, cursor)) orelse {
+                // Why: The fence check above validated the maintenance clock and key in this write transaction.
+                const candidate = (try nextRetirementCandidate(self, fence.jail, cursor)) orelse {
                     batch.exhausted = true;
                     break;
                 };
@@ -230,7 +234,7 @@ pub fn Methods(comptime Store: type) type {
             self.deletedRows(.retry_states);
             if (self.api.changes(self.db) != 1) return error.StaleMaintenance;
             try self.removeRetryProjectionRowTx(fence.jail, &candidate.subject);
-            try self.changeRetryJailSummaryTx(fence.jail, 0, 0);
+            try self.changeRetryJailSummaryTx(fence.jail, 0, 0, true);
             return .retired;
         }
     };

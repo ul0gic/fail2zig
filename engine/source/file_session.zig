@@ -146,6 +146,7 @@ fn cloneRetained(a: std.mem.Allocator, original: Retained) !Retained {
     result.descriptor = if (original.descriptor) |file| .{ .handle = @intCast(try sys.fcntl(file.handle, linux_dupfd_cloexec, 3)), .flags = file.flags } else null;
     return result;
 }
+pub const SourceSlot = struct { repair: repair.Repair, pending: ?durable.Store.PendingSource };
 pub const Session = struct {
     allocator: std.mem.Allocator,
     scratch: []u8,
@@ -155,9 +156,9 @@ pub const Session = struct {
     next_source: usize = 0,
     notices: shared.clock.Timer,
     consumer_sources: ?ConsumerSources,
-    repair_states: []repair.Repair,
+    // Does:  One slot per source in source order; only the first repair_count are set.
+    slots: []SourceSlot,
     repair_count: usize = 0,
-    pending_proofs: []?durable.Store.PendingSource,
     retained: std.array_list.Managed(Retained),
     blocked_cause: ?anyerror = null,
     awaiting_discovery: bool = false,
@@ -226,41 +227,33 @@ pub const Session = struct {
         var receipt_clock = pipeline.ReceiptAdmission{ .generation = @as([32]u8, @splat(0)), .clock_context = options.clock_context };
         if (options.clock) |read| receipt_clock.clock = read;
         const now = try receipt_clock.clock(receipt_clock.clock_context);
+        const scratch = try allocator.alloc(u8, options.processing.max_decoded_bytes);
+        errdefer allocator.free(scratch);
+        var processor = try prepareProcessor(allocator, options, specs, scratch, now);
+        const slots = try allocator.alloc(SourceSlot, options.max_sources);
+        errdefer allocator.free(slots);
+        if (options.retry) |policy| {
+            try store.admitRetry(options.processing.jail, processor.generation, policy);
+            try store.validateRetry(options.processing.jail, processor.generation, policy);
+        }
+        processor.processing_clock = .{ .read = receipt_clock.clock, .context = receipt_clock.clock_context };
+        const notices = try shared.clock.Timer.start();
         const self = try allocator.create(Session);
         errdefer allocator.destroy(self);
-        self.allocator = allocator;
-        self.scratch = try allocator.alloc(u8, options.processing.max_decoded_bytes);
-        errdefer allocator.free(self.scratch);
-        self.processor = try prepareProcessor(allocator, options, specs, self.scratch, now);
-        self.consumer_sources = options.consumer_sources;
-        self.repair_states = try allocator.alloc(repair.Repair, options.max_sources);
-        errdefer allocator.free(self.repair_states);
-        self.pending_proofs = try allocator.alloc(?durable.Store.PendingSource, options.max_sources);
-        errdefer allocator.free(self.pending_proofs);
-        @memset(self.pending_proofs, null);
-        self.retained = std.array_list.Managed(Retained).init(allocator);
-        self.retained_index = 0;
-        self.repair_count = 0;
-        self.scheduler_clock = options.monotonic_clock;
-        self.admission_phase = .positions;
-        self.admission_index = 0;
-        self.restore_after = null;
-        self.pending_after = null;
-        self.recovery_index = 0;
-        self.recovery_pending = false;
-        self.recovery_after = null;
-        self.discover_next = true;
-        self.last_failure_domain = null;
-        self.candidate_source = null;
-        self.blocked_cause = null;
-        self.recorded_loss = null;
-        self.recorded_loss_text = null;
-        if (options.retry) |policy| {
-            try store.admitRetry(options.processing.jail, self.processor.generation, policy);
-            try store.validateRetry(options.processing.jail, self.processor.generation, policy);
-        }
-        self.processor.processing_clock = .{ .read = receipt_clock.clock, .context = receipt_clock.clock_context };
-        self.sources = try files.FileSet.init(allocator, options.processing.jail);
+        // Why: The pipeline and the discovery repair state need the session's own address and clock, so both are set just below.
+        self.* = .{
+            .allocator = allocator,
+            .scratch = scratch,
+            .processor = processor,
+            .sources = try files.FileSet.init(allocator, options.processing.jail),
+            .pipe = undefined,
+            .notices = notices,
+            .consumer_sources = options.consumer_sources,
+            .slots = slots,
+            .retained = std.array_list.Managed(Retained).init(allocator),
+            .discovery_repair = undefined,
+            .scheduler_clock = options.monotonic_clock,
+        };
         errdefer self.sources.deinit();
         self.sources.max_sources = options.max_sources;
         self.sources.policy = options.on_truncation;
@@ -268,8 +261,6 @@ pub const Session = struct {
         self.sources.initialize_source = bindFile;
         self.sources.initialize_userdata = self;
         for (specs) |spec| try self.sources.add(spec.pattern, spec.start);
-        self.next_source = 0;
-        self.notices = try shared.clock.Timer.start();
         self.processor.monotonic_clock = .{ .read = monotonic, .context = self };
         self.discovery_repair = try repair.Repair.init(try repair.Binding.init(self.processor.generation, self.sources.jail), self.nowMs());
         receipt_clock.generation = self.processor.generation;
@@ -288,11 +279,10 @@ pub const Session = struct {
         std.debug.assert(!self.processor.in_flight);
         self.sources.deinit();
         if (self.recorded_loss_text) |text| self.allocator.free(text);
-        for (self.pending_proofs) |saved| if (saved) |value| value.deinit(self.allocator);
-        self.allocator.free(self.pending_proofs);
+        for (self.slots[0..self.repair_count]) |slot| if (slot.pending) |value| value.deinit(self.allocator);
+        self.allocator.free(self.slots);
         for (self.retained.items) |value| value.deinit(self.allocator);
         self.retained.deinit();
-        self.allocator.free(self.repair_states);
         self.allocator.free(self.scratch);
         self.allocator.destroy(self);
     }
@@ -330,11 +320,11 @@ pub const Session = struct {
                 const observed = source.committed orelse return error.MissingFileCheckpoint;
                 if (!std.mem.eql(u8, &expected, &observed.incarnation)) return error.ResumeLost;
             };
-            const state = if (initialized) self.repair_states[index] else if (previous) |entry| entry.state else try repair.Repair.init(
+            const state = if (initialized) self.slots[index].repair else if (previous) |entry| entry.state else try repair.Repair.init(
                 try repair.Binding.init(self.processor.generation, source.source_id),
                 self.discovery_repair.last_now_ms,
             );
-            const pending = if (initialized) self.pending_proofs[index] else if (previous) |entry| entry.pending else null;
+            const pending = if (initialized) self.slots[index].pending else if (previous) |entry| entry.pending else null;
             const original = Retained{
                 .source = source.source_id,
                 .path = source.path,
@@ -400,7 +390,7 @@ pub const Session = struct {
         var index: usize = 0;
         while (index < self.sources.sources.items.len) {
             const source = &self.sources.sources.items[index];
-            const held = index < self.repair_count and self.repair_states[index].state.phase == .intervention and source.continuity_failure != null;
+            const held = index < self.repair_count and self.slots[index].repair.state.phase == .intervention and source.continuity_failure != null;
             const failure = source.continuity_failure;
             const reported = source.continuity_reported;
             const detected = source.detected_s;
@@ -446,15 +436,14 @@ pub const Session = struct {
                     const saved = source.committed orelse return error.MissingFileCheckpoint;
                     if (!std.mem.eql(u8, &expected, &saved.incarnation)) return error.ResumeLost;
                 }
-                self.repair_states[self.repair_count] = previous.state;
-                self.pending_proofs[self.repair_count] = previous.pending;
+                self.slots[self.repair_count] = .{ .repair = previous.state, .pending = previous.pending };
                 previous.pending = null;
                 source.health = previous.health;
                 source.continuity_failure = previous.continuity;
                 source.continuity_reported = previous.continuity_reported;
                 source.in_operation = previous.in_operation;
                 if (!source.baseline_committed) source.tail_search = previous.tail_search;
-            } else self.repair_states[self.repair_count] = try repair.Repair.init(try repair.Binding.init(self.processor.generation, source.source_id), self.nowMs());
+            } else self.slots[self.repair_count] = .{ .repair = try repair.Repair.init(try repair.Binding.init(self.processor.generation, source.source_id), self.nowMs()), .pending = null };
         }
     }
     pub fn awaitingPath(self: *const Session) bool {
@@ -465,8 +454,8 @@ pub const Session = struct {
     }
     pub fn repairSnapshot(self: *const Session) repair.Snapshot {
         var result = self.discovery_repair.snapshot();
-        for (self.repair_states[0..self.repair_count]) |state| {
-            const candidate = state.snapshot();
+        for (self.slots[0..self.repair_count]) |slot| {
+            const candidate = slot.repair.snapshot();
             if (candidate.phase == .intervention) return candidate;
             if (result.phase == .healthy and candidate.phase != .healthy) result = candidate;
         }
@@ -491,7 +480,8 @@ pub const Session = struct {
     };
 
     pub fn nextUnreportedContinuityFailure(self: *Session) ?ContinuityReport {
-        for (self.sources.sources.items[0..self.repair_count], self.repair_states[0..self.repair_count]) |*source, state| {
+        for (self.sources.sources.items[0..self.repair_count], self.slots[0..self.repair_count]) |*source, slot| {
+            const state = slot.repair;
             if (state.state.phase != .intervention or source.continuity_reported) continue;
             const failure = source.continuity_failure orelse continue;
             source.continuity_reported = true;
@@ -546,11 +536,11 @@ pub const Session = struct {
         return result;
     }
     fn bindPending(self: *Session, index: usize, pending: ?durable.Store.PendingSource) !repair.Binding {
-        const state = &self.repair_states[index];
+        const state = &self.slots[index].repair;
         const binding = try self.sourceBinding(&self.sources.sources.items[index], pending);
         if (state.state.phase != .healthy and !std.meta.eql(state.binding, binding)) {
             if (pending != null or state.binding.pending_digest == null) return error.PendingRecordMismatch;
-            const proof = self.pending_proofs[index] orelse return error.PendingRecordMismatch;
+            const proof = self.slots[index].pending orelse return error.PendingRecordMismatch;
             const original = try self.sourceBinding(&self.sources.sources.items[index], @as(?durable.Store.PendingSource, proof));
             if (!std.meta.eql(original, state.binding)) return error.PendingRecordMismatch;
             const committed = self.pipe.store.committedReceipt(proof.identity) catch |err| return self.storageFailure(err);
@@ -559,11 +549,11 @@ pub const Session = struct {
         }
         if (pending) |saved| {
             const replacement = try clonePending(self.allocator, saved);
-            if (self.pending_proofs[index]) |value| value.deinit(self.allocator);
-            self.pending_proofs[index] = replacement;
+            if (self.slots[index].pending) |value| value.deinit(self.allocator);
+            self.slots[index].pending = replacement;
         } else {
-            if (self.pending_proofs[index]) |value| value.deinit(self.allocator);
-            self.pending_proofs[index] = null;
+            if (self.slots[index].pending) |value| value.deinit(self.allocator);
+            self.slots[index].pending = null;
         }
         if (state.state.phase == .healthy) try state.bindHealthy(binding);
         return binding;
@@ -574,7 +564,7 @@ pub const Session = struct {
         return pending != null;
     }
     fn lossFailure(self: *Session, index: usize, cause: anyerror) anyerror {
-        if (cause == error.InvalidRecord and index < self.repair_count) return self.sourceFailure(&self.repair_states[index], cause);
+        if (cause == error.InvalidRecord and index < self.repair_count) return self.sourceFailure(&self.slots[index].repair, cause);
         return self.storageFailure(cause);
     }
     const SizeText = struct {
@@ -598,7 +588,7 @@ pub const Session = struct {
     fn settleLoss(self: *Session, index: usize, receipt_in_flight: bool) !bool {
         const source = &self.sources.sources.items[index];
         const loss = source.pending_loss orelse return false;
-        const state = &self.repair_states[index];
+        const state = &self.slots[index].repair;
         var stored: ?durable.Store.PendingSource = null;
         defer if (stored) |saved| saved.deinit(self.allocator);
         if (receipt_in_flight) {
@@ -634,10 +624,10 @@ pub const Session = struct {
     }
     fn dropPendingState(self: *Session, index: usize) void {
         const source_id = self.sources.sources.items[index].source_id;
-        if (self.pending_proofs[index]) |proof| proof.deinit(self.allocator);
-        self.pending_proofs[index] = null;
+        if (self.slots[index].pending) |proof| proof.deinit(self.allocator);
+        self.slots[index].pending = null;
         self.voidCandidate(source_id);
-        self.repair_states[index].discardPending();
+        self.slots[index].repair.discardPending();
     }
     fn voidCandidate(self: *Session, source_id: []const u8) void {
         const held = self.candidate_source orelse return;
@@ -790,15 +780,13 @@ pub const Session = struct {
         var removed = self.sources.sources.orderedRemove(index);
         removed.deinit();
         if (index >= self.repair_count) return;
-        if (self.pending_proofs[index]) |proof| proof.deinit(self.allocator);
-        std.mem.copyForwards(repair.Repair, self.repair_states[index .. self.repair_count - 1], self.repair_states[index + 1 .. self.repair_count]);
-        std.mem.copyForwards(?durable.Store.PendingSource, self.pending_proofs[index .. self.repair_count - 1], self.pending_proofs[index + 1 .. self.repair_count]);
-        self.pending_proofs[self.repair_count - 1] = null;
+        if (self.slots[index].pending) |proof| proof.deinit(self.allocator);
+        std.mem.copyForwards(SourceSlot, self.slots[index .. self.repair_count - 1], self.slots[index + 1 .. self.repair_count]);
         self.repair_count -= 1;
     }
     pub fn pausedSource(self: *const Session, index: usize) ?PausedSource {
         if (index >= self.repair_count) return null;
-        const snapshot = self.repair_states[index].snapshot();
+        const snapshot = self.slots[index].repair.snapshot();
         if (snapshot.phase != .intervention) return null;
         const source = &self.sources.sources.items[index];
         const last = snapshot.last_cause orelse return null;
@@ -848,7 +836,7 @@ pub const Session = struct {
     }
     fn verifySourceTurn(self: *Session, index: usize) !void {
         const source = &self.sources.sources.items[index];
-        const state = &self.repair_states[index];
+        const state = &self.slots[index].repair;
         if (state.state.phase == .intervention) return error.SourceInterventionRequired;
         var token: ?repair.Token = null;
         if (state.state.phase != .healthy) {
@@ -1092,7 +1080,8 @@ pub const Session = struct {
                 const held_source = self.candidate_source orelse return self.parked();
                 if (!std.mem.eql(u8, held_source, source_id) or self.pipe.candidate_receipt == null) return self.parked();
             }
-            return self.pollSourceTurn(index);
+            if (try self.repairTurn(index)) return 0;
+            return self.pollPendingTurn(index, pending);
         };
         return self.parked();
     }
@@ -1112,15 +1101,24 @@ pub const Session = struct {
         };
     }
     fn pollSourceTurn(self: *Session, index: usize) !usize {
-        const source = &self.sources.sources.items[index];
-        const state = &self.repair_states[index];
-        if (state.state.phase == .intervention) return error.SourceInterventionRequired;
-        if (state.state.phase == .waiting or state.state.phase == .verifying) {
-            try self.verifySourceTurn(index);
-            return 0;
-        }
-        const pending = self.pipe.store.readPendingSource(self.allocator, self.pipe.jail, source.source_id) catch |err| return self.storageFailure(err);
+        if (try self.repairTurn(index)) return 0;
+        const source_id = self.sources.sources.items[index].source_id;
+        const pending = self.pipe.store.readPendingSource(self.allocator, self.pipe.jail, source_id) catch |err| return self.storageFailure(err);
         defer if (pending) |saved| saved.deinit(self.allocator);
+        return self.pollPendingTurn(index, pending);
+    }
+    // Does:  Spends the turn on repair when the source is waiting or verifying; false means it is healthy enough to poll.
+    fn repairTurn(self: *Session, index: usize) !bool {
+        const phase = self.slots[index].repair.state.phase;
+        if (phase == .intervention) return error.SourceInterventionRequired;
+        if (phase != .waiting and phase != .verifying) return false;
+        try self.verifySourceTurn(index);
+        return true;
+    }
+    // Does:  Polls one source against the pending receipt its caller just read from the store.
+    fn pollPendingTurn(self: *Session, index: usize, pending: ?durable.Store.PendingSource) !usize {
+        const source = &self.sources.sources.items[index];
+        const state = &self.slots[index].repair;
         _ = self.bindPending(index, pending) catch |err| return if (self.last_failure_domain == .storage) err else self.sourceFailure(state, err);
         var receipt_in_flight = pending != null or if (self.candidate_source) |candidate| std.mem.eql(u8, candidate, source.source_id) else false;
         var expected = if (pending) |saved| saved.identity else null;

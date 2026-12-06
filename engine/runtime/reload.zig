@@ -8,7 +8,6 @@ const config = @import("../config/config.zig");
 const retry_config = @import("../config/retry_policy.zig");
 const retry = @import("../detect/retry.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
-const banip = @import("../config/banip.zig");
 const shared = @import("shared");
 
 pub const max_reasons = 32;
@@ -174,14 +173,9 @@ fn runtimeOnly(counts: []const RuntimeCount, jail: []const u8) u16 {
     return 0;
 }
 
-pub fn classify(current: *const config.Config, proposed: *const config.Config, max_subjects: u32) Classification {
-    return classifyWithRuntime(current, proposed, max_subjects, &.{}, null);
-}
-
-pub fn classifyWithRuntime(current: *const config.Config, proposed: *const config.Config, max_subjects: u32, runtime_counts: []const RuntimeCount, conflict: ?banip.BanListConflict) Classification {
+pub fn classifyWithRuntime(current: *const config.Config, proposed: *const config.Config, max_subjects: u32, runtime_counts: []const RuntimeCount) Classification {
     var out: Classification = .{};
     globalsEqual(&current.global, &proposed.global, &out);
-    if (conflict) |found| out.reject("jails.{s}.banip: {s} is also in ignoreip", .{ found.jail, found.address[0..found.address_len] });
     for (proposed.jails) |*jail| {
         if (findJail(current, jail.name) != null) continue;
         _ = retry_config.fromJail(jail, proposed.defaults, max_subjects) catch |err| {

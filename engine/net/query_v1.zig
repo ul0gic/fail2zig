@@ -225,17 +225,10 @@ pub const JailScopes = struct {
 
 pub const ScopesWindow = struct { jail: ?[]const u8, cursor_jail: ?u32, cursor_key: ItemKey = .{}, limit: u32, details: bool = false };
 
-// Does:  Reads the paging window of a scopes request ahead of handle, so the source loads only that window; null means malformed.
-pub fn scopesWindow(arena: std.mem.Allocator, body: []const u8) ?ScopesWindow {
-    if (body.len > shared.protocol.max_request_body) return null;
-    const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch return null;
-    var limit: u32 = default_limit;
-    if (parsed.limit) |value| {
-        if (value != .integer or value.integer < 1 or value.integer > max_items_per_page) return null;
-        limit = @intCast(value.integer);
-    }
-    var window = ScopesWindow{ .jail = parsed.jail, .cursor_jail = null, .limit = limit, .details = parsed.details orelse false };
-    if (parsed.cursor) |text| {
+// Does:  Gives the paging window of an admitted scopes query, so the source loads only that window.
+pub fn scopesWindow(query: Query) ScopesWindow {
+    var window = ScopesWindow{ .jail = query.jail, .cursor_jail = null, .limit = query.limit, .details = query.details };
+    if (query.cursor) |text| {
         // Why: An undecodable cursor is left for handle to refuse; until then the window starts at the first item.
         const cursor = Cursor.decode(text) catch return window;
         switch (cursor) {
@@ -346,48 +339,76 @@ pub const Sources = struct {
 
 pub const Error = error{OutOfMemory};
 
-// Does:  Answers one query: validates the request, enforces the peer class, then renders the page or returns a coded failure.
-// Holds: A monitor request for an admin kind fails with 403 before anything is rendered.
-pub fn handle(allocator: std.mem.Allocator, body: []const u8, peer_class: PeerClass, generation: [32]u8, sources: Sources) Error!Result {
-    if (body.len > shared.protocol.max_request_body) return fail(400, "request body exceeds 16 KiB");
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+// Does:  A request that passed every check needing no data source; its text borrows the request body and the admitting arena.
+pub const Query = struct {
+    kind: Kind,
+    jail: ?[]const u8,
+    cursor: ?[]const u8,
+    limit: u32,
+    details: bool,
+    continuity_cursor: ?u64,
+};
 
+pub const Admission = union(enum) { query: Query, failure: Failure };
+
+fn refuse(code: u16, message: []const u8) Admission {
+    return .{ .failure = .{ .code = code, .message = message } };
+}
+
+// Does:  Parses and checks a request body once; every later step works from the returned query and never sees the bytes.
+// Holds: A monitor peer asking for scopes, history or firewall items is refused here, before any private state is captured.
+pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) error{OutOfMemory}!Admission {
+    if (body.len > shared.protocol.max_request_body) return refuse(400, "request body exceeds 16 KiB");
     const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => fail(400, "malformed query request"),
+        else => refuse(400, "malformed query request"),
     };
-    const version = parsed.schema_version orelse return fail(400, "schema_version is required");
-    if (version != .integer or version.integer != schema_version) return fail(400, "unsupported schema_version");
-    const kind_text = parsed.kind orelse return fail(400, "kind is required");
-    const kind = std.meta.stringToEnum(Kind, kind_text) orelse return fail(400, "unknown query kind");
-    if (peer_class == .monitor and requiresAdmin(kind)) return fail(403, "administrator required for ban, history and firewall details");
-    if (parsed.details != null and kind != .scopes and kind != .history) return fail(400, "details is only accepted for scopes and history");
-    if (kind == .ignore and sources.ignore == null) return fail(400, "unknown query kind");
-    if (kind == .continuity and sources.continuity == null) return fail(400, "unknown query kind");
+    const version = parsed.schema_version orelse return refuse(400, "schema_version is required");
+    if (version != .integer or version.integer != schema_version) return refuse(400, "unsupported schema_version");
+    const kind_text = parsed.kind orelse return refuse(400, "kind is required");
+    const kind = std.meta.stringToEnum(Kind, kind_text) orelse return refuse(400, "unknown query kind");
+    if (peer_class == .monitor and requiresAdmin(kind)) return refuse(403, "administrator required for ban, history and firewall details");
+    if (parsed.details != null and kind != .scopes and kind != .history) return refuse(400, "details is only accepted for scopes and history");
     if (parsed.jail) |jail| {
-        if (jail.len == 0 or jail.len > max_jail_bytes) return fail(400, "jail must be 1..64 bytes");
+        if (jail.len == 0 or jail.len > max_jail_bytes) return refuse(400, "jail must be 1..64 bytes");
     }
     var limit: u32 = default_limit;
     if (parsed.limit) |value| {
-        if (value != .integer or value.integer < 1 or value.integer > max_items_per_page) return fail(400, "limit must be 1..256");
+        if (value != .integer or value.integer < 1 or value.integer > max_items_per_page) return refuse(400, "limit must be 1..256");
         limit = @intCast(value.integer);
     }
     if (parsed.cursor) |cursor| {
-        if (cursor.len == 0 or cursor.len > max_cursor_bytes) return fail(400, "cursor is malformed");
+        if (cursor.len == 0 or cursor.len > max_cursor_bytes) return refuse(400, "cursor is malformed");
     }
-    if (kind == .ignore and (parsed.limit != null or parsed.cursor != null)) return fail(400, "ignore query does not accept limit or cursor");
+    if (kind == .ignore and (parsed.limit != null or parsed.cursor != null)) return refuse(400, "ignore query does not accept limit or cursor");
     var continuity_cursor: ?u64 = null;
     if (kind == .continuity) {
-        if (parsed.jail != null) return fail(400, "continuity query does not accept a jail filter");
+        if (parsed.jail != null) return refuse(400, "continuity query does not accept a jail filter");
         if (parsed.cursor) |cursor| {
-            for (cursor) |byte| if (!std.ascii.isDigit(byte)) return fail(400, "cursor is malformed");
-            continuity_cursor = std.fmt.parseInt(u64, cursor, 10) catch return fail(400, "cursor is malformed");
+            for (cursor) |byte| if (!std.ascii.isDigit(byte)) return refuse(400, "cursor is malformed");
+            continuity_cursor = std.fmt.parseInt(u64, cursor, 10) catch return refuse(400, "cursor is malformed");
         }
     }
-    if (kind == .stats and (parsed.jail != null or parsed.limit != null or parsed.cursor != null)) return fail(400, "stats query does not accept jail, limit or cursor");
-    if (kind == .firewall and parsed.jail != null) return fail(400, "firewall query does not accept a jail filter");
+    if (kind == .stats and (parsed.jail != null or parsed.limit != null or parsed.cursor != null)) return refuse(400, "stats query does not accept jail, limit or cursor");
+    if (kind == .firewall and parsed.jail != null) return refuse(400, "firewall query does not accept a jail filter");
+    return .{ .query = .{
+        .kind = kind,
+        .jail = parsed.jail,
+        .cursor = parsed.cursor,
+        .limit = limit,
+        .details = parsed.details orelse false,
+        .continuity_cursor = continuity_cursor,
+    } };
+}
+
+// Does:  Renders the page an admitted query asks for, or returns a coded failure.
+pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass, generation: [32]u8, sources: Sources) Error!Result {
+    if (query.kind == .ignore and sources.ignore == null) return fail(400, "unknown query kind");
+    if (query.kind == .continuity and sources.continuity == null) return fail(400, "unknown query kind");
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const limit = query.limit;
 
     var out = std.array_list.Managed(u8).init(allocator);
     errdefer out.deinit();
@@ -395,16 +416,16 @@ pub fn handle(allocator: std.mem.Allocator, body: []const u8, peer_class: PeerCl
     const writer = sink.writer();
     const generation_hex = std.fmt.bytesToHex(generation, .lower);
 
-    const outcome: RenderError!void = switch (kind) {
+    const outcome: RenderError!void = switch (query.kind) {
         .stats => renderStats(writer, sources.stats, &generation_hex),
         .status => renderPassthrough(arena, allocator, writer, sources.status, &generation_hex),
         .health => renderHealth(arena, allocator, writer, sources.health, &generation_hex),
         .config => renderConfig(writer, sources.config, peer_class, &generation_hex),
-        .scopes => renderScopes(writer, sources.scopes, parsed.jail, parsed.cursor, limit, parsed.details orelse false, &generation_hex),
-        .history => renderHistory(arena, writer, sources.history, parsed.jail, parsed.cursor, @intCast(limit), parsed.details orelse false, &generation_hex),
-        .firewall => renderFirewall(allocator, writer, sources.firewall, parsed.cursor, @intCast(limit), &generation_hex),
-        .ignore => renderIgnore(arena, writer, sources.ignore, parsed.jail, peer_class, &generation_hex),
-        .continuity => renderContinuity(arena, writer, sources.continuity, continuity_cursor, @intCast(limit), peer_class, &generation_hex),
+        .scopes => renderScopes(writer, sources.scopes, query.jail, query.cursor, limit, query.details, &generation_hex),
+        .history => renderHistory(arena, writer, sources.history, query.jail, query.cursor, @intCast(limit), query.details, &generation_hex),
+        .firewall => renderFirewall(allocator, writer, sources.firewall, query.cursor, @intCast(limit), &generation_hex),
+        .ignore => renderIgnore(arena, writer, sources.ignore, query.jail, peer_class, &generation_hex),
+        .continuity => renderContinuity(arena, writer, sources.continuity, query.continuity_cursor, @intCast(limit), peer_class, &generation_hex),
     };
     outcome catch |raw| {
         // Why: The writer interface reports only WriteFailed, so the sink's recorded cause stands in for it.
@@ -429,7 +450,7 @@ pub fn handle(allocator: std.mem.Allocator, body: []const u8, peer_class: PeerCl
             },
             error.InvalidatedCursor => {
                 out.deinit();
-                return fail(409, conflictMessage(parsed.cursor != null));
+                return fail(409, conflictMessage(query.cursor != null));
             },
             error.SourceFailed => {
                 out.deinit();
@@ -487,27 +508,6 @@ pub const Cursor = union(enum) {
 pub fn conflictMessage(sent_cursor: bool) []const u8 {
     if (sent_cursor) return "cursor expired or observation changed; restart pagination without a cursor";
     return "ban set or configuration changed during the query; run it again";
-}
-
-pub fn requestedCursor(arena: std.mem.Allocator, body: []const u8) bool {
-    if (body.len > shared.protocol.max_request_body) return false;
-    const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch return false;
-    return parsed.cursor != null;
-}
-
-pub fn requestedDetails(arena: std.mem.Allocator, body: []const u8) bool {
-    if (body.len > shared.protocol.max_request_body) return false;
-    const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch return false;
-    return parsed.details orelse false;
-}
-
-// Does:  Peeks at a request's kind before handle runs; null when the body does not parse or names another schema version.
-pub fn requestedKind(arena: std.mem.Allocator, body: []const u8) ?Kind {
-    if (body.len > shared.protocol.max_request_body) return null;
-    const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch return null;
-    const version = parsed.schema_version orelse return null;
-    if (version != .integer or version.integer != schema_version) return null;
-    return std.meta.stringToEnum(Kind, parsed.kind orelse return null);
 }
 
 fn fail(code: u16, message: []const u8) Result {

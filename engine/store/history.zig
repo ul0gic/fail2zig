@@ -8,9 +8,12 @@ const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const consumers = @import("../detect/consumer.zig");
 const detection = @import("../detect/detection_record.zig");
+const recurrence = @import("../detect/recurrence.zig");
 const retry = @import("../detect/retry.zig");
 const effects = @import("../effect/effect.zig");
 const effect_history = @import("../effect/effect_history.zig");
+const budget = @import("budget.zig");
+const RecordSavepoint = @import("group_commit.zig").RecordSavepoint;
 const store = @import("store.zig");
 const Error = store.Error;
 
@@ -46,23 +49,26 @@ pub fn Methods(comptime Store: type) type {
             if (output.len == 0 or output.len > effect_history.max_page) return error.InvalidHistoryPage;
             var token = try historyHead(self, installation, after);
             if (expected_revision) |wanted_revision| if (wanted_revision != token.stream_revision) return error.StaleHistoryPage;
+            // Why: Native retry decisions survive disabled text retention, and legacy confirmations can carry only the copied detail.
+            const native_retry_column = ",EXISTS(SELECT 1 FROM retry_decision_details r WHERE r.effect_decision_id=e.decision_id AND r.jail=e.jail" ++
+                " UNION ALL SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id)";
             var row = try self.statement(if (self.schema_version >= store.load_repair_schema)
                 self.originSql(
                     "SELECT s.sequence,e.event_id,e.scope_key,e.canonical_scope,e.jail,e.decision_id,e.confirmed_us,",
                     "e.origin",
-                    ",EXISTS(SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
+                    native_retry_column ++ " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
                 )
             else if (self.schema_version >= 19)
                 self.originSql(
                     "SELECT s.sequence,e.event_id,e.scope_key,n.canonical_scope,e.jail,e.decision_id,e.confirmed_us,",
                     "e.origin",
-                    ",EXISTS(SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
+                    native_retry_column ++ " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
                 )
             else if (self.schema_version >= 17)
                 self.originSql(
                     "SELECT s.sequence,e.event_id,e.scope_key,n.scope,e.jail,e.decision_id,e.confirmed_us,",
                     "e.origin",
-                    ",EXISTS(SELECT 1 FROM confirmed_event_details d WHERE d.event_id=e.event_id) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
+                    native_retry_column ++ " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;",
                 )
             else
                 self.originSql("SELECT s.sequence,e.event_id,e.scope_key,n.scope,e.jail,e.decision_id,e.confirmed_us,", "e.origin", " FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id JOIN native_effects n ON n.scope_key=e.scope_key WHERE s.sequence>?1 ORDER BY s.sequence LIMIT ?2;"));
@@ -206,7 +212,8 @@ pub fn Methods(comptime Store: type) type {
             return allocator.dupe(u8, evidence) catch error.OutOfMemory;
         }
 
-        pub fn historyEventEligible(self: *Store, event: effect_history.Event) Error!bool {
+        // Does:  Says whether a confirmed event is newer than every history reset for its address; runs in the open transaction.
+        fn historyEventEligibleTx(self: *Store, event: effect_history.Event) Error!bool {
             try event.validate();
             if (self.schema_version < 20) return true;
             if (event.scope.canonical.subject.kind != .host) return error.InvalidHistoryReset;
@@ -214,8 +221,6 @@ pub fn Methods(comptime Store: type) type {
                 .v4 => .{ .v4 = event.scope.canonical.subject.address[0..4].* },
                 .v6 => .{ .v6 = event.scope.canonical.subject.address },
             };
-            try self.beginRead();
-            errdefer self.rollback();
             var row = try self.statement("SELECT max(through_sequence) FROM history_reset_watermarks WHERE family=?1 AND subject=?2 AND ((scope=1 AND jail=?3) OR (scope=2 AND jail=''));");
             defer row.deinit();
             try Store.bindSubjectAt(&row, &subject, 1);
@@ -223,7 +228,6 @@ pub fn Methods(comptime Store: type) type {
             if (!try row.row()) return error.InvalidHistoryReset;
             const through = try row.optionalSigned(0);
             if (try row.row()) return error.InvalidHistoryReset;
-            try self.commitTransaction();
             if (through) |value| {
                 if (value < 0) return error.InvalidHistoryReset;
                 return event.sequence > @as(u64, @intCast(value));
@@ -355,16 +359,23 @@ pub fn Methods(comptime Store: type) type {
         }
         pub const max_history_commit_pages = 4;
         pub const HistoryCommit = struct { batch: consumers.Batch, token: effect_history.PageToken };
+        pub const HistoryProgress = struct {
+            pages: usize = 0,
+            checkpoint: ?effect_history.Checkpoint = null,
+            wait: ?Error = null,
+        };
 
         pub fn commitConfirmedHistory(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, token: effect_history.PageToken) Error!void {
-            if (!try self.commitConfirmedHistoryGroup(manifest, &.{.{ .batch = batch, .token = token }}, null)) return error.MaintenanceWorkExhausted;
+            _ = try self.commitConfirmedHistoryGroup(manifest, &.{.{ .batch = batch, .token = token }}, null) orelse return error.MaintenanceWorkExhausted;
         }
 
-        pub fn commitConfirmedHistoryGroup(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!bool {
+        // Does:  Commits accepted events and their checkpoint in one transaction. A clean work-limit yield returns null.
+        // Holds: A counted event's record and the checkpoint that passes it commit together or not at all.
+        pub fn commitConfirmedHistoryGroup(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!?HistoryProgress {
             if (pages.len == 0 or pages.len > max_history_commit_pages) return error.InvalidHistoryTransition;
             try self.beginWrite();
             errdefer self.rollback();
-            commitHistoryPagesTx(self, manifest, pages, internal) catch |failure| {
+            const progress = commitHistoryPagesTx(self, manifest, pages, internal) catch |failure| {
                 if (failure != error.Interrupted) return failure;
                 const prior_rollback = self.rollback_error_code;
                 self.rollback_error_code = null;
@@ -374,41 +385,113 @@ pub fn Methods(comptime Store: type) type {
                 if (!clean) return error.Interrupted;
                 if (pages.len == 1) return error.MaintenanceWorkExhausted;
                 if (comptime build_options.diag) diag_mod.count(.history_yields, 1);
-                return false;
+                return null;
             };
-            if (comptime build_options.diag) {
+            if (comptime build_options.diag) if (progress.pages != 0) {
                 diag_mod.count(.history_groups, 1);
-                diag_mod.count(.history_pages, pages.len);
+                diag_mod.count(.history_pages, progress.pages);
+            };
+            return progress;
+        }
+
+        fn commitHistoryPagesTx(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!HistoryProgress {
+            var progress = HistoryProgress{};
+            for (pages) |page| {
+                try commitConfirmedHistoryTx(self, manifest, page.batch, page.token, internal, &progress);
+                if (progress.wait != null) break;
             }
-            return true;
-        }
-
-        fn commitHistoryPagesTx(self: *Store, manifest: consumers.Manifest, pages: []const HistoryCommit, internal: ?InternalSource) Error!void {
-            for (pages) |page| try commitConfirmedHistoryTx(self, manifest, page.batch, page.token);
+            if (progress.pages == 0) {
+                self.rollback();
+                try self.usable();
+                return progress;
+            }
             if (internal) |source| try self.releaseHistoryRecords(source);
-            try self.commitTransaction();
+            try self.commitRecordTransaction();
+            return progress;
         }
 
-        fn commitConfirmedHistoryTx(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, token: effect_history.PageToken) Error!void {
+        fn countEventTx(self: *Store, binding: InternalSource, event: effect_history.Event, batch: consumers.Batch) Error!?Error {
+            if (!try recurrence.counts(binding, event, batch.prepared_us)) return null;
+            if (!try historyEventEligibleTx(self, event)) return null;
+            const saved = try RecordSavepoint.begin(self);
+            writeHistoryRecordTx(self, binding, event, batch) catch |failure| switch (failure) {
+                error.StorageCapacity, error.RetryCapacity, error.ReserveBackpressure, error.RetryInFreshTransaction => {
+                    try saved.rollback(self);
+                    return @as(?Error, failure);
+                },
+                else => return failure,
+            };
+            try RecordSavepoint.release(self);
+            return null;
+        }
+
+        fn writeHistoryRecordTx(self: *Store, binding: InternalSource, event: effect_history.Event, batch: consumers.Batch) Error!void {
+            const key = try recurrence.Key.init(event);
+            const identity = recurrence.identity(binding, event, &key);
+            self.admitIntake(budget.record_pages) catch |failure| {
+                // Why: An older writer could already have committed this record. Its checkpoint is owed even while intake is closed.
+                if (failure != error.StorageCapacity or !try self.hasRecord(identity.jail, identity.source, identity.occurrence, identity.raw_hash)) return failure;
+            };
+            const revision = try self.revision(binding.jail);
+            const receipt = self.reserveReceiptStep(identity, .{ .us = batch.prepared_us }, revision) catch |failure| switch (failure) {
+                error.ReceiptAlreadyCommitted => return,
+                else => return failure,
+            };
+            // Why: Only new records owe the intake assertion. The surrounding transaction must be able to commit the accepted checkpoint.
+            self.admission = .intake;
+            defer self.admission = .obligation;
+            const record = try recurrence.record(binding, event, &key, receipt.time, revision, .{ .prepared_us = batch.prepared_us, .context = batch.clock_context, .read = batch.clock });
+            if (try self.commitRecordStep(&record, try Store.validateRecord(&record)) == .already_committed) return;
+            if (try self.previousRange(&record)) |range| try self.releasePreviousRecords(range);
+            try self.assertIntake();
+        }
+
+        fn commitConfirmedHistoryTx(
+            self: *Store,
+            manifest: consumers.Manifest,
+            batch: consumers.Batch,
+            token: effect_history.PageToken,
+            internal: ?InternalSource,
+            progress: *HistoryProgress,
+        ) Error!void {
             const next = try checkHistoryBatch(manifest, batch, token.installation);
             try validateConfirmedEffectPageTx(self, token);
             try self.checkManifestBatch(manifest, batch, false, true);
             if (token.last_sequence == token.after_sequence) return error.HistoryCaughtUp;
-            var row = try self.statement("SELECT payload FROM consumer_checkpoints WHERE kind=?1 AND jail=?2 AND source=?3 AND rule=?4 AND generation=?5;");
-            defer row.deinit();
-            const required_key = manifest.required[0].key;
-            try Store.bindConsumerKey(&row, &required_key);
-            if (!try row.row()) return error.MissingRequiredConsumer;
-            const previous = try effect_history.Checkpoint.decode(try row.boundedBytes(0, effect_history.checkpoint_bytes));
+            const previous = previous: {
+                var row = try self.statement("SELECT payload FROM consumer_checkpoints WHERE kind=?1 AND jail=?2 AND source=?3 AND rule=?4 AND generation=?5;");
+                defer row.deinit();
+                try Store.bindConsumerKey(&row, &manifest.required[0].key);
+                if (!try row.row()) return error.MissingRequiredConsumer;
+                break :previous try effect_history.Checkpoint.decode(try row.boundedBytes(0, effect_history.checkpoint_bytes));
+            };
             var events: [effect_history.max_page]effect_history.Event = undefined;
             const installation = try self.readInstallation() orelse return error.InstallationRequired;
             const size: usize = @intCast(token.last_sequence - token.after_sequence);
             const page = try self.confirmedEffectPageTx(installation, token.after_sequence, token.stream_revision, events[0..size]);
             for (events[0..page.count]) |event| if (event.confirmed_us > batch.prepared_us) return error.InvalidHistoryEvent;
             try effect_history.validateTransition(previous, next, page, events[0..page.count]);
-            try self.writeConsumerBatch(batch);
+            var checkpoint = next;
+            var accepted = batch;
+            var prefix_bytes: [effect_history.checkpoint_bytes]u8 = undefined;
+            var prefix_delta: [1]consumers.Delta = undefined;
+            if (internal) |binding| for (events[0..page.count], 0..) |event, i| {
+                if (try countEventTx(self, binding, event, batch)) |cause| {
+                    progress.wait = store.recordRefusal(cause, i != 0 or progress.pages != 0);
+                    if (i == 0) return;
+                    checkpoint = try effect_history.advancePrefix(previous, page, events[0..i]);
+                    prefix_bytes = try checkpoint.encode();
+                    prefix_delta[0] = batch.deltas[0];
+                    prefix_delta[0].payload = &prefix_bytes;
+                    accepted.deltas = &prefix_delta;
+                    break;
+                }
+            };
+            try self.writeConsumerBatch(accepted);
             try self.fault(.before_consumer_input_commit);
-            try self.commitConsumerClock(batch);
+            try self.commitConsumerClock(accepted);
+            progress.checkpoint = checkpoint;
+            progress.pages += 1;
         }
     };
 }

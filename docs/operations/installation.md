@@ -57,7 +57,7 @@ fail2zig: error: staging directory is not owned by root: /home/alice; unset TMPD
 
 `--version` and `FAIL2ZIG_VERSION` take a tag of the form `vMAJOR.MINOR.PATCH`,
 the form every release is published under. You can leave out the leading `v`:
-`0.4.13` installs `v0.4.13`. The tag that the GitHub API returns for `latest`
+`0.4.14` installs `v0.4.14`. The tag that the GitHub API returns for `latest`
 must have the same form. Any other tag stops the installer before it downloads
 release files:
 
@@ -160,11 +160,11 @@ requires `journalctl`; iptables and ipset backends require their host tools.
 
 If the installer is unsuitable, download only the needed executable and support
 files from the same release, then verify each against `SHA256SUMS` before use. For
-v0.4.13 on x86_64:
+v0.4.14 on x86_64:
 
 ```bash
 set -euo pipefail
-VERSION=v0.4.13
+VERSION=v0.4.14
 ARCH=x86_64-linux-musl
 BASE="https://github.com/ul0gic/fail2zig/releases/download/${VERSION}"
 for file in \

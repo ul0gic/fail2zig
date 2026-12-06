@@ -64,7 +64,7 @@ pub fn Methods(comptime Manager: type) type {
             if (try self.retirementObservationTurn(false)) |outcome| return outcome;
             const index = self.findLive(request.token.scope_key) orelse return error.StaleEffect;
             const entry = self.live[index];
-            if (!std.meta.eql(entry.token(), request.token) or entry.status != .dispatched) {
+            if (!std.meta.eql(entry.token(self.installation.id), request.token) or entry.status != .dispatched) {
                 self.cached_epoch = null;
                 return .progress;
             }
@@ -73,7 +73,7 @@ pub fn Methods(comptime Manager: type) type {
             const pre = self.store.effect_publication_epoch;
             {
                 errdefer self.writeFailed(pre);
-                _ = self.store.settleJailRetirementReconciliation(request, held.start_us, .{ .installation = entry.installation.id, .scope_key = entry.scope_key, .fingerprint = held.snapshot.fingerprint, .observed_us = held.end_us, .qualification = .complete_owned, .state = if (self.matched[index]) entry.desired else null }, try self.clock()) catch |failure| {
+                _ = self.store.settleJailRetirementReconciliation(request, held.start_us, .{ .installation = self.installation.id, .scope_key = entry.scope_key, .fingerprint = held.snapshot.fingerprint, .observed_us = held.end_us, .qualification = .complete_owned, .state = if (self.matched[index]) entry.desired else null }, try self.clock()) catch |failure| {
                     if (failure == error.EffectExpired) {
                         self.dropInventory();
                         return .progress;
@@ -107,7 +107,7 @@ pub fn Methods(comptime Manager: type) type {
                 if (owner.lease != .absent) return error.StaleEffect;
                 const entry = try self.store.readEffect(key, self.installation) orelse return error.InvalidEffect;
                 const index = self.findLive(key) orelse return error.StaleEffect;
-                if (!std.meta.eql(entry.token(), self.live[index].token())) return error.StaleEffect;
+                if (!std.meta.eql(entry.token(self.installation.id), self.live[index].token(self.installation.id))) return error.StaleEffect;
                 try self.store.commitTransaction();
                 return .{ .index = index, .entry = entry };
             }
@@ -136,10 +136,10 @@ pub fn Methods(comptime Manager: type) type {
                         const pre = self.store.effect_publication_epoch;
                         errdefer self.writeFailed(pre);
                         _ = try self.store.settleOutcome(
-                            entry.token(),
+                            entry.token(self.installation.id),
                             held.start_us,
                             .{
-                                .installation = entry.installation.id,
+                                .installation = self.installation.id,
                                 .scope_key = entry.scope_key,
                                 .fingerprint = held.snapshot.fingerprint,
                                 .observed_us = held.end_us,
@@ -148,7 +148,7 @@ pub fn Methods(comptime Manager: type) type {
                             },
                             try self.clock(),
                         );
-                        if (std.meta.eql(entry.token(), self.live[scope.index].token())) self.markers[scope.index] = null;
+                        if (std.meta.eql(entry.token(self.installation.id), self.live[scope.index].token(self.installation.id))) self.markers[scope.index] = null;
                         return .progress;
                     }
                 }
@@ -160,7 +160,7 @@ pub fn Methods(comptime Manager: type) type {
                     budget += cost;
                     if (withdraw_count == withdrawals.len) break;
                 } else if (entry.status != .absent or self.markers[scope.index] != null) {
-                    settlements[settle_count] = entry.token();
+                    settlements[settle_count] = entry.token(self.installation.id);
                     settle_count += 1;
                     if (settle_count == settlements.len) break;
                 }
@@ -171,7 +171,7 @@ pub fn Methods(comptime Manager: type) type {
                 errdefer self.writeFailed(pre);
                 _ = try self.store.settleExpired(settlements[0..settle_count], held.snapshot.fingerprint, held.end_us, try self.clock());
                 for (settlements[0..settle_count]) |token_value| if (self.findLive(token_value.scope_key)) |index| {
-                    if (std.meta.eql(self.live[index].token(), token_value)) self.markers[index] = null;
+                    if (std.meta.eql(self.live[index].token(self.installation.id), token_value)) self.markers[index] = null;
                 };
                 return .progress;
             }

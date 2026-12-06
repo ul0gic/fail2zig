@@ -18,6 +18,7 @@ const effect_history = @import("../effect/effect_history.zig");
 const application_history = @import("../effect/application_history.zig");
 const action_outcome = @import("../effect/action_outcome.zig");
 const budget = @import("budget.zig");
+const retry_details = @import("retry_details.zig");
 pub const latest_schema: i64 = 29;
 pub const load_repair_schema: i64 = 24;
 pub const load_repair = @import("load_repair_migration.zig");
@@ -143,12 +144,19 @@ pub const Error = application_history.Error || action_outcome.Error || retry.Err
     IgnoreCapacity,
     InvalidIgnoreEntry,
     ReserveBackpressure,
+    RetryInFreshTransaction,
     MaintenanceWorkExhausted,
     LiveOwnerCounterInvalid,
     CustomLegacyProofRequired,
     CustomLegacyIdentityMismatch,
     StorageCapacity,
 };
+
+pub fn recordRefusal(cause: Error, has_prefix: bool) Error {
+    // Why: Retrying the first record with the same allowance would repeat its refusal.
+    if (cause == error.RetryInFreshTransaction and !has_prefix) return error.ReserveBackpressure;
+    return cause;
+}
 
 pub const OpenStage = enum {
     path_validation,
@@ -416,7 +424,11 @@ pub const Store = struct {
     reclaim_turn: bool = false,
     prune_batch: u8 = attribution_batch,
     prune_after: ?effects.Hash = null,
-    retry_detail_rest: u8 = 0,
+    retry_detail_walk: retry_details.Walk = .{},
+    retry_detail_releases: retry_details.Releases = .{},
+    retry_detail_budget: retry_details.Budget = .{},
+    retry_detail_outer: ?retry_details.Releases.Mark = null,
+    retry_detail_startup: retry_details.Releases.Mark = .{},
     maintenance_operation: ?@import("../platform/storage_health.zig").MaintenanceOperation = null,
     history_overload_notice_us: ?i64 = null,
     escalation_jitter_context: ?*anyopaque = null,
@@ -516,6 +528,8 @@ pub const Store = struct {
             try self.exec("BEGIN IMMEDIATE;");
         }
         self.admission = class;
+        self.retry_detail_outer = self.retry_detail_releases.mark();
+        self.retry_detail_budget = .{};
         self.retry_admission_work_left = 256;
         if (comptime build_options.diag) self.diagMarkChanges();
         self.row_tallies = .{};
@@ -537,6 +551,7 @@ pub const Store = struct {
         };
         if (comptime build_options.diag) self.diagCommitted();
         self.startup_admission = false;
+        self.retry_detail_outer = null;
         const changed = self.startup_rebind_effects_changed;
         self.startup_rebind_effects_changed = false;
         if (changed) {
@@ -563,6 +578,7 @@ pub const Store = struct {
         self.retry_admission_work_left = 256;
         self.row_tallies = .{};
         try self.exec("SAVEPOINT native_startup_operation;");
+        self.retry_detail_startup = self.retry_detail_releases.mark();
         self.startup_operation = true;
         self.noted_count = 0;
         self.noted_ambiguous = false;
@@ -583,12 +599,18 @@ pub const Store = struct {
         if (!self.startup_admission) {
             try self.assertIntake();
             try self.exec("COMMIT;");
+            self.retry_detail_outer = null;
             if (comptime build_options.diag) self.diagCommitted();
             return;
         }
         if (!self.startup_operation or self.api.get_autocommit(self.db) != 0) return error.DatabaseFailure;
         try self.exec("RELEASE native_startup_operation;");
         self.startup_operation = false;
+    }
+
+    // Holds: A record transaction publishes only the owner changes left after savepoint rollback.
+    pub fn commitRecordTransaction(self: *Store) Error!void {
+        return self.commitEffectTransaction(self.noted_count != 0);
     }
 
     // Holds: Effect views are invalidated before COMMIT and never restored here, so a failed COMMIT leaves them invalid.
@@ -884,25 +906,29 @@ pub const Store = struct {
     pub const confirmedEffectPage = HistoryMethods.confirmedEffectPage;
     pub const retainedMatchesForEventsTx = HistoryMethods.retainedMatchesForEventsTx;
     pub const retainedMatchesForOwnersTx = HistoryMethods.retainedMatchesForOwnersTx;
-    pub const historyEventEligible = HistoryMethods.historyEventEligible;
     pub const resetHistory = HistoryMethods.resetHistory;
     pub const validateConfirmedEffectPage = HistoryMethods.validateConfirmedEffectPage;
     pub const canonicalHistoryManifest = HistoryMethods.canonicalHistoryManifest;
     pub const bootstrapConfirmedHistory = HistoryMethods.bootstrapConfirmedHistory;
     pub const max_history_commit_pages = HistoryMethods.max_history_commit_pages;
     pub const HistoryCommit = HistoryMethods.HistoryCommit;
+    pub const HistoryProgress = HistoryMethods.HistoryProgress;
     pub const commitConfirmedHistory = HistoryMethods.commitConfirmedHistory;
     pub const commitConfirmedHistoryGroup = HistoryMethods.commitConfirmedHistoryGroup;
 
     const HistoryRetentionMethods = @import("history_retention.zig").Methods(@This());
-    pub const pruneRetryDecisionDetailsTx = HistoryRetentionMethods.pruneRetryDecisionDetailsTx;
-    pub const pruneRetryDecisionDetailsOne = HistoryRetentionMethods.pruneRetryDecisionDetailsOne;
+    const RetryDetailMethods = retry_details.Methods(@This());
+    pub const noteRetryDetailRelease = RetryDetailMethods.noteRetryDetailRelease;
+    pub const reserveRetryDetailTx = RetryDetailMethods.reserveRetryDetailTx;
+    pub const reclaimRetryDetails = RetryDetailMethods.reclaimRetryDetails;
     pub const JailRetentionLimit = HistoryRetentionMethods.JailRetentionLimit;
     pub const RetentionUpdate = HistoryRetentionMethods.RetentionUpdate;
     pub const RetentionPolicy = HistoryRetentionMethods.RetentionPolicy;
     pub const RetentionOutcome = HistoryRetentionMethods.RetentionOutcome;
     pub const history_overload_events = HistoryRetentionMethods.history_overload_events;
+    pub const readRetentionPolicy = HistoryRetentionMethods.readRetentionPolicy;
     pub const effectiveHistoryLimitTx = HistoryRetentionMethods.effectiveHistoryLimitTx;
+    pub const historyLimitForJailTx = HistoryRetentionMethods.historyLimitForJailTx;
     pub const applyRetentionPolicyTx = HistoryRetentionMethods.applyRetentionPolicyTx;
     pub const setRetentionPolicies = HistoryRetentionMethods.setRetentionPolicies;
     pub const setRetentionPolicy = HistoryRetentionMethods.setRetentionPolicy;
@@ -1131,7 +1157,6 @@ pub const Store = struct {
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
 
     const RecordCommitMethods = @import("record_commit.zig").Methods(@This());
-    pub const RecordStep = RecordCommitMethods.RecordStep;
     pub const commitRecord = RecordCommitMethods.commitRecord;
     pub const validateRecord = RecordCommitMethods.validateRecord;
     pub const commitRecordStep = RecordCommitMethods.commitRecordStep;
@@ -1191,6 +1216,12 @@ pub const Store = struct {
         return failure == error.Interrupted and !self.reopen_required and self.api.get_autocommit(self.db) != 0;
     }
     pub fn rollback(self: *Store) void {
+        if (self.startup_admission and self.startup_operation) {
+            self.retry_detail_releases.restore(self.retry_detail_startup);
+        } else if (self.retry_detail_outer) |saved| {
+            self.retry_detail_releases.restore(saved);
+            self.retry_detail_outer = null;
+        }
         self.work_remaining = 1000;
         self.row_tallies = .{};
         self.admission = .obligation;

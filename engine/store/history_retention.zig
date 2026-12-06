@@ -17,58 +17,6 @@ const latest_schema = store.latest_schema;
 pub fn Methods(comptime Store: type) type {
     return struct {
         const HistoryRetention = Store.HistoryRetention;
-        pub fn pruneRetryDecisionDetailsTx(self: *Store) Error!usize {
-            // Why: This scan may cover the whole retained table before finding no eligible row, so it runs with 5000 callbacks, not 1000.
-            const prior_work = self.work_remaining;
-            if (self.runtime_limits) self.work_remaining = 5000;
-            defer {
-                if (self.runtime_limits) self.work_remaining = prior_work;
-            }
-            const query: [:0]const u8 = if (self.schema_version >= 21)
-                "SELECT d.rowid,length(CAST(d.jail AS BLOB))+length(CAST(d.source AS BLOB))+length(CAST(d.occurrence AS BLOB))+length(d.subject)+coalesce(length(d.effect_decision_id),0)+coalesce(length(CAST(d.evidence AS BLOB)),0)+24 FROM retry_decision_details d WHERE d.effect_decision_id IS NULL OR (NOT EXISTS(SELECT 1 FROM effect_owners o WHERE o.jail=d.jail AND o.decision_id=d.effect_decision_id) AND NOT EXISTS(SELECT 1 FROM confirmed_effect_events e WHERE e.jail=d.jail AND e.decision_id=d.effect_decision_id) AND NOT EXISTS(SELECT 1 FROM action_targets a WHERE a.action_id=d.effect_decision_id AND a.status IN(1,2,5))) ORDER BY d.rowid LIMIT 32;"
-            else
-                "SELECT d.rowid,length(CAST(d.jail AS BLOB))+length(CAST(d.source AS BLOB))+length(CAST(d.occurrence AS BLOB))+length(d.subject)+coalesce(length(d.effect_decision_id),0)+coalesce(length(CAST(d.evidence AS BLOB)),0)+24 FROM retry_decision_details d WHERE d.effect_decision_id IS NULL OR (NOT EXISTS(SELECT 1 FROM effect_owners o WHERE o.jail=d.jail AND o.decision_id=d.effect_decision_id) AND NOT EXISTS(SELECT 1 FROM confirmed_effect_events e WHERE e.jail=d.jail AND e.decision_id=d.effect_decision_id)) ORDER BY d.rowid LIMIT 32;";
-            var ids: [32]i64 = undefined;
-            var count: usize = 0;
-            var bytes: usize = 0;
-            {
-                var rows = try self.statement(query);
-                defer rows.deinit();
-                while (try rows.row()) {
-                    const id = try rows.signed(0);
-                    const row_bytes = try rows.signed(1);
-                    if (id <= 0 or row_bytes <= 0) return error.InvalidApplicationHistoryRow;
-                    const size = std.math.cast(usize, row_bytes) orelse return error.StorageLimit;
-                    if (size > 2 * 1024 * 1024) return error.StorageLimit;
-                    if (size > 2 * 1024 * 1024 - bytes) break;
-                    ids[count] = id;
-                    count += 1;
-                    bytes += size;
-                }
-            }
-            if (count == 0) return 0;
-            self.deletedRows(.retry_decision_details);
-            var remove = try self.statement("DELETE FROM retry_decision_details WHERE rowid=?1;");
-            defer remove.deinit();
-            for (ids[0..count]) |id| {
-                try remove.int(1, id);
-                try remove.done();
-                if (self.api.changes(self.db) != 1) return error.InvalidApplicationHistoryRow;
-                try remove.reset();
-            }
-            try self.fault(.after_retry_detail_prune);
-            return count;
-        }
-
-        pub fn pruneRetryDecisionDetailsOne(self: *Store) Error!bool {
-            if (self.schema_version < 17) return false;
-            try self.beginWrite();
-            errdefer self.rollback();
-            const deleted = try self.pruneRetryDecisionDetailsTx();
-            try self.commitTransaction();
-            return deleted != 0;
-        }
-
         pub const JailRetentionLimit = struct { jail: []const u8, max_matches: ?u16 };
         pub const RetentionUpdate = struct { global_max_matches: u16, jails: []const JailRetentionLimit };
         pub const RetentionPolicy = struct { generation: i64, max_matches: i64, published: bool, sweep_cursor: i64, retry_cursor: ?i64 = null, subject_cursor: ?i64 = null };
@@ -79,7 +27,7 @@ pub fn Methods(comptime Store: type) type {
         pub const history_overload_events: i64 = @divTrunc(effects.max_confirmed_events * 9, 10);
         const overload_notice_us: i64 = 60 * 1_000_000;
 
-        fn readRetentionPolicy(self: *Store) Error!RetentionPolicy {
+        pub fn readRetentionPolicy(self: *Store) Error!RetentionPolicy {
             var row = try self.statement(if (self.schema_version >= 27)
                 "SELECT generation,max_matches,state,sweep_cursor,retry_evidence_sweep_cursor,history_subject_sweep_cursor FROM retention_policy WHERE id=1;"
             else
@@ -100,12 +48,15 @@ pub fn Methods(comptime Store: type) type {
         }
 
         pub fn effectiveHistoryLimitTx(self: *Store, jail: []const u8) Error!u16 {
-            _ = detection.Name.init(jail) catch return error.InvalidApplicationHistoryQuery;
-            const policy = try readRetentionPolicy(self);
+            const name = detection.Name.init(jail) catch return error.InvalidApplicationHistoryQuery;
+            return historyLimitForJailTx(self, &name, try readRetentionPolicy(self));
+        }
+
+        pub fn historyLimitForJailTx(self: *Store, jail: *const detection.Name, policy: RetentionPolicy) Error!u16 {
             if (self.schema_version < 27) return @intCast(policy.max_matches);
             var row = try self.statement("SELECT max_matches FROM history_jail_limits WHERE jail=?1;");
             defer row.deinit();
-            try row.text(1, jail);
+            try row.text(1, jail.slice());
             const override = if (try row.row()) try row.optionalSigned(0) else null;
             if (override) |value| if (value < 0 or value > 1024) return error.InvalidApplicationHistoryRow;
             return @intCast(@min(policy.max_matches, override orelse policy.max_matches));
@@ -189,27 +140,22 @@ pub fn Methods(comptime Store: type) type {
             return true;
         }
 
-        pub fn retainDetailDeferredTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64) Error!void {
-            try accountRetainedDetailTx(self, family, subject, bytes, sequence, false);
-        }
-        pub fn refreshRetainedSubjectTx(self: *Store, subject: detection.Subject) Error!void {
-            const policy = try readRetentionPolicy(self);
-            switch (subject) {
-                .v4 => |value| try updateCandidateTx(self, 4, &value, policy),
-                .v6 => |value| try updateCandidateTx(self, 6, &value, policy),
-            }
-        }
-        fn accountRetainedDetailTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64, local: bool) Error!void {
-            const policy = try readRetentionPolicy(self);
+        // Holds: The write transaction refreshes each touched subject's candidate before committing its new totals.
+        pub fn retainDetailDeferredTx(self: *Store, family: i64, subject: []const u8, bytes: ?i64, sequence: i64, policy_generation: i64) Error!void {
             var row = try self.statement("INSERT INTO retained_subject_summaries(family,subject,detail_count,evidence_bytes,earliest_sequence,earliest_evidence_sequence,evaluated_generation,candidate_sequence) VALUES(?1,?2,1,coalesce(?3,0),?4,CASE WHEN ?3 IS NOT NULL THEN ?4 END,?5,NULL) ON CONFLICT(family,subject) DO UPDATE SET detail_count=detail_count+1,evidence_bytes=evidence_bytes+excluded.evidence_bytes,earliest_sequence=min(earliest_sequence,excluded.earliest_sequence),earliest_evidence_sequence=CASE WHEN earliest_evidence_sequence IS NULL THEN excluded.earliest_evidence_sequence WHEN excluded.earliest_evidence_sequence IS NULL THEN earliest_evidence_sequence ELSE min(earliest_evidence_sequence,excluded.earliest_evidence_sequence) END;");
             defer row.deinit();
             try row.int(1, family);
             try row.blob(2, subject);
             if (bytes) |value| try row.int(3, value) else try self.check(self.api.bind_null(row.ptr, 3));
             try row.int(4, sequence);
-            try row.int(5, policy.generation);
+            try row.int(5, policy_generation);
             try row.done();
-            if (local) try updateCandidateTx(self, family, subject, policy) else try updateGlobalCandidateTx(self, family, subject, policy);
+        }
+        pub fn refreshRetainedSubjectTx(self: *Store, subject: detection.Subject, policy: RetentionPolicy) Error!void {
+            switch (subject) {
+                .v4 => |value| try updateCandidateTx(self, 4, &value, policy),
+                .v6 => |value| try updateCandidateTx(self, 6, &value, policy),
+            }
         }
         fn updateGlobalCandidateTx(self: *Store, family: i64, subject: []const u8, policy: RetentionPolicy) Error!void {
             var row = try self.statement("UPDATE retained_subject_summaries SET candidate_sequence=CASE WHEN detail_count>?3 THEN earliest_sequence WHEN evidence_bytes>" ++ retained_evidence_limit ++ " THEN earliest_evidence_sequence END,evaluated_generation=?4 WHERE family=?1 AND subject=?2;");
@@ -480,12 +426,13 @@ pub fn Methods(comptime Store: type) type {
                     break :blk from;
                 };
                 const over = events >= history_overload_events;
-                var candidate = try self.statement("SELECT e.event_id,e.confirmed_us,EXISTS(SELECT 1 FROM effect_intents p INDEXED BY effect_intents_pending WHERE p.scope_key=e.scope_key AND p.status IN(1,2)),EXISTS(SELECT 1 FROM action_targets a WHERE a.action_id=e.decision_id AND a.scope_key=e.scope_key AND a.jail=e.jail AND a.status IN(1,2,5)) FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence=?1;");
+                var candidate = try self.statement("SELECT e.event_id,e.confirmed_us,EXISTS(SELECT 1 FROM effect_intents p INDEXED BY effect_intents_pending WHERE p.scope_key=e.scope_key AND p.status IN(1,2)),EXISTS(SELECT 1 FROM action_targets a WHERE a.action_id=e.decision_id AND a.scope_key=e.scope_key AND a.jail=e.jail AND a.status IN(1,2,5)),e.decision_id FROM confirmed_history_sequence s JOIN confirmed_effect_events e ON e.event_id=s.event_id WHERE s.sequence=?1;");
                 defer candidate.deinit();
                 try candidate.int(1, retained_from);
                 if (!try candidate.row()) return error.HistoryGap;
                 const event_id = try Store.effectBlob(&candidate, 0, 32);
                 if ((!over and try candidate.signed(1) > cutoff) or try candidate.signed(2) != 0 or try candidate.signed(3) != 0) break;
+                const decision_id = try Store.effectBlob(&candidate, 4, 32);
                 {
                     var detail = try self.statement("SELECT sequence,event_id,family,subject,evidence_bytes FROM confirmed_event_details WHERE event_id=?1;");
                     defer detail.deinit();
@@ -511,6 +458,7 @@ pub fn Methods(comptime Store: type) type {
                 try event.done();
                 self.deletedRows(.confirmed_effect_events);
                 if (self.api.changes(self.db) != 1) return error.HistoryGap;
+                self.noteRetryDetailRelease(decision_id);
                 try self.fault(.after_history_event_delete);
                 var stream = try self.statement("UPDATE confirmed_history_stream SET retained_from=?1,revision=revision+1 WHERE id=1 AND retained_from=?2;");
                 defer stream.deinit();
@@ -670,7 +618,7 @@ pub fn Methods(comptime Store: type) type {
                 const scope = try self.decodeStoredScope(&row, 11);
                 const host = effects.Scope.fromCanonical(scope.canonical) catch return error.InvalidApplicationHistoryRow;
                 if (!std.mem.eql(u8, &try host.key(installation), &try Store.effectBlob(&row, 12, 32))) return error.InvalidApplicationHistoryRow;
-                if (try self.effectiveHistoryLimitTx(jail.slice()) == 0 and sequence <= (fence orelse -1)) {
+                if (try historyLimitForJailTx(self, &jail, policy) == 0 and sequence <= (fence orelse -1)) {
                     try deleteRetainedDetailTx(self, detail, policy);
                     return null;
                 }
@@ -720,7 +668,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
                 self.insertedRows(.confirmed_event_details, 1);
             }
-            try accountRetainedDetailTx(self, recovered_family, recovered_subject[0..recovered_len], detail.bytes, sequence, false);
+            try retainDetailDeferredTx(self, recovered_family, recovered_subject[0..recovered_len], detail.bytes, sequence, policy.generation);
             detail.family = recovered_family;
             detail.subject = recovered_subject;
             detail.subject_len = recovered_len;

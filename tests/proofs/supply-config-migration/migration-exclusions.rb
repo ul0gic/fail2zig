@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a fail2ban migration never makes live an imported ban on an address the destination excludes, and lists every skip.
+# Does:  Checks excluded imports, the recorded skips and whether an activated import contributes a recidive count.
 # Holds: The source database, destination daemon and its firewall live in files and a network namespace the proof creates and deletes.
 
 require "securerandom"
@@ -63,16 +63,26 @@ Proof.run "CTL-099" do
     timestamp = "undated"
     ignoreip = ["#{ignored}"]
     logpath = ["#{logs}/auth.log"]
+    [jails.recidive]
+    filter = "recidive"
+    source = "internal"
+    maxretry = 1
+    bantime = "1h"
   TOML
 
   caps = %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH]
   daemon = ->(unit) { start_daemon unit, config, capabilities: caps, network: "NetworkNamespacePath=/run/netns/#{netns}" }
-  # Why: Migration runs as the account that owns the destination state, inside the namespace whose firewall it hands over.
+  # Why: The lab's fail2ban protects a different database. Give the private source its own process view and firewall.
   migrate = lambda do |*args|
-    command "nsenter", "--net=/run/netns/#{netns}", "setpriv", "--reuid=#{uid "fail2zig"}", "--regid=#{Etc.getgrnam("fail2zig").gid}",
-            "--clear-groups", executable, "migrate", *args, seconds: 60
+    command "nsenter", "--net=/run/netns/#{netns}", "unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL",
+            "setpriv", "--reuid=#{uid "fail2zig"}", "--regid=#{Etc.getgrnam("fail2zig").gid}", "--clear-groups", executable, "migrate", *args, seconds: 60
   end
   kernel_set = -> { command("ip", "netns", "exec", netns, "nft", "list", "ruleset").output }
+  cutover_report = lambda do |result|
+    line = result.output.lines.find { |text| text.start_with?("{") }
+    raise "migrate exit=#{result.status.exitstatus}: #{result.output.strip}" unless line
+    JSON.parse(line)
+  end
 
   on_exit { command "ip", "netns", "delete", netns }
   command "ip", "netns", "add", netns
@@ -81,25 +91,30 @@ Proof.run "CTL-099" do
   command "ip", "-n", netns, "addr", "add", "#{host_address}/24", "dev", "proof0"
   command "ip", "-n", netns, "link", "set", "proof0", "up"
 
-  daemon.call units[0]
-  command "systemctl", "stop", units[0]
+  require_success(daemon.call(units[0]), "initialize migration destination")
+  require_success(command("systemctl", "stop", units[0]), "stop private destination before staging")
 
   accepts "a plan is made from the fail2ban configuration and database" do
-    migrate.call "plan", "--source-dir", source, "--source-db", db, "--staging-dir", staging, "--out", plan,
+    migrate.call "plan", "--source-dir", source, "--source-db", db, "--runtime-socket", "#{source}/fail2ban.sock", "--staging-dir", staging, "--out", plan,
                  "--continuity", "reset-replay", "--replay-window", "600"
   end
 
   holds "accepted: cutover stages the destination while its daemon is stopped" do
     result = migrate.call "cutover", "--plan", plan, "--state-file", state, "--staging-dir", staging, "--backend", "nftables", "--socket", socket
-    @run_id = result.output[/run ([0-9a-f]{16,})/, 1]
-    [!@run_id.nil? && result.output.include?("staged"), result.output.lines.grep(/state|run /).first.to_s.strip[0, 120]]
+    report = cutover_report.call(result)
+    @run_id = report.fetch("run_id")
+    staged = result.status.exitstatus == 3 && @run_id.match?(/\A[0-9a-f]{64}\z/) && report.fetch("state") == "staged"
+    [staged, staged ? "exit=3, run=#{@run_id}, state=staged" : "exit=#{result.status.exitstatus}: #{result.output.strip}"]
   end
 
   holds "accepted: the resumed cutover activates the imported bans on the running daemon" do
-    daemon.call units[1]
+    require_success(daemon.call(units[1]), "start private destination for activation")
     result = migrate.call "cutover", "--plan", plan, "--state-file", state, "--staging-dir", staging, "--backend", "nftables",
                           "--socket", socket, "--run-id", @run_id.to_s
-    [result.output.include?("skipped_excluded"), result.output.lines.grep(/state|skipped_excluded/).map(&:strip).join(" | ")[0, 160]]
+    report = cutover_report.call(result)
+    skipped = report.fetch("skipped_excluded").fetch("total")
+    complete = result.success? && report.fetch("run_id") == @run_id && report.fetch("state") == "complete" && report.fetch("outcome") == "success" && skipped == 2
+    [complete, complete ? "exit=0, state=complete, skipped=#{skipped}" : "exit=#{result.status.exitstatus}: #{result.output.strip}"]
   end
 
   holds "accepted: the ordinary imported ban is live in the kernel" do
@@ -129,5 +144,31 @@ Proof.run "CTL-099" do
   holds "accepted: migration activation writes an audit line" do
     line = journal(units[1]).lines.grep(/audit: command="migrate activate"/).first.to_s.strip
     [!line.empty?, line.empty? ? "no audit line" : line[0, 120]]
+  end
+
+  holds "refused: a confirmed imported ban contributes a recidive count" do
+    native = "192.0.2.181"
+    history = -> { proof_json(fail2zig("--socket", socket, "--output", "json", "history", "--jail", "sshd"), "read source confirmations").fetch("items") }
+    imported = nil
+    wait_until(20, "confirmed imported SSH ban in history and in the kernel") do
+      imported = history.call.find { |event| event.fetch("scope").fetch("address") == attacker }
+      imported && kernel_set.call.include?(attacker)
+    end
+    # Why: A later detected ban proves recidive is active and its durable checkpoint has passed the import.
+    firewall_failures("#{logs}/auth.log", [native] * 5)
+    later = nil
+    past = nil
+    wait_until(20, "the committed history checkpoint to pass a later SSH detection") do
+      later = history.call.find { |event| event.fetch("scope").fetch("address") == native }
+      past = fixture_history_sequence(state)
+      later && later.fetch("sequence") > imported.fetch("sequence") && past >= later.fetch("sequence")
+    end
+    raise "unexpected migration run id" unless @run_id&.match?(/\A[0-9a-f]{64}\z/)
+    activated = fixture_sql(state, "SELECT count(*) FROM migration_activations WHERE run_id=x'#{@run_id}';").strip
+    counts = fixture_sql(state, "SELECT hex(subject),decisions FROM retry_states WHERE jail='recidive' ORDER BY subject;").strip
+    [activated == "1" && imported.fetch("origin") == "detection" && !imported.fetch("native_retry") &&
+     later.fetch("native_retry") && counts == "C00002B5|1",
+     "activated=#{activated}, import origin=#{imported.fetch('origin')} native_retry=#{imported.fetch('native_retry')}, " \
+     "later native_retry=#{later.fetch('native_retry')}, sequences=#{imported.fetch('sequence')}/#{later.fetch('sequence')}, checkpoint=#{past}, recidive rows=#{counts.inspect}"]
   end
 end

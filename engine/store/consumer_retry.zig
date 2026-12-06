@@ -10,7 +10,6 @@ const consumers = @import("../detect/consumer.zig");
 const detection = @import("../detect/detection_record.zig");
 const retry = @import("../detect/retry.zig");
 const effects = @import("../effect/effect.zig");
-const application_history = @import("../effect/application_history.zig");
 const effect_history = @import("../effect/effect_history.zig");
 const action_context = @import("../effect/action_context.zig");
 const action_outcome = @import("../effect/action_outcome.zig");
@@ -537,7 +536,7 @@ pub fn Methods(comptime Store: type) type {
                 self.deletedRows(.retry_states);
                 if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
                 try self.removeRetryProjectionRowTx(victim_jail.slice(), &subject);
-                try self.changeRetryJailSummaryTx(victim_jail.slice(), 0, 0);
+                try self.changeRetryJailSummaryTx(victim_jail.slice(), 0, 0, true);
                 try self.retry_evictions.note(jail, now_us);
                 return .{ .evicted = subject, .last_processed_us = last_processed_us };
             }
@@ -652,10 +651,10 @@ pub fn Methods(comptime Store: type) type {
             try row.done();
             if (new_row) self.insertedRows(.retry_states, 1);
             try self.syncRetryProjectionRowTx(record.jail, &subject);
-            try self.changeRetryJailSummaryTx(record.jail, if (previous) |prior| prior.decisions else 0, next.state.decisions);
+            const prior_lease: retry.Lease = if (previous) |prior| prior.lease else .absent;
+            try self.changeRetryJailSummaryTx(record.jail, if (previous) |prior| prior.decisions else 0, next.state.decisions, !prior_lease.eql(next.state.lease));
             try self.fault(.after_retry_state);
             if (next.decision) |decision| {
-                var effect_identity: ?effects.Hash = null;
                 const context = prepared_context orelse return error.InvalidActionContext;
                 var decision_row = try self.statement(if (self.schema_version >= 16)
                     "INSERT INTO retry_decisions(jail,family,subject,source,occurrence,decided_us,lease_kind,deadline_us,ordinal,enforce) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);"
@@ -693,63 +692,53 @@ pub fn Methods(comptime Store: type) type {
                     try selected.done();
                 }
                 try self.fault(.after_retry_decision);
-                if (decision.enforce) {
-                    if (self.schema_version < 11) return error.EffectStorageRequired;
-                    const clock = record.effects_clock orelse return error.InstallationRequired;
-                    const effect_now = try self.effectClock(clock);
-                    const installation = try self.readInstallation() orelse return error.InstallationRequired;
-                    const scope = try context.legacyEffectScope();
-                    const key = try scope.key(installation);
-                    var owners: [effects.max_page]effects.Owner = undefined;
-                    const count = try self.readOwners(key, &owners);
-                    var effect_revision: u64 = 0;
-                    var kept_existing = false;
-                    for (owners[0..count]) |owner| if (std.mem.eql(u8, owner.jail.slice(), record.jail)) {
-                        effect_revision = owner.revision;
-                        kept_existing = owner.lease.live(effect_now);
-                    };
-                    const identity = if (self.schema_version >= 12)
-                        effects.hashParts("fail2zig-native-effect-decision-v2", &.{ record.jail, record.source, record.occurrence, &admission.generation, &key })
-                    else
-                        effects.hashParts("fail2zig-native-effect-decision-v1", &.{ record.jail, record.source, record.occurrence, &admission.generation });
-                    effect_identity = identity;
-                    if (!kept_existing) {
-                        const targets: i64 = if (self.schema_version >= 21) @intCast(action_outcome.max_targets_per_action) else 0;
-                        _ = try self.setOwnerReservedTx(
-                            .{
-                                .scope = scope,
-                                .jail = record.jail,
-                                .generation = admission.generation,
-                                .decision_id = identity,
-                                .expected_revision = effect_revision,
-                                .lease = decision.lease,
-                                .decided_us = decision.decided_us,
-                            },
-                            effect_now,
-                            targets,
-                        );
-                        if (self.schema_version >= 21) try self.prepareActionTargetsTx(.{ .action_id = identity, .scope_key = key, .jail = record.jail }, effect_now);
-                    }
+                if (!decision.enforce) return;
+                if (self.schema_version < 11) return error.EffectStorageRequired;
+                const clock = record.effects_clock orelse return error.InstallationRequired;
+                const effect_now = try self.effectClock(clock);
+                const installation = try self.readInstallation() orelse return error.InstallationRequired;
+                const scope = try context.legacyEffectScope();
+                const key = try scope.key(installation);
+                var owners: [effects.max_page]effects.Owner = undefined;
+                const count = try self.readOwners(key, &owners);
+                var owner_revision: u64 = 0;
+                for (owners[0..count]) |owner| {
+                    if (!std.mem.eql(u8, owner.jail.slice(), record.jail)) continue;
+                    if (owner.lease.live(effect_now)) return;
+                    owner_revision = owner.revision;
+                    break;
                 }
-                if (self.schema_version >= 17) {
-                    if (try self.tableRows(.retry_decision_details) >= application_history.max_details) {
-                        if (try self.pruneRetryDecisionDetailsTx() == 0) return error.HistoryCapacity;
-                    }
-                    var detail = try self.statement("INSERT INTO retry_decision_details(jail,family,subject,source,occurrence,ordinal,decided_us,effect_decision_id,evidence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9);");
-                    defer detail.deinit();
-                    try detail.text(1, record.jail);
-                    try bindSubject(&detail, &subject);
-                    try detail.text(4, record.source);
-                    try detail.text(5, record.occurrence);
-                    try detail.int(6, @intCast(decision.ordinal));
-                    try detail.int(7, decision.decided_us);
-                    if (effect_identity) |identity| try detail.blob(8, &identity);
-                    if (self.schema_version < 27 or try self.effectiveHistoryLimitTx(record.jail) != 0) {
-                        if (record.retry_evidence.text) |evidence| try detail.text(9, evidence);
-                    }
-                    try detail.done();
-                    self.insertedRows(.retry_decision_details, 1);
+                const identity = if (self.schema_version >= 12)
+                    effects.hashParts("fail2zig-native-effect-decision-v2", &.{ record.jail, record.source, record.occurrence, &admission.generation, &key })
+                else
+                    effects.hashParts("fail2zig-native-effect-decision-v1", &.{ record.jail, record.source, record.occurrence, &admission.generation });
+                const targets: i64 = if (self.schema_version >= 21) @intCast(action_outcome.max_targets_per_action) else 0;
+                const written = try self.setOwnerReservedTx(.{
+                    .scope = scope,
+                    .jail = record.jail,
+                    .generation = admission.generation,
+                    .decision_id = identity,
+                    .expected_revision = owner_revision,
+                    .lease = decision.lease,
+                    .decided_us = decision.decided_us,
+                }, effect_now, targets);
+                if (self.schema_version >= 21) try self.prepareActionTargetsTx(.{ .action_id = identity, .scope_key = key, .jail = record.jail }, effect_now);
+                if (self.schema_version < 17) return;
+                try self.reserveRetryDetailTx(written.released_decision);
+                var detail = try self.statement("INSERT INTO retry_decision_details(jail,family,subject,source,occurrence,ordinal,decided_us,effect_decision_id,evidence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9);");
+                defer detail.deinit();
+                try detail.text(1, record.jail);
+                try bindSubject(&detail, &subject);
+                try detail.text(4, record.source);
+                try detail.text(5, record.occurrence);
+                try detail.int(6, @intCast(decision.ordinal));
+                try detail.int(7, decision.decided_us);
+                try detail.blob(8, &identity);
+                if (record.retry_evidence.text) |evidence| {
+                    if (self.schema_version < 27 or try self.effectiveHistoryLimitTx(record.jail) != 0) try detail.text(9, evidence);
                 }
+                try detail.done();
+                self.insertedRows(.retry_decision_details, 1);
             }
         }
     };

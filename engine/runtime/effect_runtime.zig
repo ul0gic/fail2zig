@@ -128,6 +128,8 @@ pub const Manager = struct {
     staged_epoch: u64 = 0,
     staged_data_version: i64 = 0,
     cached_epoch: ?u64 = null,
+    // Does:  Holds the earliest finite lease end among the live view's unfinished effects, fixed when that view is published.
+    next_expiry_us: ?i64 = null,
     view_authority: ViewAuthority = .none,
     staged_authority: ViewAuthority = .none,
     cursor: usize = 0,
@@ -379,9 +381,7 @@ pub const Manager = struct {
         } };
     }
     pub fn presentIn(held: *const Inventory, entry: effect.Entry) !bool {
-        const found = try held.snapshot.find(entry.scope.canonical) orelse return false;
-        const installed = held.snapshot.entries[found];
-        return installed.scope == null or (installed.effect_id != null and std.mem.eql(u8, &installed.effect_id.?, &entry.scope_key));
+        return try held.snapshot.claim(entry.scope.canonical, entry.scope_key) == .owned;
     }
     pub fn waitDue(self: *Manager) u64 {
         const base = self.monotonic(self.monotonic_context) orelse 0;
@@ -555,7 +555,7 @@ pub const Manager = struct {
                         continue;
                     }
                     if (settle_count < settle_tokens.len) {
-                        settle_tokens[settle_count] = entry.token();
+                        settle_tokens[settle_count] = entry.token(self.installation.id);
                         settle_count += 1;
                     }
                     settle_ready += 1;
@@ -651,7 +651,11 @@ pub const Manager = struct {
         if (live_pick) |index| {
             self.live_selections +|= 1;
             self.status.ready = false;
-            if (live_pending > 1) if (try self.installPending(bindings, sampled, install_indices[0..install_count], stale_indices[0..stale_count])) |outcome| return outcome;
+            // Why: A previously applied mismatch needs dated evidence, and an older scoped install must keep its turn.
+            const single_install = install_count == 1 and install_indices[0] == index and
+                self.events_healthy and self.live[index].status == .pending and !self.matched[index];
+            if (install_count > 1 or single_install)
+                return self.installPending(bindings, sampled, install_indices[0..install_count], stale_indices[0..stale_count]);
             self.cursor = index;
             return .progress;
         }
