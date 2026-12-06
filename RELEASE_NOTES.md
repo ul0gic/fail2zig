@@ -1,3 +1,72 @@
+# fail2zig v0.4.14
+
+Version 0.4.14 lowers the daemon's memory and CPU use, fixes a recidive jail
+that missed bans when matched lines were not kept, and lets a custom rule read a
+JSON record of up to 16 fields. The state format is unchanged from 0.4.10. Every
+change is described in the [changelog](CHANGELOG.md).
+
+## Changes
+
+- Count a ban for recidive when matched lines are not kept. With
+  `history_max_matches = 0`, a ban confirmed by another jail was not counted as
+  an attempt, so recidive never banned the repeat offender. The source jail's
+  own ban was still enforced.
+- Allow 16 fields in a JSON rule record. The limit was eight.
+  ([#75](https://github.com/ul0gic/fail2zig/discussions/75))
+- Use less memory. On the lab host with 5,000 bans, resident memory at the start
+  of a two-minute run was 104,732 KiB instead of 141,120 KiB with v0.4.13.
+- Do less work for each ban. A single nftables ban is confirmed by the kernel's
+  acknowledgement, as a batch already was, and the worker acts on a stored
+  detection without waiting for its next timer. Over the same run, at five
+  detections a second, the daemon used 26.9 seconds of CPU instead of 32.9.
+- Reserve less memory for a `list` page: working memory for one jail's
+  configured bans at a time, not every jail's.
+- Name flags that exist in the `list` size errors: `--jail` and `--origin`.
+- Decode kernel replies without relying on buffer alignment. A debug build
+  could stop at start while it probed the firewall; no release build was seen to
+  fail.
+
+## Upgrade and compatibility
+
+No store schema step was added in this release. A state from v0.4.10 to v0.4.13
+is at schema 29 and is opened as it is: no upgrade step, no backup and no extra
+time at the first start. Older states take the steps in the
+[upgrade guide](docs/guides/upgrading.md). v0.4.7 remains the minimum supported
+upgrade source.
+
+To return to v0.4.13, v0.4.12, v0.4.11 or v0.4.10, stop the daemon, reinstall
+the older executable and start it. All five releases use schema 29, so no backup
+is needed.
+
+## Known limitations
+
+- The limitations listed for v0.4.13 still apply.
+
+## Verification scope
+
+The contract tests for the command line, configuration, daemon lifecycle and
+operations run in CI against the x86_64 executable, and the release workflow
+runs them against the bytes it publishes before it creates the release.
+
+Eight control proofs that cover the changed code (CTL-001, CTL-009, CTL-022,
+CTL-025, CTL-063, CTL-065, CTL-099 and CTL-110 in the
+[control register](docs/security/control-register.md)) passed on a Debian 13
+x86_64 lab host on 2026-12-05 and 2026-12-06, against builds of this release
+made during its development.
+
+The memory and CPU figures are one two-minute run each on that host, on a state
+with 5,000 bans, with diagnostic builds of v0.4.13 and of this release.
+
+The AArch64 executable is cross-built and statically checked. It is not run.
+
+The upgrade from v0.4.13 ran on the Debian 13 x86_64 lab host on 2026-12-06
+with an x86_64 build of this release, once with the default paths and once with
+paths set through a systemd override. In both runs every kind of record (live
+and configured bans, history with matched lines, ignore entries, jail states,
+source positions and kernel scopes) was unchanged across the upgrade and a
+restart, pending failures carried over, and a new ban and unban reached the
+kernel.
+
 # fail2zig v0.4.13
 
 Version 0.4.13 fixes the problems a threat model review of 0.4.12 found, and
