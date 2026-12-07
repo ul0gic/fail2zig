@@ -1,283 +1,136 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Rebuilds and patches the Manager's view of stored effects page by page, checking each owner's binding and lease.
-// Holds: A rebuild is discarded and restarted when the store's publication epoch moves while its pages are read.
+// Does:  Keeps the runtime's rows level with the store's active evidence: a paged reload, or a re-read of the scopes commits named.
+// Holds: The view is current only once every scope a commit up to cached_epoch changed has been read after that commit.
 
 const std = @import("std");
 const durable = @import("../store/store.zig");
-const effect = @import("../effect/effect.zig");
-const Binding = @import("effect_runtime.zig").Binding;
-const Step = @import("effect_runtime.zig").Step;
-const ViewAuthority = @import("effect_runtime.zig").ViewAuthority;
-const Marker = @import("effect_runtime.zig").Marker;
+const ban_records = durable.ban_records;
+const ban_scope = @import("../ban/scope.zig");
+const runtime = @import("effect_runtime.zig");
+const Row = runtime.Row;
 
 pub fn Methods(comptime Manager: type) type {
     return struct {
-        const PageOwners = struct {
-            const BindingError = error{ UnconfiguredStateOwner, EffectGenerationMismatch, EffectReconciliationRequired };
-            manager: *Manager,
-            bindings: []const Binding,
-            authority: ViewAuthority,
-            deadlines: [effect.max_page]?i64 = undefined,
-            failure: ?BindingError = null,
-
-            pub fn visit(self: *@This(), index: usize, owners: []const effect.Owner) void {
-                if (self.failure != null) return;
-                const deadline: BindingError!?i64 = switch (self.authority) {
-                    .runtime => self.manager.ownerDeadline(self.bindings, owners),
-                    .retirement_observation => @as(?i64, null),
-                    .none => error.EffectReconciliationRequired,
-                };
-                self.deadlines[index] = deadline catch |failure| {
-                    self.failure = failure;
-                    return;
-                };
+        // Does:  Does one step of bringing the view level with the store; false when it was already current.
+        pub fn syncView(self: *Manager) !bool {
+            const current = self.store.effect_publication_epoch;
+            if (self.reload != null) {
+                try reloadPage(self);
+                return true;
             }
-        };
-        fn restartView(self: *Manager) bool {
-            self.staged_revision = null;
-            self.staged_count = 0;
-            self.counters.rebuild_restarts += 1;
-            return false;
-        }
-        pub fn refreshTurn(self: *Manager, bindings: []const Binding, authority: ViewAuthority) !bool {
-            if (self.staged_revision == null) {
-                self.staged_authority = authority;
-                self.staged_count = 0;
-                self.staged_epoch = self.store.effect_publication_epoch;
-                self.staged_data_version = try self.store.dataVersion();
-            }
-            if (self.staged_authority != authority or self.staged_epoch != self.store.effect_publication_epoch) return restartView(self);
-            var rows: [effect.max_page]effect.Entry = undefined;
-            var owners = PageOwners{ .manager = self, .bindings = bindings, .authority = authority };
-            const after = if (self.staged_count == 0) null else self.staged[self.staged_count - 1].scope_key;
-            const page = self.store.effectPageWithOwners(after, self.staged_revision, &rows, &owners) catch |failure| {
-                if (failure == error.StaleEffect and try self.store.dataVersion() != self.staged_data_version) return restartView(self);
-                return failure;
-            };
-            if (page.count > self.staged.len - self.staged_count) return error.EffectCapacity;
-            if (owners.failure) |failure| return failure;
-            @memcpy(self.staged_owner_deadline_us[self.staged_count..][0..page.count], owners.deadlines[0..page.count]);
-            @memcpy(self.staged[self.staged_count..][0..page.count], rows[0..page.count]);
-            self.staged_count += page.count;
-            self.staged_revision = page.revision;
-            if (page.more) return false;
-            // Why: The publication epoch covers this Store's commits and data_version covers other SQLite connections.
-            if (self.staged_epoch != self.store.effect_publication_epoch or try self.store.dataVersion() != self.staged_data_version) return restartView(self);
-            self.counters.rebuilds_completed += 1;
-            const keep_inventory = self.view_authority == authority and self.inventoryFreshForRetirement();
-            var next_expiry_us: ?i64 = null;
-            for (self.staged[0..self.staged_count], 0..) |entry, index| {
-                if (entry.desired == .finite and entry.status != .expired and entry.status != .absent and entry.status != .superseded) {
-                    next_expiry_us = if (next_expiry_us) |prior| @min(prior, entry.desired.finite) else entry.desired.finite;
-                }
-                const carried = self.findLive(entry.scope_key);
-                const same = carried != null and std.mem.eql(u8, &self.live[carried.?].intent_id, &entry.intent_id);
-                self.staged_markers[index] = if (same) self.markers[carried.?] else null;
-                self.staged_confirmed[index] = same and self.confirmed[carried.?];
-                self.staged_matched[index] = keep_inventory and same and self.matched[carried.?];
-            }
-            if (!keep_inventory) self.dropInventory();
-            std.mem.swap([]effect.Entry, &self.live, &self.staged);
-            std.mem.swap([]?Marker, &self.markers, &self.staged_markers);
-            std.mem.swap([]bool, &self.confirmed, &self.staged_confirmed);
-            std.mem.swap([]bool, &self.matched, &self.staged_matched);
-            std.mem.swap([]?i64, &self.owner_deadline_us, &self.staged_owner_deadline_us);
-            self.count = self.staged_count;
-            self.next_expiry_us = next_expiry_us;
-            self.cached_epoch = self.staged_epoch;
-            self.view_authority = authority;
-            self.staged_authority = .none;
+            if (self.cached_epoch) |cached| if (cached == current) return false;
+            self.outage_tried = .empty;
+            if (try catchUp(self, current)) return true;
+            if (self.cached_epoch != null) self.counters.rebuild_restarts += 1;
+            // Why: Rows are missing until the reload ends, so a held inventory would show their kernel entries as unowned.
+            self.dropInventory();
+            self.count = 0;
+            self.cached_epoch = null;
+            self.reload = .{ .epoch = current };
             self.view_revision +%= 1;
-            self.staged_revision = null;
-            self.cursor = self.count;
-            self.legacy_targets_attempted = null;
-            @memset(self.outage_attempted, false);
-            self.status.ready = false;
-            if (keep_inventory) {
-                errdefer self.dropInventory();
-                try self.validateInventory(&self.inventory.?.snapshot);
-                if (!try self.recount()) self.dropInventory();
-            }
+            try reloadPage(self);
             return true;
         }
-        pub fn catchUp(self: *Manager, bindings: []const Binding) !?Step {
-            const cached = self.cached_epoch orelse return null;
-            const current = self.store.effect_publication_epoch;
-            // Why: The store keeps attributions only for its last attribution_ring epochs; a gap it cannot replay falls back to a rebuild.
-            if (current == std.math.maxInt(u64) or current <= cached or current - cached > durable.Store.attribution_ring) return null;
-            var epoch = cached + 1;
-            while (epoch <= current) : (epoch += 1) if (self.store.attributedChange(epoch) == null) return null;
-            var spent_only = true;
-            epoch = cached + 1;
-            while (epoch <= current) : (epoch += 1) for (self.store.attributedChange(epoch).?.slice()) |key| {
-                const found = self.findLive(key);
-                if (try self.readScope(key)) |entry| {
-                    const owner_deadline = try self.validateViewOwners(bindings, entry, self.view_authority);
-                    spent_only = false;
-                    if (found) |index| {
-                        try self.replaceAt(index, entry, owner_deadline);
-                    } else {
-                        if (self.count == self.live.len) return error.EffectCapacity;
-                        try self.insertAt(self.insertionPoint(key), entry, owner_deadline);
-                    }
-                } else if (found) |index| {
-                    const removed = self.live[index];
-                    if (removed.desired != .absent or removed.status != .absent) spent_only = false;
-                    self.removeAt(index);
-                }
+
+        fn reloadPage(self: *Manager) !void {
+            const cursor = &self.reload.?;
+            const now_us = (try self.clock()).prepared_us;
+            try self.store.beginRead();
+            const read = read: {
+                errdefer self.store.rollback();
+                const read = try self.store.activePage(cursor.after, self.scratch);
+                try self.store.commitTransaction();
+                break :read read;
             };
-            if (self.store.effect_publication_epoch != current) return null;
+            if (self.count + read > self.rows.len) return error.EffectCapacity;
+            for (self.scratch[0..read]) |evidence| {
+                if (self.count != 0 and scopeOrder(self.rows[self.count - 1].evidence.scope, evidence.scope) != .lt) return error.InvalidEffect;
+                self.rows[self.count] = try rowFrom(self, evidence, now_us);
+                self.count += 1;
+            }
+            if (read != 0) cursor.after = self.scratch[read - 1].scope;
+            if (read == self.scratch.len) return;
+            self.cached_epoch = cursor.epoch;
+            self.reload = null;
+            self.counters.rebuilds_completed += 1;
+        }
+
+        // Does:  Re-reads the scopes the commits after cached_epoch named and merges them in; false when attribution cannot name them all.
+        fn catchUp(self: *Manager, current: u64) !bool {
+            const cached = self.cached_epoch orelse return false;
+            if (current < cached or current - cached > durable.Store.attribution_ring) return false;
+            var changed: [runtime.sync_rows]ban_scope.Scope = undefined;
+            var count: usize = 0;
+            var epoch = cached + 1;
+            while (epoch <= current) : (epoch += 1) {
+                const change = self.store.attributedChange(epoch) orelse return false;
+                if (change.count > changed.len - count) return false;
+                @memcpy(changed[count..][0..change.count], change.slice());
+                count += change.count;
+            }
+            std.sort.pdq(ban_scope.Scope, changed[0..count], {}, scopeLess);
+            var unique: usize = 0;
+            for (changed[0..count]) |scope| {
+                if (unique != 0 and std.meta.eql(changed[unique - 1], scope)) continue;
+                changed[unique] = scope;
+                unique += 1;
+            }
+            const now_us = (try self.clock()).prepared_us;
+            var found: usize = 0;
+            try self.store.beginRead();
+            {
+                errdefer self.store.rollback();
+                for (changed[0..unique]) |scope| if (try self.store.activeScope(scope)) |evidence| {
+                    self.scratch[found] = evidence;
+                    found += 1;
+                };
+                try self.store.commitTransaction();
+            }
+            var placed: [runtime.sync_rows]usize = undefined;
+            try merge(self, changed[0..unique], self.scratch[0..found], now_us, placed[0..found]);
+            for (placed[0..found]) |index| self.rows[index].matched = try self.compareRow(self.rows[index]);
             self.cached_epoch = current;
             self.counters.incremental_updates += 1;
-            if (spent_only and self.status.ready) {
-                self.cursor = self.count;
-                return .idle;
-            }
-            self.status.ready = false;
-            self.cursor = self.count;
-            return .progress;
-        }
-        pub fn replaceAt(self: *Manager, index: usize, entry: effect.Entry, owner_deadline: ?i64) !void {
-            const previous = self.live[index];
-            self.live[index] = entry;
             self.view_revision +%= 1;
-            self.outage_attempted[index] = false;
-            self.owner_deadline_us[index] = owner_deadline;
-            if (!std.mem.eql(u8, &previous.intent_id, &entry.intent_id)) {
-                self.markers[index] = null;
-                self.confirmed[index] = false;
-                self.matched[index] = false;
+            return true;
+        }
+
+        // Holds: Leaves the rows sorted: every changed scope's old row is removed, then each fresh row is merged into place.
+        fn merge(self: *Manager, changed: []const ban_scope.Scope, fresh: []const ban_records.ActiveRow, now_us: i64, placed: []usize) !void {
+            var kept: usize = 0;
+            var next: usize = 0;
+            for (self.rows[0..self.count]) |row| {
+                while (next < changed.len and scopeOrder(changed[next], row.evidence.scope) == .lt) next += 1;
+                if (next < changed.len and scopeOrder(changed[next], row.evidence.scope) == .eq) continue;
+                self.rows[kept] = row;
+                kept += 1;
             }
-            try self.refreshMatch(index);
-        }
-        pub fn insertAt(self: *Manager, at: usize, entry: effect.Entry, owner_deadline: ?i64) !void {
-            const n = self.count;
-            std.mem.copyBackwards(effect.Entry, self.live[at + 1 .. n + 1], self.live[at..n]);
-            std.mem.copyBackwards(bool, self.outage_attempted[at + 1 .. n + 1], self.outage_attempted[at..n]);
-            std.mem.copyBackwards(?Marker, self.markers[at + 1 .. n + 1], self.markers[at..n]);
-            std.mem.copyBackwards(bool, self.confirmed[at + 1 .. n + 1], self.confirmed[at..n]);
-            std.mem.copyBackwards(bool, self.matched[at + 1 .. n + 1], self.matched[at..n]);
-            std.mem.copyBackwards(?i64, self.owner_deadline_us[at + 1 .. n + 1], self.owner_deadline_us[at..n]);
-            self.live[at] = entry;
-            self.view_revision +%= 1;
-            self.outage_attempted[at] = false;
-            self.markers[at] = null;
-            self.confirmed[at] = false;
-            self.matched[at] = false;
-            self.owner_deadline_us[at] = owner_deadline;
-            self.count += 1;
-            try self.refreshMatch(at);
-        }
-        pub fn removeAt(self: *Manager, index: usize) void {
-            const n = self.count;
-            std.mem.copyForwards(effect.Entry, self.live[index .. n - 1], self.live[index + 1 .. n]);
-            std.mem.copyForwards(bool, self.outage_attempted[index .. n - 1], self.outage_attempted[index + 1 .. n]);
-            std.mem.copyForwards(?Marker, self.markers[index .. n - 1], self.markers[index + 1 .. n]);
-            std.mem.copyForwards(bool, self.confirmed[index .. n - 1], self.confirmed[index + 1 .. n]);
-            std.mem.copyForwards(bool, self.matched[index .. n - 1], self.matched[index + 1 .. n]);
-            std.mem.copyForwards(?i64, self.owner_deadline_us[index .. n - 1], self.owner_deadline_us[index + 1 .. n]);
-            self.count -= 1;
-            self.view_revision +%= 1;
-        }
-        pub fn findLive(self: *const Manager, key: [32]u8) ?usize {
-            const at = self.insertionPoint(key);
-            return if (at < self.count and std.mem.eql(u8, &self.live[at].scope_key, &key)) at else null;
-        }
-        pub fn insertionPoint(self: *const Manager, key: [32]u8) usize {
-            var low: usize = 0;
-            var high: usize = self.count;
-            while (low < high) {
-                const mid = low + (high - low) / 2;
-                if (std.mem.order(u8, &self.live[mid].scope_key, &key) == .lt) low = mid + 1 else high = mid;
+            if (kept + fresh.len > self.rows.len) return error.EffectCapacity;
+            var old = kept;
+            var incoming = fresh.len;
+            var write = kept + fresh.len;
+            while (incoming > 0) {
+                write -= 1;
+                if (old > 0 and scopeOrder(fresh[incoming - 1].scope, self.rows[old - 1].evidence.scope) == .lt) {
+                    old -= 1;
+                    self.rows[write] = self.rows[old];
+                } else {
+                    incoming -= 1;
+                    self.rows[write] = try rowFrom(self, fresh[incoming], now_us);
+                    placed[incoming] = write;
+                }
             }
-            return low;
+            self.count = kept + fresh.len;
         }
-        pub fn validateViewOwners(self: *Manager, bindings: []const Binding, entry: effect.Entry, authority: ViewAuthority) !?i64 {
-            switch (authority) {
-                .runtime => return self.validateOwners(bindings, entry),
-                .retirement_observation => {
-                    var owners: [effect.max_page]effect.Owner = undefined;
-                    _ = try self.store.effectOwners(entry.scope_key, entry.revision, &owners);
-                    return null;
-                },
-                .none => return error.EffectReconciliationRequired,
-            }
+
+        fn rowFrom(self: *Manager, evidence: ban_records.ActiveRow, now_us: i64) !Row {
+            return .{ .evidence = evidence, .key = try (try runtime.kernelScope(evidence.scope)).key(self.installation), .matched = false, .read_us = now_us };
         }
-        // Does:  Discards a runtime view and clears ready at once, for startup retirement that cannot wait for a runtime slice.
-        pub fn beginJailRetirementObservation(self: *Manager) void {
-            if (self.view_authority == .runtime or self.staged_authority == .runtime) self.discardViewAuthority();
-            self.status.ready = false;
+
+        fn scopeLess(_: void, a: ban_scope.Scope, b: ban_scope.Scope) bool {
+            return scopeOrder(a, b) == .lt;
         }
-        pub fn discardViewAuthority(self: *Manager) void {
-            self.forgetKernel();
-            self.cached_epoch = null;
-            self.staged_revision = null;
-            self.staged_count = 0;
-            self.view_authority = .none;
-            self.staged_authority = .none;
-            self.count = 0;
-            self.cursor = 0;
-            self.readback_failures = 0;
-            self.readback_wait = 0;
-            self.last_verified_ns = null;
-            self.legacy_targets_attempted = null;
-            @memset(self.outage_attempted, false);
-            self.status.ready = false;
-        }
-        pub fn validateOwners(self: *Manager, bindings: []const Binding, entry: effect.Entry) !?i64 {
-            var owners: [effect.max_page]effect.Owner = undefined;
-            const count = try self.store.effectOwners(entry.scope_key, entry.revision, &owners);
-            return self.ownerDeadline(bindings, owners[0..count]);
-        }
-        pub fn ownerDeadline(self: *Manager, bindings: []const Binding, owners: []const effect.Owner) !?i64 {
-            _ = self;
-            var deadline: ?i64 = null;
-            for (owners) |owner| {
-                if (owner.lease == .absent) continue;
-                for (bindings) |binding| {
-                    if (!std.mem.eql(u8, binding.jail, owner.jail.slice())) continue;
-                    if (!std.mem.eql(u8, &binding.generation, &owner.generation)) return error.EffectGenerationMismatch;
-                    break;
-                } else return error.UnconfiguredStateOwner;
-                if (owner.lease == .finite) deadline = if (deadline) |prior| @min(prior, owner.lease.finite) else owner.lease.finite;
-            }
-            return deadline;
-        }
-        pub fn readScope(self: *Manager, key: [32]u8) !?effect.Entry {
-            try self.store.beginRead();
-            errdefer self.store.rollback();
-            const installation = try self.store.readInstallation() orelse return error.InstallationRequired;
-            const entry = try self.store.readEffect(key, installation);
-            try self.store.commitTransaction();
-            return entry;
-        }
-        const Commit = enum { unchanged, changed };
-        pub fn attributeCommit(self: *Manager, bindings: []const Binding, index: usize, pre: u64) !Commit {
-            const post = self.store.effect_publication_epoch;
-            if (post == std.math.maxInt(u64)) {
-                self.cached_epoch = null;
-                return .changed;
-            }
-            if (post == pre) {
-                self.cached_epoch = null;
-                return .unchanged;
-            }
-            const current = self.cached_epoch != null and self.cached_epoch.? == pre;
-            if (!current or post < pre or post - pre != 1 or self.staged_revision != null) {
-                self.cached_epoch = null;
-                return .changed;
-            }
-            self.cached_epoch = null;
-            const entry = try self.readScope(self.live[index].scope_key) orelse return .changed;
-            const owner_deadline = try self.validateViewOwners(bindings, entry, self.view_authority);
-            if (self.store.effect_publication_epoch != post) return .changed;
-            try self.replaceAt(index, entry, owner_deadline);
-            self.cached_epoch = post;
-            return .changed;
-        }
-        pub fn writeFailed(self: *Manager, pre: u64) void {
-            if (self.store.reopen_required or self.store.effect_publication_epoch != pre) self.cached_epoch = null;
-        }
+        const scopeOrder = runtime.scopeOrder;
     };
 }

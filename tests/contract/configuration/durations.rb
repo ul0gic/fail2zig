@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks the accepted duration syntax and that a running daemon reports durations as whole seconds in configuration JSON.
+# Does:  Checks the accepted duration syntax, whole-second durations in configuration JSON and the warnings for ignored ban-length keys.
 # Holds: The running fixture uses private state, an explicit scratch socket and log-only enforcement.
 
 require_relative "../contract"
@@ -18,7 +18,7 @@ Contract.run do
     [ok, ok ? "exit 0; one jail" : result.describe]
   end
 
-  test "a rootless log-only daemon with durations reports its durations in seconds in configuration JSON" do |fixture|
+  test "a rootless log-only daemon reports findtime in seconds in configuration JSON and warns that the ban-length keys are ignored" do |fixture|
     fixture.configure(jails: fixture.file_jail('bantime = "1h30m"'), defaults: <<~TOML)
       bantime = "1h"
       findtime = "2mm"
@@ -29,9 +29,17 @@ Contract.run do
     projection = fixture.query("config").json
     jails = projection.fetch("jails")
     jail = jails.first || {}
-    ok = jails.length == 1 && jail["name"] == "sshd" && jail["bantime"] == 5400 &&
-         jail["findtime"] == 120 && jail["bantime_permanent"] == false
-    observed = jail.slice("name", "bantime", "findtime", "bantime_permanent")
-    [ok, ok ? "sshd bantime 5400 s, findtime 120 s, not permanent" : "jails=#{jails.length}; #{observed.inspect}"]
+    note = "ban length is set by the strike system"
+    # Why: Each ban-length key is accepted and ignored with one warning at start naming its section and key.
+    warned = [
+      ["defaults.bantime", "#{note} (1h, 1d, 7d, then permanent)"],
+      ["jails.sshd.bantime", "#{note} (1h, 1d, 7d, then permanent)"],
+      ["defaults.bantime_increment_max_bantime", note],
+      ["defaults.bantime_increment_jitter", note]
+    ].map { |key, text| fixture.daemon_log.lines.count { |line| line.include?("config: #{key} is ignored: #{text}") } }
+    ok = jails.length == 1 && jail["name"] == "sshd" && jail["findtime"] == 120 && jail["bantime_permanent"] == false &&
+         warned == [1, 1, 1, 1]
+    observed = jail.slice("name", "findtime", "bantime_permanent")
+    [ok, ok ? "sshd findtime 120 s, not permanent; four ignored-key warnings" : "jails=#{jails.length}; #{observed.inspect}; warnings=#{warned.inspect}"]
   end
 end

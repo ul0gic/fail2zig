@@ -204,7 +204,6 @@ class Proof
       [defaults]
       maxretry = #{maxretry}
       findtime = "10m"
-      bantime = "10m"
       #{jails}
     TOML
     require_success(start_daemon(unit, config, capabilities: ["CAP_NET_ADMIN"]), "start #{unit}")
@@ -336,6 +335,7 @@ class Proof
     namespace = "f2z-proof-#{token}-#{name}"
     config = "#{run}/config.toml"
     socket = "#{run}/fail2zig.sock"
+    # Why: A detection ban lasts an hour at least, so a case that must see an expiry places an operator ban of this length.
     short_seconds = 12
     File.write config, <<~TOML
       [global]
@@ -347,7 +347,6 @@ class Proof
       on_no_backend = "fail-closed"
       [defaults]
       maxretry = 1
-      bantime = "10m"
       [jails.live]
       filter = "sshd"
       source = "file"
@@ -358,7 +357,6 @@ class Proof
       source = "file"
       timestamp = "undated"
       logpath = ["#{short_log}"]
-      bantime = "#{short_seconds}s"
     TOML
     require_success(command("ip", "netns", "add", namespace), "create private firewall namespace")
     on_exit { require_success(command("ip", "netns", "delete", namespace), "delete private firewall namespace") }
@@ -460,10 +458,14 @@ class Proof
     require_success(command("sqlite3", "-batch", "-bail", *flags, state, statement), "read or prepare scratch SQLite state")
   end
 
-  def fixture_history_sequence(state)
-    bytes = [fixture_sql(state, "SELECT hex(payload) FROM consumer_checkpoints WHERE jail='@history' AND source='confirmed-effects';").strip].pack("H*")
-    raise "unexpected history checkpoint format" unless bytes.bytesize == 112 && bytes.start_with?("F2ZHIST1")
-    bytes.unpack1("@56Q<")
+  # Does:  Changes a stopped daemon's scratch state as the service account, so any file SQLite creates beside it stays the daemon's.
+  def fixture_write(state, statement)
+    require_success(command("sqlite3", "-batch", "-bail", state, statement, as: "fail2zig"), "change stopped scratch SQLite state")
+  end
+
+  # Does:  Gives the stored scope of one IPv4 host as an SQL blob literal: the set byte 1, then the address in network order.
+  def fixture_host_scope(address)
+    "x'01#{address.split('.').map { |octet| format('%02X', Integer(octet, 10)) }.join}'"
   end
 
   def assert_fixture_start_refused(fixture, suffix)

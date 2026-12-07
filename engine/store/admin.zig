@@ -15,16 +15,12 @@ const config_generation_prune_page = 32;
 pub fn Methods(comptime Store: type) type {
     return struct {
         const PolicyTransition = Store.PolicyTransition;
-        const HistoryResetScope = @import("store.zig").HistoryResetScope;
         const effectBlob = Store.effectBlob;
-        const effectLease = Store.effectLease;
         const retryPoliciesEqual = Store.retryPoliciesEqual;
-        const bindSubjectAt = Store.bindSubjectAt;
-        fn transitionJailGenerationTx(self: *Store, change: PolicyTransition, now_us: i64) Error!void {
+        fn transitionJailGenerationTx(self: *Store, change: PolicyTransition) Error!void {
             const jail = change.jail;
             if (jail.len == 0 or jail.len > 64 or std.mem.indexOfScalar(u8, jail, 0) != null) return error.InvalidRecord;
             const encoded = try change.next.encode();
-            const escalation = try change.next.escalation.encode();
             const saved = try self.readRetryPolicy(jail) orelse return error.RetryAdmissionRequired;
             if (!std.mem.eql(u8, &saved.generation, &change.generation)) return error.RetryGenerationMismatch;
             if (!try retryPoliciesEqual(saved.policy, change.expected)) return error.StalePolicyTransition;
@@ -37,16 +33,6 @@ pub fn Methods(comptime Store: type) type {
                 defer update.deinit();
                 try update.text(1, jail);
                 try update.blob(2, &encoded);
-                try update.blob(3, &change.generation);
-                try update.blob(4, &change.next_generation);
-                try update.done();
-                if (self.api.changes(self.db) != 1) return error.StalePolicyTransition;
-            }
-            {
-                var update = try self.statement("UPDATE retry_escalation_policies SET generation=?4,policy=?2 WHERE jail=?1 AND generation=?3;");
-                defer update.deinit();
-                try update.text(1, jail);
-                try update.blob(2, &escalation);
                 try update.blob(3, &change.generation);
                 try update.blob(4, &change.next_generation);
                 try update.done();
@@ -68,12 +54,6 @@ pub fn Methods(comptime Store: type) type {
                 try update.text(3, new_text);
                 try update.done();
             }
-            if (try self.rekeyOwnersTx(jail, change.generation, change.next_generation, now_us, error.StalePolicyTransition)) self.rekeyed_owners = true;
-            var stale = try self.statement("SELECT 1 FROM effect_owners WHERE jail=?1 AND generation!=?2 LIMIT 1;");
-            defer stale.deinit();
-            try stale.text(1, jail);
-            try stale.blob(2, &change.next_generation);
-            if (try stale.row()) return error.StalePolicyTransition;
         }
 
         pub const ConfigIgnoreUpdate = struct {
@@ -84,12 +64,8 @@ pub fn Methods(comptime Store: type) type {
 
         pub const ConfigConsumerUpdate = struct { manifest: consumers.Manifest, batch: consumers.Batch };
 
-        pub fn commitReloadGeneration(self: *Store, transitions: []const PolicyTransition, record: ConfigGenerationRecord, jails: []const ConfigGenerationJail, ignores: []const ConfigIgnoreUpdate, custom: []const ConfigConsumerUpdate, admitted_jails: []const []const u8, retired_jails: []const []const u8, retention: Store.RetentionUpdate, clock: effects.Clock) Error!void {
-            if (transitions.len > 64 or ignores.len > 64 or custom.len > 64 or admitted_jails.len > 64 or retired_jails.len > 64) return error.InvalidAdminRequest;
-            for (admitted_jails, 0..) |name, i| {
-                _ = detection.Name.init(name) catch return error.InvalidAdminRequest;
-                for (admitted_jails[0..i]) |prior| if (std.mem.eql(u8, prior, name)) return error.InvalidAdminRequest;
-            }
+        pub fn commitReloadGeneration(self: *Store, transitions: []const PolicyTransition, record: ConfigGenerationRecord, jails: []const ConfigGenerationJail, ignores: []const ConfigIgnoreUpdate, custom: []const ConfigConsumerUpdate, retired_jails: []const []const u8, retention: Store.RetentionUpdate, clock: effects.Clock) Error!void {
+            if (transitions.len > 64 or ignores.len > 64 or custom.len > 64 or retired_jails.len > 64) return error.InvalidAdminRequest;
             for (retired_jails, 0..) |name, i| {
                 _ = detection.Name.init(name) catch return error.InvalidAdminRequest;
                 for (retired_jails[0..i]) |prior| if (std.mem.eql(u8, prior, name)) return error.InvalidAdminRequest;
@@ -108,13 +84,10 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             if (self.schema_version < 22) return error.AdminStorageRequired;
             for (retired_jails) |name| try self.beginJailRetirementTx(name, false);
-            for (admitted_jails) |name| try self.admitRetryProjectionJailTx(name);
-            self.rekeyed_owners = false;
-            const now = try self.effectClock(clock);
+            _ = try self.effectClock(clock);
             for (custom) |update| try self.applyConsumerInputTx(update.manifest, update.batch, false);
-            for (transitions) |change| try transitionJailGenerationTx(self, change, now);
+            for (transitions) |change| try transitionJailGenerationTx(self, change);
             for (ignores) |change| try self.applyConfigDeadlines(.ignoreip, change.jail, change.entries, record.committed_us, change.deadlines);
-            if (self.rekeyed_owners) _ = try self.commitEffectClock(clock);
             const mutation_revision = try bumpAdminRevisionTx(self);
             var pinned = record;
             pinned.mutation_revision = @intCast(mutation_revision);
@@ -123,8 +96,7 @@ pub fn Methods(comptime Store: type) type {
             try recordConfigGenerationTx(self, pinned, jails);
             _ = try self.applyRetentionPolicyTx(retention);
             try self.fault(.before_config_generation_commit);
-            try self.commitEffectTransaction(self.rekeyed_owners);
-            self.rekeyed_owners = false;
+            try self.commitEffectTransaction(false);
         }
 
         fn cursorBindingFragment(buffer: []u8, binding: [32]u8) Error![]const u8 {
@@ -396,54 +368,6 @@ pub fn Methods(comptime Store: type) type {
                 .request_id = try effectBlob(&row, 4, 32),
             };
             return true;
-        }
-
-        pub fn currentOwner(self: *Store, key: effects.Hash, jail: []const u8) Error!?effects.Owner {
-            try self.beginRead();
-            errdefer self.rollback();
-            var row = try self.statement(self.originSql("SELECT generation,decision_id,revision,lease_kind,deadline_us,decided_us,", "origin", " FROM effect_owners WHERE scope_key=?1 AND jail=?2;"));
-            defer row.deinit();
-            try row.blob(1, &key);
-            try row.text(2, jail);
-            if (!try row.row()) {
-                try self.commitTransaction();
-                return null;
-            }
-            const effect_revision = try row.signed(2);
-            if (effect_revision <= 0) return error.InvalidEffect;
-            const owner = effects.Owner{
-                .jail = detection.Name.init(jail) catch return error.InvalidEffect,
-                .generation = try effectBlob(&row, 0, 32),
-                .decision_id = try effectBlob(&row, 1, 32),
-                .revision = @intCast(effect_revision),
-                .lease = try effectLease(&row, 3, 4),
-                .decided_us = try row.signed(5),
-                .origin = try Store.storedOrigin(&row, 6),
-            };
-            try self.commitTransaction();
-            return owner;
-        }
-
-        pub fn historyResetRevision(self: *Store, scope: HistoryResetScope, subject: detection.Subject) Error!u64 {
-            if (self.schema_version < 20) return error.HistoryResetStorageRequired;
-            const scope_value: i64 = switch (scope) {
-                .jail => 1,
-                .overall => 2,
-            };
-            const jail = switch (scope) {
-                .jail => |name| name,
-                .overall => "",
-            };
-            try self.beginRead();
-            errdefer self.rollback();
-            var row = try self.statement("SELECT revision FROM history_reset_watermarks WHERE scope=?1 AND jail=?2 AND family=?3 AND subject=?4;");
-            defer row.deinit();
-            try row.int(1, scope_value);
-            try row.text(2, jail);
-            try bindSubjectAt(&row, &subject, 3);
-            const prior: u64 = if (try row.row()) @intCast(@max(0, try row.signed(0))) else 0;
-            try self.commitTransaction();
-            return prior;
         }
     };
 }

@@ -4,11 +4,7 @@
 // Holds: decode accepts only the 1108-byte F2AC version 1 form whose bytes equal the re-encoding of the context they decode to.
 
 const std = @import("std");
-const shared = @import("shared");
-const detection = @import("../detect/detection_record.zig");
-const retry = @import("../detect/retry.zig");
 const canonical = @import("../firewall/scope.zig");
-const effects = @import("effect.zig");
 
 pub const version: u8 = 1;
 pub const encoded_bytes: usize = 1108;
@@ -126,12 +122,6 @@ pub const Context = struct {
         if (self.occurrence_digest and !canonicalDigest(self.occurrence.slice(), true)) return error.InvalidActionContext;
     }
 
-    pub fn legacyEffectScope(self: *const Context) (Error || effects.Error)!effects.Scope {
-        try self.validate();
-        const subject = self.enforcement orelse return error.InvalidActionContext;
-        return effects.Scope.fromCanonical(.{ .subject = subject });
-    }
-
     pub fn encode(self: *const Context) Error![encoded_bytes]u8 {
         try self.validate();
         var out = @as([encoded_bytes]u8, @splat(0));
@@ -203,58 +193,6 @@ pub const Context = struct {
     }
 };
 
-pub fn fromRetry(
-    jail: []const u8,
-    source: []const u8,
-    occurrence: []const u8,
-    outcome: detection.Outcome,
-    event_us: i64,
-    decision: retry.Decision,
-    event_count: u8,
-    confirmed_history_count: ?u64,
-) Error!Context {
-    outcome.validate(.{ .eligible = .{ .timestamp = .{ .us = event_us }, .original = .{ .us = event_us }, .receipt = .{ .us = event_us }, .origin = .event } }) catch return error.InvalidActionContext;
-    if (outcome.kind != .candidate or !std.meta.eql(outcome.subject.?, decision.subject)) return error.InvalidActionContext;
-    const enforcement = subjectFromDetection(decision.subject);
-    // Why: A SHA-256 digest is 64 hex characters, and the occurrence form adds the 7-byte "sha256:" prefix.
-    var source_buffer: [64]u8 = undefined;
-    var occurrence_buffer: [71]u8 = undefined;
-    const bounded_source = try boundedIdentity(source, max_name_bytes, false, &source_buffer);
-    const bounded_occurrence = try boundedIdentity(occurrence, max_value_bytes, true, &occurrence_buffer);
-    return Context.init(.{
-        .jail = jail,
-        .filter = outcome.filter.slice(),
-        .pattern = outcome.pattern.?.slice(),
-        .source = bounded_source.value,
-        .occurrence = bounded_occurrence.value,
-        .enforcement = enforcement,
-        .event_us = event_us,
-        .decision_us = decision.decided_us,
-        .ordinal = decision.ordinal,
-        .event_count = event_count,
-        .confirmed_history_count = confirmed_history_count,
-        .source_digest = bounded_source.digest,
-        .occurrence_digest = bounded_occurrence.digest,
-    });
-}
-
-const BoundedIdentity = struct { value: []const u8, digest: bool };
-
-// Does:  Keeps a value that fits maximum; a longer one is replaced by the hex SHA-256 of its bytes, with digest set.
-fn boundedIdentity(value: []const u8, maximum: usize, prefixed: bool, buffer: []u8) Error!BoundedIdentity {
-    if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null or !std.unicode.utf8ValidateSlice(value))
-        return error.InvalidActionContext;
-    if (value.len <= maximum) return .{ .value = value, .digest = false };
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
-    const rendered = if (prefixed)
-        std.fmt.bufPrint(buffer, "sha256:{s}", .{&std.fmt.bytesToHex(digest, .lower)}) catch return error.InvalidActionContext
-    else
-        std.fmt.bufPrint(buffer, "{s}", .{&std.fmt.bytesToHex(digest, .lower)}) catch return error.InvalidActionContext;
-    if (rendered.len > maximum) return error.InvalidActionContext;
-    return .{ .value = rendered, .digest = true };
-}
-
 fn canonicalDigest(value: []const u8, prefixed: bool) bool {
     const digest = if (prefixed) blk: {
         if (!std.mem.startsWith(u8, value, "sha256:")) return false;
@@ -263,14 +201,6 @@ fn canonicalDigest(value: []const u8, prefixed: bool) bool {
     if (digest.len != 64) return false;
     for (digest) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return false;
     return true;
-}
-
-fn subjectFromDetection(subject: detection.Subject) canonical.Subject {
-    const address: shared.IpAddress = switch (subject) {
-        .v4 => |value| .{ .ipv4 = std.mem.readInt(u32, &value, .big) },
-        .v6 => |value| .{ .ipv6 = std.mem.readInt(u128, &value, .big) },
-    };
-    return canonical.Subject.host(address);
 }
 
 fn putName(out: *[encoded_bytes]u8, at: usize, value: *const Name) void {

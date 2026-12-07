@@ -22,7 +22,7 @@ Proof.run "CTL-013" do
         pool_banned = firewall_status(fixture)["pool_banned"]
         initial == baseline && pool_banned == baseline.length
       end
-      count = 65_536
+      count = 16_384
       addresses = Array.new(count) { |index| "198.18.#{index / 256}.#{index % 256}" }
       firewall_failures fixture.fetch(:short), addresses
       at_limit = nil

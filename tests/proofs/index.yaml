@@ -15,7 +15,7 @@ proofs:
       - "refused: plan owned by another user"
       - "refused: symbolic link to a plan"
       - "refused: FIFO, without blocking"
-    also_proven_by: "zig build test-cli-entry -Dtest-filter=\"migrate cutover\" (staging reads the hash-checked recovery copy)"
+    also_proven_by: null
 
   - id: "CTL-082"
     control: "The admin client sends nothing until the socket is not a symlink, its directory is owned by root or the socket's owner and writable by no one else, and the listener runs as the socket's owner or root."
@@ -319,7 +319,7 @@ proofs:
       - "refused: an imported ban on the host's own address reaching the kernel"
       - "accepted: migrate status lists both skips with their reasons"
       - "accepted: migration activation writes an audit line"
-      - "refused: a confirmed imported ban contributes a recidive count"
+      - "refused: an activated import contributes a native strike"
     also_proven_by: null
 
   - id: "CTL-100"
@@ -461,22 +461,6 @@ proofs:
       - "accepted: a definite exclusion answer clears an observed hold and the line advances"
     also_proven_by: null
 
-  - id: "CTL-022"
-    control: "Internal-source records above the committed history consumer position are kept, and held when no usable checkpoint exists, so recidive receives every confirmed ban across an interruption."
-    script: "enforcement-storage/history-consumer-interruption.rb"
-    area: "enforcement-storage"
-    boundaries: ["BND-005"]
-    threats: ["THR-208"]
-    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account", "sqlite3", "df", "candidate f2z-load-fixture"]
-    cases:
-      - "accepted: a ban whose line was read just before a kill is confirmed after the restart"
-      - "accepted: recidive bans after the third confirmed ban although the daemon was killed while consuming history"
-      - "refused: a duplicate or lost sshd ban across the kills"
-      - "accepted: the first event keeps its checkpoint while the second waits for storage and then resumes once"
-      - "accepted: one native detection counts once with history_max_matches=0"
-      - "accepted: one native detection counts once with history_max_matches=1"
-    also_proven_by: null
-
   - id: "CTL-108"
     control: "Each client request has one elapsed deadline taken at connect; every send and receive is armed with the time left, so a peer that keeps sending slowly cannot hold a command past its timeout."
     script: "operator-surfaces/client-deadline.rb"
@@ -612,20 +596,6 @@ proofs:
       - "accepted: <backend>: the ban leaves the kernel at its original deadline"
     also_proven_by: "enforcement-storage/receipt-checkpoint-restart.rb (confirmed deadline across SIGKILL)"
 
-  - id: "CTL-113"
-    control: "Each start recounts the live-ban counter from the live owner rows; a mismatch is corrected and logged as a warning, a repeat on the next start is logged as an error naming a writer that bypasses the counter triggers, and a clean start clears the streak."
-    script: "enforcement-storage/live-counter-recount.rb"
-    area: "enforcement-storage"
-    boundaries: ["BND-005"]
-    threats: ["THR-355"]
-    needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "fail2zig service account"]
-    cases:
-      - "accepted: a clean restart keeps the counter and logs no counter warning"
-      - "refused: a drifted counter surviving the next start"
-      - "accepted: drift again on the next start is logged as a writer bypassing the counter"
-      - "accepted: a clean start after the drift resets the streak without a warning"
-    also_proven_by: null
-
   - id: "CTL-033"
     control: "The access-log matchers take the first address field and the sensor matcher checks its two address fields for agreement."
     script: "ingestion-detection/access-sensor-attribution.rb"
@@ -740,9 +710,7 @@ proofs:
       - "accepted: a matching record at the encoded limit counts"
       - "refused: an oversized record with an eligible prefix"
       - "refused: malformed bytes inside the peer field"
-      - "accepted: a damaged user token leaves three shared-source peers and checkpoints intact across restart"
-    also_proven_by: null
-
+      - "accepted: a damaged user token leaves one shared-source ban and three checkpoints intact across restart"
   - id: "CTL-037"
     control: "Enforcement receives a typed address or scope. Log text has no role as an executable command."
     script: "ingestion-detection/typed-file-enforcement.rb"
@@ -1173,17 +1141,23 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-061"
-    control: "Decode and validate the stored canonical scope and effect fields before using an owner to reconstruct enforcement."
+    control: "Decode and validate a stored placement's scope and fields before it reconstructs kernel protection, and a stored record's strike and end reason before it sets the length of the next ban."
     script: "enforcement-storage/stored-scope-validation.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-203"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
-      - "accepted: valid stored scope reconstructs an absent kernel element"
-      - "refused: malformed canonical scope reconstructs kernel protection"
-    also_proven_by: null
-
+      - "accepted: a valid stored placement reconstructs its absent kernel element"
+      - "refused: a placement with a scope that does not encode back to itself reconstructs kernel protection"
+      - "refused: a placement with a state outside its value list reconstructs kernel protection"
+      - "refused: a placement with an origin outside its value list reconstructs kernel protection"
+      - "refused: a placement with a strike outside 0 to 4 reconstructs kernel protection"
+      - "refused: a placement with an unknown flags bit reconstructs kernel protection"
+      - "accepted: a state holding a record with an invalid strike starts, since rows are validated where they are read"
+      - "refused: a record whose strike was altered sets the length of the next ban"
+      - "refused: a record whose end reason is outside its value list is read for the next ban"
+      - "accepted: the unaltered record sets the next ban to the second strike"
   - id: "CTL-028"
     control: "Release the old owner binding before reacquisition and advance revision so an older ownership transition cannot settle the new one."
     script: "enforcement-storage/released-owner-reacquisition.rb"
@@ -1192,24 +1166,12 @@ proofs:
     threats: ["THR-207"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
+      - "refused: nftables an answer for an older revision settles the address after release and detection churn"
+      - "refused: ipset an answer for an older revision settles the address after release and detection churn"
+      - "refused: iptables an answer for an older revision settles the address after release and detection churn"
       - "accepted: nftables releases and then reacquires the same owner"
       - "accepted: ipset releases and then reacquires the same owner"
       - "accepted: iptables releases and then reacquires the same owner"
-    also_proven_by: null
-
-  - id: "CTL-030"
-    control: "Repair only recognized invalid absence evidence in an offline, locked state. Check the candidate set and preserve a verified backup before apply."
-    script: "enforcement-storage/offline-effect-repair-admission.rb"
-    area: "enforcement-storage"
-    boundaries: ["BND-005"]
-    threats: ["THR-206"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "setpriv"]
-    cases:
-      - "refused: effect repair runs alongside the live writer"
-      - "accepted: a healthy offline check and apply leave state and backups alone"
-      - "refused: effect repair upgrades or changes an unsupported schema"
-    also_proven_by: null
-
   - id: "CTL-014"
     control: "Persist a jail-retirement intent, settle existing work, then retire in bounded pages before a later admission can reuse the jail."
     script: "enforcement-storage/jail-retirement-ownership.rb"
@@ -1224,18 +1186,16 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-110"
-    control: "Confirmed-history rows are removed once older than history_retention, and per-address retry rows stop at the tracking limit plus the 65,536-ban pool (131,072 rows with the shipped limits), so state growth under address churn levels off below the 262,144-page capacity."
+    control: "Closed records are removed once older than history_retention, which is applied as 30 days when set lower and reported; records inside the retention and live bans stay."
     script: "enforcement-storage/confirmed-history-retention.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-221"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
     cases:
-      - "accepted: both new confirmations are visible within retention"
-      - "accepted: an eligible old confirmation ages out while the live effect remains"
-      - "accepted: cursorless history still returns the retained item after pruning its prefix"
-    also_proven_by: null
-
+      - "accepted: a retention below 30 days is applied as 30 days and reported"
+      - "accepted: records past the retention leave history while a young record and a live ban stay"
+      - "refused: a record younger than 30 days is removed under a retention asked below the floor"
   - id: "CTL-024"
     control: "Reserve space by admission class from used pages and owed work. Pause intake at capacity while settlement and reclamation retain headroom."
     script: "enforcement-storage/storage-capacity-admission.rb"
@@ -1250,54 +1210,36 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-009"
-    control: "Reclaim eligible completed rows through indexed bounded selections, publish progress after commit and yield on exhausted transaction work."
+    control: "Reclaim closed records past the retention, with their matched text, in bounded pages that resume where they stopped, and keep records inside the retention and live bans."
     script: "enforcement-storage/retry-detail-reclamation.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-215"]
     needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account", "sqlite3", "candidate f2z-load-fixture"]
     cases:
-      - "accepted: log-only source progress and a text-disabled confirmation keep their durable facts"
-      - "refused: an eligible legacy row or a surviving owner, event or unsettled target is mistaken for the other"
-      - "accepted: indexed pages revisit a rolled-back deletion and yield CPU work while a source record commits"
-      - "accepted: at the detail cap log-only and kept owners advance, replacements reuse slots and only a fully held pass refuses"
-    also_proven_by: null
-
-  - id: "CTL-009"
-    control: "Startup preserves legacy activity evidence before bounded retry-detail cleanup can reclaim it."
-    script: "enforcement-storage/legacy-custom-detail-rebind.rb"
-    area: "enforcement-storage"
-    boundaries: ["BND-005"]
-    threats: ["THR-215"]
-    needs: ["root", "ruby", "systemd", "fail2zig service account", "sqlite3", "fail2zig 0.4.8 executable"]
-    cases:
-      - "refused: startup preserves a legacy retry detail that is the only evidence of a used custom jail"
-    also_proven_by: null
-
+      - "accepted: every record past the retention is reclaimed with its matched text while new bans are placed"
+      - "refused: a record inside the retention, its matched text or a live ban is reclaimed"
   - id: "CTL-025"
-    control: "Select eligible retry detail before consumed history under pressure and account for each released row in its class."
+    control: "At the capacity line, shed closed records oldest first before any live ban or tracked failure, and keep admitting new bans."
     script: "enforcement-storage/retry-detail-shedding.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-015", "THR-216"]
     needs: ["root", "ruby", "fail2zig service account", "candidate f2z-load-fixture"]
     cases:
-      - "accepted: pressure counts the released retry detail before shedding eligible consumed history"
-    also_proven_by: null
-
+      - "accepted: at the capacity line a new detection ban is admitted and confirmed while records are shed"
+      - "refused: a newer record is shed while an older one is kept, or matched text outlives its record"
+      - "refused: shedding takes a live ban or a tracked address's failure count while records remain"
   - id: "CTL-021"
-    control: "Preserve the current source cursor and required decision anchors while removing consumed record groups inside the owning transaction."
+    control: "Preserve the current source checkpoint and its record group while earlier groups are pruned, so a restart resumes from that checkpoint."
     script: "enforcement-storage/retained-record-anchors.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-208"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
-      - "accepted: a confirmed file decision has a retained record anchor"
-      - "refused: pruning removes a live anchor or leaves the checkpoint at an old group"
+      - "refused: pruning removes the current group or leaves the checkpoint at an old group"
       - "accepted: restart keeps the new checkpoint and resumes subsequent detection"
-    also_proven_by: null
-
   - id: "CTL-017"
     control: "Raise the soft descriptor limit up to the lesser of the hard and product limits. Compare the estimated jail workload against admitted capacity."
     script: "supply-config-migration/descriptor-admission.rb"
@@ -1414,7 +1356,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-119"
-    control: "A scope owned by more than one jail is one kernel rule. Releasing one owner keeps the remaining owner's rule and deadline. Releasing the last owner waits for kernel readback."
+    control: "One address held by a detection ban and an operator's ban is one kernel entry. Ending one keeps the other's protection and deadline; ending the last waits for the entry to leave the kernel."
     script: "enforcement-storage/shared-firewall-owners.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
@@ -1422,14 +1364,9 @@ proofs:
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
       - "accepted: a network ban lists and reads back as the canonical CIDR"
-      - "refused: nftables releasing one owner changes the remaining finite protection"
-      - "refused: nftables releasing one owner changes the remaining permanent protection"
-      - "refused: ipset releasing one owner changes the remaining finite protection"
-      - "refused: ipset releasing one owner changes the remaining permanent protection"
-      - "refused: iptables releasing one owner changes the remaining finite protection"
-      - "refused: iptables releasing one owner changes the remaining permanent protection"
-    also_proven_by: null
-
+      - "refused: nftables ending the operator's ban changes the remaining detection ban's protection"
+      - "refused: ipset ending the operator's ban changes the remaining detection ban's protection"
+      - "refused: iptables ending the operator's ban changes the remaining detection ban's protection"
   - id: "CTL-036"
     control: "A polled source yields so another jail can reach a decision while one input stays busy."
     script: "ingestion-detection/jail-flood-isolation.rb"
@@ -1621,4 +1558,39 @@ proofs:
       - "accepted: while 2001:db8::142 is banned on iptables, 2001:db8::143 still connects"
       - "accepted: unban on iptables lets the IPv6 source connect again"
       - "refused: with 210 offenders arriving at 4 per second, a ban takes over 10 seconds to reach the kernel or health drops"
+    also_proven_by: null
+
+  - id: "CTL-122"
+    control: "A detection ban lasts 1 hour, 1 day, then 7 days by one per-address strike count shared across jails; a detection during a live ban, a log-only decision and an operator's ban add no strike; a strike counts only within 30 days of the last ban's end."
+    script: "enforcement-storage/strike-ladder.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-001"]
+    threats: ["THR-383"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: a first detection bans for 3,600 s at strike 1"
+      - "refused: a detection by another jail during a live ban places a ban or adds a strike"
+      - "refused: a log-only decision adds a strike"
+      - "refused: an operator's ban, or a detection during it, adds a strike"
+      - "accepted: a strike earned in one jail sets a 86,400 s ban by another jail"
+      - "refused: the detection during a live ban counted as a strike"
+      - "refused: a detection 30 days and 1 hour after the last ban ended is counted as more than a first"
+      - "accepted: a detection 29 days and 23 hours after the last ban ended is the next strike"
+      - "accepted: a third strike bans for 604,800 s and each record keeps its strike and term"
+    also_proven_by: null
+
+  - id: "CTL-123"
+    control: "No active ban runs past 7 days: the client and the daemon refuse an operator's ban over 7 days, and a configured entry over 7 days is held at 7 days with its asked deadline kept and reported."
+    script: "enforcement-storage/active-term-limit.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-001"]
+    threats: ["THR-388"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: a configured entry of exactly 7 days runs as given without a warning"
+      - "accepted: an operator's ban of exactly 7 days runs as given"
+      - "refused: the client sends an operator's ban of 8 days"
+      - "refused: the client sends an operator's ban of 604,801 s"
+      - "refused: the daemon places a ban of 604,801 s asked without the client"
+      - "refused: a configured entry of 30 days runs past 7 days, or loses its asked deadline, or goes unreported"
     also_proven_by: null

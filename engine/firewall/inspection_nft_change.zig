@@ -165,8 +165,9 @@ pub fn Methods(comptime Inspector: type) type {
                     nftSetKey(address, &key_buf),
                 ) catch |err| return netlinkError(err);
                 related[count] = sock.nextSeq();
+                // Why: NFT_MSG_DESTROYSETELEM succeeds for an element already gone, where DELSETELEM fails the batch (nf_tables_api.c).
                 batch.add(
-                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DELSETELEM),
+                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DESTROYSETELEM),
                     linux.NLM_F_REQUEST | linux.NLM_F_ACK,
                     related[count],
                     sock.port_id,
@@ -219,7 +220,7 @@ pub fn Methods(comptime Inspector: type) type {
                 if (existed) {
                     const payload = nft.buildSetElemDelPayload(&payload_buf, nl.NFPROTO.INET, name, set, key) catch |err| return netlinkError(err);
                     related[count] = sock.nextSeq();
-                    batch.add(nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DELSETELEM), linux.NLM_F_REQUEST, related[count], sock.port_id, payload) catch |err| return netlinkError(err);
+                    batch.add(nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DESTROYSETELEM), linux.NLM_F_REQUEST, related[count], sock.port_id, payload) catch |err| return netlinkError(err);
                     count += 1;
                 }
                 const payload = nft.buildSetElemAddPayload(&payload_buf, nl.NFPROTO.INET, name, set, key, units) catch |err| return netlinkError(err);
@@ -273,7 +274,7 @@ pub fn Methods(comptime Inspector: type) type {
                 related[count] = sock.nextSeq();
                 count += 1;
                 batch.add(
-                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DELSETELEM),
+                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DESTROYSETELEM),
                     linux.NLM_F_REQUEST | linux.NLM_F_ACK,
                     related[count - 1],
                     sock.port_id,

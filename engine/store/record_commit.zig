@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Validates a source record and commits it with its detections, retry state, checkpoints, cursor and receipt in one transaction.
+// Does:  Validates a source record and commits it with its detections, ban decision, checkpoints, cursor and receipt in one transaction.
 // Holds: A replayed occurrence with the stored raw hash returns already_committed unwritten; a different hash fails OccurrenceConflict.
 
 const std = @import("std");
 const native_record = @import("../time/time_record.zig");
 const detection = @import("../detect/detection_record.zig");
-const retry = @import("../detect/retry.zig");
 const budget = @import("budget.zig");
 const store = @import("store.zig");
 const Error = store.Error;
@@ -185,12 +184,12 @@ pub fn Methods(comptime Store: type) type {
                 if (record.consumer_manifest) |manifest| {
                     if (record.receipt == null and detections.len != 0) return error.ReceiptRequired;
                     const batch = record.consumers orelse return error.ConsumerManifestRequired;
-                    try self.checkManifestBatch(manifest, batch, true, false);
+                    try self.checkManifestBatch(manifest, batch, true);
                 } else if (record.consumers != null) return error.ConsumerManifestRequired;
             } else if (record.consumer_manifest != null) return error.ConsumerStorageRequired;
             if (record.consumers) |batch| {
                 if (schema < 10) return error.ConsumerStorageRequired;
-                try self.checkConsumerBatch(batch, false);
+                try self.checkConsumerBatch(batch);
             }
             {
                 var stmt = try self.statement(if (record.receipt != null)
@@ -286,12 +285,12 @@ pub fn Methods(comptime Store: type) type {
             }
             if (record.native_retry) |admission| {
                 if (!record.retry_suspended) {
-                    if (detections.len == 0) try self.commitRetry(record.*, admission);
+                    if (detections.len == 0) try self.commitDetection(record.*, admission);
                     for (detections) |value| {
                         var scalar = record.*;
                         scalar.native_detection = value;
                         scalar.native_detections = null;
-                        try self.commitRetry(scalar, admission);
+                        try self.commitDetection(scalar, admission);
                     }
                 }
             }
@@ -345,10 +344,7 @@ pub fn Methods(comptime Store: type) type {
             if (record.consumers) |batch| try self.commitConsumerClock(batch);
             if (record.effects_clock) |clock| {
                 if (schema < 11) return error.EffectStorageRequired;
-                const now = try self.commitEffectClock(clock);
-                var decisions: [max_native_detections]retry.Decision = undefined;
-                const count = try self.retryDecisions(record.jail, record.source, record.occurrence, &decisions);
-                for (decisions[0..count]) |decision| if (decision.enforce and !decision.lease.live(now)) return error.EffectExpired;
+                _ = try self.commitEffectClock(clock);
             }
             return .committed;
         }

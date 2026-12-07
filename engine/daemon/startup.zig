@@ -39,7 +39,7 @@ pub fn Methods(comptime Coordinator: type) type {
             for (report.components, 0..) |state, i| {
                 if (state == .ok) verified += 1 else if (pending == null) pending = @fromBackingInt(@intCast(i));
             }
-            const done = verified +| self.readiness_history_pages +| if (self.effects) |manager| manager.counters.install_batches else 0;
+            const done = verified +| if (self.effects) |manager| manager.counters.install_batches else 0;
             const now = shared.clock.nanoTimestamp();
             if (self.readiness_progress_started_ns == null or done != self.readiness_progress_done) {
                 self.readiness_progress_started_ns = now;

@@ -78,15 +78,3 @@ pub const ClockSample = struct {
     wall_us: i64,
     monotonic_us: u64,
 };
-
-pub const Schedule = union(enum) {
-    none,
-    due_at_us: u64,
-
-    pub fn due(self: Schedule, monotonic_us: u64) bool {
-        return switch (self) {
-            .none => false,
-            .due_at_us => |deadline| monotonic_us >= deadline,
-        };
-    }
-};

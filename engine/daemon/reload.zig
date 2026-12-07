@@ -338,8 +338,6 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             var retention_rows: [config.max_configured_jails]durable.Store.JailRetentionLimit = undefined;
             const retention = try Coordinator.retentionUpdate(proposed, &retention_rows);
-            var admitted_names: [max_jails][]const u8 = undefined;
-            for (self.jail_storage[base..][0..created], 0..) |jail, i| admitted_names[i] = jail.name;
             var retired_names: [max_jails][]const u8 = undefined;
             var retired_count: usize = 0;
             for (removed) |name| if (self.findJail(name)) |jail| {
@@ -353,7 +351,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 digests[0..digest_count],
                 ignore_updates[0..ignore_count],
                 custom_updates[0..custom_count],
-                admitted_names[0..created],
                 retired_names[0..retired_count],
                 retention,
                 .{ .prepared_us = now, .context = self, .read = wallClockEffect },
@@ -367,7 +364,6 @@ pub fn Methods(comptime Coordinator: type) type {
             for (transitions[0..count]) |change| if (self.findJail(change.jail)) |jail| {
                 jail.policy = change.next;
                 jail.rekeyed = !std.mem.eql(u8, &change.generation, &change.next_generation);
-                jail.retry_revision = null;
             };
             if (count != 0) self.owner_read_epoch = null;
             if (classification.log_level) |level| log_level.set(std.meta.stringToEnum(std.log.Level, @tagName(level)) orelse .info);

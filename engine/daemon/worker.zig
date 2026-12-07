@@ -29,8 +29,8 @@ pub fn Methods(comptime Coordinator: type) type {
         const logJournalFailure = Coordinator.logJournalFailure;
         const quiet_interval_ms = Coordinator.quiet_interval_ms;
         const maintenance_idle_ms = Coordinator.maintenance_idle_ms;
-        const stop_history_budget_ns = Coordinator.stop_history_budget_ns;
-        const shed_notice_interval_ms = Coordinator.shed_notice_interval_ms;
+        const records_notice_interval_ms = Coordinator.records_notice_interval_ms;
+        const retention_interval_ms = Coordinator.retention_interval_ms;
         const findConfigJail = Coordinator.findConfigJail;
 
         pub fn start(self: *Coordinator) !void {
@@ -70,13 +70,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
                 self.mutex.unlock(shared.runtime.io());
                 self.effect_backlog = false;
-                const detail_before = if (self.store_open) self.store.retry_detail_walk.next else null;
                 tick(self) catch |failure| pending: {
                     if (failure == error.NativeStartupStopped and stopRequested(self)) break :pending;
-                    if (failure == error.RetryEligibilityPending) {
-                        self.retryPublicationPending(null);
-                        break :pending;
-                    }
                     if (!self.gate.snapshot().has_been_healthy and failure != error.ReceiptClockReversed) {
                         for (self.jails) |jail| if (jail.source_error) |cause| {
                             std.log.err("native: jail={s} source={s} continuity failure: {s}", .{ jail.name, @tagName(jail.plan), @errorName(cause) });
@@ -104,12 +99,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.worker_observation.complete(observationMs(), self.observationWall());
                 self.mutex.unlock(shared.runtime.io());
                 self.stop_mutex.lockUncancelable(shared.runtime.io());
-                const detail_advanced = self.store_open and self.store.retry_detail_walk.advancedWhileWaiting(detail_before);
-                if (!self.stopping and !self.effect_backlog and !detail_advanced) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(if (comptime build_options.diag) self.clock.loopWaitNs(tick_wait_ns) else tick_wait_ns) } }) catch {};
+                if (!self.stopping and !self.effect_backlog) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(if (comptime build_options.diag) self.clock.loopWaitNs(tick_wait_ns) else tick_wait_ns) } }) catch {};
                 const stopped = self.stopping;
                 self.stop_mutex.unlock(shared.runtime.io());
                 if (stopped) {
-                    drainHistoryForStop(self);
                     self.leaveRealizedEffects();
                     return;
                 }
@@ -136,12 +129,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (!view_idle and stopRequested(self)) return;
                 reportViewProgress(self, manager);
             }
-            if (self.store.retry_admission_target_hint != null) {
-                if (try self.store.retryAdmissionStep(256) == .progressed) {
-                    self.retryPublicationPending(null);
-                    return;
-                }
-            }
             owner_page: {
                 if (self.owner_rebuild != null) {
                     self.publishOwners() catch |failure| {
@@ -164,10 +151,6 @@ pub fn Methods(comptime Coordinator: type) type {
                             }
                             if (pipeline.Pipeline.commitBlocked(failure)) {
                                 try self.publishBlocked(jail, failure);
-                                if (failure == error.RetryEligibilityPending) {
-                                    self.retryPublicationPending(null);
-                                    return;
-                                }
                             } else if (failure != error.ConsumerPending and failure != error.ConsumerExpired and failure != error.EffectExpired) return failure;
                         };
                         try self.publishJail(jail);
@@ -183,7 +166,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.expireIgnoreEntries(now_ms);
             self.retrySelfAddresses(now_ms);
             const committed = self.gate.snapshot().committed_records;
-            const quiet = view_idle and !self.effect_backlog and self.history_caught_up and !self.maintenance_progress and committed == self.last_committed_records;
+            const quiet = view_idle and !self.effect_backlog and !self.maintenance_progress and committed == self.last_committed_records;
             const slow_due = self.published_pool.pending or !quiet or now_ms -| (self.last_slow_tick_ms orelse 0) >= quiet_interval_ms;
             self.last_committed_records = committed;
             if (slow_due) {
@@ -201,19 +184,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         for (self.jails) |*jail| if (!jail.retiring) try self.publishJail(jail);
                     }
                 } else for (self.jails) |*jail| if (!jail.retiring) try self.publishJail(jail);
-                if (self.store.retry_admission_target_hint != null) {
-                    self.retryPublicationPending(null);
-                    return;
-                }
                 try self.publishPool(now_ms);
-                if (self.store.retry_admission_target_hint != null) {
-                    self.retryPublicationPending(null);
-                    return;
-                }
-                if (now_ms -| (self.last_history_ms orelse 0) >= quiet_interval_ms) {
-                    self.last_history_ms = now_ms;
-                    self.history_caught_up = try self.consumeHistory() != .behind;
-                } else self.history_page = null;
             }
             const effect_epoch = self.store.effect_publication_epoch;
             // Why: A record committed below can create effect work after this turn's effect slice ran, so that turn must not sleep first.
@@ -230,10 +201,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (pipeline.Pipeline.commitBlocked(failure)) {
                         if (comptime build_options.diag) diag_mod.event(.commit_refused, .{ .subject = jail.name, .cause = @errorName(failure) });
                         try self.publishBlocked(jail, failure);
-                        if (failure == error.RetryEligibilityPending) {
-                            self.retryPublicationPending(null);
-                            return;
-                        }
                         continue;
                     }
                     if (failure == error.EffectExpired or failure == error.ConsumerExpired or failure == error.ConsumerPending) continue;
@@ -257,24 +224,20 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 try self.publishSource(jail);
                 if (admitted != 0) try self.publishJail(jail);
-                if (self.store.retry_admission_target_hint != null) {
-                    self.retryPublicationPending(null);
-                    return;
-                }
             }
+            // Why: Natural expiries run after this turn's admissions and confirmations, one group per turn, so they never delay a new ban.
+            if (self.effects) |manager| if (try manager.expireGroup()) {
+                self.effect_backlog = true;
+            };
+            try retainRecords(self, now_ms);
             if (slow_due) self.gates.slow += 1;
-            if ((slow_due and self.fairness.maintenanceDue(now_ms)) or (self.store.retry_detail_walk.demanded and self.store.intake_closed)) {
+            if (slow_due and self.fairness.maintenanceDue(now_ms)) {
                 self.gates.due += 1;
                 self.fairness.maintained(now_ms);
                 maintenanceTurn(self) catch |failure| switch (failure) {
                     error.MaintenancePinned, error.StaleMaintenance => {},
                     else => return failure,
                 };
-            } else if (self.store.retry_detail_walk.demanded and !self.store.intake_closed) {
-                self.store.maintenance_operation = .retry_details;
-                const page = try self.store.reclaimRetryDetails();
-                self.store.maintenance_operation = null;
-                self.maintenance_progress = page.pending or page.removed != 0;
             }
             if (slow_due) reportMaintenanceGates(self, now_ms);
             if (slow_due) {
@@ -285,7 +248,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
             }
             if (comptime build_options.diag) diag_mod.ingestBacklog(self.jails);
-            if (comptime build_options.diag) self.store.diagSweep(self.clock.wallUs());
+            if (comptime build_options.diag) self.store.diagSweep();
         }
 
         // Holds: A jail's dns_hold changes only under the coordinator mutex, so a status capture never reads a half-copied path.
@@ -335,16 +298,13 @@ pub fn Methods(comptime Coordinator: type) type {
                     continue;
                 }
                 const now = self.clock.wallUs();
-                const change = self.store.applyBanList(jail.name, jail.session.?.generation(), entries[0..count], now, .{ .prepared_us = now, .context = self, .read = wallClockEffect }) catch |failure| {
-                    if (failure == error.EffectReconciliationRequired) continue;
-                    return failure;
-                };
+                const change = try self.store.applyBanList(jail.name, entries[0..count], now);
                 jail.banlist_pending = change.pending != 0;
                 jail.banlist_retry_ms = monotonic(self);
                 jail.config_bans +|= change.added;
                 if (change.added != 0 or change.lifted != 0 or change.expired != 0 or change.pending != jail.banlist_waiting)
                     std.log.info(
-                        "native: jail={f} banip applied: {d} added, {d} lifted, {d} unchanged, {d} expired, {d} waiting for state-file capacity",
+                        "native: jail={f} banip applied: {d} added, {d} lifted, {d} unchanged, {d} expired, {d} waiting for the active cap or state-file capacity",
                         .{ shared.types.fmtEscapes(jail.name), change.added, change.lifted, change.unchanged, change.expired, change.pending },
                     );
                 jail.banlist_waiting = change.pending;
@@ -396,25 +356,8 @@ pub fn Methods(comptime Coordinator: type) type {
             self.last_view_counters = c;
         }
 
-        fn drainHistoryForStop(self: *Coordinator) void {
-            if (self.gate.snapshot().phase != .healthy or !self.store_open or self.store.reopen_required) return;
-            var timer = shared.clock.Timer.start() catch |failure| {
-                std.log.warn("native: stop left the history consumer behind the head: {s}; the next start resumes it", .{@errorName(failure)});
-                return;
-            };
-            var groups: usize = 0;
-            while (timer.read() < stop_history_budget_ns) : (groups += 1) {
-                const step = self.consumeHistory() catch |failure| {
-                    std.log.warn("native: stop left the history consumer behind the head: {s}; the next start resumes it", .{@errorName(failure)});
-                    return;
-                };
-                if (step != .behind) return;
-            }
-            std.log.warn("native: stop left the history consumer behind the head after {d} groups in {d} ms; the next start resumes it", .{ groups, timer.read() / std.time.ns_per_ms });
-        }
-
         fn maintenanceMark(self: *Coordinator) !MaintenanceMark {
-            return .{ .committed = self.gate.snapshot().committed_records, .epoch = self.store.effect_publication_epoch, .retry_revision = try self.store.retryStateRevision() };
+            return .{ .committed = self.gate.snapshot().committed_records, .epoch = self.store.effect_publication_epoch };
         }
 
         fn cleanupRecords(self: *Coordinator) !void {
@@ -447,38 +390,32 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn reclaimUnderPressure(self: *Coordinator) !void {
             const now_ms = monotonic(self);
-            if (self.reclaim_ms) |last| if (!self.store.retry_detail_walk.demanded and now_ms -| last < health.Fairness.maintenance_interval_ms) return;
+            if (self.reclaim_ms) |last| if (now_ms -| last < health.Fairness.maintenance_interval_ms) return;
             self.reclaim_ms = now_ms;
-            const effects_usable = if (self.effects) |manager| !manager.status.uncertain else true;
             defer self.store.maintenance_operation = null;
             const cleanup = self.store.cleanupRecords(.{ .prepared_us = self.clock.wallUs(), .context = self, .read = wallClockEffect }) catch |failure| switch (failure) {
                 error.MaintenancePinned, error.StaleMaintenance => .idle,
                 else => return failure,
             };
-            if (cleanup == .idle) _ = try self.store.shedStep(self.clock.wallUs(), effects_usable, &self.shed);
-            noteShedding(self, now_ms);
+            if (cleanup == .idle) _ = try self.store.shedStep(&self.shed);
+            noteRecordsShed(self, now_ms);
         }
 
-        fn noteShedding(self: *Coordinator, now_ms: u64) void {
-            if (std.meta.eql(self.shed, self.shed_logged)) return;
-            if (self.shed_notice_ms) |last| if (now_ms -| last < shed_notice_interval_ms) return;
-            self.shed_notice_ms = now_ms;
-            const shed = self.shed;
-            const logged = self.shed_logged;
-            self.shed_logged = shed;
-            std.log.warn(
-                "native: state file under capacity pressure; shed {d} spent bookkeeping pages, {d} detail rows, {d} consumed events, {d} memory rows ({d}, {d}, {d}, {d} since start)",
-                .{
-                    shed.spent_pages - logged.spent_pages,
-                    shed.detail_rows - logged.detail_rows,
-                    shed.consumed_events - logged.consumed_events,
-                    shed.memory_rows - logged.memory_rows,
-                    shed.spent_pages,
-                    shed.detail_rows,
-                    shed.consumed_events,
-                    shed.memory_rows,
-                },
-            );
+        // Does:  Runs a retention pass on the first healthy turn, every retention_interval_ms after, and each turn while one leaves more.
+        fn retainRecords(self: *Coordinator, now_ms: u64) !void {
+            if (self.retention_due_ms) |due| if (now_ms < due) return;
+            const pass = try self.store.retainRecords(self.clock.wallUs(), self.live_cfg.global.history_retention);
+            self.retention_due_ms = if (pass.more) now_ms else now_ms +| retention_interval_ms;
+        }
+
+        fn noteRecordsShed(self: *Coordinator, now_ms: u64) void {
+            const through_us = self.shed.records_through_us orelse return;
+            if (self.shed.records == self.records_logged) return;
+            if (self.records_notice_ms) |last| if (now_ms -| last < records_notice_interval_ms) return;
+            self.records_notice_ms = now_ms;
+            self.records_logged = self.shed.records;
+            const older_s = @divFloor(@max(0, self.clock.wallUs() -| through_us), std.time.us_per_s);
+            std.log.warn("state file full: ban records older than {d}s removed; history_retention asks for {d}s", .{ older_s, self.live_cfg.global.history_retention });
         }
 
         fn maintenanceTurn(self: *Coordinator) !void {
@@ -491,17 +428,9 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             self.maintenance_progress = false;
             try self.retirementStep();
-            const age_us = std.math.mul(
-                i64,
-                std.math.cast(i64, self.cfg.global.history_retention) orelse return error.InvalidApplicationHistoryQuery,
-                1_000_000,
-            ) catch return error.InvalidApplicationHistoryQuery;
-            if (self.history_page == null and self.history_caught_up and self.history_wait == null) _ = try self.consumeHistory();
             try cleanupRecords(self);
-            const caught_up = if (self.history_page) |page| page.after_sequence == page.head_sequence and page.last_sequence == page.head_sequence else self.history_consumer == null;
-            const effects_usable = if (self.effects) |manager| !manager.status.uncertain and !self.store.reopen_required else true;
             const now_ms = monotonic(self);
-            const step_idle = !self.store.intake_closed and !self.store.retry_detail_walk.demanded and std.meta.eql(self.maintenance_idle, try maintenanceMark(self)) and now_ms -| self.maintenance_idle_since_ms < maintenance_idle_ms;
+            const step_idle = !self.store.intake_closed and std.meta.eql(self.maintenance_idle, try maintenanceMark(self)) and now_ms -| self.maintenance_idle_since_ms < maintenance_idle_ms;
             var record_idle = false;
             // Why: The mark is taken after this turn's own writes, so only changes made elsewhere end the idle period.
             defer if (record_idle or step_idle) {
@@ -509,23 +438,19 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (record_idle) self.maintenance_idle_since_ms = now_ms;
             };
             if (!step_idle) self.maintenance_idle = null;
-            switch (if (step_idle) .idle else try self.store.maintenanceStep(.{ .retention = .{ .age_us = age_us, .max_matches = self.live_cfg.global.history_max_matches }, .now_us = self.clock.wallUs(), .history_caught_up = caught_up, .spent_scopes = effects_usable, .shed = &self.shed })) {
-                .progress => |operation| {
+            switch (if (step_idle) .idle else try self.store.maintenanceStep(.{ .shed = &self.shed })) {
+                .progress => {
                     self.maintenance_progress = true;
-                    self.confirmations_epoch = null;
                     self.gates.step_progress += 1;
-                    if (operation == .history_rebuild or operation == .history_details or operation == .history_prefix) {
-                        self.history_page = null;
-                        self.gates.step_returned += 1;
-                    }
+                    self.gates.step_returned += 1;
                 },
                 .wait => {
                     self.maintenance_progress = true;
                     self.gates.step_wait += 1;
                 },
-                .idle => record_idle = !step_idle and caught_up,
+                .idle => record_idle = !step_idle,
             }
-            noteShedding(self, now_ms);
+            noteRecordsShed(self, now_ms);
         }
 
         pub fn stop(self: *Coordinator) void {

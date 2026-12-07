@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Retires a removed jail in pages: releases its owners, deletes its rows table by table, then deletes its parent rows.
+// Does:  Retires a removed jail in pages: retires its active placements, deletes its rows table by table, then deletes its parent rows.
 // Holds: A page touches at most 64 rows, and parent rows are deleted only after every child table is checked empty for the jail.
 
 const std = @import("std");
@@ -14,9 +14,7 @@ pub fn Methods(comptime Store: type) type {
         pub const JailRetirementIntent = struct { jail: detection.Name, keep_ignore_deadlines: bool };
         pub const JailRetirementPhase = enum {
             owners,
-            retry_states,
-            retry_retired,
-            policy_summaries,
+            detection_evidence,
             source_cursors,
             pending_receipts,
             manifests,
@@ -26,7 +24,8 @@ pub fn Methods(comptime Store: type) type {
             finish,
             done,
         };
-        pub const JailRetirementCursor = struct { phase: JailRetirementPhase = .owners, owner_after: ?effects.Hash = null, timed_list: u8 = 1 };
+        // Does:  Where a retirement resumes: its phase, the last placement id the placements phase read, and which timed list it is on.
+        pub const JailRetirementCursor = struct { phase: JailRetirementPhase = .owners, placement_after: i64 = 0, timed_list: u8 = 1 };
         pub const JailRetirementFinishProof = struct {
             intent: JailRetirementIntent,
             verification: union(enum) {
@@ -34,17 +33,14 @@ pub fn Methods(comptime Store: type) type {
                 observed: struct { installation: [16]u8, effect_revision: u64, publication_epoch: u64, fingerprint: effects.Hash, observed_us: i64 },
             },
         };
-        pub const JailRetirementReconciliation = struct { jail: detection.Name, keep_ignore_deadlines: bool, owner_generation: effects.Hash, owner_revision: u64, token: effects.Token };
         pub const JailRetirementPage = struct {
             next: JailRetirementCursor,
             examined: u16 = 0,
-            owners_released: u16 = 0,
             bans_lifted: u16 = 0,
             deleted_rows: u16 = 0,
             done: bool = false,
             yielded: bool = false,
             withdrawal_required: bool = false,
-            reconcile: ?JailRetirementReconciliation = null,
         };
 
         fn retirementIntent(row: *store.Stmt) Error!JailRetirementIntent {
@@ -72,40 +68,15 @@ pub fn Methods(comptime Store: type) type {
             }
             return count;
         }
-        pub fn jailRetirementOwnerKeys(self: *Store, intent: JailRetirementIntent, after: ?effects.Hash, out: []effects.Hash) Error!usize {
-            if (out.len == 0 or out.len > 64) return error.InvalidEffect;
+        // Does:  Tells whether a retiring jail still holds an active placement, read in its own transaction against the current intent.
+        pub fn jailRetirementHoldsActive(self: *Store, intent: JailRetirementIntent) Error!bool {
             try self.beginRead();
             errdefer self.rollback();
             const current = try self.jailRetirement(intent.jail.slice()) orelse return error.StaleEffect;
             if (current.keep_ignore_deadlines != intent.keep_ignore_deadlines) return error.StaleEffect;
-            var rows = try self.statement(if (after != null)
-                "SELECT scope_key FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 AND scope_key>?2 ORDER BY scope_key LIMIT ?3;"
-            else
-                "SELECT scope_key FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 ORDER BY scope_key LIMIT ?3;");
-            defer rows.deinit();
-            try rows.text(1, intent.jail.slice());
-            if (after) |*key| try rows.blob(2, key);
-            try rows.int(3, @intCast(out.len));
-            var count: usize = 0;
-            while (try rows.row()) {
-                out[count] = try Store.effectBlob(&rows, 0, 32);
-                count += 1;
-            }
+            const held = try self.jailHoldsActive(intent.jail.slice());
             try self.commitTransaction();
-            return count;
-        }
-        pub fn jailRetirementOwnerBefore(self: *Store, intent: JailRetirementIntent, key: effects.Hash) Error!?effects.Hash {
-            try self.beginRead();
-            errdefer self.rollback();
-            const current = try self.jailRetirement(intent.jail.slice()) orelse return error.StaleEffect;
-            if (current.keep_ignore_deadlines != intent.keep_ignore_deadlines) return error.StaleEffect;
-            var row = try self.statement("SELECT scope_key FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 AND scope_key<?2 ORDER BY scope_key DESC LIMIT 1;");
-            defer row.deinit();
-            try row.text(1, intent.jail.slice());
-            try row.blob(2, &key);
-            const before = if (try row.row()) try Store.effectBlob(&row, 0, 32) else null;
-            try self.commitTransaction();
-            return before;
+            return held;
         }
         pub fn beginJailRetirementTx(self: *Store, jail: []const u8, keep_ignore_deadlines: bool) Error!void {
             if (self.api.get_autocommit(self.db) != 0) return error.DatabaseFailure;
@@ -144,7 +115,6 @@ pub fn Methods(comptime Store: type) type {
             };
         }
         fn retireJailPageTx(self: *Store, jail: []const u8, cursor: JailRetirementCursor, max_rows: u8, now_us: i64, clock: effects.Clock) Error!JailRetirementPage {
-            try self.requireRetryProjectionMutationTx();
             const intent = try self.jailRetirement(jail) orelse return error.InvalidRecord;
             try self.effectSchema();
             const now = try self.effectClock(clock);
@@ -152,120 +122,38 @@ pub fn Methods(comptime Store: type) type {
             var page: JailRetirementPage = .{ .next = cursor };
             while (true) switch (page.next.phase) {
                 .owners => {
-                    const Held = struct { key: effects.Hash, generation: effects.Hash, revision: u64, absent: bool };
-                    var held: [64]Held = undefined;
-                    var count: usize = 0;
-                    {
-                        var rows = try self.statement(if (page.next.owner_after != null)
-                            "SELECT scope_key,generation,revision,lease_kind,deadline_us FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 AND scope_key>?2 ORDER BY scope_key LIMIT ?3;"
-                        else
-                            "SELECT scope_key,generation,revision,lease_kind,deadline_us FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 ORDER BY scope_key LIMIT ?3;");
-                        defer rows.deinit();
-                        try rows.text(1, jail);
-                        if (page.next.owner_after) |*key| try rows.blob(2, key);
-                        try rows.int(3, max_rows);
-                        while (try rows.row()) {
-                            const revision = try rows.signed(2);
-                            if (revision <= 0) return error.InvalidEffect;
-                            held[count] = .{
-                                .key = try Store.effectBlob(&rows, 0, 32),
-                                .generation = try Store.effectBlob(&rows, 1, 32),
-                                .revision = @intCast(revision),
-                                .absent = (try Store.effectLease(&rows, 3, 4)) == .absent,
-                            };
-                            count += 1;
-                        }
-                    }
-                    var blocked = false;
-                    for (held[0..count]) |owner| {
-                        if (owner.absent) {
-                            page.next.owner_after = owner.key;
-                            continue;
-                        }
-                        const installation = try self.readInstallation() orelse return error.InstallationRequired;
-                        const prior = try self.readEffect(owner.key, installation) orelse return error.InvalidEffect;
-                        if (prior.status == .dispatched) {
-                            page.reconcile = .{
-                                .jail = intent.jail,
-                                .keep_ignore_deadlines = intent.keep_ignore_deadlines,
-                                .owner_generation = owner.generation,
-                                .owner_revision = owner.revision,
-                                .token = prior.token(installation.id),
-                            };
-                            blocked = true;
-                            break;
-                        }
-                        var revision_bytes: [8]u8 = undefined;
-                        std.mem.writeInt(u64, &revision_bytes, owner.revision, .little);
-                        const id = effects.hashParts("fail2zig-jail-retire-v1", &.{ jail, &owner.key, &revision_bytes });
-                        const result = try self.transitionOwnerTx(
-                            .{
-                                .scope = prior.scope.canonical,
-                                .jail = jail,
-                                .current_generation = owner.generation,
-                                .next_generation = owner.generation,
-                                .expected_owner_revision = owner.revision,
-                                .transition_id = id,
-                                .mode = .release,
-                                .occurred_us = now_us,
-                            },
-                            now,
-                        );
-                        if (!result.changed) return error.InvalidEffect;
-                        page.owners_released += 1;
-                        page.bans_lifted += @intFromBool(result.entry.desired == .absent);
-                        page.next.owner_after = owner.key;
-                    }
-                    if (!blocked and count < max_rows) page.next.phase = .retry_states;
-                    page.examined = @intCast(count);
-                    if (count != 0) break;
+                    const placements = try self.retireJailPlacementsTx(jail, if (intent.keep_ignore_deadlines) .jail_disabled else .jail_retired, page.next.placement_after, max_rows, now_us);
+                    page.next.placement_after = placements.after;
+                    page.bans_lifted = placements.retired;
+                    page.examined = placements.retired;
+                    if (placements.done) page.next.phase = .detection_evidence;
+                    if (placements.retired != 0) break;
                 },
-                .retry_states, .retry_retired, .policy_summaries => {
-                    const phase = page.next.phase;
+                .detection_evidence => {
                     const Child = struct { subject: detection.Subject };
                     var children: [64]Child = undefined;
                     var count: usize = 0;
-                    var decisions: u64 = 0;
                     {
-                        var rows = try self.statement(switch (phase) {
-                            .retry_states => "SELECT family,subject,decisions FROM retry_states WHERE jail=?1 ORDER BY family,subject LIMIT ?2;",
-                            .retry_retired => "SELECT family,subject,decisions FROM retry_retired WHERE jail=?1 ORDER BY family,subject LIMIT ?2;",
-                            else => "SELECT family,subject,0 FROM confirmed_policy_summaries WHERE jail=?1 ORDER BY family,subject LIMIT ?2;",
-                        });
+                        var rows = try self.statement("SELECT family,subject FROM detection_evidence WHERE jail=?1 ORDER BY family,subject LIMIT ?2;");
                         defer rows.deinit();
                         try rows.text(1, jail);
                         try rows.int(2, max_rows);
                         while (try rows.row()) {
-                            const value = try rows.signed(2);
-                            if (value < 0) return error.InvalidRetryState;
                             children[count] = .{ .subject = try self.decodeRetrySubject(&rows, 0, 1) };
-                            decisions = std.math.add(u64, decisions, @intCast(value)) catch return error.StorageLimit;
                             count += 1;
                         }
                     }
                     for (children[0..count]) |child| {
-                        var row = try self.statement(switch (phase) {
-                            .retry_states => "DELETE FROM retry_states WHERE jail=?1 AND family=?2 AND subject=?3;",
-                            .retry_retired => "DELETE FROM retry_retired WHERE jail=?1 AND family=?2 AND subject=?3;",
-                            else => "DELETE FROM confirmed_policy_summaries WHERE jail=?1 AND family=?2 AND subject=?3;",
-                        });
+                        var row = try self.statement("DELETE FROM detection_evidence WHERE jail=?1 AND family=?2 AND subject=?3;");
                         defer row.deinit();
                         try row.text(1, jail);
                         try Store.bindSubject(&row, &child.subject);
                         try row.done();
                         if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
                         page.deleted_rows += 1;
-                        if (phase == .retry_states) try self.removeRetryProjectionRowTx(jail, &child.subject);
+                        self.ban_delta.tracked -= 1;
                     }
-                    if (count != 0 and phase != .policy_summaries) {
-                        if (phase == .retry_states) self.deletedRows(.retry_states);
-                        try self.changeRetryJailSummaryTx(jail, decisions, 0, true);
-                    }
-                    if (count < max_rows) page.next.phase = switch (phase) {
-                        .retry_states => .retry_retired,
-                        .retry_retired => .policy_summaries,
-                        else => .source_cursors,
-                    };
+                    if (count < max_rows) page.next.phase = .source_cursors;
                     page.examined = @intCast(count);
                     if (count != 0) break;
                 },
@@ -366,13 +254,12 @@ pub fn Methods(comptime Store: type) type {
                 .done => return error.InvalidRecord,
             };
             _ = try self.commitEffectClock(clock);
-            try self.commitEffectTransaction(page.owners_released != 0);
+            try self.commitEffectTransaction(page.bans_lifted != 0);
             return page;
         }
         pub fn finishJailRetirement(self: *Store, proof: JailRetirementFinishProof, clock: effects.Clock) Error!JailRetirementPage {
             try self.beginWrite();
             errdefer self.rollback();
-            try self.requireRetryProjectionMutationTx();
             const jail = proof.intent.jail.slice();
             const intent = try self.jailRetirement(jail) orelse return error.StaleEffect;
             if (intent.keep_ignore_deadlines != proof.intent.keep_ignore_deadlines) return error.StaleEffect;
@@ -381,7 +268,6 @@ pub fn Methods(comptime Store: type) type {
             switch (proof.verification) {
                 .no_installation => {
                     if (installation != null) return error.StaleEffect;
-                    if (try self.integer("SELECT EXISTS(SELECT 1 FROM native_effects LIMIT 1);") != 0) return error.InvalidEffect;
                 },
                 .observed => |verified| {
                     const saved = installation orelse return error.InstallationRequired;
@@ -392,7 +278,7 @@ pub fn Methods(comptime Store: type) type {
                     if (verified.observed_us > now) return error.InvalidEffect;
                 },
             }
-            inline for (.{ "retry_states", "retry_retired", "confirmed_policy_summaries", "source_cursors", "pending_receipts", "consumer_manifests", "records", "source_maintenance" }) |table| {
+            inline for (.{ "detection_evidence", "source_cursors", "pending_receipts", "consumer_manifests", "records", "source_maintenance" }) |table| {
                 var row = try self.statement("SELECT 1 FROM " ++ table ++ " WHERE jail=?1 LIMIT 1;");
                 defer row.deinit();
                 try row.text(1, jail);
@@ -413,11 +299,18 @@ pub fn Methods(comptime Store: type) type {
                 if (try row.row()) return error.StaleEffect;
             }
             var page: JailRetirementPage = .{ .next = .{ .phase = .done }, .done = true };
-            inline for (.{ "DELETE FROM retry_retired_totals WHERE jail=?1;", "DELETE FROM retry_escalation_policies WHERE jail=?1;", "DELETE FROM retry_policies WHERE jail=?1;", "DELETE FROM checkpoints WHERE jail=?1;" }) |sql| {
+            inline for (.{ "DELETE FROM retry_policies WHERE jail=?1;", "DELETE FROM checkpoints WHERE jail=?1;" }) |sql| {
                 try deleteRetirementParent(self, sql, jail);
                 page.deleted_rows += @intCast(self.api.changes(self.db));
             }
-            try self.retireRetryProjectionJailTx(jail);
+            {
+                // Why: The jail's placer row stays while a record or a standing placement names it; the retention pass reclaims it later.
+                var row = try self.statement("UPDATE placer SET retired_us=?2 WHERE kind=1 AND name=?1;");
+                defer row.deinit();
+                try row.text(1, jail);
+                try row.int(2, now);
+                try row.done();
+            }
             try deleteRetirementParent(self, "DELETE FROM jail_retirements WHERE jail=?1;", jail);
             if (self.api.changes(self.db) != 1) return error.InvalidRecord;
             page.deleted_rows += 1;
@@ -433,103 +326,45 @@ pub fn Methods(comptime Store: type) type {
             try row.text(1, jail);
             try row.done();
         }
-        const DiscoveryJail = struct {
-            bytes: [64]u8 = @as([64]u8, @splat(0)),
-            len: usize = 0,
+        // Why: Text binds are SQLITE_STATIC and column bytes die at the next step, so each name is copied before it is bound.
+        const DiscoveryJail = struct { bytes: [64]u8 = @splat(0), len: usize = 0 };
 
-            fn init(value: []const u8) DiscoveryJail {
-                var jail = DiscoveryJail{ .len = value.len };
-                @memcpy(jail.bytes[0..value.len], value);
-                return jail;
-            }
-
-            fn slice(self: *const DiscoveryJail) []const u8 {
-                return self.bytes[0..self.len];
-            }
-        };
-        const DiscoveryCandidates = struct { policy: ?DiscoveryJail = null, owner: ?DiscoveryJail = null };
-
-        fn nextDiscoveryNames(self: *Store, after: ?DiscoveryJail) Error!DiscoveryCandidates {
+        fn nextPolicyJail(self: *Store, after: ?*const DiscoveryJail) Error!?DiscoveryJail {
             try self.beginRead();
             errdefer self.rollback();
-            var candidates = DiscoveryCandidates{};
+            var found: ?DiscoveryJail = null;
             {
                 var row = try self.statement(if (after != null)
                     "SELECT jail FROM retry_policies WHERE jail>?1 ORDER BY jail LIMIT 1;"
                 else
                     "SELECT jail FROM retry_policies ORDER BY jail LIMIT 1;");
                 defer row.deinit();
-                if (after) |*key| try row.text(1, key.slice());
-                if (try row.row()) candidates.policy = DiscoveryJail.init(try row.boundedBytes(0, 64));
-            }
-            {
-                var row = try self.statement(if (after != null)
-                    "SELECT jail FROM effect_owners INDEXED BY effect_owners_jail WHERE jail>?1 ORDER BY jail LIMIT 1;"
-                else
-                    "SELECT jail FROM effect_owners INDEXED BY effect_owners_jail ORDER BY jail LIMIT 1;");
-                defer row.deinit();
-                if (after) |*key| try row.text(1, key.slice());
-                if (try row.row()) candidates.owner = DiscoveryJail.init(try row.boundedBytes(0, 64));
+                if (after) |key| try row.text(1, key.bytes[0..key.len]);
+                if (try row.row()) {
+                    const name = try row.boundedBytes(0, 64);
+                    var jail = DiscoveryJail{ .len = name.len };
+                    @memcpy(jail.bytes[0..name.len], name);
+                    found = jail;
+                }
             }
             try self.commitTransaction();
-            return candidates;
-        }
-
-        fn discoveryOwnerHasLease(self: *Store, jail: *const DiscoveryJail) Error!bool {
-            var after: ?effects.Hash = null;
-            while (true) {
-                var count: usize = 0;
-                var last: effects.Hash = undefined;
-                var live = false;
-                {
-                    // Why: Each page runs in its own read transaction, and beginning one restores the full SQLite progress budget.
-                    try self.beginRead();
-                    errdefer self.rollback();
-                    {
-                        var row = try self.statement(if (after != null)
-                            "SELECT scope_key,lease_kind FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 AND scope_key>?2 ORDER BY scope_key LIMIT 64;"
-                        else
-                            "SELECT scope_key,lease_kind FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 ORDER BY scope_key LIMIT 64;");
-                        defer row.deinit();
-                        try row.text(1, jail.slice());
-                        if (after) |*key| try row.blob(2, key);
-                        while (try row.row()) {
-                            last = try Store.effectBlob(&row, 0, 32);
-                            count += 1;
-                            if (try row.signed(1) != 0) {
-                                live = true;
-                                break;
-                            }
-                        }
-                    }
-                    try self.commitTransaction();
-                }
-                if (live) return true;
-                if (count < 64) return false;
-                after = last;
-            }
+            return found;
         }
 
         pub fn unconfiguredJails(self: *Store, configured: []const []const u8, out: [][64]u8) Error!usize {
             var count: usize = 0;
             var after: ?DiscoveryJail = null;
-            while (true) {
-                const candidates = try nextDiscoveryNames(self, after);
-                var jail = candidates.policy orelse candidates.owner orelse return count;
-                if (candidates.owner) |owner| {
-                    if (std.mem.order(u8, jail.slice(), owner.slice()) == .gt) jail = owner;
-                }
+            while (try nextPolicyJail(self, if (after) |*key| key else null)) |jail| {
                 after = jail;
                 for (configured) |name| {
-                    if (std.mem.eql(u8, name, jail.slice())) break;
+                    if (std.mem.eql(u8, name, jail.bytes[0..jail.len])) break;
                 } else {
-                    const from_policy = if (candidates.policy) |policy| std.mem.eql(u8, policy.slice(), jail.slice()) else false;
-                    if (!from_policy and !try discoveryOwnerHasLease(self, &jail)) continue;
                     if (count == out.len) return error.StorageLimit;
                     out[count] = jail.bytes;
                     count += 1;
                 }
             }
+            return count;
         }
     };
 }

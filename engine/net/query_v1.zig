@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Validates a version 1 read-only query and renders one bounded JSON page of the requested kind.
-// Holds: A monitor peer gets no scopes, history or firewall items and only redacted configuration; no response exceeds 1 MiB.
+// Holds: A monitor peer gets no ban, record or firewall items and only redacted configuration; no response exceeds 1 MiB.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -12,16 +12,17 @@ const firewall_observation = @import("../runtime/firewall_observation.zig");
 pub const schema_version: u32 = 1;
 pub const max_response_bytes: usize = 1 << 20;
 pub const max_items_per_page: u32 = 256;
+pub const max_records_per_page: u32 = 1_024;
 pub const default_limit: u32 = 64;
 pub const max_jail_bytes: usize = 64;
 pub const max_cursor_bytes: usize = 128;
 
-pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity };
+pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity, records, activity, activity_offenders, activity_candidates };
 pub const PeerClass = enum { admin, monitor };
 
 pub fn requiresAdmin(kind: Kind) bool {
     return switch (kind) {
-        .scopes, .history, .firewall => true,
+        .scopes, .history, .firewall, .records, .activity, .activity_offenders, .activity_candidates => true,
         else => false,
     };
 }
@@ -30,6 +31,9 @@ pub const Request = struct {
     schema_version: ?std.json.Value = null,
     kind: ?[]const u8 = null,
     jail: ?[]const u8 = null,
+    address: ?[]const u8 = null,
+    since_us: ?std.json.Value = null,
+    until_us: ?std.json.Value = null,
     cursor: ?[]const u8 = null,
     limit: ?std.json.Value = null,
     details: ?bool = null,
@@ -91,24 +95,6 @@ pub const ConfigView = struct {
 
 pub const Family = enum { v4, v6 };
 pub const SubjectKind = enum { host, network };
-pub const Protocol = enum { all, tcp, udp, icmp_v4, icmp_v6 };
-pub const ProtocolSet = struct {
-    values: [5]Protocol = @as([5]Protocol, @splat(.all)),
-    len: u8 = 1,
-
-    pub fn slice(self: *const ProtocolSet) []const Protocol {
-        return self.values[0..self.len];
-    }
-};
-pub const PortRange = struct { first: u16, last: u16 };
-pub const PortRanges = struct {
-    values: [canonical_scope.max_port_ranges]PortRange = @splat(.{ .first = 0, .last = 0 }),
-    len: u8 = 0,
-
-    pub fn slice(self: *const PortRanges) []const PortRange {
-        return self.values[0..self.len];
-    }
-};
 pub const LeaseKind = enum { finite, permanent };
 
 pub const ScopeFields = struct {
@@ -116,50 +102,12 @@ pub const ScopeFields = struct {
     address: [16]u8,
     prefix: u8,
     subject_kind: SubjectKind = .host,
-    protocols: ProtocolSet = .{},
-    port_ranges: PortRanges = .{},
-    legacy_exact: bool = true,
-    protocol: ?[]const u8 = null,
-    port: ?u16 = null,
-    direction: ?[]const u8 = null,
-    target: ?[]const u8 = null,
 };
 
 pub const ScopeProjectionError = error{InvalidScope};
 
-// Does:  Projects a canonical scope to wire fields; protocol and port are set only for a single protocol and a single port.
-// Holds: legacy_exact is true only when protocol and port alone describe the scope completely.
 pub fn projectScope(scope: canonical_scope.Scope) ScopeProjectionError!ScopeFields {
     scope.validate() catch return error.InvalidScope;
-    var protocols = ProtocolSet{ .len = 0 };
-    inline for (.{
-        canonical_scope.Protocol.all,
-        canonical_scope.Protocol.tcp,
-        canonical_scope.Protocol.udp,
-        canonical_scope.Protocol.icmp_v4,
-        canonical_scope.Protocol.icmp_v6,
-    }) |protocol| {
-        if (scope.protocols.contains(protocol)) {
-            // Why: Protocol repeats canonical_scope.Protocol value for value, so this cast holds only while both keep the same order.
-            protocols.values[protocols.len] = @fromBackingInt(@intCast(@backingInt(protocol)));
-            protocols.len += 1;
-        }
-    }
-    if (protocols.len == 0) return error.InvalidScope;
-
-    var port_ranges = PortRanges{ .len = scope.ports.len };
-    for (scope.ports.slice(), 0..) |range, index| {
-        port_ranges.values[index] = .{ .first = range.first, .last = range.last };
-    }
-    const singular_protocol: ?[]const u8 = if (protocols.len == 1 and protocols.values[0] != .all)
-        @tagName(protocols.values[0])
-    else
-        null;
-    const singular_port: ?u16 = if (port_ranges.len == 1 and port_ranges.values[0].first == port_ranges.values[0].last)
-        port_ranges.values[0].first
-    else
-        null;
-    const legacy_exact = protocols.len == 1 and (port_ranges.len == 0 or singular_port != null);
     return .{
         .family = switch (scope.subject.family) {
             .v4 => .v4,
@@ -171,13 +119,6 @@ pub fn projectScope(scope: canonical_scope.Scope) ScopeProjectionError!ScopeFiel
             .host => .host,
             .network => .network,
         },
-        .protocols = protocols,
-        .port_ranges = port_ranges,
-        .legacy_exact = legacy_exact,
-        .protocol = singular_protocol,
-        .port = singular_port,
-        .direction = @tagName(scope.topology.hook),
-        .target = @tagName(scope.verdict),
     };
 }
 
@@ -206,11 +147,17 @@ pub const ScopeItem = struct {
     origin: ?shared.types.Origin = null,
     expired: bool = false,
     match: ?[]const u8 = null,
+    // Does:  The placement id of a live ban; null for an expired configured entry, which has no open placement.
+    placement_id: ?i64 = null,
+    strike: u8 = 0,
+    // Does:  ceiling or unavailable for a fourth strike kept as a 7-day ban, else null.
+    held: ?[]const u8 = null,
 };
 
 // Does:  One jail's items as a window: items starts at offset; count is the jail's total, or its live rows when the page ends inside them.
 pub const JailScopes = struct {
-    name: []const u8,
+    // Does:  The jail's name; null for the group of imported bans, which no jail placed and no jail filter selects.
+    name: ?[]const u8,
     items: []const ScopeItem,
     count: ?usize = null,
     offset: usize = 0,
@@ -236,7 +183,6 @@ pub fn scopesWindow(query: Query) ScopesWindow {
                 window.cursor_jail = keyset.jail;
                 window.cursor_key = keyset.key;
             },
-            .history => {},
         }
     }
     return window;
@@ -246,24 +192,10 @@ pub const ScopesView = struct {
     jails: []const JailScopes,
 };
 
-pub const HistoryEvent = struct {
-    sequence: u64,
-    event_id: [32]u8,
-    jail: []const u8,
-    decision_id: [32]u8,
-    confirmed_us: i64,
-    scope: ScopeFields,
-    native_retry: bool,
-    origin: shared.types.Origin,
-    match: ?[]const u8 = null,
-};
-
-pub const HistoryRead = struct { more: bool, started_after: u64, resume_after: u64 };
-
-pub const HistorySource = struct {
+// Does:  Renders the keys of a record read after the envelope; the query carries its filters and cursor text.
+pub const RecordsView = struct {
     ctx: ?*anyopaque,
-    // Does:  A null after_sequence means no cursor: the source starts at its oldest retained record.
-    read: *const fn (ctx: ?*anyopaque, jail: ?[]const u8, after_sequence: ?u64, limit: u16, out: *std.array_list.Managed(HistoryEvent)) anyerror!HistoryRead,
+    render: *const fn (ctx: ?*anyopaque, arena: std.mem.Allocator, query: Query, out: *JsonStream) anyerror!void,
 };
 
 pub const FirewallUnavailableReason = enum { no_manager, memory_budget, allocation_failed, not_observed, clock_unavailable };
@@ -331,7 +263,7 @@ pub const Sources = struct {
     config: ?ConfigView = null,
     health: ?Callback = null,
     scopes: ?ScopesView = null,
-    history: ?HistorySource = null,
+    records: ?RecordsView = null,
     firewall: ?FirewallSource = null,
     ignore: ?IgnoreView = null,
     continuity: ?ContinuityView = null,
@@ -343,6 +275,10 @@ pub const Error = error{OutOfMemory};
 pub const Query = struct {
     kind: Kind,
     jail: ?[]const u8,
+    // Does:  A host the history read keeps the records of, checked to parse as one address.
+    address: ?[]const u8 = null,
+    since_us: i64 = 0,
+    until_us: ?i64 = null,
     cursor: ?[]const u8,
     limit: u32,
     details: bool,
@@ -356,7 +292,7 @@ fn refuse(code: u16, message: []const u8) Admission {
 }
 
 // Does:  Parses and checks a request body once; every later step works from the returned query and never sees the bytes.
-// Holds: A monitor peer asking for scopes, history or firewall items is refused here, before any private state is captured.
+// Holds: A monitor peer asking for ban, record or firewall items is refused here, before any private state is captured.
 pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) error{OutOfMemory}!Admission {
     if (body.len > shared.protocol.max_request_body) return refuse(400, "request body exceeds 16 KiB");
     const parsed = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = false }) catch |err| return switch (err) {
@@ -373,10 +309,22 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
         if (jail.len == 0 or jail.len > max_jail_bytes) return refuse(400, "jail must be 1..64 bytes");
     }
     var limit: u32 = default_limit;
+    const max_limit = if (kind == .records) max_records_per_page else max_items_per_page;
     if (parsed.limit) |value| {
-        if (value != .integer or value.integer < 1 or value.integer > max_items_per_page) return refuse(400, "limit must be 1..256");
+        if (value != .integer or value.integer < 1 or value.integer > max_limit) return refuse(400, if (kind == .records) "limit must be 1..1024" else "limit must be 1..256");
         limit = @intCast(value.integer);
     }
+    if (parsed.address) |address| {
+        if (kind != .history) return refuse(400, "address is only accepted for history");
+        _ = shared.IpAddress.parse(address) catch return refuse(400, "address must be one host address");
+    }
+    if ((parsed.since_us != null or parsed.until_us != null) and kind != .records) return refuse(400, "since_us and until_us are only accepted for records");
+    const since_us = microseconds(parsed.since_us) catch return refuse(400, "since_us and until_us must be integers of 0 or more");
+    const until_us = microseconds(parsed.until_us) catch return refuse(400, "since_us and until_us must be integers of 0 or more");
+    if (until_us) |until| if (until < since_us orelse 0) return refuse(400, "since_us must not be after until_us");
+    if (parsed.jail != null and (kind == .records or kind == .activity or kind == .activity_offenders or kind == .activity_candidates))
+        return refuse(400, "this query does not accept a jail filter");
+    if (kind == .activity and (parsed.limit != null or parsed.cursor != null)) return refuse(400, "activity query does not accept limit or cursor");
     if (parsed.cursor) |cursor| {
         if (cursor.len == 0 or cursor.len > max_cursor_bytes) return refuse(400, "cursor is malformed");
     }
@@ -394,11 +342,20 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
     return .{ .query = .{
         .kind = kind,
         .jail = parsed.jail,
+        .address = parsed.address,
+        .since_us = since_us orelse 0,
+        .until_us = until_us,
         .cursor = parsed.cursor,
         .limit = limit,
         .details = parsed.details orelse false,
         .continuity_cursor = continuity_cursor,
     } };
+}
+
+fn microseconds(value: ?std.json.Value) error{Invalid}!?i64 {
+    const given = value orelse return null;
+    if (given != .integer or given.integer < 0) return error.Invalid;
+    return given.integer;
 }
 
 // Does:  Renders the page an admitted query asks for, or returns a coded failure.
@@ -422,7 +379,7 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
         .health => renderHealth(arena, allocator, writer, sources.health, &generation_hex),
         .config => renderConfig(writer, sources.config, peer_class, &generation_hex),
         .scopes => renderScopes(writer, sources.scopes, query.jail, query.cursor, limit, query.details, &generation_hex),
-        .history => renderHistory(arena, writer, sources.history, query.jail, query.cursor, @intCast(limit), query.details, &generation_hex),
+        .history, .records, .activity, .activity_offenders, .activity_candidates => renderRecords(arena, writer, sources.records, query, &generation_hex),
         .firewall => renderFirewall(allocator, writer, sources.firewall, query.cursor, @intCast(limit), &generation_hex),
         .ignore => renderIgnore(arena, writer, sources.ignore, query.jail, peer_class, &generation_hex),
         .continuity => renderContinuity(arena, writer, sources.continuity, query.continuity_cursor, @intCast(limit), peer_class, &generation_hex),
@@ -461,17 +418,15 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
     return .{ .payload = try out.toOwnedSlice() };
 }
 
-// Does:  Opaque page position: base64url of `k:<jail index>:<key hex>` for scopes or `h:<sequence>` for history.
+// Does:  Opaque scopes page position: base64url of `k:<jail index>:<key hex>`.
 pub const Cursor = union(enum) {
     keyset: struct { jail: u32, key: ItemKey },
-    history: struct { after_sequence: u64 },
 
     pub fn encode(self: Cursor, buffer: *[max_cursor_bytes]u8) []const u8 {
         // Why: 96 raw bytes encode to exactly max_cursor_bytes of unpadded base64url.
         var raw: [96]u8 = undefined;
         const text = switch (self) {
             .keyset => |k| std.fmt.bufPrint(&raw, "k:{d}:{x}", .{ k.jail, k.key.slice() }) catch return "",
-            .history => |h| std.fmt.bufPrint(&raw, "h:{d}", .{h.after_sequence}) catch return "",
         };
         return std.base64.url_safe_no_pad.Encoder.encode(buffer, text);
     }
@@ -494,10 +449,6 @@ pub const Cursor = union(enum) {
                 var key = ItemKey{ .len = @intCast(hex.len / 2) };
                 _ = std.fmt.hexToBytes(key.bytes[0..key.len], hex) catch return error.BadCursor;
                 return .{ .keyset = .{ .jail = jail, .key = key } };
-            },
-            'h' => {
-                const after = std.fmt.parseInt(u64, decoded[2..], 10) catch return error.BadCursor;
-                return .{ .history = .{ .after_sequence = after } };
             },
             else => return error.BadCursor,
         }
@@ -628,6 +579,7 @@ fn mapViewFailure(err: anyerror) RenderError {
         error.UnknownJail => error.UnknownJail,
         error.InvalidatedCursor => error.InvalidatedCursor,
         error.HistoryUnavailable => error.SourceUnavailable,
+        error.BadCursor => error.BadCursor,
         else => error.SourceFailed,
     };
 }
@@ -739,7 +691,6 @@ fn renderScopes(writer: *std.Io.Writer, view: ?ScopesView, jail_filter: ?[]const
                 jail_index = keyset.jail;
                 item_index = @intCast(resumed.offset);
             },
-            .history => return error.BadCursor,
         }
     }
     var last_key: ?ItemKey = null;
@@ -785,12 +736,12 @@ fn renderScopes(writer: *std.Io.Writer, view: ?ScopesView, jail_filter: ?[]const
 
 fn findJail(scopes: ScopesView, name: []const u8) ?u32 {
     for (scopes.jails, 0..) |jail, i| {
-        if (std.mem.eql(u8, jail.name, name)) return @intCast(i);
+        if (jail.name) |jail_name| if (std.mem.eql(u8, jail_name, name)) return @intCast(i);
     }
     return null;
 }
 
-fn writeScopeItem(out: anytype, jail: []const u8, item: ScopeItem, details: bool) !void {
+fn writeScopeItem(out: anytype, jail: ?[]const u8, item: ScopeItem, details: bool) !void {
     try out.beginObject();
     try field(out, "jail", jail);
     try out.objectField("scope");
@@ -808,6 +759,15 @@ fn writeScopeItem(out: anytype, jail: []const u8, item: ScopeItem, details: bool
     try out.objectField("origin");
     if (item.origin) |origin| try out.write(@tagName(origin)) else try out.write(null);
     try field(out, "expired", item.expired);
+    try out.objectField("id");
+    if (item.placement_id) |id| {
+        var id_buffer: [20]u8 = undefined;
+        try out.write(try std.fmt.bufPrint(&id_buffer, "{d}", .{id}));
+    } else try out.write(null);
+    try out.objectField("strike");
+    if (item.strike == 0) try out.write(null) else try out.write(item.strike);
+    try out.objectField("held");
+    try out.write(item.held);
     if (details) try writeMatches(out, item.match);
     try out.endObject();
 }
@@ -819,24 +779,6 @@ fn writeScope(out: anytype, scope: ScopeFields) !void {
     try field(out, "address", formatAddress(scope, &address_buffer));
     try field(out, "prefix", scope.prefix);
     try field(out, "subject_kind", @tagName(scope.subject_kind));
-    try out.objectField("protocols");
-    try out.beginArray();
-    for (scope.protocols.slice()) |protocol| try out.write(@tagName(protocol));
-    try out.endArray();
-    try out.objectField("port_ranges");
-    try out.beginArray();
-    for (scope.port_ranges.slice()) |range| {
-        try out.beginObject();
-        try field(out, "first", range.first);
-        try field(out, "last", range.last);
-        try out.endObject();
-    }
-    try out.endArray();
-    try field(out, "legacy_exact", scope.legacy_exact);
-    if (scope.protocol) |protocol| try field(out, "protocol", protocol);
-    if (scope.port) |port| try field(out, "port", port);
-    if (scope.direction) |direction| try field(out, "direction", direction);
-    if (scope.target) |target| try field(out, "target", target);
     try out.endObject();
 }
 
@@ -1109,63 +1051,12 @@ fn writeFirewallItem(out: anytype, entry: inspection.Entry, metadata: firewall_o
     try out.endObject();
 }
 
-fn renderHistory(arena: std.mem.Allocator, writer: *std.Io.Writer, source: ?HistorySource, jail_filter: ?[]const u8, cursor_text: ?[]const u8, limit: u16, details: bool, generation_hex: []const u8) RenderError!void {
-    const history = source orelse return error.SourceUnavailable;
-    var after_sequence: ?u64 = null;
-    if (cursor_text) |text| {
-        const cursor = try Cursor.decode(text);
-        if (cursor != .history) return error.BadCursor;
-        after_sequence = cursor.history.after_sequence;
-    }
-    var events = std.array_list.Managed(HistoryEvent).init(arena);
-    events.ensureTotalCapacity(limit) catch return error.OutOfMemory;
-    const scanned = history.read(history.ctx, jail_filter, after_sequence, limit, &events) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.InvalidatedCursor => error.InvalidatedCursor,
-        error.HistoryUnavailable => error.SourceUnavailable,
-        else => error.SourceFailed,
-    };
-    // Why: A source that reports more without advancing would hand out a cursor that returns the same page forever.
-    if (scanned.more and scanned.resume_after <= scanned.started_after) return error.SourceFailed;
-    const items = events.items[0..@min(events.items.len, limit)];
-
+fn renderRecords(arena: std.mem.Allocator, writer: *std.Io.Writer, view: ?RecordsView, query: Query, generation_hex: []const u8) RenderError!void {
+    const source = view orelse return error.SourceUnavailable;
     var out = std.json.Stringify{ .writer = writer };
-    out.beginObject() catch |err| return mapWrite(err);
-    envelope(&out, generation_hex) catch |err| return mapWrite(err);
-    out.objectField("items") catch |err| return mapWrite(err);
-    out.beginArray() catch |err| return mapWrite(err);
-    for (items) |event| {
-        // Why: An item past the resume point would be returned again by the next page.
-        if (event.sequence > scanned.resume_after) return error.SourceFailed;
-        writeHistoryEvent(&out, event, details) catch |err| return mapWrite(err);
-    }
-    out.endArray() catch |err| return mapWrite(err);
-    out.objectField("next_cursor") catch |err| return mapWrite(err);
-    if (scanned.more) {
-        var buffer: [max_cursor_bytes]u8 = undefined;
-        const next = (Cursor{ .history = .{ .after_sequence = scanned.resume_after } }).encode(&buffer);
-        out.write(next) catch |err| return mapWrite(err);
-    } else {
-        out.write(null) catch |err| return mapWrite(err);
-    }
+    openKindObject(&out, @tagName(query.kind), false, generation_hex) catch |err| return mapWrite(err);
+    source.render(source.ctx, arena, query, &out) catch |err| return mapViewFailure(err);
     out.endObject() catch |err| return mapWrite(err);
-}
-
-fn writeHistoryEvent(out: anytype, event: HistoryEvent, details: bool) !void {
-    try out.beginObject();
-    try field(out, "sequence", event.sequence);
-    const event_hex = std.fmt.bytesToHex(event.event_id, .lower);
-    try field(out, "event_id_hex", &event_hex);
-    try field(out, "jail", event.jail);
-    const decision_hex = std.fmt.bytesToHex(event.decision_id, .lower);
-    try field(out, "decision_id_hex", &decision_hex);
-    try field(out, "confirmed_us", event.confirmed_us);
-    try out.objectField("scope");
-    try writeScope(out, event.scope);
-    try field(out, "native_retry", event.native_retry);
-    try field(out, "origin", @tagName(event.origin));
-    if (details) try writeMatches(out, event.match);
-    try out.endObject();
 }
 
 fn writeMatches(out: anytype, match: ?[]const u8) !void {

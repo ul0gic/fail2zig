@@ -1,20 +1,28 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks network-scope readback and shared-rule retention until the final owner is released.
-# Holds: All owners, addresses and firewall objects belong to private proof namespaces.
+# Does:  Checks network-scope readback, and that a detection ban and an operator's ban on one address share one entry until both end.
+# Holds: All claims, addresses and firewall objects belong to private proof namespaces.
 
 require_relative "../proof"
 
 Proof.run "CTL-119" do
   %w[nftables ipset iptables].each do |backend|
     daemon = firewall_fixture(backend)
-    config = daemon.fetch(:config)
-    text = File.read(config)
-    File.write config, text.sub("bantime = \"#{daemon.fetch(:short_seconds)}s\"", 'bantime = "permanent"')
     require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start #{backend} shared ownership fixture")
     client = daemon.fetch(:client)
-    list = -> { proof_json(client.call("list"), "read #{backend} owners") }
+    list = -> { proof_json(client.call("list"), "read #{backend} active bans") }
     admin = ->(*args) { proof_json(client.call(*args), "#{backend} #{args.first}") }
+    # Why: nftables and ipset carry the entry's deadline as a kernel timeout; iptables keeps none, so its entry is read for presence only.
+    kernel_left = lambda do |address|
+      case backend
+      when "nftables"
+        text = firewall_kernel(daemon, "nft", "list", "ruleset")
+        left = text[/#{Regexp.escape(address)} timeout \S+ expires ((?:\d+d)?(?:\d+h)?(?:\d+m)?\d+s)/, 1]
+        left&.scan(/(\d+)([dhms])/)&.sum { |value, unit| Integer(value) * { "d" => 86_400, "h" => 3_600, "m" => 60, "s" => 1 }.fetch(unit) }
+      when "ipset"
+        firewall_kernel(daemon, "ipset", "list")[/^#{Regexp.escape(address)} timeout (\d+)/, 1]&.to_i
+      end
+    end
 
     if backend == "nftables"
       holds "accepted: a network ban lists and reads back as the canonical CIDR" do
@@ -51,35 +59,41 @@ Proof.run "CTL-119" do
       end
     end
 
-    { "finite" => "192.0.2.119", "permanent" => "192.0.2.120" }.each do |lease, address|
-      holds "refused: #{backend} releasing one owner changes the remaining #{lease} protection" do
-        first = admin.call("ban", address, "--jail", "live", "--duration", "6m", "--force")
-        raise "first owner did not apply" unless first.fetch("outcome") == "applied"
-
-        if lease == "finite"
-          retained = admin.call("ban", address, "--jail", "short", "--duration", "5m", "--force")
-          raise "second owner did not apply" unless retained.fetch("outcome") == "applied"
-        else
-          firewall_failures daemon.fetch(:short), [address]
-        end
-        before = nil
-        wait_until(15, "two #{backend} owners sharing one host rule") do
-          rows = list.call.select { |row| row.fetch("ip") == address }
-          before = rows.find { |row| row.fetch("jail") == "short" }
-          rows.map { |row| row.fetch("jail") }.sort == %w[live short] && firewall_peers(daemon) == [address]
-        end
-        original_deadline = before.fetch("expiry_us")
-        right_lease = lease == "finite" ? original_deadline.is_a?(Integer) : original_deadline.nil?
-        one = admin.call("unban", address, "--jail", "live")
-        kept = list.call
-        remains = kept.size == 1 && kept.first.values_at("ip", "jail", "expiry_us", "confirmed") == [address, "short", original_deadline, true]
-        installed = firewall_peers(daemon) == [address]
-        last = admin.call("unban", address, "--jail", "short")
-        note = one.fetch("reasons").any? && one.fetch("reasons") != last.fetch("reasons")
-        [right_lease && one.fetch("outcome") == "applied" && note && remains && installed &&
-           last.fetch("outcome") == "applied" && list.call.empty? && firewall_peers(daemon).empty?,
-         "one rule for two owners; retained deadline=#{original_deadline.inspect}; first release reports remaining protection=#{note}; final rule removed"]
+    holds "refused: #{backend} ending the operator's ban changes the remaining detection ban's protection" do
+      address = "192.0.2.119"
+      firewall_failures daemon.fetch(:short), [address]
+      detection = nil
+      wait_until(15, "the #{backend} detection ban") do
+        detection = list.call.find { |row| row.fetch("ip") == address }
+        detection && firewall_peers(daemon) == [address]
       end
+      operator = admin.call("ban", address, "--jail", "live", "--duration", "6h", "--force")
+      raise "operator's ban did not apply" unless operator.fetch("outcome") == "applied"
+
+      wait_until(15, "two #{backend} claims sharing one entry") do
+        list.call.select { |row| row.fetch("ip") == address }.map { |row| row.fetch("jail") }.sort == %w[live short] &&
+          firewall_peers(daemon) == [address]
+      end
+      longest = kernel_left.call(address)
+      one = admin.call("unban", address, "--jail", "live")
+      remaining = one.fetch("remaining")
+      named = one.fetch("remaining_total", nil) == 1 && remaining.size == 1 &&
+              remaining.first.values_at("origin", "jail", "entry") == ["detection", "short", address]
+      due = Rational(detection.fetch("expiry_us"), 1_000_000)
+      shortened = nil
+      wait_until(10, "the #{backend} entry to carry the detection ban's deadline") do
+        shortened = kernel_left.call(address)
+        shortened.nil? || shortened <= (due - Time.now.to_r).ceil + 2
+      end
+      kept = list.call
+      remains = kept.size == 1 && kept.first.values_at("ip", "jail", "expiry_us", "confirmed") == [address, "short", detection.fetch("expiry_us"), true]
+      installed = firewall_peers(daemon) == [address]
+      last = admin.call("unban", address, "--jail", "short")
+      longer_first = longest.nil? || longest > 3_600
+      [operator.fetch("outcome") == "applied" && one.fetch("outcome") == "applied" && named && remains && installed && longer_first &&
+         last.fetch("outcome") == "applied" && last.fetch("remaining_total", nil) == 0 && last.fetch("remaining", nil) == [] && list.call.empty? && firewall_peers(daemon).empty?,
+       "one entry for two claims; kernel time left #{longest.inspect} s then #{shortened.inspect} s; first unban named the remaining claim=#{named}; " \
+       "detection deadline kept=#{remains}; final entry removed"]
     end
   end
 end

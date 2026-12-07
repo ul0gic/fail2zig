@@ -489,9 +489,9 @@ fn observe(raw: ?*anyopaque, step: journal.Step, _: *const durable.Store.Migrati
             return .{ .source = if (quiet.stopped) .present else .unknown, .detail = quiet.reason };
         },
         .activate_owners, .verify_protection, .complete => {
-            const keys = try ctx.allocator.alloc([32]u8, 4096);
-            defer ctx.allocator.free(keys);
-            const report = try ctx.store.migrationActivatedKeys(ctx.run_id, shared.clock.microTimestamp(), keys);
+            const scopes = try ctx.allocator.alloc(durable.ban_records.Scope, 4096);
+            defer ctx.allocator.free(scopes);
+            const report = try ctx.store.migrationActivatedScopes(ctx.run_id, shared.clock.microTimestamp(), scopes);
             const destination: journal.Protection = if (report.expected == 0)
                 (if (staged.owners == 0) .present else .absent)
             else if (report.found == report.expected) .present else if (report.found == 0) .absent else .partial;

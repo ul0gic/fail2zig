@@ -35,7 +35,6 @@ pub fn Methods(comptime Manager: type) type {
             };
             self.status.ready = false;
             self.last_verified_ns = null;
-            self.cursor = self.count;
         }
         pub fn discardEvents(self: *Manager) void {
             if (!self.events_subscribed) return;

@@ -515,7 +515,7 @@ pub const Session = struct {
         self.last_failure_domain = domain;
         self.blocked_cause = if (pipeline.Pipeline.commitBlocked(cause)) cause else null;
         self.sources.health = switch (cause) {
-            error.SourceRepairPending, error.ReserveBackpressure, error.RetryCapacity, error.RetryEligibilityPending, error.StorageCapacity => .waiting,
+            error.SourceRepairPending, error.ReserveBackpressure, error.RetryCapacity, error.StorageCapacity => .waiting,
             error.FileNotFound => .missing,
             error.AccessDenied => .permission_denied,
             error.ResumeLost, error.RotatedIncarnationLost, error.PendingRecordMismatch, error.PendingRecordUnavailable => .resume_lost,
@@ -1091,10 +1091,6 @@ pub const Session = struct {
                 if (pipeline.Pipeline.sourceLocalIntervention(err)) return self.sourceFailure(state, err);
                 self.last_failure_domain = if (repair.classify(err) == .pending) .pending else .storage;
                 self.blocked_cause = if (pipeline.Pipeline.commitBlocked(err)) err else null;
-                if (err == error.RetryEligibilityPending) {
-                    source.health = .waiting;
-                    self.sources.health = .waiting;
-                }
                 return err;
             }
             return self.sourceFailure(state, err);

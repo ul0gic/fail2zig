@@ -27,7 +27,8 @@ Proof.run "CTL-036" do
       elapsed = now - start
       if elapsed >= batches
         batch_end = sent + batch_size
-        addresses = (sent...batch_end).map { |index| "198.18.#{index / 256}.#{index % 256}" }
+        # Why: Cycling 15,500 addresses keeps the flood under the 16,384 tracked addresses, as about 62,000 kept it under 65,536 before.
+        addresses = (sent...batch_end).map { |index| index % 15_500 }.map { |slot| "198.18.#{slot / 256}.#{slot % 256}" }
         firewall_failures fixture.fetch(:live), addresses
         sent = batch_end
         batches += 1

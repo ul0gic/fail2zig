@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Records section timings, counters, gauges, limits, events and lock totals in diag builds, as a JSON journal and metrics.
-// Holds: Only the one attached thread writes recorder state; any other thread adds only to the atomic lock totals.
+// Does:  Records timings, counters, gauges, limits, events and lock totals in diag builds as a JSON journal, and stops at named points.
+// Holds: Only the one attached thread writes recorder state; any other thread adds only to atomic totals.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -88,6 +88,10 @@ pub const Counter = enum {
     coupled_cleanup_groups,
     history_cleanup_groups,
     retired_zero_rows,
+    record_retention_passes,
+    record_retention_rows,
+    record_shed_pages,
+    record_shed_rows,
 };
 pub const Gauge = enum {
     readback_late_ms,
@@ -113,14 +117,6 @@ pub const Limit = enum {
     live_bans,
     banned_subjects,
     retry_rows,
-    effect_owners,
-    effects,
-    owner_revisions,
-    intents,
-    observations,
-    action_targets,
-    confirmed_events,
-    event_details,
     pending_receipts,
     state_pages,
     sqlite_heap,
@@ -128,7 +124,9 @@ pub const Limit = enum {
     memory_reservations,
     fds,
 };
-pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, events_overflowed };
+pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, events_overflowed, stop_point, records_removed };
+// Does:  Names the instant directly after one step of a ban's path, where a diag build can stop the process for a kill.
+pub const StopPoint = enum { ban_decided, ban_applied, promote_claimed, promote_published, promote_settled, load_staging, load_committed, upgrade_page };
 pub const EventDetail = struct {
     subject: []const u8 = "",
     cause: []const u8 = "",
@@ -219,6 +217,7 @@ var published: ?Snapshot = null;
 var lock_acquisitions: std.atomic.Value(u64) = .init(0);
 var lock_wait_ns: std.atomic.Value(u64) = .init(0);
 var lock_hold_ns: std.atomic.Value(u64) = .init(0);
+var stop_occurrences: [@typeInfo(StopPoint).@"enum".field_names.len]std.atomic.Value(u32) = @splat(.init(0));
 
 // Does:  The coordinator's mutex in a diag build: every thread's acquisitions and its wait and hold time go into atomic totals.
 pub const TimedMutex = struct {
@@ -576,6 +575,22 @@ pub fn event(kind: Event, detail: EventDetail) void {
     if (detail.value) |value| w.print(",\"value\":{d}", .{value}) catch return writeFailed();
     w.writeAll("}\n") catch return writeFailed();
     writeLine(stream.buffered());
+}
+
+// Does:  Stops the process at the occurrence F2Z_DIAG_STOP_AFTER (default 1) of the point F2Z_DIAG_STOP_AT names, after one event line.
+// Holds: Each point counts its own occurrences, so one point stops the process at most once.
+pub fn stopPoint(point: StopPoint) void {
+    const named = sys.getenv("F2Z_DIAG_STOP_AT") orelse return;
+    if (!std.mem.eql(u8, named, @tagName(point))) return;
+    const wanted: u32 = if (sys.getenv("F2Z_DIAG_STOP_AFTER")) |text| std.fmt.parseInt(u32, text, 10) catch {
+        std.log.err("diag: F2Z_DIAG_STOP_AFTER={s} is not an occurrence number; not stopping at {s}", .{ text, @tagName(point) });
+        return;
+    } else 1;
+    const seen = stop_occurrences[@backingInt(point)].fetchAdd(1, .monotonic) +| 1;
+    if (seen != wanted) return;
+    event(.stop_point, .{ .subject = @tagName(point), .value = seen });
+    // Why: SIGSTOP cannot be caught or ignored (signal(7)), so the process halts here until it is continued or killed.
+    posix.raise(.STOP) catch |failure| std.log.err("diag: stop at {s} failed: {s}", .{ @tagName(point), @errorName(failure) });
 }
 
 fn elapsedS() u64 {

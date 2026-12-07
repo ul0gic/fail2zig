@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks excluded imports, the recorded skips and whether an activated import contributes a recidive count.
+# Does:  Checks excluded imports, the recorded skips and that an activated import contributes no native strike.
 # Holds: The source database, destination daemon and its firewall live in files and a network namespace the proof creates and deletes.
 
 require "securerandom"
@@ -63,11 +63,6 @@ Proof.run "CTL-099" do
     timestamp = "undated"
     ignoreip = ["#{ignored}"]
     logpath = ["#{logs}/auth.log"]
-    [jails.recidive]
-    filter = "recidive"
-    source = "internal"
-    maxretry = 1
-    bantime = "1h"
   TOML
 
   caps = %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH]
@@ -146,29 +141,40 @@ Proof.run "CTL-099" do
     [!line.empty?, line.empty? ? "no audit line" : line[0, 120]]
   end
 
-  holds "refused: a confirmed imported ban contributes a recidive count" do
-    native = "192.0.2.181"
-    history = -> { proof_json(fail2zig("--socket", socket, "--output", "json", "history", "--jail", "sshd"), "read source confirmations").fetch("items") }
-    imported = nil
-    wait_until(20, "confirmed imported SSH ban in history and in the kernel") do
-      imported = history.call.find { |event| event.fetch("scope").fetch("address") == attacker }
-      imported && kernel_set.call.include?(attacker)
-    end
-    # Why: A later detected ban proves recidive is active and its durable checkpoint has passed the import.
-    firewall_failures("#{logs}/auth.log", [native] * 5)
-    later = nil
-    past = nil
-    wait_until(20, "the committed history checkpoint to pass a later SSH detection") do
-      later = history.call.find { |event| event.fetch("scope").fetch("address") == native }
-      past = fixture_history_sequence(state)
-      later && later.fetch("sequence") > imported.fetch("sequence") && past >= later.fetch("sequence")
-    end
+  holds "refused: an activated import contributes a native strike" do
     raise "unexpected migration run id" unless @run_id&.match?(/\A[0-9a-f]{64}\z/)
     activated = fixture_sql(state, "SELECT count(*) FROM migration_activations WHERE run_id=x'#{@run_id}';").strip
-    counts = fixture_sql(state, "SELECT hex(subject),decisions FROM retry_states WHERE jail='recidive' ORDER BY subject;").strip
-    [activated == "1" && imported.fetch("origin") == "detection" && !imported.fetch("native_retry") &&
-     later.fetch("native_retry") && counts == "C00002B5|1",
-     "activated=#{activated}, import origin=#{imported.fetch('origin')} native_retry=#{imported.fetch('native_retry')}, " \
-     "later native_retry=#{later.fetch('native_retry')}, sequences=#{imported.fetch('sequence')}/#{later.fetch('sequence')}, checkpoint=#{past}, recidive rows=#{counts.inspect}"]
+    bans = -> { proof_json(fail2zig("--socket", socket, "--output", "json", "list"), "read active bans").select { |row| row.fetch("ip") == attacker } }
+    imported = bans.call
+    raise "expected the imported ban alone: #{imported.inspect}" unless imported.size == 1 && imported.first.fetch("origin") == "import"
+
+    require_success(command("systemctl", "stop", units[1]), "stop the destination to end the imported ban")
+    # Why: The imported ban has about an hour left, so its stored deadline is moved into the past instead of waiting for it.
+    ended = fixture_write(state, <<~SQL).strip
+      UPDATE placement SET deadline_us=#{(Time.now.to_r * 1_000_000).to_i - 1_000_000} WHERE scope=#{fixture_host_scope(attacker)} AND origin=5;
+      SELECT changes();
+    SQL
+    raise "expected one imported placement, changed #{ended}" unless ended == "1"
+
+    require_success(daemon.call("f2z-proof-mig-#{token}-c.service"), "restart the destination past the imported deadline")
+    record = nil
+    wait_until(20, "the imported ban to expire into a record") do
+      items = proof_json(fail2zig("--socket", socket, "--output", "json", "history", "--address", attacker), "read closed records").fetch("items")
+      record = items.find { |item| item.fetch("origin") == "import" }
+      record && bans.call.empty? && !kernel_set.call.include?(attacker)
+    end
+    issued = Time.now.to_r
+    firewall_failures("#{logs}/auth.log", [attacker] * 5)
+    native = nil
+    wait_until(20, "a native detection ban of the formerly imported address") do
+      rows = bans.call
+      native = rows.first if rows.size == 1 && rows.first.fetch("confirmed")
+      native && kernel_set.call.include?(attacker)
+    end
+    due = Rational(native.fetch("expiry_us"), 1_000_000)
+    [activated == "1" && record.fetch("end") == "expired" && record.fetch("strike").nil? &&
+       native.values_at("origin", "jail", "strike") == ["detection", "sshd", 1] && due.between?(issued + 3_599, Time.now.to_r + 3_600),
+     "activated=#{activated}; imported record end=#{record.fetch('end')} strike=#{record.fetch('strike').inspect}; " \
+     "native ban strike=#{native.fetch('strike')}, ends #{(due - issued).to_f.round} s after the lines"]
   end
 end

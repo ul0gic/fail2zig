@@ -28,7 +28,6 @@ Proof.run "CTL-038" do
     ignoreself = false
     maxretry = 2
     findtime = 600
-    bantime = 60
     [jails.sshd]
     filter = "sshd"
     source = "journald"

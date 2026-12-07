@@ -15,6 +15,7 @@ const MutationProgress = @import("inspection.zig").MutationProgress;
 const ScopedRuleMetadata = @import("inspection.zig").ScopedRuleMetadata;
 const Snapshot = @import("inspection.zig").Snapshot;
 const legacyAddress = @import("inspection.zig").legacyAddress;
+const max_inventory_entries = @import("inspection.zig").max_inventory_entries;
 const scoped_comment_bytes = @import("inspection.zig").scoped_comment_bytes;
 const findEntry = @import("inspection_entries.zig").findEntry;
 const leaseDeadline = @import("inspection_entries.zig").leaseDeadline;
@@ -94,7 +95,8 @@ pub fn Methods(comptime Inspector: type) type {
                 var set_buf: [31]u8 = undefined;
                 const set = try setName(name, scoped_address == .ipv6, &set_buf);
                 if (token.operation == .ensure_absent) {
-                    try self.mutateCommand(&.{ self.ipset_path, "del", set, address }, timer, &count, progress);
+                    // Why: With -exist, ipset del ignores an element that is already gone instead of failing (ipset(8)).
+                    try self.mutateCommand(&.{ self.ipset_path, "del", set, address, "-exist" }, timer, &count, progress);
                 } else {
                     var timeout_buf: [24]u8 = undefined;
                     const timeout = std.fmt.bufPrint(&timeout_buf, "{d}", .{units}) catch return error.UnsupportedDeadline;
@@ -188,7 +190,7 @@ pub fn Methods(comptime Inspector: type) type {
                     const set = try setName(name, index == 1, &set_buf);
                     // Why: maxelem equals max_inventory_entries, the most entries a readback accepts.
                     try self.mutateCommand(
-                        &.{ self.ipset_path, "create", set, "hash:ip", "family", if (index == 0) "inet" else "inet6", "timeout", "0", "maxelem", "131072" },
+                        &.{ self.ipset_path, "create", set, "hash:ip", "family", if (index == 0) "inet" else "inet6", "timeout", "0", "maxelem", std.fmt.comptimePrint("{d}", .{max_inventory_entries}) },
                         timer,
                         &mutations,
                         progress,

@@ -73,9 +73,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     bans[slot] = .{ .name = names[slot], .entries = &.{} };
                     jail_count += 1;
                     if (selected) |name| if (!std.mem.eql(u8, name.slice(), jail.name)) continue;
-                    if (self.jailEnforces(&jail)) {
-                        if (self.owner_publication_pending) return error.SnapshotLimit;
-                    } else if (jail.retry_revision == null) return error.SnapshotLimit;
+                    if (self.jailEnforces(&jail) and self.owner_publication_pending) return error.SnapshotLimit;
                     bans[slot] = try self.captureBan(&memory, names[slot]);
                     if (self.jailEnforces(&jail)) {
                         const range = jail.owner_range;
@@ -96,26 +94,6 @@ pub fn Methods(comptime Coordinator: type) type {
                                 },
                             );
                         }
-                    } else for (jail.active) |decision| {
-                        if (!observation.clock_uncertain and sampled_wall != null and !decision.lease.live(now)) continue;
-                        const address: shared.IpAddress = switch (decision.subject) {
-                            .v4 => |value| .{ .ipv4 = std.mem.readInt(u32, &value, .big) },
-                            .v6 => |value| .{ .ipv6 = std.mem.readInt(u128, &value, .big) },
-                        };
-                        try appendLegacy(
-                            items,
-                            &count,
-                            .{
-                                .scope = .{ .subject = inspection.canonical_scope.Subject.host(address) },
-                                .jail_slot = @intCast(slot),
-                                .origin = .detection,
-                                .expiry_us = if (decision.lease == .finite) decision.lease.finite else null,
-                                .permanent = decision.lease == .permanent,
-                                .ordinal = decision.ordinal,
-                                .confirmed = false,
-                                .expired = false,
-                            },
-                        );
                     }
                 }
             }

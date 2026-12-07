@@ -13,12 +13,12 @@ const retry = @import("../detect/retry.zig");
 const detection = @import("../detect/detection_record.zig");
 const timezone = @import("../time/timezone.zig");
 const effect = @import("../effect/effect.zig");
+const ban_limits = @import("../ban/limits.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 pub const firewall_observation = effect_runtime.observation;
 const consumer_runtime = @import("../runtime/consumer_runtime.zig");
 const consumer_plan = @import("../config/consumer_plan.zig");
 const resource = @import("../runtime/resource_budget.zig");
-const history = @import("../effect/effect_history.zig");
 const firewall_backend = @import("../firewall/backend.zig");
 const inspection = @import("../firewall/inspection.zig");
 const path_guard = @import("../config/paths.zig");
@@ -126,6 +126,13 @@ pub const Source = union(enum) {
             .internal => true,
         };
     }
+    pub fn decisions(self: Source) u64 {
+        return switch (self) {
+            .file => |source| source.pipe.decisions,
+            .journal => |source| source.pipe.decisions,
+            .internal => 0,
+        };
+    }
     pub fn healthy(self: Source) bool {
         return switch (self) {
             .file => |source| source.admission_phase == .ready and (source.sources.sources.items.len > 0 or source.awaiting_discovery) and source.repairSnapshot().phase == .healthy and source.blocked_cause == null,
@@ -167,12 +174,11 @@ const SourceSnapshot = union(enum) {
         }
     }
 };
-pub const MaintenanceMark = struct { committed: u64, epoch: u64, retry_revision: u64 };
+pub const MaintenanceMark = struct { committed: u64, epoch: u64 };
 pub const EffectMark = struct { view_revision: u64, epoch: u64, trusted: bool, enforces: bool };
 const RetirementPass = struct {
     after: ?detection.Subject = null,
     next_us: ?i64 = null,
-    retry_revision: ?u64 = null,
     effect_revision: ?u64 = null,
     generation: ?[32]u8 = null,
     dirty: bool = false,
@@ -181,7 +187,8 @@ const RetirementPass = struct {
 };
 pub const DisableProgress = struct {
     request_id: effect.Hash,
-    after: ?effect.Hash = null,
+    // Does:  The last placement id the retirement of the disabled jail's active placements has read; 0 before the first page.
+    after: i64 = 0,
     phase: enum { releasing, verifying, complete } = .releasing,
     cause: ?anyerror = null,
 };
@@ -193,12 +200,8 @@ pub const Jail = struct {
     source_snapshot: ?SourceSnapshot = null,
     custom_plan: ?*consumer_plan.Prepared = null,
     consumer: ?*consumer_runtime.JailRuntime = null,
-    active: []durable.Store.ActiveDecision = &.{},
     summary: struct { decisions: u64 = 0 } = .{},
     owner_range: OwnerRange = .{},
-    retry_revision: ?u64 = null,
-    published_once: bool = false,
-    next_expiry_us: ?i64 = null,
     revision: u64 = 0,
     healthy: bool = false,
     source_error: ?anyerror = null,
@@ -230,15 +233,28 @@ pub const Jail = struct {
     removal_withdrawal: effect_runtime.JailRetirementWithdrawalCursor = .{},
     removal_max_rows: u8 = 64,
     removal_bans_lifted: u32 = 0,
-    removal_owners_released: u32 = 0,
     failures_carried: u64 = 0,
     ignored_carried: u64 = 0,
+    decisions_carried: u64 = 0,
     manual_bans: u64 = 0,
     config_bans: u64 = 0,
     reservation: ?resource.Token = null,
 };
 
 pub const OwnerRange = struct { start: usize = 0, len: usize = 0 };
+// Does:  One active claim as its jail's owner of a kernel entry, published for the ban queries.
+pub const OperatorOwner = struct {
+    key: [32]u8,
+    jail: detection.Name,
+    scope: effect.Scope,
+    lease: effect.Lease,
+    decision_id: effect.Hash,
+    ordinal: u64,
+    origin: effect.Origin,
+    placement_id: i64,
+    strike: u8,
+    held: ?enum { ceiling, unavailable },
+};
 pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true };
 
 pub const SourceStatus = struct {
@@ -468,9 +484,6 @@ pub const Coordinator = struct {
     dns: ?*consumer_runtime.DnsRuntime = null,
     dns_generation: [32]u8 = @as([32]u8, @splat(0)),
     dns_server: ?std.Io.net.IpAddress = null,
-    history_consumer: ?history.Consumer = null,
-    history_page: ?history.PageToken = null,
-    history_commit_pages: u8 = durable.Store.max_history_commit_pages,
     custom_jails: usize = 0,
     published_effects: ?effect_runtime.Health = null,
     published_view: PublishedView = .{},
@@ -485,18 +498,17 @@ pub const Coordinator = struct {
     preflight_installation: ?effect.Installation = null,
     backend_failure: ?anyerror = null,
     suppress_enforcement: bool = false,
+    // Does:  Active placements first confirmed in the kernel since the effect runtime was created.
     published_confirmations: u64 = 0,
-    confirmations_epoch: ?u64 = null,
-    confirmations_count: u64 = 0,
-    owner_scratch: []durable.Store.OperatorOwner = &.{},
-    owner_active: []durable.Store.OperatorOwner = &.{},
+    owner_scratch: []OperatorOwner = &.{},
+    owner_active: []OperatorOwner = &.{},
     owner_scratch_confirmed: []bool = &.{},
     owner_confirmed: []bool = &.{},
     owner_count: usize = 0,
     owner_read_epoch: ?u64 = null,
     published_owners_mark: ?EffectMark = null,
     owner_publication_pending: bool = true,
-    owner_rebuild: ?struct { epoch: u64, count: usize = 0, after: ?durable.Store.OperatorOwner = null } = null,
+    owner_rebuild: ?struct { epoch: u64, count: usize = 0, after: ?durable.ban_records.ClaimCursor = null } = null,
     clock: clock_mod.Clock,
     gate: health.Gate,
     published_health: health.Snapshot,
@@ -517,18 +529,17 @@ pub const Coordinator = struct {
     startup_retirement_progress: u64 = 0,
     last_slow_tick_ms: ?u64 = null,
     last_committed_records: u64 = 0,
-    history_caught_up: bool = false,
-    history_wait: ?anyerror = null,
     shed: durable.Store.ShedCounts = .{},
-    shed_logged: durable.Store.ShedCounts = .{},
-    shed_notice_ms: ?u64 = null,
+    records_notice_ms: ?u64 = null,
+    records_logged: u64 = 0,
+    // Does:  When the next retention pass is due; null before the first, which runs on the first healthy turn.
+    retention_due_ms: ?u64 = null,
     reclaim_ms: ?u64 = null,
     maintenance_progress: bool = false,
     maintenance_idle: ?MaintenanceMark = null,
     maintenance_idle_since_ms: u64 = 0,
     records_idle: ?MaintenanceMark = null,
     records_idle_since_ms: u64 = 0,
-    last_history_ms: ?u64 = null,
     retire_batches: u64 = 0,
     retired_total: u64 = 0,
     retire_examined: u64 = 0,
@@ -545,7 +556,7 @@ pub const Coordinator = struct {
     recovery_generation: ?u64 = null,
     restore_jail: usize = 0,
     verify_jail: usize = 0,
-    rebuild_phase: enum { maintenance, capture, drop, resolver, owners, consumers, history, validation, retry_projection, done } = .maintenance,
+    rebuild_phase: enum { maintenance, capture, drop, resolver, owners, consumers, validation, done } = .maintenance,
     validation_phase: enum { sources, begin, resolver, owners, final, done } = .sources,
     validation_jail: usize = 0,
     consumer_cursor: [durable.Limits.source_bytes]u8 = undefined,
@@ -573,8 +584,6 @@ pub const Coordinator = struct {
     startup_progress: ?*sd_notify.Progress = null,
     readiness_progress_started_ns: ?i128 = null,
     readiness_progress_done: u64 = 0,
-    readiness_history_pages: u64 = 0,
-    readiness_history_head: ?u64 = null,
     history_reader: ?durable.Store = null,
     admin_serving: ?*const std.atomic.Value(bool) = null,
     published_generation: [32]u8 = @as([32]u8, @splat(0)),
@@ -634,9 +643,16 @@ pub const Coordinator = struct {
         enforced: bool = false,
         reason: reload_mod.Reason = .{},
         destination: ?[]const u8 = null,
+        // Does:  The fixed word a rejected or absent reply names its case by; null on other outcomes.
+        refusal: ?[]const u8 = null,
         pub fn withOutcome(self: AdminOutcomeView, outcome: durable.Store.AdminOutcome) AdminOutcomeView {
             var out = self;
             out.outcome = outcome;
+            return out;
+        }
+        pub fn withRefusal(self: AdminOutcomeView, outcome: durable.Store.AdminOutcome, word: []const u8) AdminOutcomeView {
+            var out = self.withOutcome(outcome);
+            out.refusal = word;
             return out;
         }
         pub fn withReason(self: AdminOutcomeView, comptime fmt: []const u8, args: anytype) AdminOutcomeView {
@@ -685,6 +701,11 @@ pub const Coordinator = struct {
         repair_token_len: usize = 0,
         repair_shape: ?source_repair.Shape = null,
         resumed_offset: ?u64 = null,
+        strikes_cleared: ?bool = null,
+        // Does:  How many live placements still cover an unban's target after it retired its own.
+        remaining_total: u64 = 0,
+        // Does:  An unban's released and remaining record arrays as rendered JSON keys, owned by the request.
+        unban_records: ?[]u8 = null,
         pub fn jailName(self: *const AdminRequest) []const u8 {
             return self.jail[0..self.jail_len];
         }
@@ -699,7 +720,6 @@ pub const Coordinator = struct {
     pub const executeAdmin = AdminMethods.executeAdmin;
     pub const executeAdminInner = AdminMethods.executeAdminInner;
     pub const executeRepairSource = AdminMethods.executeRepairSource;
-    pub const hostSubject = AdminMethods.hostSubject;
     pub const noteIgnoredTarget = AdminMethods.noteIgnoredTarget;
     pub const formatAdminTarget = AdminMethods.formatAdminTarget;
     pub const withdrawFirewall = AdminMethods.withdrawFirewall;
@@ -729,7 +749,6 @@ pub const Coordinator = struct {
     pub const relatedLess = AdminIgnoreMethods.relatedLess;
     pub const collectRelatedBans = AdminIgnoreMethods.collectRelatedBans;
     pub const leaseDeadline = AdminIgnoreMethods.leaseDeadline;
-    pub const decisionScope = AdminIgnoreMethods.decisionScope;
     pub const liftIgnoredBans = AdminIgnoreMethods.liftIgnoredBans;
     pub const settleIgnoreLifts = AdminIgnoreMethods.settleIgnoreLifts;
     pub const finishIgnoreAdd = AdminIgnoreMethods.finishIgnoreAdd;
@@ -813,9 +832,7 @@ pub const Coordinator = struct {
         return self.stopping;
     }
     pub fn effectSlice(self: *Coordinator, manager: *effect_runtime.Manager) !bool {
-        var bindings: [max_jails]effect_runtime.Binding = undefined;
-        self.effectBindings(&bindings);
-        const slice = manager.runSlice(bindings[0..self.jails.len], .{}, .{ .context = self, .requested = stopRequested });
+        const slice = manager.runSlice(.{}, .{ .context = self, .requested = stopRequested });
         self.effect_backlog = slice.outcome == .progress;
         if (manager.withdrawn) self.warnWithdrawn(manager);
         return switch (slice.outcome) {
@@ -962,9 +979,9 @@ pub const Coordinator = struct {
             try includeJail(&plan, &jail, source, environment);
             enforcing = enforcing or jail.effectiveBanaction(cfg.defaults) != .@"log-only";
         }
-        try plan.includeDetached(try resource.publicationCost(retry.max_pool_subjects, @sizeOf(Coordinator) + selected.len * @sizeOf(Jail)));
+        try plan.includeDetached(resource.publicationCost(@sizeOf(Coordinator) + selected.len * @sizeOf(Jail)));
         if (enforcing) try plan.includeDetached(.{
-            .bytes = try std.math.mul(usize, effect.max_live_owners, 2 * (@sizeOf(durable.Store.OperatorOwner) + @sizeOf(bool))),
+            .bytes = try std.math.mul(usize, ban_limits.active_cap, 2 * (@sizeOf(OperatorOwner) + @sizeOf(bool))),
             .allocations = 4,
         });
         const dns_server = if (cfg.global.dns_server) |server| shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat else null;
@@ -1140,13 +1157,13 @@ pub const Coordinator = struct {
         if (runtime_enforcing) self.initializeObservationCache(observation_admission.admitted, self.startup_installation.?);
         errdefer if (self.firewall_observation_cache) |cache| a.destroy(cache);
         if (runtime_enforcing) {
-            self.owner_scratch = try a.alloc(durable.Store.OperatorOwner, effect.max_live_owners);
+            self.owner_scratch = try a.alloc(OperatorOwner, ban_limits.active_cap);
             errdefer a.free(self.owner_scratch);
-            self.owner_active = try a.alloc(durable.Store.OperatorOwner, effect.max_live_owners);
+            self.owner_active = try a.alloc(OperatorOwner, ban_limits.active_cap);
             errdefer a.free(self.owner_active);
-            self.owner_scratch_confirmed = try a.alloc(bool, effect.max_live_owners);
+            self.owner_scratch_confirmed = try a.alloc(bool, ban_limits.active_cap);
             errdefer a.free(self.owner_scratch_confirmed);
-            self.owner_confirmed = try a.alloc(bool, effect.max_live_owners);
+            self.owner_confirmed = try a.alloc(bool, ban_limits.active_cap);
             errdefer a.free(self.owner_confirmed);
         }
         self.jail_storage = try a.alloc(Jail, max_jails);
@@ -1209,23 +1226,12 @@ pub const Coordinator = struct {
         }
         try self.store.finishMaintenanceValidation(&self.maintenance_validation);
         self.maintenance_validated = true;
-        // Why: The recount commits before startup admission begins, so a start that fails later still keeps the mismatch streak.
-        if (try self.store.reconcileLiveOwners()) |recount| {
-            if (recount.prior_streak == 0)
-                std.log.warn("native storage: live-owner counter {d} did not match {d} live owners; recounted", .{ recount.stored, recount.counted })
-            else
-                std.log.err(
-                    "native storage: live-owner counter {d} did not match {d} live owners again ({d} consecutive startups); recounted, but a writer is bypassing the counter triggers",
-                    .{ recount.stored, recount.counted, recount.prior_streak + 1 },
-                );
-        }
         errdefer self.destroyRuntime();
         if (comptime build_options.diag) diag_mod.startupPhase(.startup_recovery);
         try self.store.beginStartupAdmission();
         errdefer self.store.abortStartupAdmission();
-        var custom_reclaim_completed = false;
         for (self.jails) |*jail| if (jail.custom_plan != null) {
-            if (try custom_rebind.migrate(a, &self.store, jail, if (self.dns_server != null) self.dns_generation else null, try self.plannedGeneration(jail, .planned), &custom_reclaim_completed, .{ .context = self, .report = customRebindProgress, .monotonic_ms = monotonic })) {
+            if (try custom_rebind.migrate(a, &self.store, jail, if (self.dns_server != null) self.dns_generation else null, try self.plannedGeneration(jail, .planned), .{ .context = self, .report = customRebindProgress, .monotonic_ms = monotonic })) {
                 self.maintenance_validation = .{};
                 self.maintenance_validated = false;
             }
@@ -1256,12 +1262,6 @@ pub const Coordinator = struct {
         }
         try self.store.finishStartupAdmission();
         for (&policies) |*value| if (value.*) |*policy| policy.policy.publish();
-        try self.prepareRetryProjection();
-        var retry_pages: u64 = 0;
-        while (try self.store.retryAdmissionStep(256) == .progressed) {
-            retry_pages += 1;
-            self.reportStartup(.recovery, "retry admission", retry_pages, 0);
-        }
         self.published_generation = admitted_config.generation;
         self.published_config_digest = admitted_config.digest;
         self.generation_admitted = true;
@@ -1442,7 +1442,6 @@ pub const Coordinator = struct {
             .internal => null,
         };
     }
-    pub const HistoryStep = enum { caught_up, behind, waiting };
     pub fn capacityWaiting(jail: *const Jail) bool {
         const cause = jail.source_error orelse return false;
         return cause == error.StorageCapacity;
@@ -1479,7 +1478,6 @@ pub const Coordinator = struct {
     pub const firewallOrigin = QueryMethods.firewallOrigin;
     pub const firewallRead = QueryMethods.firewallRead;
     pub const queryResponse = QueryMethods.queryResponse;
-    pub const decisionKey = QueryMethods.decisionKey;
     pub const keysetStart = QueryMethods.keysetStart;
     const QueryStatusMethods = @import("query_status.zig").Methods(@This());
     pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
@@ -1500,14 +1498,13 @@ pub const Coordinator = struct {
     pub const ignoreRender = QueryBansMethods.ignoreRender;
     const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
     pub const continuityRender = QueryHistoryMethods.continuityRender;
-    pub const HistoryQuery = QueryHistoryMethods.HistoryQuery;
-    pub const historyRead = QueryHistoryMethods.historyRead;
+    pub const recordsRender = QueryHistoryMethods.recordsRender;
     pub const quiet_interval_ms: u64 = 1000;
     pub const maintenance_idle_ms: u64 = 30 * quiet_interval_ms;
     pub const verify_interval_ns: u64 = 5 * std.time.ns_per_s;
     pub const audit_interval_ns: u64 = 60 * std.time.ns_per_s;
-    pub const stop_history_budget_ns: u64 = 2 * std.time.ns_per_s;
-    pub const shed_notice_interval_ms: u64 = 60 * quiet_interval_ms;
+    pub const records_notice_interval_ms: u64 = 3_600 * quiet_interval_ms;
+    pub const retention_interval_ms: u64 = 60 * quiet_interval_ms;
     pub fn destroy(self: *Coordinator) void {
         self.stop();
         // Why: reload_request is only ever a request that reload_active also holds, so freeing the active one frees both.
@@ -1597,19 +1594,15 @@ pub const Coordinator = struct {
     pub const retrySelfAddresses = IgnoreMethods.retrySelfAddresses;
     const RecoveryMethods = @import("recovery.zig").Methods(@This());
     pub const driver = RecoveryMethods.driver;
-    pub const effectBindings = RecoveryMethods.effectBindings;
     pub const verifyStateIdentity = RecoveryMethods.verifyStateIdentity;
     pub const destroyEffects = RecoveryMethods.destroyEffects;
     pub const ensureRetirementEffects = RecoveryMethods.ensureRetirementEffects;
     pub const dropRuntimeJail = RecoveryMethods.dropRuntimeJail;
     pub const destroyRuntime = RecoveryMethods.destroyRuntime;
-    pub const prepareRetryProjection = RecoveryMethods.prepareRetryProjection;
     pub const clearRetryPublication = RecoveryMethods.clearRetryPublication;
-    pub const consumeHistory = RecoveryMethods.consumeHistory;
     const PublishMethods = @import("publish.zig").Methods(@This());
     pub const publishPool = PublishMethods.publishPool;
     pub const publishJail = PublishMethods.publishJail;
-    pub const retryPublicationPending = PublishMethods.retryPublicationPending;
     pub const publishOwners = PublishMethods.publishOwners;
     pub const publishSource = PublishMethods.publishSource;
     pub const publishBlocked = PublishMethods.publishBlocked;

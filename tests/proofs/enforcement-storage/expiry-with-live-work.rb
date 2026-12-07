@@ -12,7 +12,10 @@ Proof.run "CTL-010" do
       require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start #{backend} fixture")
       expired = (1..8).map { |n| "192.0.2.#{n}" }
       live = (1..30).map { |n| "198.51.100.#{n}" }
-      firewall_failures daemon.fetch(:short), expired
+      expired.each do |peer|
+        require_success(daemon.fetch(:client).call("ban", peer, "--jail", "short", "--duration", "#{daemon.fetch(:short_seconds)}s"),
+                        "install short-lived peer")
+      end
       wait_until(9, "confirmed short-lived peers") do
         firewall_peers(daemon) == expired.sort && firewall_owners_match?(daemon, expired.sort)
       end

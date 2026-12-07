@@ -5,7 +5,8 @@
 
 const shared = @import("shared");
 const store = @import("store.zig");
-const effects = @import("../effect/effect.zig");
+const ban_records = @import("ban_records.zig");
+const limits = @import("../ban/limits.zig");
 const consumer = @import("../detect/consumer.zig");
 const retry = @import("../detect/retry.zig");
 const ignore = @import("../detect/ignore.zig");
@@ -32,8 +33,8 @@ const fill_divisor: u64 = 3;
 const min_fanout: u64 = 4;
 // Why: balance_nonroot turns at most three siblings into five (sqlite3.c:81492); balance_deeper adds the root's page.
 const pages_per_level: u64 = 2;
-// Why: Schema version 29 creates 119 b-trees, the sqlite_schema rows with a root page.
-const schema_trees: u64 = 119;
+// Why: Schema version 30 creates 76 b-trees, the sqlite_schema rows with a root page: 50 tables with sqlite_sequence and 26 indexes.
+const schema_trees: u64 = 76;
 // Why: Covers the payload-size, rowid and header-size varints and the 2-byte cell pointer.
 const cell_overhead: u64 = 20;
 // Why: Serial types up to 2 x 16 MiB + 13 fit a 4-byte varint.
@@ -76,10 +77,6 @@ const hash: u64 = 32;
 const int: u64 = 8;
 const owner_jail: u64 = 64;
 const subject: u64 = 16;
-const effect_scope: u64 = 24;
-const canonical_scope: u64 = 92;
-const target_metadata: u64 = 512;
-const evidence: u64 = retry.max_evidence_text_bytes;
 const attempts: u64 = retry.max_attempts * retry.attempt_bytes;
 const record_jail: u64 = 4096;
 const source: u64 = store.Limits.source_bytes;
@@ -93,34 +90,33 @@ const config_path: u64 = 4096;
 const allowlist_snapshot: u64 = 65536;
 const config_jails: u64 = 64;
 const ignore_address: u64 = shared.types.IgnoreEntry.max_text_bytes;
-const observations_per_intent: u64 = @intCast(store.load_repair.observations_per_intent);
+// Why: The widest encoded scope is an IPv6 range: the set byte, 16 address bytes and the prefix byte.
+const scope_key: u64 = 18;
 
-const owner_revision = entry(9, 3 * hash + owner_jail + 5 * int).plus(index(3, hash + owner_jail + int));
-const intent_row = entry(11, 4 * hash + 7 * int);
-const intent = intent_row.plus(index(1, hash)).plus(index(2, hash + int)).plus(index(1, hash));
-const observation = entry(8, 3 * hash + 5 * int).plus(index(1, hash)).plus(index(2, hash + int));
+// Why: The rows below are the ban record tables as the schema-30 DDL declares them, one entry per row and per index entry.
+const placer = entry(4, 3 * int + owner_jail).plus(index(2, int + owner_jail));
+const placement_row = entry(17, scope_key + hash + 15 * int).plus(index(1, int));
+const membership = entry(2, scope_key + int);
+const active_evidence = entry(6, scope_key + 5 * int);
+const ban_hour = entry(3, 3 * int);
+const cause = entry(2, int + ban_records.max_match_bytes);
+const record_row = entry(18, scope_key + hash + 16 * int);
+const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts).plus(index(3, record_jail + int + subject));
 
-pub const live_owner = owner_revision.plus(intent).plus(observation.times(observations_per_intent)).plus(index(1, hash));
-pub const unconfirmed_owner = entry(7, 3 * hash + owner_jail + 2 * int + canonical_scope)
-    .plus(index(1, hash)).plus(index(3, 2 * hash + owner_jail)).plus(index(2, owner_jail + hash))
-    .plus(index(3, owner_jail + int + hash)).plus(index(2, int + hash))
-    .plus(entry(2, int + hash)).plus(index(1, hash))
-    .plus(entry(11, hash + source + occurrence + evidence + subject + 6 * int))
-    .plus(index(1, hash)).plus(index(2, 2 * int)).plus(index(3, 2 * int + subject)).plus(index(1, int)).plus(index(3, 2 * int + subject))
-    .plus(entry(5, owner_jail + subject + 3 * int)).plus(index(3, owner_jail + int + subject))
-    .plus(entry(8, subject + 7 * int)).plus(index(2, int + subject)).plus(index(1, int))
-    .plus(entry(4, 3 * hash + owner_jail)).plus(index(2, hash + owner_jail));
-pub const unsettled_intent = observation.times(observations_per_intent).plus(intent_row);
-
-const ban = entry(9, 3 * hash + owner_jail + 5 * int).plus(index(2, hash + owner_jail)).plus(index(2, owner_jail + hash)).plus(index(2, owner_jail + hash))
-    .plus(entry(7, 2 * hash + effect_scope + 3 * int + canonical_scope)).plus(index(1, hash))
-    .plus(owner_revision).plus(intent)
-    .plus(entry(11, 2 * hash + owner_jail + 7 * int + target_metadata)).plus(index(2, hash + int)).plus(index(1, hash))
-    .plus(live_owner).plus(unconfirmed_owner);
-const detection = ban
-    .plus(entry(8, record_jail + subject + 5 * int + attempts)).plus(index(3, record_jail + int + subject))
-    .plus(entry(9, record_jail + source + occurrence + 3 * int + subject + hash + evidence))
-    .plus(index(5, record_jail + source + occurrence + int + subject)).plus(index(1, hash));
+// Does:  Placing one active ban, an intake write: its placer, placement, membership, evidence claim, hour count and matched text.
+const active_ban = placer.plus(placement_row).plus(membership).plus(active_evidence).plus(ban_hour).plus(cause);
+// Does:  A log-only decision's record, which neither record index takes, with its hour row and matched text.
+const log_only = placer.plus(record_row).plus(ban_hour).plus(cause);
+// Why: A detection either tracks the address, places a ban or appends a log-only record; the bound covers all three.
+const detection = detection_evidence.plus(active_ban).plus(log_only);
+// Why: Confirming fills confirmed_us on the placement and two confirmed columns on the evidence row, each a null growing to an integer.
+const confirm = Cost{ .cell_bytes = 3 * int };
+// Why: Retiring fills ended_us and end_reason on the placement.
+const retire = Cost{ .cell_bytes = 2 * int };
+// Does:  Closing one placement: the record with its two index entries and its hour row; the open rows it deletes free space.
+const close = record_row.plus(index(1, scope_key)).plus(index(1, int)).plus(ban_hour);
+// Does:  The obligations one held active ban carries until it is a record: its confirmation, its retirement and its close.
+const held_ban = confirm.plus(retire).plus(close);
 const record = entry(20, record_jail + source + occurrence + 4 * hash + cursor + 10 * int + timestamp_text + disposition)
     .plus(index(3, record_jail + source + occurrence)).plus(index(4, record_jail + source + hash + int))
     .plus(entry(5, record_jail + source + cursor + occurrence + source)).plus(index(2, record_jail + source))
@@ -136,39 +132,37 @@ const reload = entry(6, 2 * hash + config_path + 3 * int)
     .plus(entry(6, int + owner_jail + ignore_address + 3 * int).times(config_jails * ignore.max_entries));
 
 pub const record_pages: u64 = transaction_pages + record.pages();
-pub const ban_pages: u64 = transaction_pages + ban.pages();
+pub const ban_pages: u64 = transaction_pages + active_ban.pages();
 pub const ignore_pages: u64 = transaction_pages + ignore_entry.pages();
 pub const reload_pages: u64 = transaction_pages + reload.pages();
 pub fn activationPages(owners: u64) u64 {
-    return transaction_pages +| ban.times(owners).pages();
+    return transaction_pages +| active_ban.times(owners).pages();
 }
 
 comptime {
     if (capacity_pages + record_pages > limit_pages - reclamation_pages) @compileError("a record staged above the capacity line must fit below the reclamation reserve");
+    // Why: A retiring placement has left the held count owed work multiplies, so a whole cap retired at once closes within the margin.
+    if (capacity_pages + close.times(limits.active_cap).pages() > limit_pages - reclamation_pages) @compileError("closing every active ban must fit below the reclamation reserve");
 }
 
 pub fn Methods(comptime Store: type) type {
     return struct {
+        // Does:  The pages the held active bans still owe until each is a record, from the count the one writer keeps.
         pub fn owedPages(self: *Store) Error!u64 {
-            var row = try self.statement("SELECT l.live,w.markers,w.unsettled_intents,w.reconciled FROM effect_owner_live l JOIN effect_owed_work w ON w.id=1 WHERE l.id=1;");
-            defer row.deinit();
-            if (!try row.row()) return error.LiveOwnerCounterInvalid;
-            const live = try row.signed(0);
-            const markers = try row.signed(1);
-            const unsettled = try row.signed(2);
-            if (live < 0) return error.LiveOwnerCounterInvalid;
-            // Why: Counters not marked reconciled are untrusted, so every live owner counts as unconfirmed and intents as the maximum.
-            const trusted = try row.signed(3) == 1 and markers >= 0 and unsettled >= 0;
-            const unconfirmed: u64 = @intCast(if (trusted) @max(0, live - markers) else live);
-            const pending: u64 = if (trusted) @intCast(unsettled) else effects.max_intents;
-            const owed = live_owner.times(@intCast(live)).plus(unconfirmed_owner.times(unconfirmed)).plus(unsettled_intent.times(pending));
-            return owed.pages();
+            const held = self.currentBanCounts().active;
+            if (held < 0) return error.InvalidEffect;
+            return held_ban.times(@intCast(held)).pages();
+        }
+
+        // Does:  Tells whether intake of this many pages is refused now, against the line the last refusal left in force.
+        pub fn intakeHeld(self: *Store, pages: u64) Error!bool {
+            const line = if (self.intake_closed) capacity_pages - hysteresis_pages else capacity_pages;
+            return (try self.usedPages()) +| (try self.owedPages()) +| pages > line;
         }
 
         pub fn admitIntake(self: *Store, pages: u64) Error!void {
             if (!self.runtime_limits) return;
-            const line = if (self.intake_closed) capacity_pages - hysteresis_pages else capacity_pages;
-            if ((try self.usedPages()) +| (try self.owedPages()) +| pages > line) {
+            if (try intakeHeld(self, pages)) {
                 self.intake_closed = true;
                 return error.StorageCapacity;
             }

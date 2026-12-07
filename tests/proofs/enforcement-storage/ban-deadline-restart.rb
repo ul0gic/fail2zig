@@ -10,7 +10,7 @@ require_relative "../proof"
 
 Proof.run "CTL-112" do
   address = "198.18.0.1"
-  bantime = 20
+  duration = 20
   # Why: Each backend's own listing tool is the kernel readback; nftables and ipset carry a kernel timeout, iptables does not.
   listing = { "nftables" => %w[nft list ruleset], "ipset" => %w[ipset list], "iptables" => %w[iptables-save] }
   remaining = lambda do |backend, text|
@@ -36,8 +36,6 @@ Proof.run "CTL-112" do
       socket_path = "#{socket}"
       metrics_enabled = false
       firewall = "#{backend}"
-      [defaults]
-      bantime = #{bantime}
       [jails.sshd]
       filter = "sshd"
       source = "file"
@@ -59,7 +57,7 @@ Proof.run "CTL-112" do
 
   daemons.each do |backend, d|
     holds "accepted: #{backend}: a ban is installed in the kernel and listed with its deadline" do
-      d[:client].call "ban", address, "--jail", "sshd"
+      d[:client].call "ban", address, "--jail", "sshd", "--duration", "#{duration}s"
       wait_until(10, "#{backend} kernel element") { d[:kernel].call.include?(address) }
       d[:deadline] = d[:listed].call&.fetch("expiry_us")
       d[:before] = remaining.call(backend, d[:kernel].call)

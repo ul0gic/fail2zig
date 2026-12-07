@@ -37,7 +37,7 @@ sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig ruby tests/q
 
 The first check compares a log-only jail's listings and enumeration counts across a below-threshold detection. The second checks owner reads when a native detection keeps an existing manual ban and verifies the following release and replacement against the kernel. Run each with the same inputs on both diagnostic binaries.
 
-The page-boundary check uses the same private host with a release or diagnostic binary. It ingests 257 mixed-family subjects and checks the complete listing after restart. With `--ceiling`, it takes one genuine decision and prepares the remaining retry rows in the stopped fixture, then checks every position in the 65,536-row listing.
+The page-boundary check uses the same private host with a release or diagnostic binary. It ingests 257 mixed-family subjects and checks the complete listing after restart. With `--ceiling`, it takes one genuine decision and prepares the remaining retry rows in the stopped fixture, then checks every position in the 16,384-row listing.
 
 ```bash
 sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig ruby tests/qualification/log-only-page-boundary.rb

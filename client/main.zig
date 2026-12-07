@@ -12,6 +12,8 @@ pub const args = @import("args.zig");
 pub const socket = @import("socket.zig");
 pub const format = @import("format.zig");
 pub const completions = @import("completions.zig");
+pub const exclusive_file = @import("exclusive_file.zig");
+const export_records = @import("export.zig");
 const guard = @import("guard.zig");
 const ignore_format = @import("format/ignore.zig");
 const list_order = @import("list_order.zig");
@@ -102,8 +104,8 @@ pub fn run(
             return doRequest(allocator, parsed.globals, .{ .status = {} }, stdout, stderr, color, formatStatusCmd);
         },
         .stats => |options| {
-            if (options.details) return doQuery(allocator, parsed.globals, stdout, stderr, color, "stats", null, null, null, false, format.formatStatsDetailed);
-            return doQuery(allocator, parsed.globals, stdout, stderr, color, "stats", null, null, null, false, format.formatStats);
+            if (options.details) return doQuery(allocator, parsed.globals, stdout, stderr, color, .{ .kind = "stats" }, format.formatStatsDetailed);
+            return doQuery(allocator, parsed.globals, stdout, stderr, color, .{ .kind = "stats" }, format.formatStats);
         },
         .list => |l| {
             _ = parseJailId(l.jail, stderr) catch return .client_error;
@@ -119,12 +121,16 @@ pub fn run(
             return doRequest(allocator, parsed.globals, .{ .list_jails = {} }, stdout, stderr, color, formatJailsCmd);
         },
         .reload => return doReload(allocator, parsed.globals, stdout, stderr),
-        .config => return doQuery(allocator, parsed.globals, stdout, stderr, color, "config", null, null, null, false, format.formatConfig),
+        .config => return doQuery(allocator, parsed.globals, stdout, stderr, color, .{ .kind = "config" }, format.formatConfig),
         .history => |q| {
             if (q.jail) |jail_str| _ = parseJailIdRequired(jail_str, stderr) catch return .client_error;
-            if (q.details) return doQuery(allocator, parsed.globals, stdout, stderr, color, "history", q.jail, q.limit, q.cursor, true, format.formatHistoryDetailed);
-            return doQuery(allocator, parsed.globals, stdout, stderr, color, "history", q.jail, q.limit, q.cursor, false, format.formatHistory);
+            if (q.address) |address| _ = parseIp(address, stderr) catch return .client_error;
+            const spec: QuerySpec = .{ .kind = "history", .jail = q.jail, .address = q.address, .limit = q.limit, .cursor = q.cursor, .details = q.details };
+            if (q.details) return doQuery(allocator, parsed.globals, stdout, stderr, color, spec, format.formatHistoryDetailed);
+            return doQuery(allocator, parsed.globals, stdout, stderr, color, spec, format.formatHistory);
         },
+        .activity => |a| return doActivity(allocator, parsed.globals, stdout, stderr, color, a),
+        .@"export" => |e| return export_records.run(allocator, parsed.globals, stdout, stderr, e),
         .firewall => |q| return doFirewallQuery(allocator, parsed.globals, stdout, stderr, color, q),
         .jail_admin => |j| {
             _ = parseJailIdRequired(j.name, stderr) catch return .client_error;
@@ -144,42 +150,44 @@ pub fn run(
         .history_reset => |h| {
             if (h.jail) |jail_str| _ = parseJailIdRequired(jail_str, stderr) catch return .client_error;
             _ = parseIp(h.address, stderr) catch return .client_error;
-            return doAdmin(allocator, parsed.globals, stdout, stderr, .{ .kind = "history_reset", .jail = h.jail, .address = h.address, .all = h.all });
+            return doAdmin(allocator, parsed.globals, stdout, stderr, .{ .kind = "history_reset", .jail = h.jail, .address = h.address, .all = h.all, .target = h.address });
         },
         .ignore => |g| return doIgnore(allocator, parsed.globals, stdout, stderr, color, g),
         .diag_clock => |d| return doDiagClock(allocator, parsed.globals, stdout, stderr, color, d),
         .remote_version => return doRequest(allocator, parsed.globals, .{ .version = {} }, stdout, stderr, color, formatVersionCmd),
         .ban => |b| {
-            _ = parseIp(b.ip, stderr) catch return .client_error;
+            const scope = scopeSpec(b.ip, b.scope, stderr) catch return .client_error;
             const jail_str = b.jail orelse {
                 stderr.writeAll("error: ban requires --jail <name>\n") catch {};
                 return .client_error;
             };
             _ = parseJailIdRequired(jail_str, stderr) catch return .client_error;
-            const scope = scopeSpec(b.ip, b.scope, stderr) catch return .client_error;
+            const target_text = if (b.scope) |requested| requested.cidr orelse b.ip else b.ip;
+            if (b.duration_s) |duration| if (duration > shared.types.max_active_term_s) {
+                stderr.print("error: a ban lasts at most 7 days; for a permanent ban: fail2zig ban {s} --permanent\n", .{target_text}) catch {};
+                return .client_error;
+            };
             if (!b.force) {
-                const target_text = if (b.scope) |requested| requested.cidr orelse b.ip else b.ip;
                 if (refuseProtectedBan(allocator, target_text, stderr)) |refused| return refused;
             }
             return doAdmin(allocator, parsed.globals, stdout, stderr, .{ .kind = "ban", .jail = jail_str, .address = scope.address, .prefix = scope.prefix, .duration_s = b.duration_s });
         },
         .unban => |u| {
-            _ = parseIp(u.ip, stderr) catch return .client_error;
-            const jail_str = u.jail orelse {
-                stderr.writeAll("error: unban requires --jail <name>\n") catch {};
-                return .client_error;
-            };
-            _ = parseJailIdRequired(jail_str, stderr) catch return .client_error;
             const scope = scopeSpec(u.ip, u.scope, stderr) catch return .client_error;
-            return doAdmin(allocator, parsed.globals, stdout, stderr, .{ .kind = "unban", .jail = jail_str, .address = scope.address, .prefix = scope.prefix });
+            if (u.jail) |jail_str| _ = parseJailIdRequired(jail_str, stderr) catch return .client_error;
+            const target_text = if (u.scope) |requested| requested.cidr orelse u.ip else u.ip;
+            return doAdmin(allocator, parsed.globals, stdout, stderr, .{ .kind = "unban", .jail = u.jail, .address = scope.address, .prefix = scope.prefix, .target = target_text });
         },
     }
 }
 
 const ScopeSpec = struct { address: []const u8, prefix: ?u8 };
 
+// Does:  Resolves a ban or unban target; a positional CIDR with no --scope is the net scope, as --scope net <cidr> is.
 fn scopeSpec(ip: []const u8, scope: ?args.Command.ScopeArgs, stderr: *std.Io.Writer) !ScopeSpec {
-    const value = scope orelse return .{ .address = ip, .prefix = null };
+    const positional_cidr = scope == null and std.mem.indexOfScalar(u8, ip, '/') != null;
+    if (!positional_cidr) _ = try parseIp(ip, stderr);
+    const value = scope orelse if (positional_cidr) args.Command.ScopeArgs{ .kind = .net, .cidr = ip } else return .{ .address = ip, .prefix = null };
     switch (value.kind) {
         .host => return .{ .address = ip, .prefix = null },
         .net => {
@@ -205,6 +213,20 @@ fn scopeSpec(ip: []const u8, scope: ?args.Command.ScopeArgs, stderr: *std.Io.Wri
                 stderr.writeAll("error: network prefix out of range\n") catch {};
                 return error.InvalidScope;
             }
+            const network = shared.types.IgnoreEntry.parse(cidr) catch {
+                stderr.writeAll("error: invalid network address\n") catch {};
+                return error.InvalidScope;
+            };
+            _ = shared.types.IgnoreEntry.parseStrict(cidr) catch |err| {
+                switch (err) {
+                    error.HostBitsSet => {
+                        var text: [64]u8 = undefined;
+                        stderr.print("error: {s} has host bits set; write {s}\n", .{ cidr, network.canonical(&text) }) catch {};
+                    },
+                    error.InvalidAddress, error.InvalidPrefix => stderr.writeAll("error: invalid network address\n") catch {},
+                }
+                return error.InvalidScope;
+            };
             return .{ .address = base, .prefix = prefix };
         },
     }
@@ -246,25 +268,110 @@ fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, std
     }
 }
 
-fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, kind: []const u8, jail: ?[]const u8, limit: ?u32, cursor: ?[]const u8, details: bool, comptime formatter: anytype) ExitCode {
+pub const QuerySpec = struct {
+    kind: []const u8,
+    jail: ?[]const u8 = null,
+    address: ?[]const u8 = null,
+    limit: ?u32 = null,
+    cursor: ?[]const u8 = null,
+    details: bool = false,
+    since_us: ?i64 = null,
+    until_us: ?i64 = null,
+};
+
+pub fn queryCommand(spec: QuerySpec) !shared.Command {
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
     var stream: std.Io.Writer = .fixed(&body_bytes);
-    std.json.Stringify.value(
-        .{ .schema_version = @as(u32, 1), .kind = kind, .jail = jail, .limit = limit, .cursor = cursor, .details = @as(?bool, if (details) true else null) },
-        .{ .emit_null_optional_fields = false },
-        &stream,
-    ) catch return .client_error;
-    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
+    try std.json.Stringify.value(.{
+        .schema_version = @as(u32, 1),
+        .kind = spec.kind,
+        .jail = spec.jail,
+        .address = spec.address,
+        .since_us = spec.since_us,
+        .until_us = spec.until_us,
+        .limit = spec.limit,
+        .cursor = spec.cursor,
+        .details = @as(?bool, if (spec.details) true else null),
+    }, .{ .emit_null_optional_fields = false }, &stream);
+    return .{ .query_v1 = try shared.Command.Body.init(stream.buffered()) };
+}
+
+pub const unsupported_command = "the running daemon does not support this command; upgrade and restart fail2zig";
+
+fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, spec: QuerySpec, comptime formatter: anytype) ExitCode {
+    const command = queryCommand(spec) catch return .client_error;
+    const stats = std.mem.eql(u8, spec.kind, "stats");
+    const activity = std.mem.startsWith(u8, spec.kind, "activity");
     return doRequestWithHint(
         allocator,
         globals,
-        .{ .query_v1 = body },
+        command,
         stdout,
         stderr,
         color,
         formatter,
-        if (std.mem.eql(u8, kind, "stats")) "daemon does not support stats; upgrade and restart the fail2zig daemon" else null,
+        if (stats) "daemon does not support stats; upgrade and restart the fail2zig daemon" else if (activity) unsupported_command else null,
     );
+}
+
+// Does:  Sends one query on its own connection and returns the reply, or prints why there is none and returns the exit code instead.
+fn fetchQuery(allocator: std.mem.Allocator, globals: args.Globals, stderr: *std.Io.Writer, color: format.Color, spec: QuerySpec) union(enum) { payload: shared.Response, exit: ExitCode } {
+    const command = queryCommand(spec) catch return .{ .exit = .client_error };
+    var diag: socket.DiagBuf = .{};
+    var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
+        stderr.print("error: {s}\n", .{diag.message()}) catch {};
+        return .{ .exit = .connection_failed };
+    };
+    defer client.close();
+    const response = client.sendCommand(command) catch {
+        stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
+        return .{ .exit = .connection_failed };
+    };
+    switch (response) {
+        .ok => return .{ .payload = response },
+        .err => |e| {
+            const unsupported = e.code == 400 and std.mem.eql(u8, e.message, "unknown query kind");
+            format.formatError(stderr, e.code, if (unsupported) unsupported_command else e.message, globals.output, color) catch {};
+            response.deinit(allocator);
+            return .{ .exit = .daemon_error };
+        },
+    }
+}
+
+fn doActivity(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, request: args.Command.ActivityArgs) ExitCode {
+    if (request.list) |list| {
+        const spec: QuerySpec = .{ .limit = request.limit, .cursor = request.cursor, .kind = switch (list) {
+            .offenders => "activity_offenders",
+            .candidates => "activity_candidates",
+        } };
+        return switch (list) {
+            .offenders => doQuery(allocator, globals, stdout, stderr, color, spec, format.formatActivityOffenders),
+            .candidates => doQuery(allocator, globals, stdout, stderr, color, spec, format.formatActivityCandidates),
+        };
+    }
+    if (globals.output != .table) return doQuery(allocator, globals, stdout, stderr, color, .{ .kind = "activity" }, format.formatActivityWindows);
+    const windows = switch (fetchQuery(allocator, globals, stderr, color, .{ .kind = "activity" })) {
+        .payload => |response| response,
+        .exit => |code| return code,
+    };
+    defer windows.deinit(allocator);
+    const offenders = switch (fetchQuery(allocator, globals, stderr, color, .{ .kind = "activity_offenders", .limit = format.activity_section_rows })) {
+        .payload => |response| response,
+        .exit => |code| return code,
+    };
+    defer offenders.deinit(allocator);
+    const candidates = switch (fetchQuery(allocator, globals, stderr, color, .{ .kind = "activity_candidates", .limit = format.activity_section_rows })) {
+        .payload => |response| response,
+        .exit => |code| return code,
+    };
+    defer candidates.deinit(allocator);
+    format.formatActivity(allocator, stdout, .{ windows.ok.payload, offenders.ok.payload, candidates.ok.payload }, color) catch |format_err| {
+        const e = outputError(format_err, stdout);
+        if (e == error.BrokenPipe) return .success;
+        stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
+        return .client_error;
+    };
+    return .success;
 }
 
 const max_continuity_pages: usize = 512;
@@ -373,6 +480,9 @@ const ListScopeItem = struct {
     origin: ?[]const u8 = null,
     expired: ?bool = null,
     matches: ?[]const []const u8 = null,
+    id: ?[]const u8 = null,
+    strike: ?u8 = null,
+    held: ?[]const u8 = null,
 };
 
 const ListScopePage = struct {
@@ -485,6 +595,9 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
                     .ban_count = item.ban_count,
                     .enforced = item.confirmed,
                     .confirmed = item.confirmed,
+                    .id = item.id,
+                    .strike = item.strike,
+                    .held = item.held,
                 };
                 if (details) {
                     var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
@@ -571,6 +684,8 @@ pub const AdminSpec = struct {
     all: bool = false,
     unban: bool = false,
     run_id: ?[]const u8 = null,
+    // Does:  The target as the operator wrote it, named in the lines an unban or a history reset prints; never sent.
+    target: ?[]const u8 = null,
 };
 
 const StatusHead = struct { generation: []const u8 = "", mutation_revision: u64 = 0 };
@@ -641,7 +756,8 @@ pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std
         format.formatError(stderr, resp.err.code, payload, globals.output, .{ .enabled = false }) catch {};
         return adminExit(resp);
     }
-    writeAdminOutcome(allocator, stdout, payload, globals.output) catch |format_err| {
+    const color = format.Color{ .enabled = format.shouldColor(globals.color) };
+    writeAdminOutcome(allocator, stdout, payload, globals.output, color, spec) catch |format_err| {
         const e = outputError(format_err, stdout);
         if (e != error.BrokenPipe) stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
     };
@@ -757,9 +873,16 @@ const AdminOutcome = struct {
     reasons: []const []const u8 = &.{},
     warning: ?[]const u8 = null,
     request_id: ?[]const u8 = null,
+    refusal: ?[]const u8 = null,
+    strikes_cleared: ?bool = null,
+    remaining: []const format.Record = &.{},
+    remaining_total: ?u64 = null,
 };
 
-fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat) !void {
+// Why: The keys an unban, a release or a history reset adds to an outcome, printed in plain output after the keys every outcome has.
+const outcome_plain_keys = [_][]const u8{ "refusal", "strikes_cleared", "released", "remaining", "remaining_total" };
+
+fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color, spec: AdminSpec) !void {
     if (fmt == .json) {
         try writer.writeAll(payload);
         if (payload.len == 0 or payload[payload.len - 1] != '\n') try writer.writeAll("\n");
@@ -772,14 +895,66 @@ fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, paylo
         return;
     };
     defer parsed.deinit();
-    try writeOutcomeLine(writer, "kind\t", parsed.value.kind);
-    try writeOutcomeLine(writer, "outcome\t", parsed.value.outcome);
-    try writer.print("enforced\t{}\n", .{parsed.value.enforced});
-    try writeOutcomeLine(writer, "generation\t", parsed.value.generation);
-    try writer.print("mutation_revision\t{d}\n", .{parsed.value.mutation_revision});
-    if (parsed.value.request_id) |id| try writeOutcomeLine(writer, "request_id\t", id);
-    for (parsed.value.reasons) |reason| try writeOutcomeLine(writer, "reason\t", reason);
-    if (parsed.value.warning) |warning| try writeOutcomeLine(writer, if (fmt == .plain) "warning\t" else "warning: ", warning);
+    const outcome = parsed.value;
+    try writeOutcomeLine(writer, "kind\t", outcome.kind);
+    try writeOutcomeLine(writer, "outcome\t", outcome.outcome);
+    try writer.print("enforced\t{}\n", .{outcome.enforced});
+    try writeOutcomeLine(writer, "generation\t", outcome.generation);
+    try writer.print("mutation_revision\t{d}\n", .{outcome.mutation_revision});
+    if (outcome.request_id) |id| try writeOutcomeLine(writer, "request_id\t", id);
+    for (outcome.reasons) |reason| try writeOutcomeLine(writer, "reason\t", reason);
+    if (outcome.warning) |warning| try writeOutcomeLine(writer, if (fmt == .plain) "warning\t" else "warning: ", warning);
+    if (fmt == .plain) {
+        const value = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{ .allocate = .alloc_always });
+        defer value.deinit();
+        if (value.value != .object) return;
+        for (outcome_plain_keys) |key| if (value.value.object.get(key)) |member| try format.plainValue(writer, key, member);
+        return;
+    }
+    const target = spec.target orelse return;
+    const applied = std.mem.eql(u8, outcome.outcome, "applied");
+    const refusal = outcome.refusal orelse "";
+    if (std.mem.eql(u8, spec.kind, "unban")) {
+        if (std.mem.eql(u8, refusal, "standing_only")) {
+            try writeRefusal(writer, color, "Not unbanned: ");
+            try writer.print("{s} holds no active ban; it is a standing entry. To end that: fail2zig release {s}\n", .{ target, target });
+        } else if (std.mem.eql(u8, refusal, "config_owned")) {
+            try writeRefusal(writer, color, "Not unbanned: ");
+            try writer.writeAll("banned by config: edit banip\n");
+        }
+        if (!applied) return;
+        if (outcome.strikes_cleared == true) try writer.writeAll("Strikes cleared.\n");
+        for (outcome.remaining) |record| {
+            var placed_by_buffer: [format.placed_by_max_bytes]u8 = undefined;
+            var entry_buffer: [format.diagnostic_max_bytes]u8 = undefined;
+            try writer.print("Still blocked by: {s}", .{format.placedBy(&placed_by_buffer, record)});
+            if (record.entry != null) try writer.print(" ({s})", .{format.entryText(&entry_buffer, record)});
+            try writer.writeAll(".\n");
+        }
+        const shown: u64 = outcome.remaining.len;
+        const total = outcome.remaining_total orelse shown;
+        if (total > shown) {
+            var count_buffer: [32]u8 = undefined;
+            try writer.print("and {s} more\n", .{format.formatGrouped(&count_buffer, total - shown)});
+        }
+        return;
+    }
+    if (std.mem.eql(u8, spec.kind, "history_reset") and applied) {
+        if (outcome.strikes_cleared) |cleared| {
+            if (cleared) {
+                try writer.print("Strikes for {s} cleared. Its records are kept.\n", .{target});
+            } else {
+                try writer.print("{s} had no strikes to clear. Its records are kept.\n", .{target});
+            }
+        }
+        if (spec.jail != null) try writer.writeAll("note: strikes are counted per address, so --jail does not narrow the reset.\n");
+    }
+}
+
+fn writeRefusal(writer: *std.Io.Writer, color: format.Color, words: []const u8) !void {
+    try color.on(writer, format.Color.red);
+    try writer.writeAll(words);
+    try color.off(writer);
 }
 
 fn writeOutcomeLine(writer: *std.Io.Writer, label: []const u8, value: []const u8) !void {

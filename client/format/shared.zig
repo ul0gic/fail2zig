@@ -403,18 +403,6 @@ pub const ScopeView = struct {
     address: ?[]const u8 = null,
     prefix: ?u8 = null,
     subject_kind: ?[]const u8 = null,
-    protocols: ?[]const []const u8 = null,
-    port_ranges: ?[]const PortRangeView = null,
-    legacy_exact: ?bool = null,
-    protocol: ?[]const u8 = null,
-    port: ?u16 = null,
-    direction: ?[]const u8 = null,
-    target: ?[]const u8 = null,
-};
-
-pub const PortRangeView = struct {
-    first: ?u16 = null,
-    last: ?u16 = null,
 };
 
 pub fn formatQuery(
@@ -492,61 +480,63 @@ pub fn scopeAddress(buffer: *[64]u8, scope: ?ScopeView) []const u8 {
     return std.fmt.bufPrint(buffer, "{s}/{d}", .{ address, prefix }) catch address;
 }
 
-pub const scope_match_max_bytes: usize = 384;
+pub const plain_key_max_bytes: usize = 256;
 
-pub fn scopeMatch(buffer: []u8, scope: ?ScopeView) []const u8 {
-    const s = scope orelse return "-";
-    if (s.protocols) |protocols| {
-        if (protocols.len == 0) return "unknown";
-        var stream: std.Io.Writer = .fixed(buffer);
-        const writer = &stream;
-        const all = protocols.len == 1 and std.mem.eql(u8, protocols[0], "all");
-        if (all) {
-            writer.writeAll("any") catch return "unknown";
-        } else {
-            for (protocols, 0..) |protocol, index| {
-                if (index != 0) writer.writeByte(',') catch return "unknown";
-                var diagnostic: [diagnostic_max_bytes]u8 = undefined;
-                writer.writeAll(renderDiagnostic(&diagnostic, protocol)) catch return "unknown";
+// Does:  Writes a decoded JSON value as plain lines: an object's members and an array's elements under key, joined with dots.
+// Holds: Recursion ends within 128 levels, because each level lengthens the key by at least two bytes and a longer key is an error.
+pub fn plainValue(writer: *std.Io.Writer, key: []const u8, value: std.json.Value) !void {
+    var buffer: [plain_key_max_bytes]u8 = undefined;
+    switch (value) {
+        .object => |object| {
+            var members = object.iterator();
+            while (members.next()) |member| {
+                const child = std.fmt.bufPrint(&buffer, "{s}.{s}", .{ key, member.key_ptr.* }) catch return error.NameTooLong;
+                try plainValue(writer, child, member.value_ptr.*);
             }
+        },
+        .array => |array| for (array.items, 0..) |element, index| {
+            const child = std.fmt.bufPrint(&buffer, "{s}.{d}", .{ key, index }) catch return error.NameTooLong;
+            try plainValue(writer, child, element);
+        },
+        .null => try plainOpt(writer, key, null),
+        .string, .number_string => |text| try plainOpt(writer, key, text),
+        .bool => |flag| try plainBool(writer, key, flag),
+        .integer => |number| try plainInt(writer, key, @as(?i64, number)),
+        .float => |number| {
+            try writeEscaped(writer, key);
+            try writer.print("\t{d}\n", .{number});
+        },
+    }
+}
+
+// Does:  Writes each member of a decoded JSON object as plain lines under its own key.
+pub fn plainObject(writer: *std.Io.Writer, value: std.json.Value) !void {
+    const object = switch (value) {
+        .object => |members| members,
+        else => return error.UnexpectedPayload,
+    };
+    var members = object.iterator();
+    while (members.next()) |member| try plainValue(writer, member.key_ptr.*, member.value_ptr.*);
+}
+
+// Does:  Writes n in decimal with commas between groups of three digits from 1,000 up.
+pub fn formatGrouped(buffer: *[32]u8, n: u64) []const u8 {
+    var digits: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&digits, "{d}", .{n}) catch return "-";
+    var len: usize = 0;
+    for (text, 0..) |digit, index| {
+        if (index != 0 and (text.len - index) % 3 == 0) {
+            buffer[len] = ',';
+            len += 1;
         }
-        if (s.port_ranges) |ranges| if (ranges.len != 0) {
-            writer.writeByte('/') catch return "unknown";
-            for (ranges, 0..) |range, index| {
-                if (index != 0) writer.writeByte(',') catch return "unknown";
-                const first = range.first orelse {
-                    writer.writeByte('?') catch return "unknown";
-                    continue;
-                };
-                const last = range.last orelse {
-                    writer.writeByte('?') catch return "unknown";
-                    continue;
-                };
-                if (first == last) {
-                    writer.print("{d}", .{first}) catch return "unknown";
-                } else {
-                    writer.print("{d}-{d}", .{ first, last }) catch return "unknown";
-                }
-            }
-        };
-        return stream.buffered();
+        buffer[len] = digit;
+        len += 1;
     }
-    if (s.protocol == null and s.port == null) return "any";
-    if (s.port) |port| {
-        var diagnostic: [diagnostic_max_bytes]u8 = undefined;
-        const protocol = if (s.protocol) |value| renderDiagnostic(&diagnostic, value) else "any";
-        return std.fmt.bufPrint(buffer, "{s}/{d}", .{ protocol, port }) catch "unknown";
-    }
-    return renderDiagnostic(buffer, s.protocol.?);
+    return buffer[0..len];
 }
 
 pub fn itemKey(buffer: *[64]u8, index: usize, field_name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buffer, "items.{d}.{s}", .{ index, field_name }) catch error.NameTooLong;
-}
-
-pub fn formatOptU64Local(opt: ?u64) []const u8 {
-    const v = opt orelse return "-";
-    return std.fmt.bufPrint(&scratch, "{d}", .{v}) catch "-";
 }
 
 pub fn formatUtc(buffer: *[32]u8, confirmed_us: ?i64) []const u8 {

@@ -15,7 +15,8 @@ Proof.run "CTL-006" do
     holds "accepted: #{backend} confirms both the short and live fixture bans" do
       require_success(daemon.fetch(:client).call("ban", live, "--jail", "live"), "install live ban")
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      require_success(daemon.fetch(:client).call("ban", short, "--jail", "short"), "install short ban")
+      require_success(daemon.fetch(:client).call("ban", short, "--jail", "short", "--duration", "#{daemon.fetch(:short_seconds)}s"),
+                      "install short ban")
       installed = [short, live].sort
       wait_until(8, "the two fixture bans") { firewall_peers(daemon) == installed && firewall_owners_match?(daemon, installed) }
       [true, "both fixture peers present"]

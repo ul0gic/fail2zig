@@ -82,10 +82,12 @@ Contract.run do
     end
   end
 
-  test "fractional duration is refused with position context" do |fixture|
+  test "an ignored bantime_increment key validates with one warning at its section and key" do |fixture|
     long_config.call(fixture, 'bantime_increment_jitter = "1.5h"')
     result = fixture.validate
-    ok = at_key.call(fixture, result, "bantime_increment_jitter", "jails.sshd", 37, code: "InvalidValue")
-    [ok, ok ? "exit 2; InvalidValue at line 37" : result.describe]
+    warning = "config: jails.sshd.bantime_increment_jitter is ignored: ban length is set by the strike system"
+    warnings = [result.stdout, result.stderr].sum { |stream| stream.lines.count { |line| line.include?(warning) } }
+    ok = result.exit_code == 0 && warnings == 1
+    [ok, ok ? "exit 0; one ignored-key warning" : "warnings=#{warnings}\n#{result.describe}"]
   end
 end

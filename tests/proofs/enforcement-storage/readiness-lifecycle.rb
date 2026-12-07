@@ -104,7 +104,7 @@ Proof.run "CTL-066" do
   end
 
   holds "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1" do
-    File.write config, body.call(extra: "bantime = 120")
+    File.write config, body.call(extra: "findtime = 120")
     before = messages.call.size
     command "systemctl", "kill", "--kill-who=main", "--signal=HUP", unit
     wait_until(10, "RELOADING then READY") do
@@ -122,7 +122,7 @@ Proof.run "CTL-066" do
     sleep 2
     sent = messages.call.drop(before)
     same = status_json(socket)["generation"] == generation
-    File.write config, body.call(extra: "bantime = 120")
+    File.write config, body.call(extra: "findtime = 120")
     [sent.empty? && same, "sent #{sent.inspect}; generation unchanged #{same}"]
   end
 

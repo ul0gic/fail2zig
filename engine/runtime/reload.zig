@@ -112,8 +112,8 @@ pub const Classification = struct {
 
 fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, out: *Classification) void {
     inline for (@typeInfo(config.GlobalConfig).@"struct".field_names, @typeInfo(config.GlobalConfig).@"struct".field_types) |field_name, field_type| {
-        // Why: These two are applied live below; any other global field change needs a restart.
-        if (comptime std.mem.eql(u8, field_name, "log_level") or std.mem.eql(u8, field_name, "history_max_matches")) continue;
+        // Why: These three are applied live below; any other global field change needs a restart.
+        if (comptime std.mem.eql(u8, field_name, "log_level") or std.mem.eql(u8, field_name, "history_max_matches") or std.mem.eql(u8, field_name, "history_retention")) continue;
         const left = @field(a, field_name);
         const right = @field(b, field_name);
         if (!valuesEqual(field_type, left, right)) out.restart("global.{s}", .{field_name});
@@ -122,7 +122,7 @@ fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, ou
         out.log_level = b.log_level;
         out.live();
     }
-    if (a.history_max_matches != b.history_max_matches) {
+    if (a.history_max_matches != b.history_max_matches or a.history_retention != b.history_retention) {
         out.retention_changed = true;
         out.live();
     }

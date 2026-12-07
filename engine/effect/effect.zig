@@ -8,16 +8,10 @@ const shared = @import("shared");
 const detection = @import("../detect/detection_record.zig");
 const canonical_scope = @import("../firewall/scope.zig");
 const native_lease = @import("lease.zig");
+const ban_limits = @import("../ban/limits.zig");
 pub const Origin = @import("shared").types.Origin;
 pub const Hash = [32]u8;
-pub const max_effects = 65536;
-pub const max_owners = 131072;
-pub const max_live_owners = 65536;
-pub const max_intents = 1048576;
-pub const max_owner_revisions = 1048576;
-pub const max_confirmed_events = 262144;
-pub const max_observations = 4194304;
-pub const max_page = 64;
+pub const max_effects = ban_limits.active_cap;
 pub const Error = error{
     InvalidEffect,
     EffectScopeNotRealized,
@@ -69,16 +63,6 @@ pub const Scope = struct {
         };
         return .{ .canonical = .{ .subject = canonical_scope.Subject.host(address) } };
     }
-    pub fn fromCanonical(value: canonical_scope.Scope) Error!Scope {
-        value.validate() catch return error.InvalidEffect;
-        if (value.subject.kind != .host or !value.protocols.isAll() or !value.ports.isAll())
-            return error.EffectScopeNotRealized;
-        const subject: detection.Subject = switch (value.subject.family) {
-            .v4 => .{ .v4 = value.subject.address[0..4].* },
-            .v6 => .{ .v6 = value.subject.address },
-        };
-        return host(subject);
-    }
     pub fn exact(value: canonical_scope.Scope) Error!Scope {
         value.validate() catch return error.InvalidEffect;
         return .{ .canonical = value };
@@ -122,10 +106,6 @@ pub const Scope = struct {
         if (!std.mem.eql(u8, bytes, &try result.encode())) return error.InvalidEffect;
         return result;
     }
-    pub fn decodeCanonical(bytes: []const u8) Error!Scope {
-        const value = canonical_scope.Scope.decode(bytes) catch return error.InvalidEffect;
-        return exact(value);
-    }
     // Holds: The domain strings and encodings hashed here are stored in scope keys; changing either stops stored keys recomputing equal.
     pub fn key(self: Scope, installation: Installation) Error!Hash {
         try installation.validate();
@@ -161,62 +141,6 @@ pub const Owner = struct {
     decided_us: i64,
     origin: Origin,
 };
-pub const OwnerChange = struct {
-    scope: Scope,
-    jail: []const u8,
-    generation: Hash,
-    decision_id: Hash,
-    expected_revision: u64,
-    lease: Lease,
-    decided_us: i64,
-    origin: Origin = .detection,
-};
-pub const CanonicalOwnerChange = struct {
-    scope: canonical_scope.Scope,
-    jail: []const u8,
-    generation: Hash,
-    decision_id: Hash,
-    expected_revision: u64,
-    lease: Lease,
-    decided_us: i64,
-    origin: Origin = .detection,
-
-    pub fn legacy(self: CanonicalOwnerChange) Error!OwnerChange {
-        return .{
-            .scope = try Scope.fromCanonical(self.scope),
-            .jail = self.jail,
-            .generation = self.generation,
-            .decision_id = self.decision_id,
-            .expected_revision = self.expected_revision,
-            .lease = self.lease,
-            .decided_us = self.decided_us,
-            .origin = self.origin,
-        };
-    }
-    pub fn exact(self: CanonicalOwnerChange) Error!OwnerChange {
-        return .{
-            .scope = try Scope.exact(self.scope),
-            .jail = self.jail,
-            .generation = self.generation,
-            .decision_id = self.decision_id,
-            .expected_revision = self.expected_revision,
-            .lease = self.lease,
-            .decided_us = self.decided_us,
-            .origin = self.origin,
-        };
-    }
-};
-pub const OwnerTransitionMode = enum { retain, release };
-pub const OwnerTransition = struct {
-    scope: canonical_scope.Scope,
-    jail: []const u8,
-    current_generation: Hash,
-    next_generation: Hash,
-    expected_owner_revision: u64,
-    transition_id: Hash,
-    mode: OwnerTransitionMode,
-    occurred_us: i64,
-};
 pub const Page = struct { revision: u64, count: usize, more: bool };
 pub const Observation = struct {
     installation: [16]u8,
@@ -226,7 +150,6 @@ pub const Observation = struct {
     qualification: enum { complete_owned, incomplete, foreign, changed },
     state: ?Lease,
 };
-pub const Settlement = enum { verified, retry_same_intent, expired };
 pub const Clock = struct {
     prepared_us: i64,
     context: ?*anyopaque = null,
@@ -255,11 +178,4 @@ pub fn hashParts(domain: []const u8, parts: []const []const u8) Hash {
     var result: Hash = undefined;
     hash.final(&result);
     return result;
-}
-pub fn intentId(installation: [16]u8, scope_key: Hash, decision_id: Hash, revision: u64, lease: Lease) Hash {
-    var number: [8]u8 = undefined;
-    std.mem.writeInt(u64, &number, revision, .little);
-    var deadline: [8]u8 = @as([8]u8, @splat(0));
-    if (lease == .finite) std.mem.writeInt(i64, &deadline, lease.finite, .little);
-    return hashParts("fail2zig-native-effect-intent-v1", &.{ &installation, &scope_key, &decision_id, &number, &.{@backingInt(lease)}, &deadline });
 }

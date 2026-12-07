@@ -47,7 +47,6 @@ Proof.run "CTL-084" do
     enforce = false
     maxretry = 3
     findtime = 600
-    bantime = 60
   TOML
   jails.each do |jail, path|
     File.write config, <<~TOML, mode: "a"

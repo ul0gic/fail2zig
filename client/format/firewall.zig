@@ -17,8 +17,6 @@ const ScopeView = @import("shared.zig").ScopeView;
 const plainBool = @import("shared.zig").plainBool;
 const plainInt = @import("shared.zig").plainInt;
 const scopeAddress = @import("shared.zig").scopeAddress;
-const scope_match_max_bytes = @import("shared.zig").scope_match_max_bytes;
-const scopeMatch = @import("shared.zig").scopeMatch;
 const itemKey = @import("shared.zig").itemKey;
 const formatUtc = @import("shared.zig").formatUtc;
 
@@ -179,9 +177,7 @@ fn writeFirewallPlain(writer: *std.Io.Writer, payload: FirewallPayload) !void {
     for (payload.items orelse &.{}, 0..) |item, index| {
         var key: [64]u8 = undefined;
         var address: [64]u8 = undefined;
-        var match: [scope_match_max_bytes]u8 = undefined;
         try firewallPlainText(writer, try itemKey(&key, index, "scope"), scopeAddress(&address, item.scope));
-        try firewallPlainText(writer, try itemKey(&key, index, "match"), scopeMatch(&match, item.scope));
         try firewallPlainText(writer, try itemKey(&key, index, "effect_id"), item.effect_id_hex);
         try firewallPlainText(writer, try itemKey(&key, index, "origin"), item.origin);
         try plainInt(writer, try itemKey(&key, index, "remaining_ms_at_observation"), item.remaining_ms_at_observation);
@@ -529,26 +525,21 @@ fn firewallAttempt(buffer: []u8, attempt_opt: ?FirewallAttempt) []const u8 {
 
 fn writeFirewallItems(writer: *std.Io.Writer, items: []const FirewallItem, color: Color, columns: usize, details: bool) !void {
     var widest_scope: usize = 0;
-    var widest_match: usize = 0;
     var widest_origin: usize = 0;
     for (items) |item| {
         var address: [64]u8 = undefined;
         var safe_address: [diagnostic_max_bytes]u8 = undefined;
-        var match: [scope_match_max_bytes]u8 = undefined;
         var origin: [diagnostic_max_bytes]u8 = undefined;
         widest_scope = @max(widest_scope, firewallScopeText(&address, &safe_address, item.scope).len);
-        widest_match = @max(widest_match, scopeMatch(&match, item.scope).len);
         widest_origin = @max(widest_origin, (if (item.origin) |value| renderDiagnostic(&origin, value) else @as([]const u8, "-")).len);
     }
     const scope_col = colWidth("SCOPE", widest_scope);
-    const match_col = colWidth("MATCH", widest_match);
     const origin_col = colWidth("ORIGIN", widest_origin);
-    const full_width = scope_col + match_col + origin_col + (if (details) @as(usize, 13) else 0) + 18 + 21;
+    const full_width = scope_col + origin_col + (if (details) @as(usize, 13) else 0) + 18 + 21;
     if (full_width > columns) return writeFirewallItemsStacked(writer, items, color, columns, details);
 
     try color.on(writer, Color.bold);
     try padRightPrint(writer, "SCOPE", scope_col);
-    try padRightPrint(writer, "MATCH", match_col);
     try padRightPrint(writer, "ORIGIN", origin_col);
     if (details) try padRightPrint(writer, "EFFECT", 13);
     try padRightPrint(writer, "REMAINING@OBS", 18);
@@ -560,12 +551,10 @@ fn writeFirewallItems(writer: *std.Io.Writer, items: []const FirewallItem, color
     for (items) |item| {
         var address: [64]u8 = undefined;
         var safe_address: [diagnostic_max_bytes]u8 = undefined;
-        var match: [scope_match_max_bytes]u8 = undefined;
         var effect: [diagnostic_max_bytes]u8 = undefined;
         var remaining: [64]u8 = undefined;
         var deadline: [32]u8 = undefined;
         try writeCell(writer, firewallScopeText(&address, &safe_address, item.scope), scope_col);
-        try writeCell(writer, scopeMatch(&match, item.scope), match_col);
         var origin: [diagnostic_max_bytes]u8 = undefined;
         try writeCell(writer, if (item.origin) |value| renderDiagnostic(&origin, value) else "-", origin_col);
         if (details) try writeCell(writer, firewallEffectText(&effect, item.effect_id_hex), 13);
@@ -582,7 +571,6 @@ fn writeFirewallItemsStacked(writer: *std.Io.Writer, items: []const FirewallItem
         if (index != 0) try writer.writeAll("\n");
         var address: [64]u8 = undefined;
         var safe_address: [diagnostic_max_bytes]u8 = undefined;
-        var match: [scope_match_max_bytes]u8 = undefined;
         var effect: [diagnostic_max_bytes]u8 = undefined;
         var remaining: [64]u8 = undefined;
         var deadline: [32]u8 = undefined;
@@ -590,7 +578,6 @@ fn writeFirewallItemsStacked(writer: *std.Io.Writer, items: []const FirewallItem
         try writer.print("ENTRY {d}\n", .{index + 1});
         try color.off(writer);
         try writeFirewallSummaryRow(writer, "Scope:        ", firewallScopeText(&address, &safe_address, item.scope), columns);
-        try writeFirewallSummaryRow(writer, "Match:        ", scopeMatch(&match, item.scope), columns);
         var origin: [diagnostic_max_bytes]u8 = undefined;
         try writeFirewallSummaryRow(writer, "Origin:       ", if (item.origin) |value| renderDiagnostic(&origin, value) else "-", columns);
         if (details) try writeFirewallSummaryRow(writer, "Effect:       ", firewallEffectText(&effect, item.effect_id_hex), columns);

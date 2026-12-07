@@ -7,6 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const sys = shared.sys;
 const Parser = @import("parser.zig").Parser;
+const ban_limits = @import("../ban/limits.zig");
 pub const max_config_bytes: usize = 16 * 1024 * 1024;
 pub const max_supported_retry: usize = 128;
 pub const max_ban_duration: u64 = std.math.maxInt(u64) / 1000;
@@ -118,7 +119,7 @@ pub const GlobalConfig = struct {
     metrics_enabled: bool = true,
     metrics_bind: []const u8 = "127.0.0.1",
     metrics_port: u16 = 9100,
-    history_retention: shared.Duration = 86_400,
+    history_retention: shared.Duration = ban_limits.retention_default_s,
     history_max_matches: u16 = 10,
     on_no_backend: OnNoBackend = .@"fail-closed",
     firewall: FirewallSelection = .auto,
@@ -248,11 +249,21 @@ pub fn resolvedIgnoretime(j: *const JailConfig, defaults: JailDefaults) ?u64 {
     return if (seconds == 0) null else seconds;
 }
 
+// Does:  One setting, or one value of it, accepted but not applied as written; start and --test-config each warn once per entry.
+pub const IgnoredSetting = struct {
+    section: []const u8,
+    key: []const u8,
+    note: ?[]const u8,
+    // Does:  The one value of a list or the asked value the note is about; null when the whole setting is ignored.
+    entry: ?[]const u8 = null,
+};
+
 pub const Config = struct {
     retained_capacity: usize = 0,
     global: GlobalConfig = .{},
     defaults: JailDefaults = .{},
     jails: []JailConfig = &.{},
+    ignored: []const IgnoredSetting = &.{},
     diag: Diagnostic = .{},
     legacy_banaction_used: bool = false,
 

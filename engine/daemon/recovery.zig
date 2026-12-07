@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Recovers storage, effects, ownership, history and sources into runtime state at startup and after a storage failure.
+// Does:  Recovers storage, effects, ownership and sources into runtime state at startup and after a storage failure.
 // Holds: The state path must still name, without following a symlink, the regular file whose lock is held; anything else refuses.
 
 const std = @import("std");
@@ -10,14 +10,12 @@ const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const consumer_runtime = @import("../runtime/consumer_runtime.zig");
 const resource = @import("../runtime/resource_budget.zig");
-const history = @import("../effect/effect_history.zig");
 const durable = @import("../store/store.zig");
 const sessions = @import("../source/file_session.zig");
 const journal_sessions = @import("../source/journal_session.zig");
 const health = @import("../platform/storage_health.zig");
 const recovery = @import("../source/recovery.zig");
 const build_options = @import("build_options");
-const diag_mod = @import("../diag/diag.zig");
 const clock_mod = @import("../time/clock.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
@@ -36,7 +34,6 @@ pub fn Methods(comptime Coordinator: type) type {
         const setJailPaused = Coordinator.setJailPaused;
         const wallClock = Coordinator.wallClock;
         const sessionProcessor = Coordinator.sessionProcessor;
-        const HistoryStep = Coordinator.HistoryStep;
         const journalFailureDetail = Coordinator.journalFailureDetail;
         const logJournalFailure = Coordinator.logJournalFailure;
         const verify_interval_ns = Coordinator.verify_interval_ns;
@@ -69,12 +66,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.consumer_cursor_len = 0;
                 self.consumer_scan_revision = null;
             }
-            if (stage != .storage and self.store_open and !self.store.reopen_required and self.store.retry_projection_initialized and !self.store.startup_admission and self.store.retry_admission_target_hint != null) {
-                if (try self.store.retryAdmissionStep(256) == .progressed) {
-                    self.retryPublicationPending(null);
-                    return false;
-                }
-            }
             switch (stage) {
                 .storage => try recoverStorage(ctx),
                 .state => {
@@ -88,15 +79,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                     try ensureEffects(self);
                     if (self.effects) |manager| if (!try self.effectSlice(manager)) return false;
-                    if (self.history_consumer == null) try restoreHistory(self);
-                    const step = self.consumeHistory() catch |failure| {
-                        if (failure == error.RetryEligibilityPending) {
-                            self.retryPublicationPending(null);
-                            return false;
-                        }
-                        return failure;
-                    };
-                    if (step == .behind) return false;
                     try recoverOwnership(ctx);
                 },
                 .sources => {
@@ -112,10 +94,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
             }
             return true;
-        }
-
-        pub fn effectBindings(self: *Coordinator, output: *[max_jails]effect_runtime.Binding) void {
-            for (self.jails, 0..) |jail, i| output[i] = .{ .jail = jail.name, .generation = jail.session.?.generation() };
         }
 
         fn verifyNamespace(self: *Coordinator) !void {
@@ -279,7 +257,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 jail.failures_carried +|= processor.failures_counted;
                 jail.ignored_carried +|= processor.ignored_detections;
             }
-            if (jail.session) |value| value.destroy();
+            if (jail.session) |value| {
+                jail.decisions_carried +|= value.decisions();
+                value.destroy();
+            }
             jail.session = null;
             jail.source_signature = .{};
             if (jail.consumer) |value| value.destroy();
@@ -339,8 +320,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     } else {
                         if (self.dns) |value| value.destroy();
                         self.dns = null;
-                        self.history_consumer = null;
-                        self.history_page = null;
                         self.restore_jail = 0;
                         self.rebuild_phase = .resolver;
                     }
@@ -361,7 +340,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
                 .owners => {
                     if (self.restore_jail == self.jails.len) {
-                        self.rebuild_phase = .history;
+                        self.validation_phase = .begin;
+                        self.validation_jail = 0;
+                        self.rebuild_phase = .validation;
                         return;
                     }
                     const jail = &self.jails[self.restore_jail];
@@ -456,36 +437,16 @@ pub fn Methods(comptime Coordinator: type) type {
                         self.rebuild_phase = .owners;
                     }
                 },
-                .history => {
-                    try restoreHistory(self);
-                    self.validation_phase = .begin;
-                    self.validation_jail = 0;
-                    self.rebuild_phase = .validation;
-                },
                 .validation => {
                     try recoverSources(ctx);
                     if (self.validation_phase == .done) {
                         self.validation_phase = .sources;
                         self.validation_jail = 0;
-                        self.rebuild_phase = if (self.store.startup_admission) .done else .retry_projection;
+                        self.rebuild_phase = .done;
                     }
-                },
-                .retry_projection => {
-                    if (!self.store.retry_projection_initialized) try self.prepareRetryProjection();
-                    if (try self.store.retryAdmissionStep(256) == .progressed) {
-                        self.effect_backlog = true;
-                        return;
-                    }
-                    self.rebuild_phase = .done;
                 },
                 .done => {},
             }
-        }
-
-        pub fn prepareRetryProjection(self: *Coordinator) !void {
-            var names: [max_jails][]const u8 = undefined;
-            for (self.jails, 0..) |jail, i| names[i] = jail.name;
-            try self.store.prepareRetryAdmissionView(names[0..self.jails.len], self.clock.wallUs());
         }
 
         pub fn clearRetryPublication(self: *Coordinator) void {
@@ -497,114 +458,6 @@ pub fn Methods(comptime Coordinator: type) type {
             self.owner_read_epoch = null;
             self.owner_rebuild = null;
             self.metrics_state.setPoolSample(false, true, null);
-            for (self.jails) |*jail| jail.retry_revision = null;
-        }
-
-        fn processingClock(ctx: ?*anyopaque) i64 {
-            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            return self.clock.wallUs();
-        }
-
-        fn restoreHistory(self: *Coordinator) !void {
-            const installation = try self.store.readInstallation() orelse return;
-            const generation = effect.hashParts("fail2zig-native-confirmed-history-v1", &.{});
-            self.history_consumer = try history.Consumer.init(installation, generation);
-            errdefer self.history_consumer = null;
-            const owner = &self.history_consumer.?;
-            const manifest = owner.manifest();
-            var saved: ?durable.Store.ManifestSnapshot = self.store.consumerManifestSnapshot(self.allocator, manifest) catch |failure| blk: {
-                if (failure != error.ConsumerManifestMissing) return failure;
-                break :blk null;
-            };
-            defer if (saved) |*snapshot| snapshot.deinit(self.allocator);
-            if (saved) |*snapshot| {
-                if (snapshot.status != .ready or snapshot.count != 1) return error.MissingRequiredConsumer;
-                const row = snapshot.states[0];
-                if (row.format_version != history.version or row.valid_until_us != null) return error.InvalidHistoryCheckpoint;
-                const stage = try owner.prepareRestore(row.revision, row.payload orelse return error.MissingRequiredConsumer);
-                defer stage.release();
-                var events: [1]history.Event = undefined;
-                _ = try self.store.confirmedEffectPage(installation, owner.staged.last_sequence, null, &events);
-                try self.store.validateConsumerManifestSnapshot(manifest, snapshot);
-                stage.publish();
-            } else {
-                const stage = try owner.prepareInitial();
-                defer stage.release();
-                try self.store.bootstrapConfirmedHistory(manifest, try stage.batch(.{ .prepared_us = self.clock.wallUs(), .context = self, .read = processingClock }), installation);
-                stage.publish();
-            }
-        }
-
-        fn recidiveJail(self: *Coordinator) ?*Jail {
-            for (self.jails) |*jail| if (!jail.retiring and jail.plan == .internal) return jail;
-            return null;
-        }
-
-        pub fn consumeHistory(self: *Coordinator) !HistoryStep {
-            const diag_span = if (comptime build_options.diag) diag_mod.enter(.history) else {};
-            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-            const owner = if (self.history_consumer) |*value| value else return .caught_up;
-            var prepared: [durable.Store.max_history_commit_pages]history.Consumer = undefined;
-            var commits: [durable.Store.max_history_commit_pages]durable.Store.HistoryCommit = undefined;
-            var events: [history.max_page]history.Event = undefined;
-            var count: usize = 0;
-            while (count < self.history_commit_pages) {
-                prepared[count] = if (count == 0) owner.* else prepared[count - 1];
-                const next = &prepared[count];
-                const now = self.clock.wallUs();
-                const page = try self.store.confirmedEffectPage(owner.installation, next.live.last_sequence, null, &events);
-                if (page.count == 0) {
-                    if (count != 0) break;
-                    try self.store.validateConfirmedEffectPage(page.token);
-                    self.history_page = page.token;
-                    self.history_wait = null;
-                    return .caught_up;
-                }
-                const stage = try next.prepare(page, events[0..page.count], now);
-                defer stage.release();
-                commits[count] = .{ .batch = try stage.batch(.{ .prepared_us = now, .context = self, .read = processingClock }), .token = page.token };
-                stage.publish();
-                count += 1;
-                if (!page.more) break;
-            }
-            const internal: ?durable.Store.InternalSource = if (recidiveJail(self)) |jail| .{
-                .jail = jail.name,
-                .generation = jail.session.?.generation(),
-                .policy = jail.policy,
-                .suppress_enforcement = self.suppress_enforcement,
-                .decay = jail.decay,
-            } else null;
-            const progress = try self.store.commitConfirmedHistoryGroup(owner.manifest(), commits[0..count], internal) orelse {
-                self.history_commit_pages = @intCast(@max(@as(usize, 1), count / 2));
-                self.history_page = null;
-                return .behind;
-            };
-            var wait = progress.wait;
-            if (wait) |cause| if (cause == error.RetryInFreshTransaction) {
-                // Why: Earlier events spent this transaction's allowance. The next turn can admit the remaining event immediately.
-                wait = null;
-                self.last_history_ms = null;
-                self.history_caught_up = false;
-                self.effect_backlog = true;
-            };
-            if (wait) |cause| if (self.history_wait == null) std.log.warn(
-                "native: recidive history consumption waits: {s}; processed events keep their checkpoint and the rest resume when room returns",
-                .{@errorName(cause)},
-            );
-            self.history_wait = wait;
-            self.history_page = null;
-            owner.live = progress.checkpoint orelse return .waiting;
-            owner.revision = prepared[progress.pages - 1].revision;
-            owner.ready = true;
-            self.maintenance_idle = null;
-            if (self.readiness_progress_started_ns != null and !self.notified_ready) {
-                const head = self.readiness_history_head orelse commits[0].token.head_sequence;
-                self.readiness_history_head = head;
-                for (commits[0..progress.pages]) |page| if (@min(page.token.last_sequence, owner.live.last_sequence) <= head) {
-                    self.readiness_history_pages +|= 1;
-                };
-            }
-            return if (wait != null) .waiting else .behind;
         }
 
         fn recoverOwnership(ctx: ?*anyopaque) !void {
@@ -613,7 +466,6 @@ pub fn Methods(comptime Coordinator: type) type {
             self.owner_read_epoch = null;
             self.owner_publication_pending = true;
             self.owner_rebuild = null;
-            for (self.jails) |*jail| jail.retry_revision = null;
             self.mutex.unlock(shared.runtime.io());
             for (self.jails) |*jail| {
                 try self.publishJail(jail);
@@ -673,7 +525,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                     var names: [max_jails][]const u8 = undefined;
                     for (self.jails, 0..) |jail, i| names[i] = jail.name;
-                    var manifests: usize = @intFromBool(self.history_consumer != null);
+                    var manifests: usize = 0;
                     var consumer_revision: u64 = undefined;
                     if (self.dns) |resolver| {
                         var owners: [max_jails]*consumer_runtime.JailRuntime = undefined;
@@ -695,19 +547,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         if (page.count != 0) return error.UnboundRequiredConsumer;
                         consumer_revision = page.revision;
                     }
-                    if (self.history_consumer) |*owner| {
-                        var snapshot = try self.store.consumerManifestSnapshot(self.allocator, owner.manifest());
-                        defer snapshot.deinit(self.allocator);
-                        const expected = try owner.live.encode();
-                        if (snapshot.revision != consumer_revision or snapshot.count != 1 or snapshot.states[0].revision != owner.revision or !std.mem.eql(
-                            u8,
-                            snapshot.states[0].payload orelse return error.MissingRequiredConsumer,
-                            &expected,
-                        )) return error.StaleConsumerCheckpoint;
-                        try self.store.validateConsumerManifestSnapshot(owner.manifest(), &snapshot);
-                        if (self.history_page) |page| try self.store.validateConfirmedEffectPage(page);
-                    }
-                    try self.store.validateConsumerOwnership(names[0..self.jails.len], manifests, consumer_revision, self.history_consumer != null);
+                    try self.store.validateConsumerOwnership(names[0..self.jails.len], manifests, consumer_revision);
                     try self.store.finishMaintenanceValidation(&self.maintenance_validation);
                     self.validation_phase = .done;
                 },

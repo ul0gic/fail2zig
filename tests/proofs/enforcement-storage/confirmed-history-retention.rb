@@ -1,53 +1,55 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks that an eligible confirmed event ages out and cursorless history still serves the retained event.
-# Holds: The age comparison uses the fixture clock and configured retention.
+# Does:  Checks that closed records past the retention leave history while young records and live bans stay, under a floored retention.
+# Holds: The past-retention records are written by the fixture generator into a proof-owned state; ages are read from the record times.
 
 require_relative "../proof"
 
 Proof.run "CTL-110" do
   daemon = firewall_fixture("nftables")
   config = daemon.fetch(:config)
-  retention = 10
-  File.write config, File.read(config).sub("[global]\n", "[global]\nhistory_retention = #{retention}\n")
-  require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start retention fixture")
+  run = File.dirname(config)
+  dir = "#{run}/records"
+  state = "#{dir}/fail2zig.sqlite"
+  helper = ENV.fetch("FAIL2ZIG_LOAD_FIXTURE", "/usr/local/bin/f2z-load-fixture")
+  require_success(command(helper, "records", dir, "count=1000", "age=100d", as: "fail2zig", seconds: 60),
+                  "prepare closed records older than the retention")
+  # Why: Ten seconds is below the 30-day floor, so a young record survives only if the floor is applied.
+  File.write config, File.read(config).sub("#{run}/state.sqlite", state).sub("[global]\n", "[global]\nhistory_retention = 10\n")
   client = daemon.fetch(:client)
-  expired = "192.0.2.110"
   live = "192.0.2.111"
-  history = lambda do |limit|
-    page = proof_json(client.call("history", "--limit", limit.to_s), "read retained history")
-    page.fetch("items").map { |item| item.fetch("scope").fetch("address") }
+  young = "192.0.2.110"
+  entries = lambda do |limit|
+    proof_json(client.call("history", "--limit", limit.to_s), "read closed records").fetch("items").map { |item| item.fetch("entry") }
   end
-  started = nil
-  holds "accepted: both new confirmations are visible within retention" do
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    require_success(client.call("ban", expired, "--jail", "short"), "install expiring fixture peer")
-    wait_until(retention, "the older confirmation to approach the retention cutoff") do
-      Process.clock_gettime(Process::CLOCK_MONOTONIC) - started >= retention - 2
-    end
-    require_success(client.call("ban", live, "--jail", "live"), "install newer live fixture peer")
-    page = history.call(16)
-    peers = firewall_peers(daemon)
-    checks = [page.include?(expired), page.include?(live), peers == [expired, live]]
-    [checks.all?, "history items=#{page.size} #{page.inspect}; kernel peers=#{peers.inspect}"]
-  end
-  holds "accepted: an eligible old confirmation ages out while the live effect remains" do
-    wait_until(40, "the expired unpinned history item to retire") do
-      peers = firewall_peers(daemon)
-      page = history.call(16)
-      peers == [live] && !page.include?(expired)
-    end
-    age = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-    owners = firewall_owners(daemon)
-    [age >= retention && owners == [live],
-     format("old item removed after %.2f s; active owners=%s", age, owners.inspect)]
+  clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  started = clock.call
+  require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start on the past-retention records")
+
+  holds "accepted: a retention below 30 days is applied as 30 days and reported" do
+    warning = "global.history_retention=10 is outside 2592000..31536000; using 2592000"
+    logged = journal(daemon.fetch(:unit)).include?(warning)
+    [logged, "start journal carries #{warning.inspect}: #{logged}"]
   end
 
-  holds "accepted: cursorless history still returns the retained item after pruning its prefix" do
-    available = history.call(16)
-    first = history.call(1)
-    peers = firewall_peers(daemon)
-    checks = [available == [live], first == [live], peers == [live]]
-    [checks.all?, "retained items=#{available.size} #{available.inspect}; first page items=#{first.size} #{first.inspect}; kernel peers=#{peers.inspect}"]
+  holds "accepted: records past the retention leave history while a young record and a live ban stay" do
+    firewall_failures daemon.fetch(:live), [live]
+    require_success(client.call("ban", young, "--jail", "short"), "place the young ban")
+    require_success(client.call("unban", young, "--jail", "short"), "close the young ban into a record")
+    page = nil
+    wait_until(300, "every past-retention record to leave history") do
+      page = entries.call(16)
+      page == [young] && firewall_peers(daemon) == [live]
+    end
+    [firewall_owners(daemon) == [live], format("history %s and live ban %s %.1f s after start", page.inspect, live, clock.call - started)]
+  end
+
+  holds "refused: a record younger than 30 days is removed under a retention asked below the floor" do
+    # Why: The retention pass runs at start and every 60 s, so 65 s lets at least one pass see the young record.
+    sleep 65
+    available = entries.call(16)
+    first = entries.call(1)
+    [available == [young] && first == [young] && firewall_peers(daemon) == [live],
+     "retained items=#{available.inspect}; first page=#{first.inspect}; kernel peers=#{firewall_peers(daemon).inspect}"]
   end
 end

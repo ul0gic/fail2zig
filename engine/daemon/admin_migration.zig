@@ -18,7 +18,6 @@ pub fn Methods(comptime Coordinator: type) type {
         const AdminOutcomeView = Coordinator.AdminOutcomeView;
         const AdminRequest = Coordinator.AdminRequest;
         const monotonic = Coordinator.monotonic;
-        const wallClockEffect = Coordinator.wallClockEffect;
 
         pub fn activateMigration(self: *Coordinator, request: *AdminRequest, base: AdminOutcomeView, now: i64) !AdminOutcomeView {
             const run_id = request.run_id orelse return error.AdminRunIdRequired;
@@ -47,17 +46,16 @@ pub fn Methods(comptime Coordinator: type) type {
                     null,
                 );
             }
-            var generations: [64]durable.Store.JailGeneration = undefined;
+            var jails: [64][]const u8 = undefined;
             var count: usize = 0;
             for (self.jails) |*jail| {
                 if (jail.retiring or !jail.admin_enabled) continue;
-                if (count == generations.len) return error.AdminJailCapacity;
-                generations[count] = .{ .jail = jail.name, .generation = try self.plannedGeneration(jail, .planned) };
+                if (count == jails.len) return error.AdminJailCapacity;
+                jails[count] = jail.name;
                 count += 1;
             }
             const seq = try self.store.beginMigrationStep(run_id, .activate_owners, "", now);
-            const clock = effect.Clock{ .prepared_us = now, .context = self, .read = wallClockEffect };
-            const activation = self.store.activateStagedOwners(run_id, generations[0..count], .{ .context = self, .reason = migrationExclusion }, clock) catch |err| {
+            const activation = self.store.activateStagedOwners(run_id, jails[0..count], .{ .context = self, .reason = migrationExclusion }, now) catch |err| {
                 try self.store.finishMigrationStep(run_id, seq, .operational_failure, @errorName(err), null, self.clock.wallUs());
                 if (err == error.MigrationJailUnknown) return self.adminDetail(
                     request,
@@ -66,6 +64,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 );
                 return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("activation failed: {s}", .{@errorName(err)}), null);
             };
+            if (activation.permanent != 0) {
+                const refused = (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("standing unavailable: {d} imported permanent bans need standing; the run stays staged", .{activation.permanent});
+                try self.store.finishMigrationStep(run_id, seq, .incompatible, refused.reason.slice(), null, self.clock.wallUs());
+                return self.adminDetail(request, refused, null);
+            }
             request.mutation_committed = true;
             request.committed_count = activation.activated;
             if (activation.excluded != 0) std.log.warn(
@@ -103,8 +106,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("no rollback in progress for this run; restore the source with `migrate rollback` first", .{}),
                 null,
             );
-            const clock = effect.Clock{ .prepared_us = now, .context = self, .read = wallClockEffect };
-            _ = self.store.releaseMigrationOwners(run_id, clock) catch |err| {
+            _ = self.store.retireMigrationPlacements(run_id, now) catch |err| {
                 return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("release failed: {s}", .{@errorName(err)}), null);
             };
             request.scope_key = @as([32]u8, @splat(0));
@@ -173,20 +175,20 @@ pub fn Methods(comptime Coordinator: type) type {
             const run_id = request.run_id.?;
             var view = AdminOutcomeView{ .outcome = .partial, .kind = request.kind, .enforced = false };
             const now = self.clock.wallUs();
-            const keys = self.allocator.alloc([32]u8, effect.max_effects) catch return view.withReason("out of memory during readback", .{});
-            defer self.allocator.free(keys);
-            const report = self.store.migrationActivatedKeys(run_id, now, keys) catch |err| return (view.withOutcome(.uncertain)).withReason("activated owners unreadable: {s}", .{@errorName(err)});
+            const scopes = self.allocator.alloc(durable.ban_records.Scope, effect.max_effects) catch return view.withReason("out of memory during readback", .{});
+            defer self.allocator.free(scopes);
+            const report = self.store.migrationActivatedScopes(run_id, now, scopes) catch |err| return (view.withOutcome(.uncertain)).withReason("activated owners unreadable: {s}", .{@errorName(err)});
             var applied: usize = 0;
-            for (keys[0..report.found]) |key| applied += @intFromBool(manager.appliedKey(key, now));
+            for (scopes[0..report.found]) |scope| applied += @intFromBool(appliedScope(manager, scope, now) catch |err| return (view.withOutcome(.uncertain)).withReason("activated scope unreadable: {s}", .{@errorName(err)}));
             if (manager.status.uncertain) {
                 view.destination = "uncertain";
                 return (view.withOutcome(.uncertain)).withReason("effect outcome uncertain: {s}", .{if (manager.status.cause) |cause| @errorName(cause) else "unknown"});
             }
             if (request.kind == .migration_rollback) {
                 const remaining = self.store.migrationOwnersRemaining(run_id) catch |err| return (view.withOutcome(.uncertain)).withReason("migration owners unreadable: {s}", .{@errorName(err)});
-                const staged_count = self.store.migrationStagedKeys(run_id, keys) catch |err| return (view.withOutcome(.uncertain)).withReason("staged scopes unreadable: {s}", .{@errorName(err)});
+                const staged_count = self.store.migrationStagedScopes(run_id, scopes) catch |err| return (view.withOutcome(.uncertain)).withReason("staged scopes unreadable: {s}", .{@errorName(err)});
                 var realized: usize = 0;
-                for (keys[0..staged_count]) |key| realized += @intFromBool(manager.appliedKey(key, now));
+                for (scopes[0..staged_count]) |scope| realized += @intFromBool(appliedScope(manager, scope, now) catch |err| return (view.withOutcome(.uncertain)).withReason("staged scope unreadable: {s}", .{@errorName(err)}));
                 const coherent = manager.status.ready and manager.cached_epoch != null and manager.cached_epoch.? == self.store.effect_publication_epoch;
                 if (coherent and remaining == 0) {
                     view.outcome = .applied;
@@ -210,6 +212,9 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             view.destination = "partial";
             return view.withReason("{d} of {d} activated owners confirmed in the kernel within the deadline", .{ applied, report.expected });
+        }
+        fn appliedScope(manager: *effect_runtime.Manager, scope: durable.ban_records.Scope, now: i64) !bool {
+            return manager.appliedKey(try (try effect_runtime.kernelScope(scope)).key(manager.installation), now);
         }
         pub fn finishMigrationVerify(self: *Coordinator, request: *AdminRequest, view: AdminOutcomeView) void {
             const run_id = request.run_id orelse return;

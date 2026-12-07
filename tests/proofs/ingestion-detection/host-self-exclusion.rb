@@ -38,7 +38,6 @@ Proof.run "CTL-090" do
     enforce = false
     maxretry = 3
     findtime = 600
-    bantime = 60
     [jails.app]
     filter = "app"
     source = "file"

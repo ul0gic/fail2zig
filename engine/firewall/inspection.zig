@@ -7,6 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
+const ban_limits = @import("../ban/limits.zig");
 const nl = @import("netlink.zig");
 pub const nft = @import("nftables.zig");
 const command = @import("command.zig");
@@ -138,7 +139,7 @@ pub const Scope = struct {
     }
 };
 
-pub const max_inventory_entries: usize = 131_072;
+pub const max_inventory_entries: usize = 2 * ban_limits.active_cap;
 const max_inventory_bytes: usize = 64 * 1024 * 1024;
 const max_dump_attempts: usize = 3;
 pub const Limits = struct {

@@ -65,6 +65,8 @@ pub const Pipeline = struct {
     receipts: ?ReceiptAdmission = null,
     // Does:  The receipt key and time chosen for the record being admitted, kept so a retry of that record reuses the same time.
     candidate_receipt: ?CandidateReceipt = null,
+    // Does:  Detection decisions this pipeline's commits made durable: bans placed and log-only records.
+    decisions: u64 = 0,
 
     pub fn admit(self: *Pipeline) !void {
         try self.admitClock(false);
@@ -189,7 +191,7 @@ pub const Pipeline = struct {
     }
 
     pub fn commitBlocked(cause: anyerror) bool {
-        return cause == error.ReserveBackpressure or cause == error.RetryCapacity or cause == error.RetryEligibilityPending or cause == error.StorageCapacity;
+        return cause == error.ReserveBackpressure or cause == error.RetryCapacity or cause == error.StorageCapacity;
     }
 
     pub fn sourceLocalIntervention(cause: anyerror) bool {
@@ -247,7 +249,9 @@ pub const Pipeline = struct {
             const first = refusal orelse broken;
             return self.frameFailed(if (retainsAdmission(first)) broken else first);
         }
+        const decided = self.store.ban_counts.decided;
         self.store.commitBatch(&frame) catch |failure| return self.frameFailed(failure);
+        self.decisions +|= self.store.ban_counts.decided -| decided;
         acknowledged.* += staged;
         if (self.gate) |gate| for (0..frame.records) |_| gate.committed();
         if (refusal) |cause| if (cause != error.RetryInFreshTransaction) return cause;
@@ -332,11 +336,13 @@ pub const Pipeline = struct {
         };
         defer prepared.release(prepared.context);
         try self.admit();
+        const decided = self.store.ban_counts.decided;
         const result = self.store.commitRecord(self.storeRecord(record, prepared, receipt)) catch |err| {
             if (err == error.StaleCheckpoint or err == error.StaleSharedCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
             self.failed(err);
             return err;
         };
+        self.decisions +|= self.store.ban_counts.decided -| decided;
         if (result == .already_committed) {
             self.ready = false;
             self.failed(error.ConcurrentWriter);

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Defines the address, jail name and ignore-entry types with their text parsers and formatters, plus ban state and origin tags.
-// Holds: Parsing folds IPv4-mapped IPv6 to IPv4 and clears ignore-entry bits past the prefix, so one network has one value.
+// Holds: Parsing folds IPv4-mapped IPv6 to IPv4 and never keeps ignore-entry bits past the prefix, so one network has one value.
 
 const std = @import("std");
 const duration = @import("duration.zig");
 
 pub const Timestamp = i64;
 pub const Duration = u64;
+// Does:  The longest an active ban lasts, in seconds: seven days, shared so the client refuses a longer one from the same number.
+pub const max_active_term_s = 604_800;
 
 pub const BanState = enum(u8) {
     monitoring = 0,
@@ -284,6 +286,19 @@ pub const IgnoreEntry = struct {
     pub const max_text_bytes: usize = 64;
 
     pub fn parse(text: []const u8) error{ InvalidAddress, InvalidPrefix }!IgnoreEntry {
+        return (try parseParts(text)).entry;
+    }
+
+    // Does:  Parses what parse accepts but refuses an entry whose bits past the prefix are set instead of clearing them.
+    pub fn parseStrict(text: []const u8) error{ InvalidAddress, InvalidPrefix, HostBitsSet }!IgnoreEntry {
+        const parts = try parseParts(text);
+        if (parts.host_bits_set) return error.HostBitsSet;
+        return parts.entry;
+    }
+
+    const Parts = struct { entry: IgnoreEntry, host_bits_set: bool };
+
+    fn parseParts(text: []const u8) error{ InvalidAddress, InvalidPrefix }!Parts {
         if (text.len == 0 or text.len > max_text_bytes) return error.InvalidAddress;
         const slash = std.mem.indexOfScalar(u8, text, '/');
         const ip = IpAddress.parse(text[0 .. slash orelse text.len]) catch return error.InvalidAddress;
@@ -296,14 +311,16 @@ pub const IgnoreEntry = struct {
             .ipv4 => |bits| {
                 const prefix = requested orelse 32;
                 if (prefix > 32) return error.InvalidPrefix;
-                std.mem.writeInt(u32, address[0..4], bits & prefixMask(u32, prefix), .big);
-                return .{ .family = .v4, .address = address, .prefix = prefix };
+                const masked = bits & prefixMask(u32, prefix);
+                std.mem.writeInt(u32, address[0..4], masked, .big);
+                return .{ .entry = .{ .family = .v4, .address = address, .prefix = prefix }, .host_bits_set = masked != bits };
             },
             .ipv6 => |bits| {
                 const prefix = requested orelse 128;
                 if (prefix > 128) return error.InvalidPrefix;
-                std.mem.writeInt(u128, &address, bits & prefixMask(u128, prefix), .big);
-                return .{ .family = .v6, .address = address, .prefix = prefix };
+                const masked = bits & prefixMask(u128, prefix);
+                std.mem.writeInt(u128, &address, masked, .big);
+                return .{ .entry = .{ .family = .v6, .address = address, .prefix = prefix }, .host_bits_set = masked != bits };
             },
         }
     }
@@ -351,6 +368,8 @@ pub const Origin = enum(u8) {
     detection = 1,
     manual = 2,
     config = 3,
+    // Why: The value matches the import origin of a placement, so the two tags never disagree on one number.
+    import = 5,
 };
 
 pub const TimedEntry = struct {

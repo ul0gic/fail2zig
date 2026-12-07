@@ -56,6 +56,8 @@ pub const Command = union(enum) {
     history_reset: HistoryResetArgs,
     ignore: IgnoreArgs,
     diag_clock: DiagClockArgs,
+    activity: ActivityArgs,
+    @"export": ExportArgs,
 
     pub const ScopeKind = enum { host, net };
     pub const ScopeArgs = struct {
@@ -116,9 +118,23 @@ pub const Command = union(enum) {
 
     pub const HistoryArgs = struct {
         jail: ?[]const u8 = null,
+        address: ?[]const u8 = null,
         details: bool = false,
         limit: ?u32 = null,
         cursor: ?[]const u8 = null,
+    };
+
+    pub const ActivityList = enum { offenders, candidates };
+    pub const ActivityArgs = struct {
+        list: ?ActivityList = null,
+        limit: ?u32 = null,
+        cursor: ?[]const u8 = null,
+    };
+
+    pub const ExportArgs = struct {
+        out: []const u8,
+        since_us: ?i64 = null,
+        until_us: ?i64 = null,
     };
 
     pub const FirewallArgs = struct {
@@ -290,6 +306,12 @@ pub fn parse(argv: []const []const u8, diag: *ParseDiag) Error!Parsed {
     if (std.mem.eql(u8, cmd_str, "completions")) {
         return parseCompletions(rest, &globals, diag);
     }
+    if (std.mem.eql(u8, cmd_str, "activity")) {
+        return parseActivity(rest, &globals, diag);
+    }
+    if (std.mem.eql(u8, cmd_str, "export")) {
+        return parseExport(rest, &globals, diag);
+    }
 
     const suggestion = closestCommand(cmd_str);
     if (suggestion) |s| {
@@ -379,11 +401,11 @@ fn parseBan(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error
             have_ip = true;
             continue;
         }
-        diag.set("command 'ban' takes one IP argument, got extra '{s}'", .{a});
+        diag.set("command 'ban' takes one address or network, got extra '{s}'", .{a});
         return error.TooManyArguments;
     }
     if (!have_ip) {
-        diag.set("command 'ban' requires an IP address (usage: ban <ip> --jail <name> [--duration <s>] [--scope host|net <cidr>] [--force])", .{});
+        diag.set("command 'ban' requires an address or network (usage: ban <address|cidr> --jail <name> [--duration <d>] [--force])", .{});
         return error.MissingArgument;
     }
     if (args.jail == null) {
@@ -422,15 +444,11 @@ fn parseUnban(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Err
             have_ip = true;
             continue;
         }
-        diag.set("command 'unban' takes one IP argument, got extra '{s}'", .{a});
+        diag.set("command 'unban' takes one address or network, got extra '{s}'", .{a});
         return error.TooManyArguments;
     }
     if (!have_ip) {
-        diag.set("command 'unban' requires an IP address (usage: unban <ip> --jail <name> [--scope host|net <cidr>])", .{});
-        return error.MissingArgument;
-    }
-    if (args.jail == null) {
-        diag.set("command 'unban' requires --jail <name>", .{});
+        diag.set("command 'unban' requires an address or network (usage: unban <address|cidr> [--jail <name>])", .{});
         return error.MissingArgument;
     }
     return Parsed{ .globals = globals.*, .command = .{ .unban = args } };
@@ -630,7 +648,7 @@ fn parseJailAdmin(rest: []const []const u8, globals: *Globals, diag: *ParseDiag)
         if (action == null) {
             action = std.meta.stringToEnum(Command.JailAction, a) orelse {
                 diag.set(
-                    "invalid jail action '{s}' (expected: enable, disable, pause, resume); use 'list --jail <name>', 'ban <ip> --jail <name>', or 'unban <ip> --jail <name>' to manage bans",
+                    "invalid jail action '{s}' (expected: enable, disable, pause, resume); use 'list --jail <name>', 'ban <address|cidr> --jail <name>', or 'unban <address|cidr> --jail <name>' to manage bans",
                     .{a},
                 );
                 return error.InvalidValue;
@@ -684,16 +702,16 @@ fn parseHistoryReset(rest: []const []const u8, globals: *Globals, diag: *ParseDi
             have_address = true;
             continue;
         }
-        diag.set("command 'history reset' takes one IP argument, got extra '{s}'", .{a});
+        diag.set("command 'history reset' takes one address, got extra '{s}'", .{a});
         return error.TooManyArguments;
     }
     if (!have_address) {
-        diag.set("command 'history reset' requires an IP address (usage: history reset <ip> --jail <name> | --all)", .{});
+        diag.set("command 'history reset' requires an address (usage: history reset <ip> [--jail <name> | --all])", .{});
         return error.MissingArgument;
     }
-    if ((args.jail == null) == !args.all) {
-        diag.set("command 'history reset' requires exactly one of --jail <name> or --all", .{});
-        return error.MissingArgument;
+    if (args.jail != null and args.all) {
+        diag.set("command 'history reset' takes --jail <name> or --all, not both", .{});
+        return error.InvalidValue;
     }
     return Parsed{ .globals = globals.*, .command = .{ .history_reset = args } };
 }
@@ -745,8 +763,37 @@ fn parseList(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Erro
 }
 
 // Why: Both match the daemon's 256-item page limit, so a larger value is refused here before any request is sent.
-pub const max_history_limit: u32 = 256;
+pub const max_view_limit: u32 = 256;
 pub const max_firewall_limit: u32 = 256;
+
+fn takeLimit(rest: []const []const u8, idx: *usize, diag: *ParseDiag) Error!u32 {
+    idx.* += 1;
+    if (idx.* >= rest.len) {
+        diag.set("flag --limit requires a value (1..{d})", .{max_view_limit});
+        return error.MissingValue;
+    }
+    const value = std.fmt.parseInt(u32, rest[idx.*], 10) catch 0;
+    if (value < 1 or value > max_view_limit) {
+        var echo: [format.diagnostic_max_bytes]u8 = undefined;
+        diag.set("invalid --limit value '{s}' (expected 1..{d})", .{ format.escapeArgument(&echo, rest[idx.*]), max_view_limit });
+        return error.InvalidValue;
+    }
+    return value;
+}
+
+fn takeCursor(rest: []const []const u8, idx: *usize, diag: *ParseDiag) Error![]const u8 {
+    idx.* += 1;
+    if (idx.* >= rest.len) {
+        diag.set("flag --cursor requires a value (from a previous page)", .{});
+        return error.MissingValue;
+    }
+    // Why: 128 bytes is the longest cursor the daemon issues or accepts.
+    if (rest[idx.*].len == 0 or rest[idx.*].len > 128) {
+        diag.set("invalid --cursor value (expected 1..128 characters)", .{});
+        return error.InvalidValue;
+    }
+    return rest[idx.*];
+}
 
 fn parseHistory(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
     var args = Command.HistoryArgs{};
@@ -767,32 +814,21 @@ fn parseHistory(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) E
             args.jail = rest[k];
             continue;
         }
-        if (std.mem.eql(u8, a, "--limit")) {
+        if (std.mem.eql(u8, a, "--address")) {
             k += 1;
             if (k >= rest.len) {
-                diag.set("flag --limit requires a value (1..{d})", .{max_history_limit});
+                diag.set("flag --address requires a value (an IPv4 or IPv6 address)", .{});
                 return error.MissingValue;
             }
-            const value = std.fmt.parseInt(u32, rest[k], 10) catch 0;
-            if (value < 1 or value > max_history_limit) {
-                diag.set("invalid --limit value '{s}' (expected 1..{d})", .{ rest[k], max_history_limit });
-                return error.InvalidValue;
-            }
-            args.limit = value;
+            args.address = rest[k];
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--limit")) {
+            args.limit = try takeLimit(rest, &k, diag);
             continue;
         }
         if (std.mem.eql(u8, a, "--cursor")) {
-            k += 1;
-            if (k >= rest.len) {
-                diag.set("flag --cursor requires a value (from a previous page)", .{});
-                return error.MissingValue;
-            }
-            // Why: 128 bytes is the longest cursor the daemon issues or accepts.
-            if (rest[k].len == 0 or rest[k].len > 128) {
-                diag.set("invalid --cursor value (expected 1..128 characters)", .{});
-                return error.InvalidValue;
-            }
-            args.cursor = rest[k];
+            args.cursor = try takeCursor(rest, &k, diag);
             continue;
         }
         if (std.mem.startsWith(u8, a, "--")) {
@@ -803,6 +839,115 @@ fn parseHistory(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) E
         return error.TooManyArguments;
     }
     return Parsed{ .globals = globals.*, .command = .{ .history = args } };
+}
+
+fn parseActivity(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
+    var echo: [format.diagnostic_max_bytes]u8 = undefined;
+    var args = Command.ActivityArgs{};
+    var k: usize = 0;
+    while (k < rest.len) : (k += 1) {
+        const a = rest[k];
+        if (try takeTrailingGlobal(a, rest, &k, globals, diag)) continue;
+        if (std.mem.eql(u8, a, "--limit")) {
+            args.limit = try takeLimit(rest, &k, diag);
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--cursor")) {
+            args.cursor = try takeCursor(rest, &k, diag);
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
+            diag.set("unknown flag for 'activity': {s}", .{format.escapeArgument(&echo, a)});
+            return error.UnknownFlag;
+        }
+        if (args.list != null) {
+            diag.set("command 'activity' takes one list name, got extra '{s}'", .{format.escapeArgument(&echo, a)});
+            return error.TooManyArguments;
+        }
+        args.list = std.meta.stringToEnum(Command.ActivityList, a) orelse {
+            diag.set("unknown activity list '{s}' (expected: offenders, candidates)", .{format.escapeArgument(&echo, a)});
+            return error.InvalidValue;
+        };
+    }
+    if (args.list == null and (args.limit != null or args.cursor != null)) {
+        diag.set("--limit and --cursor page one list: activity offenders or activity candidates", .{});
+        return error.InvalidValue;
+    }
+    return Parsed{ .globals = globals.*, .command = .{ .activity = args } };
+}
+
+fn parseExport(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
+    var echo: [format.diagnostic_max_bytes]u8 = undefined;
+    var out: ?[]const u8 = null;
+    var since_us: ?i64 = null;
+    var until_us: ?i64 = null;
+    var k: usize = 0;
+    while (k < rest.len) : (k += 1) {
+        const a = rest[k];
+        if (try takeTrailingGlobal(a, rest, &k, globals, diag)) continue;
+        if (std.mem.eql(u8, a, "--out")) {
+            k += 1;
+            if (k >= rest.len or rest[k].len == 0) {
+                diag.set("flag --out requires a value (a file path, or - for standard output)", .{});
+                return error.MissingValue;
+            }
+            out = rest[k];
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--since") or std.mem.eql(u8, a, "--until")) {
+            k += 1;
+            if (k >= rest.len) {
+                diag.set("flag {s} requires a value (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)", .{a});
+                return error.MissingValue;
+            }
+            const instant = parseUtcInstant(rest[k]) orelse {
+                diag.set("invalid {s} value '{s}' (expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, in UTC)", .{ a, format.escapeArgument(&echo, rest[k]) });
+                return error.InvalidValue;
+            };
+            if (std.mem.eql(u8, a, "--since")) since_us = instant else until_us = instant;
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
+            diag.set("unknown flag for 'export': {s}", .{format.escapeArgument(&echo, a)});
+            return error.UnknownFlag;
+        }
+        diag.set("command 'export' takes no positional arguments, got '{s}'", .{format.escapeArgument(&echo, a)});
+        return error.TooManyArguments;
+    }
+    const path = out orelse {
+        diag.set("command 'export' requires --out <path> (or --out - for standard output)", .{});
+        return error.MissingArgument;
+    };
+    return Parsed{ .globals = globals.*, .command = .{ .@"export" = .{ .out = path, .since_us = since_us, .until_us = until_us } } };
+}
+
+// Does:  Reads YYYY-MM-DD as midnight UTC or YYYY-MM-DDTHH:MM:SSZ, from 1970 to 9999, as microseconds since the epoch; null otherwise.
+fn parseUtcInstant(text: []const u8) ?i64 {
+    const layout = "dddd-dd-ddTdd:dd:ddZ";
+    if (text.len != 10 and text.len != 20) return null;
+    for (text, layout[0..text.len]) |byte, expected| {
+        if (if (expected == 'd') !std.ascii.isDigit(byte) else byte != expected) return null;
+    }
+    const year = std.fmt.parseUnsigned(u16, text[0..4], 10) catch return null;
+    const month_number = std.fmt.parseUnsigned(u4, text[5..7], 10) catch return null;
+    const day = std.fmt.parseUnsigned(u8, text[8..10], 10) catch return null;
+    if (year < std.time.epoch.epoch_year or month_number < 1 or month_number > 12) return null;
+    const month: std.time.epoch.Month = @fromBackingInt(@intCast(month_number));
+    if (day < 1 or day > std.time.epoch.getDaysInMonth(year, month)) return null;
+    var seconds_of_day: u32 = 0;
+    if (text.len == 20) {
+        const hour = std.fmt.parseUnsigned(u8, text[11..13], 10) catch return null;
+        const minute = std.fmt.parseUnsigned(u8, text[14..16], 10) catch return null;
+        const second = std.fmt.parseUnsigned(u8, text[17..19], 10) catch return null;
+        if (hour > 23 or minute > 59 or second > 59) return null;
+        seconds_of_day = @as(u32, hour) * 3600 + @as(u32, minute) * 60 + second;
+    }
+    var days: i64 = day - 1;
+    var y: u16 = std.time.epoch.epoch_year;
+    while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
+    var m: u4 = 1;
+    while (m < month_number) : (m += 1) days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
+    return (days * std.time.epoch.secs_per_day + seconds_of_day) * std.time.us_per_s;
 }
 
 fn parseFirewall(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
@@ -956,8 +1101,9 @@ pub const known_commands = [_][]const u8{
     "migrate",
     "rule-test",
     "repair-source",
-    "repair-effect-evidence",
     "support-bundle",
+    "activity",
+    "export",
 };
 
 pub fn closestCommand(input: []const u8) ?[]const u8 {
@@ -1016,11 +1162,13 @@ pub const help_top =
     \\    stats               Show the retained enforcement statistics snapshot
     \\    jails               List configured jails with source health (--details for thresholds)
     \\    list                List active bans (--jail, --origin filters; --details for counts and matched lines)
-    \\    ban <ip>            Manually ban an address or, with --scope net, a network
-    \\    unban <ip>          Manually unban an address or network
+    \\    ban <address|cidr>  Ban an address or network for 1 hour, or --duration up to 7 days
+    \\    unban <address|cidr> End an address's active bans and clear its strikes
     \\    ignore <sub>        Manage per-jail exclusions: add, remove, list
-    \\    history             Page through confirmed ban history
-    \\    history reset <ip>  Reset an address's ban history in one jail or all jails
+    \\    history             Page through ended bans, newest first
+    \\    history reset <ip>  Clear an address's strikes; its records are kept
+    \\    activity            Bans placed per window, repeat offenders, promotion candidates
+    \\    export --out <path> Write every ban record as JSON Lines
     \\    firewall show       Inspect sampled fail2zig-owned kernel protection
     \\    firewall withdraw   Remove fail2zig's kernel rules and hold enforcement off until restart
     \\    jail <action> <n>   enable, disable, pause or resume a jail
@@ -1034,7 +1182,6 @@ pub const help_top =
     \\    rule-test           Evaluate a log, one line or the journal against a rule
     \\    migrate <sub>       Inspect, plan and carry out a fail2ban migration
     \\    repair-source       Acknowledge a truncated or replaced file source
-    \\    repair-effect-evidence Inspect or repair invalid absence evidence offline
     \\    support-bundle      Write a redacted diagnostic bundle for a bug report
     \\
     \\GLOBAL FLAGS:
@@ -1053,7 +1200,9 @@ pub const help_top =
     \\    fail2zig list --origin config
     \\    fail2zig ban 192.0.2.10 --jail sshd --duration 1h
     \\    fail2zig ban 192.0.2.10 --jail sshd --scope net 192.0.2.0/24
-    \\    fail2zig unban 192.0.2.10 --jail sshd
+    \\    fail2zig unban 192.0.2.10
+    \\    fail2zig activity
+    \\    fail2zig export --out /root/bans.jsonl --since 2026-12-01
     \\    fail2zig ignore add 198.51.100.20 --jail sshd --for 2h
     \\    fail2zig ignore list --jail sshd
     \\    fail2zig history --jail sshd --limit 50
@@ -1187,18 +1336,20 @@ pub const help_rule_test =
 ;
 
 pub const help_ban =
-    \\fail2zig ban — manually ban an IP address
+    \\fail2zig ban — manually ban an IP address or network
     \\
     \\USAGE:
-    \\    fail2zig ban <ip> --jail <name> [--duration <duration>] [--scope host|net <cidr>] [--force]
+    \\    fail2zig ban <address|cidr> --jail <name> [--duration <duration>] [--scope host|net <cidr>] [--force]
     \\
     \\ARGS:
-    \\    <ip>                IPv4 or IPv6 address (e.g. 192.0.2.10, 2001:db8::1)
+    \\    <address|cidr>      IPv4 or IPv6 address or network (e.g. 192.0.2.10,
+    \\                        2001:db8::1, 192.0.2.0/24); a network here is the same
+    \\                        as --scope net <cidr>
     \\
     \\FLAGS:
     \\    --jail <name>       Target jail (required)
-    \\    --duration <d>      Ban length: seconds, or a duration such as 2m or 1h30m
-    \\                        (the jail's bantime if omitted)
+    \\    --duration <d>      Ban length: seconds, or a duration such as 2m or 1h30m,
+    \\                        at most 7 days (1 hour if omitted)
     \\    --scope host        Ban the single address (default)
     \\    --scope net <cidr>  Ban the given network instead of the host
     \\    --force             Skip the lockout guard: ban even a loopback address, an
@@ -1209,24 +1360,36 @@ pub const help_ban =
     \\It also refuses any other target when it could not read every host address
     \\(more than 256 addresses, addresses changing during the read, or a failed
     \\read), because the target might then be one of them.
+    \\A network must be written as the network itself: 192.0.2.77/24 is refused;
+    \\write 192.0.2.0/24.
+    \\A ban lasts at most 7 days, so a longer --duration is refused (exit 2).
+    \\An operator's ban adds no strike.
     \\Banning an address on the jail's ignore list is applied with a warning.
     \\A ban set by the jail's banip list cannot be changed here: edit banip.
     \\
 ;
 
 pub const help_unban =
-    \\fail2zig unban — manually unban an IP address
+    \\fail2zig unban — end the active bans on an address or network and clear its strikes
     \\
     \\USAGE:
-    \\    fail2zig unban <ip> --jail <name> [--scope host|net <cidr>]
+    \\    fail2zig unban <address|cidr> [--jail <name>] [--scope host|net <cidr>]
     \\
     \\ARGS:
-    \\    <ip>                IPv4 or IPv6 address
+    \\    <address|cidr>      IPv4 or IPv6 address or network; a network here is the
+    \\                        same as --scope net <cidr> and must be written as the
+    \\                        network itself
     \\
     \\FLAGS:
-    \\    --jail <name>       Jail that owns the ban (required)
+    \\    --jail <name>       End only that jail's bans (default: every jail's)
     \\    --scope host        Release the single address (default)
     \\    --scope net <cidr>  Release the given network scope instead
+    \\
+    \\unban ends the active bans that detection or an operator placed on exactly
+    \\that address and clears its strikes, so its next ban starts at 1 hour again.
+    \\--jail narrows the bans ended, never the strikes cleared. The output says
+    \\"Strikes cleared." and names each other ban that still blocks the address.
+    \\A ban set by a jail's banip list is refused: edit banip.
     \\
 ;
 
@@ -1246,6 +1409,9 @@ pub const help_list =
     \\    Without --sort, the daemon's existing order is preserved.
     \\    Plain output keeps four columns without --details; expiry 0 means permanent or unknown.
     \\    Use JSON for explicit expiry fields.
+    \\
+    \\STRIKE is the strike that placed a detection ban: 1, 2, 3, or 4 for a fourth
+    \\strike held as a 7-day ban. Every other origin shows -.
     \\
 ;
 
@@ -1302,21 +1468,80 @@ pub const help_stats =
 ;
 
 pub const help_history =
-    \\fail2zig history — page through confirmed ban history
+    \\fail2zig history — page through ended bans
     \\
     \\USAGE:
-    \\    fail2zig history [--jail <name>] [--limit <n>] [--cursor <token>] [--details]
+    \\    fail2zig history [--address <ip>] [--jail <name>] [--limit <n>] [--cursor <token>] [--details]
+    \\
+    \\Lists the closed ban records, the latest ended first. Active bans are in list.
     \\
     \\FLAGS:
-    \\    --details           Include retained matched lines (complete in JSON)
-    \\    --jail <name>       Only events from this jail
-    \\    --limit <n>         Events per page, 1..256 (default: daemon default)
+    \\    --address <ip>      Only records whose entry is this address
+    \\    --jail <name>       Only records of this jail
+    \\    --limit <n>         Records per page, 1..256 (default: daemon default)
     \\    --cursor <token>    Continue from the next_cursor of a previous page
+    \\    --details           Include the matched log line where it is kept
+    \\
+    \\TERM is the planned length: 1h, 1d, 7d, a given duration or permanent. END says
+    \\why the ban ended; a ban whose end the release before 0.5.0 did not keep shows
+    \\"not recorded". --output json prints each record as the daemon sends it.
     \\
     \\RESET:
-    \\    fail2zig history reset <ip> --jail <name>
-    \\    fail2zig history reset <ip> --all
-    \\    Resets the durable history for one address; exactly one of --jail or --all is required.
+    \\    fail2zig history reset <ip> [--jail <name> | --all]
+    \\    Clears the address's strikes, so its next ban starts at 1 hour again; its
+    \\    records are kept. Strikes are counted per address: --jail does not narrow it.
+    \\
+;
+
+pub const help_activity =
+    \\fail2zig activity — bans placed, repeat offenders and promotion candidates
+    \\
+    \\USAGE:
+    \\    fail2zig activity
+    \\    fail2zig activity offenders [--limit <n>] [--cursor <token>]
+    \\    fail2zig activity candidates [--limit <n>] [--cursor <token>]
+    \\
+    \\activity prints the bans placed in the last hour, 24 hours, 7 days and 30 days,
+    \\then the first 10 rows of each list. When the records do not reach back over a
+    \\whole window, the row says how much of it they cover. A list load is one
+    \\decision over many entries and is not counted.
+    \\
+    \\LISTS:
+    \\    offenders           Addresses at strike 2 or higher whose strike window is open
+    \\    candidates          Addresses at strike 3, whose next offence is permanent, and
+    \\                        fourth strikes held as 7-day bans while standing has no room
+    \\
+    \\FLAGS:
+    \\    --limit <n>         Rows per page, 1..256 (default: daemon default)
+    \\    --cursor <token>    Continue from the next_cursor of a previous page
+    \\
+    \\--output json prints the daemon's reply: the windows for activity, one page for
+    \\a list.
+    \\
+;
+
+pub const help_export =
+    \\fail2zig export — write ban records as JSON Lines
+    \\
+    \\USAGE:
+    \\    fail2zig export --out <path|-> [--since <time>] [--until <time>]
+    \\
+    \\Writes every ban that ended in [--since, --until), in the order they ended, then
+    \\every ban open when the command runs, then the bans that ended while it ran. A
+    \\ban written as open may appear again as closed under the same id; the last line
+    \\for an id wins. The first line is the header and the last is the end line; a
+    \\file without its end line is incomplete.
+    \\
+    \\FLAGS:
+    \\    --out <path>        The file to write, created with mode 0600; an existing file
+    \\                        is never replaced. - writes to standard output
+    \\    --since <time>      YYYY-MM-DD (midnight UTC) or YYYY-MM-DDTHH:MM:SSZ
+    \\                        (default: the oldest record held)
+    \\    --until <time>      The same forms (default: when the command starts)
+    \\
+    \\A failed export leaves no file. Exit 0 when written, 1 when refused or when
+    \\retention removed records of the range while it ran, 2 on a usage error, 3 when
+    \\the daemon could not be reached or stopped answering.
     \\
 ;
 
@@ -1352,33 +1577,9 @@ pub const help_jail =
     \\    fail2zig jail pause <name>
     \\    fail2zig jail resume <name>
     \\
-    \\Manage bans with 'fail2zig list --jail <name>', 'fail2zig ban <ip> --jail <name>',
-    \\or 'fail2zig unban <ip> --jail <name>'.
-    \\
-;
-
-pub const help_repair_effect_evidence =
-    \\fail2zig repair-effect-evidence — inspect or repair invalid absence evidence
-    \\
-    \\Usage:
-    \\    fail2zig repair-effect-evidence [--config <path>] [--check | --apply]
-    \\
-    \\Stop the daemon and run as its state-file owner. Check mode is the default and
-    \\does not modify effect evidence. The configured state must already use the
-    \\current schema; this command does not upgrade or create state.
-    \\
-    \\Apply accepts only an absence settlement whose dispatch and observation times
-    \\are equal and earlier than its intent, with matching observation receipts and
-    \\valid owner facts. Other damage is refused. Before any repair, a private,
-    \\verified backup is written beside the state file and its path and hash printed.
-    \\The backup requires twice the state size plus 32 MiB free, like schema backups.
-    \\
-    \\The invalid evidence is revoked in bounded transactions; affected intents become
-    \\pending. Owner facts, bans, source checkpoints, receipts and history are kept.
-    \\Start the daemon to obtain fresh kernel evidence and verify protection. This
-    \\command does not touch the firewall. Preserve the backup; it contains the
-    \\pre-repair state, including its invalid evidence. Interrupted repair can be
-    \\repeated; remaining eligible intents are repaired and completed ones skipped.
+    \\Manage bans with 'fail2zig list --jail <name>',
+    \\'fail2zig ban <address|cidr> --jail <name>', or
+    \\'fail2zig unban <address|cidr> --jail <name>'.
     \\
 ;
 
@@ -1513,7 +1714,8 @@ pub fn helpFor(t: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, t, "jail")) return help_jail;
     if (std.mem.eql(u8, t, "ignore")) return help_ignore;
     if (std.mem.eql(u8, t, "repair-source")) return help_repair_source;
-    if (std.mem.eql(u8, t, "repair-effect-evidence")) return help_repair_effect_evidence;
     if (std.mem.eql(u8, t, "support-bundle")) return help_support_bundle;
+    if (std.mem.eql(u8, t, "activity")) return help_activity;
+    if (std.mem.eql(u8, t, "export")) return help_export;
     return null;
 }

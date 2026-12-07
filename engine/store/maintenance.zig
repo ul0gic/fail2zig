@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Schedules one bounded storage maintenance step at a time and owns the maintenance clock revision and its cleanup floor.
+// Does:  Runs one bounded record-shedding step under capacity pressure and owns the maintenance clock revision and its cleanup floor.
 // Holds: A cleanup clock reading below the prepared time or the admission floor is refused, and the revision stays below maxInt(i64).
 
 const std = @import("std");
@@ -52,129 +52,30 @@ pub fn Methods(comptime Store: type) type {
             try row.done();
             if (self.api.changes(self.db) != 1) return error.StorageLimit;
         }
-        pub const HistoryRetention = struct {
-            age_us: i64 = 86_400 * 1_000_000,
-            max_matches: u16 = 10,
-
-            pub fn validate(self: HistoryRetention) Error!void {
-                if (self.age_us < 0 or @mod(self.age_us, 1_000_000) != 0 or self.max_matches > 1024) return error.InvalidApplicationHistoryQuery;
-            }
+        pub const MaintenanceRequest = struct { shed: ?*ShedCounts = null };
+        pub const ShedCounts = struct {
+            records: u64 = 0,
+            // Does:  The end of the newest ban record shed for room so far; null while none has been.
+            records_through_us: ?i64 = null,
         };
-
-        pub const MaintenanceRequest = struct {
-            retention: HistoryRetention,
-            now_us: i64,
-            history_caught_up: bool,
-            spent_scopes: bool,
-            shed: ?*ShedCounts = null,
-        };
-        pub const ShedCounts = struct { spent_pages: u64 = 0, detail_rows: u64 = 0, consumed_events: u64 = 0, memory_rows: u64 = 0 };
         pub fn maintenanceStep(self: *Store, request: MaintenanceRequest) Error!health.MaintenanceOutcome {
             const outcome = try maintenanceStepInner(self, request);
             self.maintenance_operation = null;
             return outcome;
         }
-        pub fn shedStep(self: *Store, now_us: i64, spent_scopes: bool, counts: *ShedCounts) Error!?health.MaintenanceOutcome {
-            self.maintenance_operation = .spent_scopes;
-            if (spent_scopes) switch (try self.pruneSpentEffects(self.prune_batch)) {
-                .idle => {},
-                .yielded, .scanned => return .{ .wait = .spent_scopes },
-                .pruned => {
-                    counts.spent_pages +|= 1;
-                    return .{ .progress = .spent_scopes };
-                },
-            };
-            self.maintenance_operation = .obsolete_rows;
-            switch (try self.reclaimObsoleteOne()) {
-                .idle => {},
-                .scanned => return .{ .wait = .obsolete_rows },
-                .deleted => {
-                    counts.spent_pages +|= 1;
-                    return .{ .progress = .obsolete_rows };
-                },
-            }
-            if (self.schema_version >= store.load_repair_schema) {
-                self.maintenance_operation = .history_details;
-                const details = try self.shedHistoryPage(.details, now_us) orelse return .{ .wait = .history_details };
-                if (details != 0) {
-                    counts.detail_rows +|= details;
-                    return .{ .progress = .history_details };
-                }
-            }
-            self.maintenance_operation = .retry_details;
-            const retry = try self.reclaimRetryDetails();
-            if (retry.removed != 0) {
-                counts.detail_rows +|= retry.removed;
-                return .{ .progress = .retry_details };
-            }
-            if (retry.pending and !retry.reached_fence) {
-                self.retry_detail_walk.demanded = true;
-                return .{ .wait = .retry_details };
-            }
-            if (self.schema_version >= store.load_repair_schema) {
-                self.maintenance_operation = .history_prefix;
-                const consumed = try self.shedHistoryPage(.prefix, now_us) orelse return .{ .wait = .history_prefix };
-                if (consumed != 0) {
-                    counts.consumed_events +|= consumed;
-                    return .{ .progress = .history_prefix };
-                }
-            }
-            self.maintenance_operation = .obsolete_rows;
-            try self.beginClassWrite(.reclamation);
-            errdefer self.rollback();
-            const evicted = @as(u64, try self.evictMemoryRows(.retired, now_us)) + try self.evictMemoryRows(.summaries, now_us);
-            try self.commitTransaction();
-            if (evicted == 0) return null;
-            counts.memory_rows +|= evicted;
-            return .{ .progress = .obsolete_rows };
-        }
         fn maintenanceStepInner(self: *Store, request: MaintenanceRequest) Error!health.MaintenanceOutcome {
-            const shedding = self.intake_closed and request.shed != null;
-            if (request.shed) |counts| if (shedding) if (try self.shedStep(request.now_us, request.spent_scopes, counts)) |outcome| return outcome;
-            const history_pending = self.history_retention_rest;
-            if (request.history_caught_up) self.history_retention_rest = false;
-            if (request.history_caught_up and !history_pending) {
-                self.maintenance_operation = .history_details;
-                const result = try self.historyRetentionStep(request.retention, request.now_us);
-                self.history_retention_rest = result != .idle;
-                switch (result) {
-                    .idle => {},
-                    .yielded => return .{ .wait = .history_details },
-                    .rebuilt, .published => return .{ .progress = .history_rebuild },
-                    .details => return .{ .progress = .history_details },
-                    .prefix => return .{ .progress = .history_prefix },
-                }
-            }
-            self.maintenance_operation = .retry_details;
-            const detail_page = if (shedding) @import("retry_details.zig").Page{} else try self.reclaimRetryDetails();
-            const serviced = self.reclaim_turn;
-            self.reclaim_turn = false;
-            if (serviced) if (try reclaimStep(self)) |outcome| return outcome;
-            self.maintenance_operation = .spent_scopes;
-            if (request.spent_scopes) switch (try self.pruneSpentEffects(self.prune_batch)) {
-                .idle => {},
-                .yielded => return .{ .wait = .spent_scopes },
-                .scanned => {
-                    self.reclaim_turn = true;
-                    return .{ .wait = .spent_scopes };
-                },
-                .pruned => {
-                    self.reclaim_turn = true;
-                    return .{ .progress = .spent_scopes };
-                },
-            };
-            if (!serviced) if (try reclaimStep(self)) |outcome| return outcome;
-            if (detail_page.removed != 0) return .{ .progress = .retry_details };
-            if (detail_page.pending) return .{ .wait = .retry_details };
-            return if (history_pending) .{ .wait = .history_details } else .idle;
+            const counts = request.shed orelse return .idle;
+            if (!self.intake_closed) return .idle;
+            return self.shedStep(counts);
         }
-        fn reclaimStep(self: *Store) Error!?health.MaintenanceOutcome {
-            self.maintenance_operation = .obsolete_rows;
-            return switch (try self.reclaimObsoleteOne()) {
-                .deleted => .{ .progress = .obsolete_rows },
-                .scanned => .{ .wait = .obsolete_rows },
-                .idle => null,
-            };
+        // Does:  Sheds the oldest page of ban records, counting what it removed; idle when nothing is held for room.
+        pub fn shedStep(self: *Store, counts: *ShedCounts) Error!health.MaintenanceOutcome {
+            // Why: Ban records are shed only while a record frame would still be refused.
+            self.maintenance_operation = .history_prefix;
+            const shed = try self.shedRecords() orelse return .idle;
+            counts.records +|= shed.removed;
+            counts.records_through_us = shed.through_us;
+            return .{ .progress = .history_prefix };
         }
     };
 }

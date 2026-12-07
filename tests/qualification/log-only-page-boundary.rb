@@ -9,7 +9,7 @@ require_relative "../proofs/proof"
 
 abort "usage: log-only-page-boundary.rb [--ceiling]" unless [[], ["--ceiling"]].include?(ARGV)
 ceiling = ARGV == ["--ceiling"]
-count = ceiling ? 65_536 : 257
+count = ceiling ? 16_384 : 257
 v4 = (1..(count + 1) / 2).map { |i| "198.18.#{i / 256}.#{i % 256}" }
 v6 = (1..count / 2).map { |i| "2001:db8::#{i.to_s(16)}" }
 expected = (v4 + v6).map { |ip| IPAddr.new(ip).hton }
@@ -20,7 +20,6 @@ Proof.run "log-only publication at #{count} rows" do
   File.write config, File.read(config)
     .sub(/\[jails\.live\].*?(?=\[jails\.short\])/m, "")
     .sub("[jails.short]\n", "[jails.short]\nenforce = false\n")
-    .sub(%(bantime = "#{daemon.fetch(:short_seconds)}s"), 'bantime = "permanent"')
   state = File.join(File.dirname(config), "state.sqlite")
   socket = File.join(File.dirname(config), "fail2zig.sock")
   unit = daemon.fetch(:unit)
@@ -39,7 +38,7 @@ Proof.run "log-only publication at #{count} rows" do
   stopped_fixture(daemon)
 
   if ceiling
-    # Why: One transaction on a stopped fixture creates a known 65,536-row restore without attributing synthetic rows to ingestion.
+    # Why: One transaction on a stopped fixture creates a known 16,384-row restore without attributing synthetic rows to ingestion.
     path = File.join(File.dirname(config), "prepare.sql")
     File.open(path, "w") do |sql|
       sql.puts "PRAGMA foreign_keys=ON;", "BEGIN;", "CREATE TEMP TABLE subjects(family INTEGER,subject BLOB);"

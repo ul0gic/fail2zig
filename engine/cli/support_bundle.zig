@@ -172,7 +172,7 @@ fn collectInChild(arena: std.mem.Allocator, options: Options, version: []const u
     const io = shared.runtime.io();
     const pipe: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     defer pipe.close(io);
-    writeContent(io, pipe, collected) catch |err| {
+    client.exclusive_file.writeContent(io, pipe, collected) catch |err| {
         stderr.print("support-bundle: {s}\n", .{@errorName(err)}) catch {};
         return .rejected;
     };
@@ -204,7 +204,7 @@ const Collector = struct {
     fd: ?std.posix.fd_t,
     status: ?u32 = null,
 
-    fn writeTo(self: *Collector, writer: *std.Io.Writer) !void {
+    pub fn writeTo(self: *Collector, writer: *std.Io.Writer) !void {
         var buffer: [4096]u8 = undefined;
         const file: std.Io.File = .{ .handle = self.fd.?, .flags = .{ .nonblocking = false } };
         var reader = file.readerStreaming(shared.runtime.io(), &buffer);
@@ -239,7 +239,7 @@ const Collected = struct {
     tree: Value,
     failures: []const []const u8,
 
-    fn writeTo(self: Collected, writer: *std.Io.Writer) !void {
+    pub fn writeTo(self: Collected, writer: *std.Io.Writer) !void {
         try std.json.Stringify.value(self.tree, .{ .whitespace = .indent_2 }, writer);
         try writer.writeByte('\n');
     }
@@ -314,43 +314,16 @@ fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, jour
     return .{ .tree = tree, .failures = bundle.failures.items };
 }
 
-// Does:  Writes the bundle to an owner-only temporary file beside out_path and renames it to out_path; false means stderr says why.
-// Holds: out_path is never replaced and appears only with the whole bundle in it; a failed attempt removes its temporary file.
+// Does:  Writes the bundle to out_path through the client's exclusive writer; false means stderr says why.
 fn writeFile(arena: std.mem.Allocator, out_path: []const u8, content: anytype, stderr: *std.Io.Writer) !bool {
-    const io = shared.runtime.io();
-    const dir = std.Io.Dir.cwd();
-    var nonce: [8]u8 = undefined;
-    io.random(&nonce);
-    const temp_path = try std.fmt.allocPrint(arena, "{s}.{s}.partial", .{ out_path, &std.fmt.bytesToHex(nonce, .lower) });
-    // Why: The bundle carries host and daemon detail, so even the temporary file is created owner-only and exclusively.
-    const file = dir.createFile(io, temp_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| {
-        stderr.print("support-bundle: cannot create {s}: {s}\n", .{ temp_path, @errorName(err) }) catch {};
-        return false;
-    };
-    const written = writeContent(io, file, content);
-    file.close(io);
-    written catch |err| {
-        removeTemp(io, dir, temp_path, stderr);
-        return err;
-    };
-    // Why: renameat2(2) with RENAME_NOREPLACE moves the finished file into place in one step and fails with EEXIST instead of replacing.
-    dir.renamePreserve(temp_path, dir, out_path, io) catch |err| {
-        removeTemp(io, dir, temp_path, stderr);
-        stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(err) }) catch {};
-        return false;
-    };
-    return true;
-}
-
-fn writeContent(io: std.Io, file: std.Io.File, content: anytype) !void {
-    var buffer: [4096]u8 = undefined;
-    var file_writer = file.writerStreaming(io, &buffer);
-    try content.writeTo(&file_writer.interface);
-    try file_writer.interface.flush();
-}
-
-fn removeTemp(io: std.Io, dir: std.Io.Dir, temp_path: []const u8, stderr: *std.Io.Writer) void {
-    dir.deleteFile(io, temp_path) catch |err| stderr.print("support-bundle: cannot remove {s}: {s}\n", .{ temp_path, @errorName(err) }) catch {};
+    const failure = try client.exclusive_file.writeNew(arena, out_path, content) orelse return true;
+    if (failure.cleanup) |err| stderr.print("support-bundle: cannot remove {s}: {s}\n", .{ failure.temp_path, @errorName(err) }) catch {};
+    switch (failure.step) {
+        .create => stderr.print("support-bundle: cannot create {s}: {s}\n", .{ failure.temp_path, @errorName(failure.err) }) catch {},
+        .content => return failure.err,
+        .rename => stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(failure.err) }) catch {},
+    }
+    return false;
 }
 
 fn section(bundle: *Bundle, name: []const u8, reply: Reply) !Value {

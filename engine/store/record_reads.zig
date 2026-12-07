@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 fail2zig maintainers
+// Does:  Reads ban records for the queries: history pages, the export's three parts, activity windows, offenders and candidates.
+// Holds: A page reads at most examine_rows rows in one read transaction, and every row it returns is decoded and validated first.
+
+const std = @import("std");
+const store = @import("store.zig");
+const ban_records = @import("ban_records.zig");
+const placement = @import("../ban/placement.zig");
+const limits = @import("../ban/limits.zig");
+const detection = @import("../detect/detection_record.zig");
+const Error = store.Error;
+pub const Scope = ban_records.Scope;
+const decodeEnum = ban_records.decodeEnum;
+const decodeFlags = ban_records.decodeFlags;
+const decodeStrike = ban_records.decodeStrike;
+
+const us_per_s: i64 = 1_000_000;
+const us_per_hour: i64 = 3_600 * us_per_s;
+// Why: The writer refuses a matched text longer than this, so a longer stored one is malformed.
+const max_match_bytes = 2_048;
+
+pub const RecordState = enum { active, standing, closed };
+
+// Does:  One placement or closed record as the record object shows it, every time absolute in microseconds.
+pub const Record = struct {
+    id: i64,
+    state: RecordState,
+    pending: bool,
+    origin: placement.Origin,
+    placer_kind: ?placement.PlacerKind,
+    // Does:  The jail or list that placed it; null for an import run, whose name is not shown, and for no placer.
+    placer: ?detection.Name,
+    // Does:  The entry it holds; null on a list's own record.
+    scope: ?Scope,
+    entries: i64,
+    digest: ?[32]u8,
+    strike: u8,
+    flags: placement.Flags,
+    uid: ?i64,
+    placed_us: i64,
+    deadline_us: ?i64,
+    cut_from_us: ?i64,
+    confirmed_us: ?i64,
+    promoted_us: ?i64,
+    ended_us: ?i64,
+    removed_us: ?i64,
+    end: ?placement.EndReason,
+    seq: ?i64,
+};
+
+// Does:  A history page: the records read and the seq the next page reads below, null when none is left.
+pub const HistoryPage = struct { count: usize, next: ?i64 };
+
+// Does:  Where an export stands: the part, the numbers its first read fixed, seq1 once the open scan ended, and the next row.
+// Holds: pos is the next seq to return in parts 1 and 3, a seq that existed when the cursor was made, and the last id read in part 2.
+pub const ExportCursor = struct { part: u8, seq0: i64, id0: i64, seq1: i64 = 0, pos: i64 };
+pub const ExportPage = struct { count: usize, next: ?ExportCursor, incomplete: bool };
+
+pub const Window = struct { seconds: i64, placed: i64, covered_s: i64 };
+pub const activity_windows = [_]i64{ 3_600, 86_400, 604_800, 2_592_000 };
+pub const Activity = struct { windows: [activity_windows.len]Window, records_since_us: ?i64 };
+
+pub const UnbanCounts = struct { released: usize = 0, remaining: usize = 0 };
+
+pub const RepeatList = enum { offenders, candidates };
+pub const RepeatCause = enum { strike_three, ceiling, unavailable };
+// Does:  One address of the offender or candidate list: a live ban when live, else the scope's latest strike-bearing record.
+pub const Repeat = struct {
+    scope: Scope,
+    strike: u8,
+    live: bool,
+    jail: ?detection.Name,
+    deadline_us: ?i64,
+    last_ended_us: ?i64,
+    cause: RepeatCause,
+};
+// Does:  Where a repeat list stands: part 1 walks live bans down from id pos, part 2 strike records down from seq pos.
+pub const RepeatCursor = struct { part: u8, pos: i64 };
+pub const RepeatPage = struct { count: usize, next: ?RepeatCursor };
+
+const record_columns = "r.seq,r.id,r.scope,r.origin,r.strike,r.flags,r.entries,r.uid,r.digest,r.placed_us,r.confirm_ms,r.term_s,r.cut_s,r.promoted_s,r.end_s,r.release_s,r.end_reason,c.kind,c.name";
+const record_placer = 17;
+const placement_columns = "p.id,p.state,p.origin,p.scope,p.strike,p.flags,p.entries,p.uid,p.digest,p.placed_us,p.deadline_us,p.cut_from_us,p.confirmed_us,p.promoted_us,c.kind,c.name,p.ended_us,p.end_reason";
+const placement_placer = 14;
+
+pub fn Methods(comptime Store: type) type {
+    return struct {
+        // Does:  Reads closed records newest first below the cursor's seq, keeping those of a host or a jail when one is given.
+        pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, out: []Record) Error!HistoryPage {
+            if (out.len == 0) return error.InvalidEffect;
+            try self.beginRead();
+            errdefer self.rollback();
+            const page: HistoryPage = page: {
+                // Why: record_scope leaves out log-only records, so a read by address uses it only with the same condition.
+                var row = try self.statement(if (host != null)
+                    "SELECT " ++ record_columns ++ " FROM record r INDEXED BY record_scope LEFT JOIN placer c ON c.id=r.placer " ++
+                        "WHERE r.scope=?1 AND r.end_reason<>11 AND r.seq<?2 ORDER BY r.seq DESC LIMIT ?3;"
+                else
+                    "SELECT " ++ record_columns ++ " FROM record r LEFT JOIN placer c ON c.id=r.placer WHERE r.seq<?2 ORDER BY r.seq DESC LIMIT ?3;");
+                defer row.deinit();
+                var encoded: [18]u8 = undefined;
+                if (host) |scope| try row.blob(1, scope.encode(&encoded));
+                try row.int(2, before orelse std.math.maxInt(i64));
+                try row.int(3, limits.examine_rows);
+                var count: usize = 0;
+                var examined: usize = 0;
+                var last: i64 = 0;
+                while (try row.row()) {
+                    if (count == out.len) break :page .{ .count = count, .next = last };
+                    examined += 1;
+                    last = try row.signed(0);
+                    if (jail) |name| if (!try placedByJail(&row, record_placer, name)) continue;
+                    out[count] = try decodeRecord(&row);
+                    count += 1;
+                }
+                break :page .{ .count = count, .next = if (examined == limits.examine_rows) last else null };
+            };
+            try self.commitTransaction();
+            return page;
+        }
+
+        // Does:  Reads one export page in the three parts of the export, starting a new export when no cursor is given.
+        // Holds: A part 1 or 3 page missing its cursor's row, or a part 3 starting past the head, is incomplete with no next.
+        pub fn exportPage(self: *Store, cursor: ?ExportCursor, since_us: i64, until_us: i64, out: []Record) Error!ExportPage {
+            if (out.len == 0 or since_us > until_us) return error.InvalidEffect;
+            try self.beginRead();
+            errdefer self.rollback();
+            var next = cursor orelse first: {
+                const seq0 = try sequenceOf(self, "record");
+                break :first ExportCursor{ .part = 1, .seq0 = seq0, .id0 = try sequenceOf(self, "placement"), .pos = try firstSeqFrom(self, since_us, seq0) };
+            };
+            const resumed = cursor != null;
+            var count: usize = 0;
+            var examined: usize = 0;
+            const page: ExportPage = page: while (true) switch (next.part) {
+                1, 3 => {
+                    const bound = if (next.part == 1) next.seq0 else next.seq1;
+                    var row = try self.statement("SELECT " ++ record_columns ++ " FROM record r LEFT JOIN placer c ON c.id=r.placer WHERE r.seq>=?1 AND r.seq<=?2 ORDER BY r.seq LIMIT ?3;");
+                    defer row.deinit();
+                    try row.int(1, next.pos);
+                    try row.int(2, bound);
+                    try row.int(3, @intCast(limits.examine_rows - examined + 1));
+                    var first = resumed and count == 0 and examined == 0;
+                    while (true) {
+                        if (!try row.row()) {
+                            if (first and next.pos <= bound) break :page .{ .count = count, .next = null, .incomplete = true };
+                            break;
+                        }
+                        const seq = try row.signed(0);
+                        // Why: The cursor names a row that existed; a read that starts past it lost rows to retention in between.
+                        if (first and seq != next.pos) break :page .{ .count = count, .next = null, .incomplete = true };
+                        first = false;
+                        next.pos = seq;
+                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next, .incomplete = false };
+                        examined += 1;
+                        const record = try decodeRecord(&row);
+                        const ended_us = record.ended_us orelse return error.InvalidEffect;
+                        const keep = if (next.part == 1)
+                            ended_us >= since_us and ended_us <= until_us
+                        else
+                            record.id <= next.id0 and record.placed_us <= until_us;
+                        if (!keep) continue;
+                        out[count] = record;
+                        count += 1;
+                    }
+                    if (next.part == 3) break :page .{ .count = count, .next = null, .incomplete = false };
+                    next = .{ .part = 2, .seq0 = next.seq0, .id0 = next.id0, .pos = 0 };
+                },
+                2 => {
+                    var row = try self.statement("SELECT " ++ placement_columns ++ " FROM placement p LEFT JOIN placer c ON c.id=p.placer WHERE p.id>?1 AND p.id<=?2 ORDER BY p.id LIMIT ?3;");
+                    defer row.deinit();
+                    try row.int(1, next.pos);
+                    try row.int(2, next.id0);
+                    try row.int(3, @intCast(limits.examine_rows - examined + 1));
+                    while (try row.row()) {
+                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next, .incomplete = false };
+                        examined += 1;
+                        next.pos = try row.signed(0);
+                        const record = try decodePlacement(&row) orelse continue;
+                        if (record.placed_us > until_us) continue;
+                        out[count] = record;
+                        count += 1;
+                    }
+                    const seq1 = try sequenceOf(self, "record");
+                    next = .{ .part = 3, .seq0 = next.seq0, .id0 = next.id0, .seq1 = seq1, .pos = next.seq0 + 1 };
+                    if (seq1 > next.seq0) {
+                        const head = try self.integer("SELECT coalesce(min(seq),0) FROM record;");
+                        // Why: seq grows by one per record, so a head past seq0+1 means records part 3 needs left before it read them.
+                        if (head == 0 or head > next.seq0 + 1) break :page .{ .count = count, .next = null, .incomplete = true };
+                    }
+                },
+                else => return error.InvalidEffect,
+            };
+            try self.commitTransaction();
+            return page;
+        }
+
+        // Does:  Reads what an unban at the instant retired on exactly the target, and up to remaining.len live placements covering it.
+        pub fn unbanRecords(self: *Store, target: Scope, ended_us: i64, released: []Record, remaining: []Record) Error!UnbanCounts {
+            var encoded: [18]u8 = undefined;
+            try self.beginRead();
+            errdefer self.rollback();
+            var counts: UnbanCounts = .{};
+            {
+                var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
+                    "WHERE m.scope=?1 AND p.state=5 AND p.end_reason=2 AND p.ended_us=?2 ORDER BY p.id LIMIT ?3;");
+                defer row.deinit();
+                try row.blob(1, target.encode(&encoded));
+                try row.int(2, ended_us);
+                try row.int(3, @intCast(released.len));
+                while (try row.row()) {
+                    released[counts.released] = try decodePlacement(&row) orelse return error.InvalidEffect;
+                    counts.released += 1;
+                }
+            }
+            {
+                var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
+                    "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2)) ORDER BY p.id LIMIT ?3;");
+                defer row.deinit();
+                var prefix = target.prefix;
+                while (counts.remaining < remaining.len) : (prefix -= 1) {
+                    try row.blob(1, target.containing(prefix).encode(&encoded));
+                    try row.int(2, ended_us);
+                    try row.int(3, @intCast(remaining.len - counts.remaining));
+                    while (try row.row()) {
+                        remaining[counts.remaining] = try decodePlacement(&row) orelse return error.InvalidEffect;
+                        counts.remaining += 1;
+                    }
+                    try row.reset();
+                    if (prefix == 0) break;
+                }
+            }
+            try self.commitTransaction();
+            return counts;
+        }
+
+        // Does:  Returns the matched text kept for a placement id, copied into the allocator; null when none is kept.
+        pub fn recordMatch(self: *Store, allocator: std.mem.Allocator, id: i64) !?[]u8 {
+            var row = try self.statement("SELECT match FROM cause_detail WHERE id=?1;");
+            defer row.deinit();
+            try row.int(1, id);
+            if (!try row.row()) return null;
+            const text = try allocator.dupe(u8, try row.boundedBytes(0, max_match_bytes));
+            try row.done();
+            return text;
+        }
+
+        // Does:  Returns the end of the oldest record held, or null when none is held.
+        pub fn recordsSince(self: *Store) Error!?i64 {
+            var row = try self.statement("SELECT placed_us,end_s FROM record ORDER BY seq LIMIT 1;");
+            defer row.deinit();
+            if (!try row.row()) return null;
+            const ended = try offset(try row.signed(0), try row.signed(1), us_per_s);
+            try row.done();
+            return ended;
+        }
+
+        // Does:  Counts the single bans placed in each activity window from the hour rows, and how much of the window they reach over.
+        pub fn activity(self: *Store, now_us: i64) Error!Activity {
+            try self.beginRead();
+            errdefer self.rollback();
+            var result: Activity = .{ .windows = undefined, .records_since_us = try recordsSince(self) };
+            const oldest = try self.integer("SELECT coalesce(min(hour),-1) FROM ban_hours;");
+            {
+                var row = try self.statement("SELECT coalesce(sum(placed),0) FROM ban_hours WHERE hour>=?1;");
+                defer row.deinit();
+                for (activity_windows, &result.windows) |seconds, *window| {
+                    // Why: Hour rows are whole hours, so the window takes the hour its start falls in and never misses a ban inside it.
+                    try row.int(1, @divFloor(now_us - seconds * us_per_s, us_per_hour));
+                    if (!try row.row()) return error.DatabaseFailure;
+                    const covered = if (oldest < 0) 0 else @divFloor(now_us - oldest * us_per_hour, us_per_s);
+                    window.* = .{ .seconds = seconds, .placed = try row.signed(0), .covered_s = std.math.clamp(covered, 0, seconds) };
+                    try row.reset();
+                }
+            }
+            try self.commitTransaction();
+            return result;
+        }
+
+        // Does:  Reads offenders or candidates: live detection bans newest first, then quiet addresses by their latest strike record.
+        pub fn repeatPage(self: *Store, list: RepeatList, cursor: ?RepeatCursor, now_us: i64, out: []Repeat) Error!RepeatPage {
+            if (out.len == 0) return error.InvalidEffect;
+            try self.beginRead();
+            errdefer self.rollback();
+            var next = cursor orelse RepeatCursor{ .part = 1, .pos = std.math.maxInt(i64) };
+            var count: usize = 0;
+            var examined: usize = 0;
+            const page: RepeatPage = page: while (true) switch (next.part) {
+                1 => {
+                    var row = try self.statement("SELECT p.id,p.scope,p.strike,p.flags,p.deadline_us,c.kind,c.name FROM placement p INDEXED BY placement_work " ++
+                        "LEFT JOIN placer c ON c.id=p.placer WHERE p.state<>3 AND p.state=1 AND p.origin=1 AND p.strike>=2 AND p.id<?1 ORDER BY p.id DESC LIMIT ?2;");
+                    defer row.deinit();
+                    try row.int(1, next.pos);
+                    try row.int(2, @intCast(limits.examine_rows - examined + 1));
+                    while (try row.row()) {
+                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next };
+                        examined += 1;
+                        next.pos = try row.signed(0);
+                        const strike = try decodeStrike(try row.signed(2), .detection);
+                        const flags = try decodeFlags(try row.signed(3), false);
+                        if (flags.forgiven) continue;
+                        const cause = causeOf(list, strike, flags) orelse continue;
+                        out[count] = .{
+                            .scope = Scope.decode(try row.bytes(1)) catch return error.InvalidEffect,
+                            .strike = strike,
+                            .live = true,
+                            .jail = try jailOf(&row, 5),
+                            .deadline_us = try row.signed(4),
+                            .last_ended_us = null,
+                            .cause = cause,
+                        };
+                        count += 1;
+                    }
+                    next = .{ .part = 2, .pos = std.math.maxInt(i64) };
+                },
+                2 => {
+                    const window_us = limits.strike_window_s * us_per_s;
+                    const floor = try firstSeqFrom(self, now_us - window_us, std.math.maxInt(i64));
+                    var row = try self.statement("SELECT r.seq,r.scope,r.strike,r.flags,r.placed_us,r.end_s,r.end_reason,c.kind,c.name FROM record r INDEXED BY record_repeat " ++
+                        "LEFT JOIN placer c ON c.id=r.placer WHERE r.strike>=2 AND r.seq<?1 AND r.seq>=?2 ORDER BY r.seq DESC LIMIT ?3;");
+                    defer row.deinit();
+                    try row.int(1, next.pos);
+                    try row.int(2, floor);
+                    try row.int(3, @intCast(limits.examine_rows - examined + 1));
+                    while (try row.row()) {
+                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next };
+                        examined += 1;
+                        const seq = try row.signed(0);
+                        next.pos = seq;
+                        if (try row.signed(6) == @backingInt(placement.EndReason.log_only)) continue;
+                        const strike = try decodeStrike(try row.signed(2), .detection);
+                        const flags = try decodeFlags(try row.signed(3), true);
+                        const ended_us = try offset(try row.signed(4), try row.signed(5), us_per_s) orelse return error.InvalidEffect;
+                        if (flags.forgiven or now_us -| ended_us > window_us or strike == 4) continue;
+                        const cause = causeOf(list, strike, flags) orelse continue;
+                        const scope = Scope.decode(try row.bytes(1)) catch return error.InvalidEffect;
+                        if (!try latestStrike(self, scope, seq)) continue;
+                        out[count] = .{ .scope = scope, .strike = strike, .live = false, .jail = try jailOf(&row, 7), .deadline_us = null, .last_ended_us = ended_us, .cause = cause };
+                        count += 1;
+                    }
+                    break :page .{ .count = count, .next = null };
+                },
+                else => return error.InvalidEffect,
+            };
+            try self.commitTransaction();
+            return page;
+        }
+
+        // Does:  Tells whether the record is the scope's latest with a strike and no open detection placement holds the scope.
+        fn latestStrike(self: *Store, scope: Scope, seq: i64) Error!bool {
+            var encoded: [18]u8 = undefined;
+            const key = scope.encode(&encoded);
+            var row = try self.statement("SELECT (SELECT max(seq) FROM record INDEXED BY record_scope WHERE scope=?1 AND end_reason<>11 AND strike>0)," ++
+                "EXISTS(SELECT 1 FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND p.origin=1);");
+            defer row.deinit();
+            try row.blob(1, key);
+            if (!try row.row()) return error.DatabaseFailure;
+            const latest = try row.optionalSigned(0) orelse return error.InvalidEffect;
+            const live = try row.signed(1) != 0;
+            try row.done();
+            return latest == seq and !live;
+        }
+
+        // Does:  Returns the first seq closed in or after the hour of the instant, or one past bound when none was.
+        fn firstSeqFrom(self: *Store, at_us: i64, bound: i64) Error!i64 {
+            var row = try self.statement("SELECT first_seq FROM ban_hours WHERE hour>=?1 AND first_seq IS NOT NULL ORDER BY hour LIMIT 1;");
+            defer row.deinit();
+            try row.int(1, @divFloor(at_us, us_per_hour));
+            if (!try row.row()) return bound +| 1;
+            const seq = try row.signed(0);
+            try row.done();
+            return seq;
+        }
+
+        fn sequenceOf(self: *Store, comptime table: []const u8) Error!i64 {
+            const value = try self.integer("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='" ++ table ++ "'),0);");
+            if (value < 0) return error.InvalidEffect;
+            return value;
+        }
+
+        fn placedByJail(row: *store.Stmt, column: c_int, name: []const u8) Error!bool {
+            const kind = try row.optionalSigned(column) orelse return false;
+            return kind == @backingInt(placement.PlacerKind.jail) and std.mem.eql(u8, try row.bytes(column + 1), name);
+        }
+    };
+}
+
+// Does:  Says whether an address at this strike belongs on the list, and why; null when it does not.
+fn causeOf(list: RepeatList, strike: u8, flags: placement.Flags) ?RepeatCause {
+    if (list == .offenders) return .strike_three;
+    if (strike == 3) return .strike_three;
+    if (strike == 4 and flags.held_ceiling) return .ceiling;
+    if (strike == 4 and flags.held_unavailable) return .unavailable;
+    return null;
+}
+
+fn jailOf(row: *store.Stmt, column: c_int) Error!?detection.Name {
+    const kind = try row.optionalSigned(column) orelse return null;
+    if (kind != @backingInt(placement.PlacerKind.jail)) return null;
+    return detection.Name.init(try row.bytes(column + 1)) catch error.InvalidEffect;
+}
+
+fn offset(base: i64, value: ?i64, unit: i64) Error!?i64 {
+    const amount = value orelse return null;
+    if (amount < 0) return error.InvalidEffect;
+    return std.math.add(i64, base, std.math.mul(i64, amount, unit) catch return error.InvalidEffect) catch error.InvalidEffect;
+}
+
+fn decodeScope(row: *store.Stmt, column: c_int) Error!?Scope {
+    const raw = try row.bytes(column);
+    if (raw.len == 0) return null;
+    return Scope.decode(raw) catch error.InvalidEffect;
+}
+
+fn decodeDigest(row: *store.Stmt, column: c_int) Error!?[32]u8 {
+    const raw = try row.bytes(column);
+    if (raw.len == 0) return null;
+    if (raw.len != 32) return error.InvalidEffect;
+    return raw[0..32].*;
+}
+
+fn decodePlacer(row: *store.Stmt, column: c_int) Error!struct { ?placement.PlacerKind, ?detection.Name } {
+    const raw = try row.optionalSigned(column) orelse return .{ null, null };
+    const kind = try decodeEnum(placement.PlacerKind, raw);
+    if (kind == .import_run) return .{ kind, null };
+    return .{ kind, detection.Name.init(try row.bytes(column + 1)) catch return error.InvalidEffect };
+}
+
+fn decodeRecord(row: *store.Stmt) Error!Record {
+    const origin = try decodeEnum(placement.Origin, try row.signed(3));
+    const placed_us = try row.signed(9);
+    if (placed_us < 0) return error.InvalidEffect;
+    const end = try decodeEnum(placement.EndReason, try row.signed(16));
+    const raw_strike = try row.signed(4);
+    // Why: A log-only record keeps no strike, so its stored 0 is valid only beside that end.
+    const strike: u8 = if (end == .log_only) (if (raw_strike == 0) 0 else return error.InvalidEffect) else try decodeStrike(raw_strike, origin);
+    const kind, const name = try decodePlacer(row, record_placer);
+    return .{
+        .id = try row.signed(1),
+        .state = .closed,
+        .pending = false,
+        .origin = origin,
+        .placer_kind = kind,
+        .placer = name,
+        .scope = try decodeScope(row, 2),
+        .entries = try row.signed(6),
+        .digest = try decodeDigest(row, 8),
+        .strike = strike,
+        .flags = try decodeFlags(try row.signed(5), true),
+        .uid = try row.optionalSigned(7),
+        .placed_us = placed_us,
+        .confirmed_us = try offset(placed_us, try row.optionalSigned(10), 1_000),
+        .deadline_us = try offset(placed_us, try row.optionalSigned(11), us_per_s),
+        .cut_from_us = try offset(placed_us, try row.optionalSigned(12), us_per_s),
+        .promoted_us = try offset(placed_us, try row.optionalSigned(13), us_per_s),
+        .ended_us = try offset(placed_us, try row.signed(14), us_per_s),
+        .removed_us = try offset(placed_us, try row.optionalSigned(15), us_per_s),
+        .end = end,
+        .seq = try row.signed(0),
+    };
+}
+
+// Does:  Decodes an open placement as a record; null for a loading edition, which is not a record yet.
+fn decodePlacement(row: *store.Stmt) Error!?Record {
+    const state = try decodeEnum(placement.State, try row.signed(1));
+    // Why: A retiring placement's end is decided and only its kernel removal is owed, so it shows as closed and pending.
+    const shown: RecordState = switch (state) {
+        .active => .active,
+        .retiring => .closed,
+        .standing_pending, .standing => .standing,
+        .loading => return null,
+    };
+    const origin = try decodeEnum(placement.Origin, try row.signed(2));
+    const placed_us = try row.signed(9);
+    if (placed_us < 0) return error.InvalidEffect;
+    const confirmed_us = try row.optionalSigned(12);
+    const kind, const name = try decodePlacer(row, placement_placer);
+    return .{
+        .id = try row.signed(0),
+        .state = shown,
+        .pending = switch (state) {
+            .active => confirmed_us == null,
+            .standing_pending, .retiring => true,
+            .standing, .loading => false,
+        },
+        .origin = origin,
+        .placer_kind = kind,
+        .placer = name,
+        .scope = try decodeScope(row, 3),
+        .entries = try row.signed(6),
+        .digest = try decodeDigest(row, 8),
+        .strike = try decodeStrike(try row.signed(4), origin),
+        .flags = try decodeFlags(try row.signed(5), false),
+        .uid = try row.optionalSigned(7),
+        .placed_us = placed_us,
+        .deadline_us = try row.optionalSigned(10),
+        .cut_from_us = try row.optionalSigned(11),
+        // Why: A standing record shows no confirmation of its own; its set's confirmation stands for it.
+        .confirmed_us = if (shown == .standing) null else confirmed_us,
+        .promoted_us = try row.optionalSigned(13),
+        .ended_us = if (state == .retiring) try row.signed(16) else null,
+        .removed_us = null,
+        .end = if (state == .retiring) try decodeEnum(placement.EndReason, try row.signed(17)) else null,
+        .seq = null,
+    };
+}

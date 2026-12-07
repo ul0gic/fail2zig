@@ -5,16 +5,17 @@
 
 const std = @import("std");
 const shared = @import("shared");
-const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const durable = @import("../store/store.zig");
 const audit = @import("../platform/audit.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
+const ban_scope = @import("../ban/scope.zig");
+const query_history = @import("query_history.zig");
+const ban_limits = @import("../ban/limits.zig");
 const source_repair = @import("../store/source_repair.zig");
 const ipc = @import("../net/ipc.zig");
 const daemon = @import("daemon.zig");
-const max_jails = daemon.max_jails;
 const Jail = daemon.Jail;
 const AdminReadback = enum { pending, uncertain, coherent };
 
@@ -37,11 +38,37 @@ pub fn Methods(comptime Coordinator: type) type {
         const monotonic = Coordinator.monotonic;
         const setJailPaused = Coordinator.setJailPaused;
         const stopRequested = Coordinator.stopRequested;
-        const wallClockEffect = Coordinator.wallClockEffect;
         pub const max_listed_bans = 256;
         const ignore_unban_wait_ms: u64 = 4000;
+        // Does:  Renders the records an unban ended and up to 8 that still cover its target, read right after its commit.
+        fn unbanRecordsJson(self: *Coordinator, target: ban_scope.Scope, now_us: i64, retired: u32) ![]u8 {
+            const released = try self.allocator.alloc(durable.Store.record_reads.Record, retired);
+            defer self.allocator.free(released);
+            // Why: The unban reply lists at most 8 of the placements that still cover its target, with remaining_total counting them all.
+            var remaining: [8]durable.Store.record_reads.Record = undefined;
+            const counts = try self.store.unbanRecords(target, now_us, released, &remaining);
+            var bytes: std.Io.Writer.Allocating = .init(self.allocator);
+            errdefer bytes.deinit();
+            var out: std.json.Stringify = .{ .writer = &bytes.writer };
+            try out.beginObject();
+            try out.objectField("released");
+            try out.beginArray();
+            for (released[0..counts.released]) |record| try query_history.writeRecord(&out, record, null, false);
+            try out.endArray();
+            try out.objectField("remaining");
+            try out.beginArray();
+            for (remaining[0..counts.remaining]) |record| try query_history.writeRecord(&out, record, null, false);
+            try out.endArray();
+            try out.endObject();
+            const object = try bytes.toOwnedSlice();
+            // Why: The reply splices these keys into its own object, so the braces of this one are dropped.
+            const keys = try self.allocator.dupe(u8, object[1 .. object.len - 1]);
+            self.allocator.free(object);
+            return keys;
+        }
         pub fn freeAdminRequest(self: *Coordinator, request: *AdminRequest) void {
             if (request.ignore) |ignore_state| self.allocator.destroy(ignore_state);
+            if (request.unban_records) |bytes| self.allocator.free(bytes);
             self.allocator.destroy(request);
         }
         pub fn adminWorkLocked(self: *Coordinator) ?struct { request: *AdminRequest, phase: AdminPhase } {
@@ -263,6 +290,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (view.outcome != .applied) return view;
                     setJailPaused(jail, !state.enabled or state.paused);
                     if (state.enabled) jail.disable_progress = null;
+                    // Why: A disable retired the jail's configured bans, so enabling it places its banip list again.
+                    if (kind == .group_enable) jail.banlist_pending = true;
                     self.mutex.lockUncancelable(shared.runtime.io());
                     jail.admin_paused = state.paused;
                     jail.admin_enabled = state.enabled;
@@ -270,85 +299,58 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.mutex.unlock(shared.runtime.io());
                     return view;
                 },
-                .ban, .unban => {
+                .ban => {
                     const jail = self.findJail(request.jailName()) orelse return self.adminDetail(
                         request,
                         (AdminOutcomeView{ .outcome = .absent, .kind = kind }).withReason("unknown jail", .{}),
                         null,
                     );
-                    if (kind == .ban and jail.retiring) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail retirement in progress; retry after completion", .{}), null);
-                    if (kind == .ban and !jail.admin_enabled) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail is disabled; enable it before adding a ban", .{}), null);
+                    if (jail.retiring) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail retirement in progress; retry after completion", .{}), null);
+                    if (!jail.admin_enabled) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail is disabled; enable it before adding a ban", .{}), null);
                     // Why: Enforcement is chosen per jail, so a log-only jail refuses a ban while another jail keeps the backend running.
-                    if (kind == .ban and !self.jailEnforces(jail)) return self.adminDetail(
+                    const manager = (if (self.jailEnforces(jail)) self.effects else null) orelse return self.adminDetail(
                         request,
                         (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("jail is log-only; manual bans require an enforcing backend", .{}),
                         null,
                     );
-                    const manager = self.effects orelse return self.adminDetail(
+                    const target = try banScope(self, request);
+                    const term_s: u32 = if (request.duration_s) |seconds| std.math.cast(u32, seconds) orelse return error.InvalidEffect else ban_limits.default_operator_term_s;
+                    noteIgnoredTarget(request, jail);
+                    self.store.banOperator(jail.name, target, term_s, request.peer_uid, now) catch |failure| switch (failure) {
+                        error.RetryCapacity => return self.adminDetail(
+                            request,
+                            base.withOutcome(.rejected).withReason("active ban limit reached: {d} active bans held; unban one or wait for one to end", .{ban_limits.active_cap}),
+                            null,
+                        ),
+                        else => return failure,
+                    };
+                    jail.manual_bans +|= 1;
+                    request.scope_key = try (try effect_runtime.kernelScope(target)).key(manager.installation);
+                    request.expect_absent = false;
+                    request.phase = .awaiting;
+                    request.deadline_ms = monotonic(self) + 2000;
+                    return base;
+                },
+                .unban => {
+                    const jail: ?[]const u8 = if (request.jail_len == 0) null else request.jailName();
+                    if (jail) |name| if (self.findJail(name) == null) return self.adminDetail(
                         request,
-                        (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("jail is log-only; manual bans require an enforcing backend", .{}),
+                        (AdminOutcomeView{ .outcome = .absent, .kind = kind }).withReason("unknown jail", .{}),
                         null,
                     );
-                    const canonical = try self.adminScope(request);
-                    const scope = try effect.Scope.exact(canonical);
-                    const key = try scope.key(manager.installation);
-                    const generation = try self.plannedGeneration(jail, .planned);
-                    const current = try self.store.currentOwner(key, jail.name);
-                    const origin = try self.store.originForScope(key, jail.name);
-                    const clock = effect.Clock{ .prepared_us = now, .context = self, .read = wallClockEffect };
-                    if (kind == .ban) {
-                        switch (ban_origin.manualOutcome(origin)) {
-                            .refuse_config => return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("{s}", .{ban_origin.refused_config_text}), null),
-                            .set_manual, .extend_as_manual => {},
-                        }
-                        const duration: @import("../effect/lease.zig").Duration = if (request.duration_s) |seconds| try @import("../effect/lease.zig").Duration.finiteSeconds(seconds) else jail.policy.duration;
-                        const lease = try duration.lease(now);
-                        noteIgnoredTarget(request, jail);
-                        _ = try self.store.setOwnerFromCanonical(
-                            .{
-                                .scope = canonical,
-                                .jail = jail.name,
-                                .generation = generation,
-                                .decision_id = durable.Store.adminDecisionId(request.request_id, request.expected_revision),
-                                .expected_revision = if (current) |owner| owner.revision else 0,
-                                .lease = lease,
-                                .decided_us = now,
-                                .origin = .manual,
-                            },
-                            clock,
-                        );
-                        jail.manual_bans +|= 1;
-                        request.expect_absent = false;
-                    } else {
-                        if (origin) |held| if (held.origin == .config) return self.adminDetail(
-                            request,
-                            (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("{s}", .{ban_origin.refused_config_text}),
-                            null,
-                        );
-                        const owner = current orelse return self.adminDetail(
-                            request,
-                            (AdminOutcomeView{ .outcome = .absent, .kind = kind }).withReason("no owner for this scope in the jail", .{}),
-                            null,
-                        );
-                        if (owner.lease == .absent) return self.adminDetail(request, (AdminOutcomeView{ .outcome = .absent, .kind = kind }).withReason("owner already released", .{}), null);
-                        _ = try self.store.transitionOwner(
-                            .{
-                                .scope = canonical,
-                                .jail = jail.name,
-                                .current_generation = owner.generation,
-                                .next_generation = owner.generation,
-                                .expected_owner_revision = owner.revision,
-                                .transition_id = request.request_id,
-                                .mode = .release,
-                                .occurred_us = now,
-                            },
-                            clock,
-                        );
-                        request.mutation_committed = true;
-                        if (request.prefix == null) _ = try self.store.releaseRetryDecision(jail.name, hostSubject(request.address.?), now);
-                        request.expect_absent = true;
-                    }
-                    request.scope_key = key;
+                    const target = try banScope(self, request);
+                    const unbanned = try self.store.unbanAddress(target, hostScope(request.address.?), jail, now);
+                    if (unbanned.refusal) |refusal| return self.adminDetail(request, switch (refusal) {
+                        .config_owned => base.withRefusal(.rejected, "config_owned").withReason("{s}", .{ban_origin.refused_config_text}),
+                        .standing_only => base.withRefusal(.rejected, "standing_only").withReason("standing: use release", .{}),
+                    }, null);
+                    if (unbanned.retired == 0) return self.adminDetail(request, base.withRefusal(.absent, "no_active_ban").withReason("no active ban", .{}), null);
+                    request.mutation_committed = true;
+                    request.strikes_cleared = unbanned.strikes_cleared;
+                    request.remaining_total = try self.store.coveringCount(target, now);
+                    request.unban_records = try unbanRecordsJson(self, target, now, unbanned.retired);
+                    if (self.effects) |manager| request.scope_key = try (try effect_runtime.kernelScope(target)).key(manager.installation);
+                    request.expect_absent = true;
                     request.phase = .awaiting;
                     request.deadline_ms = monotonic(self) + 2000;
                     return base;
@@ -357,19 +359,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .migration_rollback => return self.rollbackMigration(request, base, now),
                 .firewall_withdraw => unreachable,
                 .history_reset => {
-                    const address = request.address orelse return error.AdminAddressRequired;
-                    const subject = hostSubject(address);
-                    const scope: durable.HistoryResetScope = if (request.all) .overall else .{ .jail = request.jailName() };
-                    if (!request.all and self.findJail(request.jailName()) == null) return self.adminDetail(
-                        request,
-                        (AdminOutcomeView{ .outcome = .absent, .kind = kind }).withReason("unknown jail", .{}),
-                        null,
-                    );
-                    const expected = try self.store.historyResetRevision(scope, subject);
-                    _ = try self.store.resetHistory(
-                        .{ .scope = scope, .subject = subject, .expected_revision = expected, .intent_id = request.request_id },
-                        .{ .prepared_us = now, .context = self, .read = wallClockEffect },
-                    );
+                    request.strikes_cleared = try self.store.clearStrikes(hostScope(request.address orelse return error.AdminAddressRequired), now);
+                    request.mutation_committed = true;
                     return self.adminDetail(request, base, null);
                 },
             }
@@ -397,10 +388,24 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             return self.adminDetail(request, base.withReason("{s}", .{source_repair.headline(outcome)}), null);
         }
-        pub fn hostSubject(address: shared.IpAddress) detection.Subject {
+        // Does:  Returns the scope a ban request names, the address alone or its prefix's range, after today's scope refusals.
+        fn banScope(self: *Coordinator, request: *AdminRequest) !ban_scope.Scope {
+            _ = try self.adminScope(request);
+            const host = hostScope(request.address.?);
+            return if (request.prefix) |prefix| host.containing(prefix) else host;
+        }
+        fn hostScope(address: shared.IpAddress) ban_scope.Scope {
             return switch (address) {
-                .ipv4 => |v| .{ .v4 = @bitCast(std.mem.nativeToBig(u32, v)) },
-                .ipv6 => |v| .{ .v6 = @bitCast(std.mem.nativeToBig(u128, v)) },
+                .ipv4 => |value| blk: {
+                    var addr: [16]u8 = @splat(0);
+                    std.mem.writeInt(u32, addr[0..4], value, .big);
+                    break :blk .{ .set = .ipv4_host, .addr = addr, .prefix = 32 };
+                },
+                .ipv6 => |value| blk: {
+                    var addr: [16]u8 = undefined;
+                    std.mem.writeInt(u128, &addr, value, .big);
+                    break :blk .{ .set = .ipv6_host, .addr = addr, .prefix = 128 };
+                },
             };
         }
         pub fn noteIgnoredTarget(request: *AdminRequest, jail: *const Jail) void {
@@ -429,12 +434,10 @@ pub fn Methods(comptime Coordinator: type) type {
             const installed = before.installed orelse return base.withOutcome(.rejected).withReason("firewall readback failed: {s}; no rules removed", .{@errorName(before.cause.?)});
             const healthy = self.gate.snapshot().phase == .healthy and self.store_open and !self.store.reopen_required;
             if (healthy and !manager.stopping) {
-                var bindings: [max_jails]effect_runtime.Binding = undefined;
-                self.effectBindings(&bindings);
                 var settle: usize = 0;
                 while (settle < 64) : (settle += 1) {
                     if (manager.status.ready and manager.cached_epoch != null and manager.cached_epoch.? == self.store.effect_publication_epoch) break;
-                    switch (manager.runSlice(bindings[0..self.jails.len], .{}, null).outcome) {
+                    switch (manager.runSlice(.{}, null).outcome) {
                         .fatal => |err| return base.withOutcome(.rejected).withReason("firewall reconciliation failed: {s}; no rules removed", .{@errorName(err)}),
                         .progress, .wait, .idle, .stop => {},
                     }
@@ -518,10 +521,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 const progress = if (jail.disable_progress) |*value| value else continue;
                 if (progress.phase == .complete) continue;
                 if (progress.phase == .releasing) {
-                    const now = self.clock.wallUs();
-                    const page = self.store.releaseDisabledJailPage(jail.name, progress.request_id, progress.after, .{ .prepared_us = now, .context = self, .read = wallClockEffect }) catch |failure| {
+                    const page = self.store.retireDisabledJailPage(jail.name, progress.request_id, progress.after, self.clock.wallUs()) catch |failure| {
                         progress.cause = failure;
-                        if (failure == error.EffectReconciliationRequired) return;
                         self.gate.failed(failure, .{ .sqlite_code = self.store.last_error_code, .rollback_code = self.store.rollback_error_code, .reopen_required = self.store.reopen_required });
                         return failure;
                     };
@@ -643,27 +644,19 @@ pub fn Methods(comptime Coordinator: type) type {
                     view.outcome = .applied;
                     settled = true;
                 } else {
-                    const found = if (manager.findLive(request.scope_key)) |index| &manager.live[index] else null;
                     const now = self.clock.wallUs();
+                    const wanted = manager.wantedKey(request.scope_key, now);
                     if (request.expect_absent) {
-                        const owner = self.store.currentOwner(request.scope_key, request.jailName()) catch |failure| {
-                            recoverAdminStorageIfNeeded(self, failure);
-                            view = (view.withOutcome(.uncertain)).withReason("owner release could not be verified: {s}", .{@errorName(failure)});
-                            self.completeAdmin(request, self.adminDetail(request, view, request.pending_state));
-                            return;
-                        };
-                        if (owner == null or owner.?.lease == .absent) {
+                        if (manager.settledKey(request.scope_key)) {
                             view.outcome = .applied;
                             settled = true;
-                            if (found) |entry| if (entry.desired.live(now)) {
-                                view = view.withReason("jail owner released; another jail still bans this scope", .{});
-                            };
+                            if (wanted) view = view.withReason("unbanned; another ban still covers this address", .{});
                         }
-                    } else if (found) |entry| if (entry.status == .applied and entry.desired.live(now)) {
+                    } else if (manager.appliedKey(request.scope_key, now)) {
                         view.outcome = .applied;
                         view.enforced = true;
                         settled = true;
-                    };
+                    }
                 }
             }
             if (!settled and monotonic(self) < request.deadline_ms) return;
@@ -778,9 +771,12 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             if (kind == .ignore_add) if (request.duration_s) |seconds| if (seconds == 0 or seconds > shared.types.TimedEntry.max_duration_s)
                 return refuse(a, "invalid duration");
+            if (kind == .ban) if (request.duration_s) |seconds| {
+                if (seconds == 0) return refuse(a, "invalid duration");
+                if (seconds > shared.types.max_active_term_s) return refuse(a, "duration over 7 days: an active ban lasts at most 7 days; use a permanent ban");
+            };
             const needs_jail = switch (kind) {
-                .history_reset => !body.all,
-                .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw => false,
+                .unban, .history_reset, .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw => false,
                 else => true,
             };
             if (needs_jail and request.jail_len == 0) return refuse(a, "jail is required");
@@ -790,6 +786,15 @@ pub fn Methods(comptime Coordinator: type) type {
                 const max: u8 = if (address == .ipv4) 32 else 128;
                 const ignore_kind = kind == .ignore_add or kind == .ignore_remove;
                 if ((prefix == 0 and !ignore_kind) or prefix > max) return refuse(a, "invalid prefix");
+                if (kind == .ban or kind == .unban) {
+                    var text: [shared.types.IgnoreEntry.max_text_bytes]u8 = undefined;
+                    const printed = std.fmt.bufPrint(&text, "{f}/{d}", .{ address, prefix }) catch return refuse(a, "invalid address");
+                    _ = shared.types.IgnoreEntry.parseStrict(printed) catch |failure| return refuse(a, switch (failure) {
+                        error.HostBitsSet => "host bits set",
+                        error.InvalidPrefix => "invalid prefix",
+                        error.InvalidAddress => "invalid address",
+                    });
+                }
             }
             if (kind == .ignore_add or kind == .ignore_remove) {
                 var text: [shared.types.IgnoreEntry.max_text_bytes]u8 = undefined;
@@ -867,6 +872,11 @@ pub fn Methods(comptime Coordinator: type) type {
                     wrote_reason = true;
                 };
                 try w.writeAll("]");
+                if (final) if (view.refusal) |word| try w.print(",\"refusal\":\"{s}\"", .{word});
+                if (final and (kind == .unban or kind == .history_reset)) if (request.strikes_cleared) |cleared| try w.print(",\"strikes_cleared\":{}", .{cleared});
+                // Why: An unban reply that is not a refusal always names what still covers the target, an empty list included.
+                if (final and kind == .unban and view.outcome != .rejected and view.outcome != .absent)
+                    try w.print(",{s},\"remaining_total\":{d}", .{ request.unban_records orelse "\"released\":[],\"remaining\":[]", request.remaining_total });
                 if (final and kind == .ban and request.warning.len != 0) {
                     try w.writeAll(",\"warning\":");
                     try std.json.Stringify.encodeJsonString(request.warning.slice(), .{}, w);

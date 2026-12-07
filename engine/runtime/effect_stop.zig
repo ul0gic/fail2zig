@@ -5,10 +5,11 @@
 
 const std = @import("std");
 const firewall = @import("../firewall/inspection.zig");
-const Step = @import("effect_runtime.zig").Step;
-const transientReadback = @import("effect_runtime.zig").transientReadback;
-const transientCause = @import("effect_runtime.zig").transientCause;
-const propagateFirewall = @import("effect_runtime.zig").propagateFirewall;
+const runtime = @import("effect_runtime.zig");
+const Step = runtime.Step;
+const transientReadback = runtime.transientReadback;
+const transientCause = runtime.transientCause;
+const propagateFirewall = runtime.propagateFirewall;
 
 pub fn Methods(comptime Manager: type) type {
     return struct {
@@ -19,7 +20,7 @@ pub fn Methods(comptime Manager: type) type {
                 self.status.ready = false;
                 self.status.withdrawn = true;
                 self.last_readback_ns = null;
-                @memset(self.confirmed[0..self.count], false);
+                for (self.rows[0..self.count]) |*row| row.matched = false;
                 self.view_revision +%= 1;
             }
             return result;
@@ -57,11 +58,10 @@ pub fn Methods(comptime Manager: type) type {
                 var budget: usize = 0;
                 var next = self.stop_cursor;
                 while (next < self.count and batched < tokens.len) : (next += 1) {
-                    const entry = self.live[next];
-                    if (entry.desired == .absent) continue;
-                    const cost = try firewall.withdrawCost(entry.scope.canonical);
+                    const row = self.rows[next];
+                    const cost = try firewall.withdrawCost((try runtime.kernelScope(row.evidence.scope)).canonical);
                     if (batched != 0 and budget + cost > firewall.max_withdraw_messages) break;
-                    tokens[batched] = self.token(entry, .absent);
+                    tokens[batched] = try self.token(row, .ensure_absent);
                     batched += 1;
                     budget += cost;
                 }

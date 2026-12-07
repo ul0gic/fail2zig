@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Compares an independent file driver ledger with history and kernel state after seeded process deaths.
+# Does:  Compares an independent file driver ledger with active bans, closed records and kernel state after seeded process deaths.
 # Holds: The driver, writer lock, process signals and firewall reads belong to the campaign fixture.
 
 require "timeout"
@@ -17,7 +17,7 @@ Proof.run "CTL-007" do
       config = fixture.fetch(:config)
       retired_log = File.join(File.dirname(fixture.fetch(:live)), "retiring.log")
       File.write retired_log, ""
-      base = File.read(config).sub("maxretry = 1", "maxretry = 2").sub('bantime = "12s"', 'bantime = "15m"')
+      base = File.read(config).sub("maxretry = 1", "maxretry = 2")
       retiring = <<~TOML
         [jails.retiring]
         filter = "sshd"
@@ -86,18 +86,23 @@ Proof.run "CTL-007" do
         end
         all_known = ledger_gate.synchronize { ledger.keys }
         expected_present = expected - inactive
-        counts = Hash.new(0)
-        history.call.each do |item|
-          item_address = JSON.generate(item)[/"((?:192\.0\.2|198\.18\.[0-9]+)\.[0-9]+)"/, 1]
-          counts[item_address] += 1 if item_address
+        closed = open = nil
+        # Why: History pages closed records only, so each ban is counted once from the active list or from history, read between equal pages.
+        wait_until(10, "a list read between two equal history reads at #{phase}") do
+          closed = history.call
+          open = firewall_owners(fixture)
+          history.call == closed
         end
+        counts = Hash.new(0)
+        open.each { |peer| counts[peer] += 1 }
+        closed.each { |item| counts[item.fetch("entry")] += 1 }
         missing = expected.reject { |peer| counts[peer] == 1 }
         duplicates = counts.select { |_, count| count > 1 }
         unexpected = counts.keys - all_known
         orphaned = kernel - listed
         absent = listed - kernel
         record.call("#{phase} history", missing.empty? && duplicates.empty? && unexpected.empty?,
-                    "one event required=#{expected.length}; missing or repeated=#{missing.first(8).inspect}; " \
+                    "one ban required=#{expected.length}; missing or repeated=#{missing.first(8).inspect}; " \
                     "duplicate counts=#{duplicates.to_a.first(8).inspect}; unexpected=#{unexpected.first(8).inspect}")
         record.call("#{phase} ownership", orphaned.empty? && absent.empty?,
                     "orphan rules=#{orphaned.first(8).inspect}; missing rules=#{absent.first(8).inspect}")

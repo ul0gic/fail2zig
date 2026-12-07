@@ -50,7 +50,7 @@ pub const CliOptions = struct {
     foreground: bool = true,
 };
 
-pub const EntryMode = enum { daemon, operator, migrate, rule_test, repair_source, repair_effect_evidence, support_bundle };
+pub const EntryMode = enum { daemon, operator, migrate, rule_test, repair_source, support_bundle };
 
 const operator_words = [_][]const u8{ "status", "jails", "list", "ban", "unban", "reload", "version", "help", "completions", "config", "history", "jail", "firewall", "stats", "ignore", "diag" };
 const operator_globals = [_][]const u8{ "--socket", "--output", "--no-color", "--timeout" };
@@ -61,7 +61,6 @@ pub fn classifyEntry(args: []const []const u8) EntryMode {
     if (std.mem.eql(u8, first, "migrate")) return .migrate;
     if (std.mem.eql(u8, first, "rule-test")) return .rule_test;
     if (std.mem.eql(u8, first, "repair-source")) return .repair_source;
-    if (std.mem.eql(u8, first, "repair-effect-evidence")) return .repair_effect_evidence;
     if (std.mem.eql(u8, first, "support-bundle")) return .support_bundle;
     for (operator_words) |w| if (std.mem.eql(u8, first, w)) return .operator;
     if (first.len > 0 and first[0] != '-' and !std.mem.eql(u8, first, "daemon")) return .operator;
@@ -157,10 +156,13 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\  stats                     Retained enforcement statistics snapshot
         \\  jails                     Configured jails with source health (--details)
         \\  list                      Active bans (--jail, --origin detection|manual|config)
-        \\  ban <ip> --jail <name>    Manual ban (--duration, --scope net <cidr>, --force)
-        \\  unban <ip> --jail <name>  Manual unban
+        \\  ban <address|cidr>        Ban for 1 hour, or --duration up to 7 days (--jail <name> required)
+        \\  unban <address|cidr>      End an address's active bans and clear its strikes (--jail)
         \\  ignore add|remove|list    Per-jail exclusions; ignore add --for <duration> sets an expiry
-        \\  history [reset <ip>]      Confirmed ban history, or reset one address's history
+        \\  history                   Page through ended bans, newest first
+        \\  history reset <address>   Clear an address's strikes; its records are kept
+        \\  activity                  Bans placed per window, repeat offenders, promotion candidates
+        \\  export --out <path>       Write every ban record as JSON Lines
         \\  firewall show|withdraw    Inspect owned kernel protection, or remove it until restart
         \\  jail <action> <name>      enable, disable, pause or resume a jail
         \\  reload                    Apply supported configuration changes live
@@ -173,7 +175,6 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\  rule-test                 Evaluate a log, one line or the journal against a rule
         \\  migrate <sub>             Inspect, plan and carry out a fail2ban migration
         \\  repair-source             Acknowledge a truncated or replaced file source
-        \\  repair-effect-evidence    Inspect or repair invalid absence evidence offline
         \\  support-bundle            Write a redacted diagnostic bundle for a bug report
         \\
         \\GLOBALS (administration): --socket <path> --output table|json|plain --no-color --timeout <ms>
@@ -247,7 +248,6 @@ pub fn main(init: std.process.Init) !void {
         },
         .rule_test => std.process.exit(@import("cli/rule_test.zig").run(heap, rest[1..], stdout, stderr).code()),
         .repair_source => std.process.exit(@import("cli/repair_source.zig").run(heap, rest[1..], stdout, stderr).code()),
-        .repair_effect_evidence => std.process.exit(@import("cli/repair_effect_evidence.zig").run(heap, rest[1..], stdout, stderr).code()),
         .support_bundle => std.process.exit(@import("cli/support_bundle.zig").run(heap, rest[1..], version, stdout, stderr).code()),
         .daemon => {},
     }
@@ -288,6 +288,13 @@ pub fn main(init: std.process.Init) !void {
     cfg.retained_capacity = cfg_arena.queryCapacity();
 
     if (cfg.legacy_banaction_used) std.log.warn("config: banaction is deprecated; use defaults/jail enforce; global.firewall selects the backend", .{});
+    for (cfg.ignored) |setting| {
+        const section = shared.types.fmtEscapes(setting.section);
+        const key = shared.types.fmtEscapes(setting.key);
+        if (setting.entry) |entry| {
+            std.log.warn("config: {f}.{f}: '{f}' {s}", .{ section, key, shared.types.fmtEscapes(entry), setting.note orelse "" });
+        } else if (setting.note) |note| std.log.warn("config: {f}.{f} is ignored: {s}", .{ section, key, note }) else std.log.warn("config: {f}.{f} is ignored", .{ section, key });
+    }
 
     const is_validate_only = opts.action == .test_config or opts.action == .validate_config;
     var validation_diag: config_mod.ValidationDiagnostic = .{};

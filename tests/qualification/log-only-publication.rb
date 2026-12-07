@@ -14,7 +14,6 @@ Proof.run "log-only publication" do
     .sub("metrics_enabled = false", "metrics_enabled = true")
     .sub("maxretry = 1", "maxretry = 2")
     .sub("[jails.short]\n", "[jails.short]\nenforce = false\n")
-    .sub(%(bantime = "#{daemon.fetch(:short_seconds)}s"), 'bantime = "30s"')
   unit = daemon.fetch(:unit)
   require_success(daemon.fetch(:launch).call(unit), "start isolated qualification daemon")
   client = daemon.fetch(:client)

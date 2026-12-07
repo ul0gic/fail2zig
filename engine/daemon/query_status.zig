@@ -16,6 +16,7 @@ const metrics_mod = @import("../diag/metrics.zig");
 const http = @import("../net/http.zig");
 const health = @import("../platform/storage_health.zig");
 const daemon = @import("daemon.zig");
+const ban_limits = @import("../ban/limits.zig");
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
 const query_mod = @import("query.zig");
@@ -292,6 +293,18 @@ pub fn Methods(comptime Coordinator: type) type {
                 const pool = sample.occupancy;
                 writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit }) catch |raw| return sink.failure orelse raw;
             }
+            const retention_s, const now_us = retention: {
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
+                break :retention .{ self.live_cfg.global.history_retention, self.observationWall() orelse self.start_us };
+            };
+            const records_since_us: ?i64, const shed_through_us: ?i64 = if (self.history_reader) |*reader| .{ try reader.recordsSince(), try reader.shedThroughUs() } else .{ null, null };
+            const held_s = if (shed_through_us) |through| @min(retention_s, @as(u64, @intCast(@divFloor(@max(0, now_us -| through), std.time.us_per_s)))) else retention_s;
+            writer.writeAll(",\"active\":{\"held\":") catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(if (captured.pool.sample) |sample| @as(?u32, sample.occupancy.banned) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"cap\":{d}}},\"records\":{{\"retention_asked_s\":{d},\"retention_held_s\":{d},\"records_since_us\":", .{ ban_limits.active_cap, retention_s, held_s }) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(records_since_us, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.writeByte('}') catch |raw| return sink.failure orelse raw;
             writer.writeAll(",\"sources\":") catch |raw| return sink.failure orelse raw;
             renderSources(out, writer, captured.sources, captured.held) catch |raw| return sink.failure orelse raw;
             writer.print(",\"schema_version\":{d}}}", .{query_v1.schema_version}) catch |raw| return sink.failure orelse raw;

@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
 # Does:  Checks which configuration changes between runs start on the saved state and which are refused with RetryGenerationMismatch.
-# Holds: A refused start is followed by a start on the restored configuration, which still lists the decision made before the change.
+# Holds: A refused start is followed by a start on the restored configuration, which still holds the closed record of the earlier decision.
 
 require_relative "../contract"
 
 ATTACK = Array.new(3) { |n| "Failed password for root from 192.0.2.42 port #{n + 1} ssh2" }.freeze
 
 Contract.run do
-  decided = ->(fixture) { fixture.query("list").stdout.include?(%("192.0.2.42")) }
+  # Why: A log-only jail writes a closed record ending log_only and no ban, so the decision is in history and never in list.
+  decided = lambda do |fixture|
+    fixture.query("history").json.fetch("items").any? { |item| item["entry"] == "192.0.2.42" && item["end"] == "log_only" }
+  end
 
   run_attack = lambda do |fixture|
     fixture.start { |status| status.fetch("unhealthy_sources").zero? }
@@ -36,7 +39,7 @@ Contract.run do
     [ok, "jails #{jails.inspect}; earlier decision #{kept ? "kept" : "missing"}"]
   end
 
-  [["bantime", "bantime = 60", "bantime = 120"], ["maxretry", "maxretry = 3", "maxretry = 2"]].each do |key, saved, changed|
+  [["maxretry", "maxretry = 3", "maxretry = 2"]].each do |key, saved, changed|
     test "a #{key} changed while stopped is refused with RetryGenerationMismatch and the restored file starts on the same state" do |fixture|
       fixture.configure(jails: fixture.file_jail("maxretry = 3\nbantime = 60"))
       run_attack.call(fixture)

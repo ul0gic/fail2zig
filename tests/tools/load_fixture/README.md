@@ -1,67 +1,25 @@
 # State fixture generator
 
-`fixture.zig` builds daemon state files through the production Store APIs, for
-scale scenarios and their verifiers. It links engine code, so it is development
-tooling, not a black-box test, and it never ships.
+`fixture.zig` builds schema-30 daemon state files through the production Store
+methods, for scale scenarios and their verifiers. It links engine code, so it is
+development tooling, not a black-box test, and it never ships.
 
 ```bash
 zig build build-load-fixture -Doptimize=ReleaseFast --prefix .zig-cache/load-fixture-bin
 ```
 
-The shapes `churn`, `hot`, `pinned`, `reuse` and `oracle-cases` build a state
-from nothing, one record per transaction. `attach` appends bans to an existing
-daemon state; see below. Every shape also takes `profile=1` (per-statement
-SQLite time, VM steps and full-scan steps on stderr ranked by elapsed time, both
-connections, with a `capacity counts` section for the unfiltered
-`SELECT count(*) FROM <table>;` checks, and `sqlite_api`
-prepare/step/finalize/exec calls and nanoseconds in the manifest), `audit=skip`
-(no end-of-run audit, which scans every table and takes minutes at 65k) and
-`cache_kib=N` (a harness-only `PRAGMA cache_size` for measuring the page-cache
-lever).
+Each shape writes `fail2zig.sqlite` and `manifest.json` into a new directory,
+created owner-only, and refuses to overwrite either file.
 
-## Appending bans with `attach`
+| Shape | Arguments | What it writes |
+|-------|-----------|----------------|
+| `active` | `count=N [jail=NAME sync=full\|off]` | `N` confirmed strike-1 detection bans of one jail (default `sshd`), 1-hour deadlines from now, addresses sequential in 198.19.0.0/16 (`N` at most 65,536); the manifest gives the rows written and the bytes per ban |
+| `records` | `count=N\|fill=1 age=DURATION [step_ms=N match=BYTES jail=NAME sync=full\|off]` | `N` closed strike-1 records ending `step_ms` apart (default 1,000) from `age` ago, each with `match` bytes of matched text (at most the store's matched-text limit), addresses sequential in 10.0.0.0/8; `fill=1` writes until the next frame would be held at the capacity line |
+
+`sync=off` turns off synchronous writes on the generator's connection only; it
+speeds construction and says nothing about durability or timing.
 
 ```bash
-f2z-load-fixture attach <state-dir> jail=portsentry,portsentry-2 count=5000 sync=off
+f2z-load-fixture active .zig-cache/active-1000 count=1000
+f2z-load-fixture records .zig-cache/records-1000 count=1000 age=100d
 ```
-
-`attach` appends `count` live bans to `fail2zig.sqlite` in `state-dir` so the
-daemon starts on it as its own. Run it with the daemon stopped, as the
-state's owner, on a directory that is not group- or world-writable. It
-writes `fixture-attach.json` beside the state and refuses to overwrite one.
-
-| Part | What `attach` does |
-|------|--------------------|
-| Writes | Group-commit frames of the Store's 64 records (`beginBatch`, `openBatchRecord`, `reserveReceiptStep`, `closeBatchRecord`, `commitBatch`), then one `settleInstalled` readback per frame; one sampled record per frame must have both action targets confirmed |
-| Refusal | The refused record is dropped, the records before it are committed and settled, `first_refusal` and `attach.attempted`/`committed` are recorded, and the run stops with the state kept as evidence |
-| History | The saved history consumer is restored as the daemon restores it (a base without one is a harness failure); with `normalize=1` (default) the base backlog is consumed first (`attach.history.base_backlog`), and the consumer and retention run after every frame; `normalize=0` leaves the appended backlog declared in `attach.history.backlog` |
-| Recurrence | Not processed: every subject is fresh |
-| Clock | Starts at the larger of wall time and the persisted receipt and admission floors, advances 1 µs per record and re-syncs to wall time at each frame; a floor above wall time sets `attach.clock.future_dated` and is never lowered |
-| Jails | `jail=` takes up to 16 distinct existing jails; bans go round-robin under each jail's own generation, decoded policy (`bantime_s` is ignored) and pipeline checkpoint, and occurrences number after the records already present for the fixture source, so `attach` can run repeatedly on one state |
-| Addresses | Sequential in 198.19.0.0/16 from `address_start=` (default 0; `address_start + count` at most 65,536), disjoint from the 198.18.0.0/16 addresses the acceptance rigs generate |
-| Timing | `build_mode` records the generator's optimization mode; `timing_ns` covers open, restore, base_catchup, append, final_normalize, close and audit; `attach.chunks` samples elapsed time and page-cache hits and misses every 1,024 bans and at the end |
-| Publication | With `normalize=1`, `attach.publication.failures` names every failed check: refusal, harness failure, future-dated clock, `kept_existing`, history head not at the consumer checkpoint, pending receipts, live (`lease_kind<>0`) `native_effects` or `effect_owners` growth other than `count` (spent-scope pruning removes only spent rows), any action target not confirmed. Any failure, a refusal or a harness failure exits 1 |
-
-### Measured build times
-
-Dev host, rootless, ReleaseFast, `sync=off`:
-
-| Build | Time | Before |
-|-------|------|--------|
-| 5,000 bans, one jail, history at the head, retention run each chunk | 19.5 s | 27.1 s, with no history work |
-| 20,000 bans, one jail | 85.4 s | 108.8 s |
-| 5,000 bans over 16 jails | 21.4 s | — |
-| Daemon restart to ready, one-jail 5k state | 19 s | — |
-| Daemon restart to ready, 16-jail 5k state (5,016 active bans) | 34 s | — |
-
-Of a 5k build, 12.0 s is SQL preparation inside the Store (120 prepares per
-ban) and 0.35 s the capacity counts; the fixture cannot reduce either.
-
-### Constraints
-
-- Restart a state under the exact source configuration (jail `logpath`s) of
-  the base it came from. If you relocate a state and rewrite the logpaths, the
-  daemon refuses it with `RetryGenerationMismatch`.
-- With `normalize=1`, retention runs with the fixture's `retention_s` and
-  `max_matches`. Their defaults equal the daemon's; pass the base daemon's
-  configured values when they differ.
