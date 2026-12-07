@@ -11,9 +11,10 @@ const Installation = @import("inspection.zig").Installation;
 const Limits = @import("inspection.zig").Limits;
 const ScopedRuleMetadata = @import("inspection.zig").ScopedRuleMetadata;
 const Snapshot = @import("inspection.zig").Snapshot;
-const subjectAddress = @import("inspection.zig").subjectAddress;
+const rule_scope = @import("scope.zig");
 const entryLess = @import("inspection_entries.zig").entryLess;
 const entryScope = @import("inspection_entries.zig").entryScope;
+const standing_mod = @import("standing.zig");
 
 pub const Builder = struct {
     allocator: mem.Allocator,
@@ -21,6 +22,8 @@ pub const Builder = struct {
     limits: Limits,
     entries: std.array_list.Managed(Entry),
     present: bool = false,
+    standing: standing_mod.Structure = .absent,
+    standing_seen: u32 = 0,
     transient_bytes: usize = 0,
     topology: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
     pub fn init(a: mem.Allocator, i: Installation, limits: Limits) Builder {
@@ -43,7 +46,7 @@ pub const Builder = struct {
     }
     pub fn structureDigest(self: *const Builder) [32]u8 {
         var structure = self.topology;
-        structure.update(&.{@intFromBool(self.present)});
+        structure.update(&.{ @intFromBool(self.present), @backingInt(self.standing) });
         var digest: [32]u8 = undefined;
         structure.final(&digest);
         return digest;
@@ -57,19 +60,20 @@ pub const Builder = struct {
                 self.entries.items[index - 1],
                 e,
             )) return if (e.scope == null and self.entries.items[index - 1].scope == null) error.DumpInterrupted else error.UnknownState;
-            const scope_bytes = entryScope(e).encode() catch return error.UnknownState;
-            self.topology.update(&scope_bytes);
+            self.topology.update(&rule_scope.encode(entryScope(e)));
             self.topology.update(&.{ @intFromBool(e.remaining_ms != null), @intFromBool(e.deadline_us != null), @intFromBool(e.effect_id != null), @intFromBool(e.partial) });
             if (e.deadline_us) |deadline| self.topology.update(mem.asBytes(&deadline));
             if (e.effect_id) |identity| self.topology.update(&identity);
         }
-        self.topology.update(&.{@intFromBool(self.present)});
+        self.topology.update(&.{ @intFromBool(self.present), @backingInt(self.standing) });
         var fingerprint: [32]u8 = undefined;
         self.topology.final(&fingerprint);
         return .{
             .allocator = self.allocator,
             .installation = self.installation,
             .state = if (self.present) .owned else .absent,
+            .standing = self.standing,
+            .standing_seen = self.standing_seen,
             .entries = try self.entries.toOwnedSlice(),
             .fingerprint = fingerprint,
             .observed_start_ns = start,
@@ -80,10 +84,8 @@ pub const Builder = struct {
 
 pub const ScopedGroup = struct {
     effect_id: [32]u8,
-    scope: @import("inspection.zig").CanonicalScope,
+    scope: @import("../ban/scope.zig").Scope,
     deadline_us: ?i64,
-    count: u8,
-    parts: u32,
     partial: bool,
     bucket_head: u32,
     next: u32,
@@ -104,18 +106,16 @@ fn rebuildGroupIndex(groups: *std.array_list.Managed(ScopedGroup)) void {
     }
 }
 
+// Holds: A second rule carrying a group's effect id marks the group partial, and one with another scope fails as ForeignState.
 pub fn collectScopedGroup(groups: *std.array_list.Managed(ScopedGroup), metadata: ScopedRuleMetadata, limits: Limits) Error!void {
-    if (metadata.part >= 32) return error.ForeignState;
-    const bit = @as(u32, 1) << @intCast(metadata.part);
     const hash = std.hash.Wyhash.hash(0, &metadata.effect_id);
     if (groups.items.len != 0) {
         var link = groups.allocatedSlice()[groupBucket(hash, groups.capacity)].bucket_head;
         while (link != 0) {
             const group = &groups.items[link - 1];
             if (mem.eql(u8, &group.effect_id, &metadata.effect_id)) {
-                if (!std.meta.eql(group.scope, metadata.scope) or group.count != metadata.count) return error.ForeignState;
-                if (group.deadline_us != metadata.deadline_us or group.parts & bit != 0) group.partial = true;
-                group.parts |= bit;
+                if (!std.meta.eql(group.scope, metadata.scope)) return error.ForeignState;
+                group.partial = true;
                 return;
             }
             link = group.next;
@@ -136,8 +136,6 @@ pub fn collectScopedGroup(groups: *std.array_list.Managed(ScopedGroup), metadata
         .effect_id = metadata.effect_id,
         .scope = metadata.scope,
         .deadline_us = metadata.deadline_us,
-        .count = metadata.count,
-        .parts = bit,
         .partial = false,
         .bucket_head = slots[index].bucket_head,
         .next = head.*,
@@ -147,13 +145,12 @@ pub fn collectScopedGroup(groups: *std.array_list.Managed(ScopedGroup), metadata
 
 pub fn finishScopedGroups(builder: *Builder, groups: []const ScopedGroup) Error!void {
     for (groups) |group| {
-        const wanted = (@as(u32, 1) << @intCast(group.count)) - 1;
         try builder.add(.{
-            .address = subjectAddress(group.scope.subject),
+            .address = group.scope.address(),
             .scope = group.scope,
             .deadline_us = group.deadline_us,
             .effect_id = group.effect_id,
-            .partial = group.partial or group.parts != wanted,
+            .partial = group.partial,
         });
     }
 }

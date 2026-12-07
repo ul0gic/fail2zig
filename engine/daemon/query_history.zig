@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Renders the record reads (history, records, activity, offenders, candidates) and the continuity page from the read-only store.
+// Does:  Renders the record reads (history, records, activity, offenders, candidates, lookup, standing) and the continuity page.
 // Holds: Every cursor these reads hand out is decoded and range-checked before use, and a malformed one is refused as BadCursor.
 
 const std = @import("std");
@@ -145,6 +145,71 @@ pub fn Methods(comptime Coordinator: type) type {
                     try out.objectField("next_cursor");
                     if (page.next) |next| try out.write(try encodeCursor(&buffer, tag, &.{ next.part, next.pos })) else try out.write(null);
                 },
+                .lookup => {
+                    const host = reads.Scope.fromEntry(shared.types.IgnoreEntry.parse(query.address orelse return error.BadCursor) catch return error.BadCursor);
+                    const records = try arena.alloc(Record, limits.lookup_placements);
+                    const found = try reader.lookup(host, now_us, records);
+                    var entry: [48]u8 = undefined;
+                    try out.objectField("address");
+                    try out.write(try entryText(host, &entry));
+                    try out.objectField("state");
+                    try out.write(@tagName(found.state));
+                    try out.objectField("strike");
+                    try out.beginObject();
+                    try out.objectField("count");
+                    try out.write(found.strike);
+                    try out.objectField("window_ends_us");
+                    try out.write(found.window_ends_us);
+                    try out.endObject();
+                    try out.objectField("ignored");
+                    if (self.globalIgnored(host)) |source| {
+                        try out.beginObject();
+                        try out.objectField("source");
+                        try out.write(if (source == .self) "self" else "config");
+                        try out.endObject();
+                    } else try out.write(null);
+                    try out.objectField("placements");
+                    try out.beginArray();
+                    for (records[0..found.count]) |record| try writeRecord(out, record, null, false);
+                    try out.endArray();
+                    try out.objectField("placements_total");
+                    try out.write(found.total);
+                },
+                .standing => {
+                    var after: i64 = 0;
+                    if (query.cursor) |text| {
+                        var numbers: [1]i64 = undefined;
+                        try decodeCursor(text, 'S', &numbers);
+                        if (numbers[0] < 0) return error.BadCursor;
+                        after = numbers[0];
+                    }
+                    const origin: ?placement.Origin = if (query.origin) |word| switch (word) {
+                        .detection => .detection,
+                        .manual => .operator,
+                        .config => .config,
+                        .import => .import,
+                        .list => .list,
+                    } else null;
+                    const records = try arena.alloc(Record, query.limit);
+                    const page = try reader.standingPage(origin, after, records);
+                    const entries, const ceiling = held: {
+                        self.mutex.lockUncancelable(shared.runtime.io());
+                        defer self.mutex.unlock(shared.runtime.io());
+                        break :held .{ self.published_pool.standing_entries, self.live_cfg.global.standing_ceiling };
+                    };
+                    try out.objectField("entries");
+                    try out.write(entries);
+                    try out.objectField("ceiling");
+                    try out.write(ceiling);
+                    try out.objectField("sets");
+                    try query_v1.writeStandingSets(out, self.standingView());
+                    try out.objectField("items");
+                    try out.beginArray();
+                    for (records[0..page.count]) |record| try writeRecord(out, record, null, false);
+                    try out.endArray();
+                    try out.objectField("next_cursor");
+                    if (page.next) |id| try out.write(try encodeCursor(&buffer, 'S', &.{id})) else try out.write(null);
+                },
                 else => return error.BadCursor,
             }
         }
@@ -185,7 +250,8 @@ pub fn writeRecord(out: *query_v1.JsonStream, record: Record, match: ?[]const u8
     try out.objectField("term_s");
     try out.write(if (record.deadline_us) |deadline| @divFloor(deadline - record.placed_us, 1_000_000) else null);
     try out.objectField("permanent");
-    try out.write(record.deadline_us == null);
+    // Why: A promoted ban keeps the deadline of the active ban it was, yet is permanent from its promotion on.
+    try out.write(record.deadline_us == null or record.flags.promoted_by_operator);
     try out.objectField("placed_us");
     try out.write(record.placed_us);
     try out.objectField("confirmed_us");
@@ -193,7 +259,16 @@ pub fn writeRecord(out: *query_v1.JsonStream, record: Record, match: ?[]const u8
     try out.objectField("deadline_us");
     try out.write(record.deadline_us);
     try out.objectField("set");
-    try out.write(null);
+    if (record.set) |set| {
+        try out.beginObject();
+        try out.objectField("name");
+        try out.write(if (set.name) |name| @tagName(name) else null);
+        try out.objectField("confirmed");
+        try out.write(set.confirmed);
+        try out.objectField("confirmed_us");
+        try out.write(set.confirmed_us);
+        try out.endObject();
+    } else try out.write(null);
     try out.objectField("promoted");
     if (record.flags.promoted_by_operator) {
         try out.beginObject();

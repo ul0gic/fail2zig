@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a custom-rule jail never acts on the host's own addresses, including one assigned after start and picked up by reload.
-# Holds: The daemon and its addresses live in a network namespace the proof creates and deletes, so the host's network is untouched.
+# Does:  Proves the host's own addresses, one assigned after start and reloaded included, are never acted on or dropped by standing.
+# Holds: The daemons and their addresses live in network namespaces the proof creates and deletes, so the host's network is untouched.
 
 require "json"
 require "securerandom"
@@ -110,5 +110,37 @@ Proof.run "CTL-090" do
     read_three_more.call later_host
     count = decisions.call
     [count == 1, "decisions=#{count} after three failures from #{later_host}"]
+  end
+
+  daemon = firewall_fixture("nftables", name: "self-standing")
+  own = "192.0.2.1"
+  added = "192.0.2.2"
+  outside = "192.0.2.30"
+  network = traffic_peer(daemon, hosts: ["#{own}/24"], peers: ["#{outside}/24"])
+  local = ->(source) { network.fetch(:local).call(source, own) }
+  require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start the host-address standing fixture")
+  place_standing(daemon, "192.0.2.0/24", outside)
+
+  holds "accepted: under a permanent range covering the host, the host's own address connects and looks up as ignored by self" do
+    seen = local.call(own)
+    ignored = standing_lookup(daemon, own)["ignored"]
+    [seen == "open" && ignored == { "source" => "self" }, "#{own} #{seen}; ignored #{ignored.inspect}"]
+  end
+
+  holds "refused: under the same range a peer that is not the host's connects" do
+    seen = network.fetch(:reach).call(outside, own)
+    [seen == "blocked", "#{outside} #{seen}"]
+  end
+
+  holds "accepted: an address assigned after start connects within 60 s of an accepted reload's reply" do
+    require_success(command("ip", "-n", daemon.fetch(:unit_prefix), "address", "add", "#{added}/24", "dev", "f2z-host", "nodad"), "assign #{added}")
+    before = local.call(added)
+    require_success(daemon.fetch(:client).call("reload"), "reload after the new host address")
+    replied = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    wait_until(60, "#{added} let through after the reload") { local.call(added) == "open" }
+    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - replied
+    ignored = standing_lookup(daemon, added)["ignored"]
+    [took <= 60 && ignored == { "source" => "self" },
+     format("%s %s before the reload, open %.1f s after the reply (target 5 s); ignored %s", added, before, took, ignored.inspect)]
   end
 end

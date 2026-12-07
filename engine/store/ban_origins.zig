@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Places a jail's timed banip entries as config placements, and retires a jail's active placements when it is removed or disabled.
+// Does:  Places a jail's timed banip entries as config placements, and retires a jail's placements when it is removed or disabled.
 // Holds: An unexpired listed entry has one config placement ending at its first-applied deadline, cut to the longest an active ban lasts.
 
 const std = @import("std");
@@ -26,8 +26,8 @@ pub const BanListChange = struct {
     pending: u32 = 0,
 };
 
-// Does:  How far a page of a jail's retirement got: the last placement id read, the placements it retired, and whether none is left.
-pub const JailPlacementPage = struct { after: i64, retired: u16 = 0, done: bool };
+// Does:  How far a page of a jail's retirement got: the last placement id read, what it retired, config standing too, and whether done.
+pub const JailPlacementPage = struct { after: i64, retired: u16 = 0, done: bool, standing_retired: u32 = 0 };
 
 const Listed = struct { scope: Scope, index: usize };
 
@@ -187,7 +187,7 @@ pub fn Methods(comptime Store: type) type {
             return .{ .after = if (count == 0) after else held[count - 1].id, .retired = @intCast(count), .done = count < max_rows };
         }
 
-        // Does:  Retires one page of a disabled jail's active placements, while the disable that asked for it is still the jail's state.
+        // Does:  Retires one page of a disabled jail's active, then config standing placements, while its disable is the jail's state.
         pub fn retireDisabledJailPage(self: *Store, jail: []const u8, request_id: [32]u8, after: i64, now_us: i64) Error!JailPlacementPage {
             _ = detection.Name.init(jail) catch return error.InvalidEffect;
             if (std.mem.allEqual(u8, &request_id, 0)) return error.InvalidAdminRequest;
@@ -195,7 +195,12 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             var state: Store.JailAdminState = undefined;
             if (!try self.jailAdminState(jail, &state) or state.enabled or !std.mem.eql(u8, &state.request_id, &request_id)) return error.StaleAdminRevision;
-            const page = try retireJailPlacementsTx(self, jail, .jail_disabled, after, 64, now_us);
+            var page = try retireJailPlacementsTx(self, jail, .jail_disabled, after, 64, now_us);
+            if (page.done) {
+                const room: u8 = @intCast(64 - page.retired);
+                page.standing_retired = try self.retireJailConfigStandingTx(jail, .jail_disabled, room, now_us);
+                page.done = page.standing_retired < room;
+            }
             try self.commitEffectTransaction(page.retired != 0);
             return page;
         }

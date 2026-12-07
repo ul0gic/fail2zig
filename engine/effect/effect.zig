@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Defines a firewall effect: its installation, scope, lease, status and owner records, and the hashes that identify them.
-// Holds: A whole-host all-port scope keys under the v1 domain over its 24-byte form; any other scope keys under v2 over its canonical form.
+// Holds: A host scope keys under the v1 domain over its 24-byte form and a range under the v2 domain over its 92-byte rule form.
 
 const std = @import("std");
 const shared = @import("shared");
 const detection = @import("../detect/detection_record.zig");
-const canonical_scope = @import("../firewall/scope.zig");
+const ban_scope = @import("../ban/scope.zig");
+const rule_scope = @import("../firewall/scope.zig");
 const native_lease = @import("lease.zig");
 const ban_limits = @import("../ban/limits.zig");
 pub const Origin = @import("shared").types.Origin;
@@ -51,69 +52,40 @@ pub const Installation = struct {
 pub const NamespaceAdmission = struct { selector: []const u8, disposition: enum { verified_absent, verified_owned } };
 
 pub const Scope = struct {
-    canonical: canonical_scope.Scope,
+    canonical: ban_scope.Scope,
     pub const encoded_bytes = 24;
-    pub const canonical_encoded_bytes = canonical_scope.encoded_bytes;
-    pub fn host(subject: detection.Subject) Error!Scope {
-        subject.validate() catch return error.InvalidEffect;
-        if (subject.unenforceable()) return error.InvalidEffect;
-        const address: @import("shared").IpAddress = switch (subject) {
-            .v4 => |value| .{ .ipv4 = std.mem.readInt(u32, &value, .big) },
-            .v6 => |value| .{ .ipv6 = std.mem.readInt(u128, &value, .big) },
-        };
-        return .{ .canonical = .{ .subject = canonical_scope.Subject.host(address) } };
-    }
-    pub fn exact(value: canonical_scope.Scope) Error!Scope {
-        value.validate() catch return error.InvalidEffect;
+    pub fn exact(value: ban_scope.Scope) Error!Scope {
+        if (!value.valid()) return error.InvalidEffect;
         return .{ .canonical = value };
     }
     pub fn validate(self: Scope) Error!void {
-        self.canonical.validate() catch return error.InvalidEffect;
-        if (self.canonical.subject.kind == .host) {
-            const subject: detection.Subject = switch (self.canonical.subject.family) {
-                .v4 => .{ .v4 = self.canonical.subject.address[0..4].* },
-                .v6 => .{ .v6 = self.canonical.subject.address },
-            };
-            subject.validate() catch return error.InvalidEffect;
-            if (subject.unenforceable()) return error.InvalidEffect;
-        }
+        if (!self.canonical.valid()) return error.InvalidEffect;
+        if (self.canonical.range()) return;
+        const subject: detection.Subject = if (self.canonical.ipv4()) .{ .v4 = self.canonical.addr[0..4].* } else .{ .v6 = self.canonical.addr };
+        subject.validate() catch return error.InvalidEffect;
+        if (subject.unenforceable()) return error.InvalidEffect;
     }
     pub fn encode(self: Scope) Error![encoded_bytes]u8 {
         try self.validate();
-        if (self.canonical.subject.kind != .host or !self.canonical.protocols.isAll() or !self.canonical.ports.isAll())
-            return error.EffectScopeNotRealized;
+        if (self.canonical.range()) return error.EffectScopeNotRealized;
         var bytes = @as([encoded_bytes]u8, @splat(0));
         bytes[0] = 1;
-        bytes[1] = @backingInt(self.canonical.subject.family);
-        bytes[2] = self.canonical.subject.prefix;
+        bytes[1] = if (self.canonical.ipv4()) 4 else 6;
+        bytes[2] = self.canonical.prefix;
         bytes[4] = 1;
         bytes[5] = 1;
-        @memcpy(bytes[8..24], &self.canonical.subject.address);
+        @memcpy(bytes[8..24], &self.canonical.addr);
         return bytes;
-    }
-    pub fn encodeCanonical(self: Scope) Error![canonical_encoded_bytes]u8 {
-        try self.validate();
-        return self.canonical.encode() catch return error.InvalidEffect;
-    }
-    pub fn decode(bytes: []const u8) Error!Scope {
-        if (bytes.len != encoded_bytes) return error.InvalidEffect;
-        const family = std.enums.fromInt(canonical_scope.Family, bytes[1]) orelse return error.InvalidEffect;
-        const address: @import("shared").IpAddress = switch (family) {
-            .v4 => .{ .ipv4 = std.mem.readInt(u32, bytes[8..12], .big) },
-            .v6 => .{ .ipv6 = std.mem.readInt(u128, bytes[8..24], .big) },
-        };
-        const result = Scope{ .canonical = .{ .subject = canonical_scope.Subject.host(address) } };
-        if (!std.mem.eql(u8, bytes, &try result.encode())) return error.InvalidEffect;
-        return result;
     }
     // Holds: The domain strings and encodings hashed here are stored in scope keys; changing either stops stored keys recomputing equal.
     pub fn key(self: Scope, installation: Installation) Error!Hash {
         try installation.validate();
-        if (self.canonical.subject.kind == .host and self.canonical.protocols.isAll() and self.canonical.ports.isAll()) {
+        if (!self.canonical.range()) {
             const wire = try self.encode();
             return hashParts("fail2zig-native-physical-effect-v1", &.{ &installation.id, &.{@backingInt(installation.backend)}, &wire });
         }
-        const wire = try self.encodeCanonical();
+        try self.validate();
+        const wire = rule_scope.encode(self.canonical);
         return hashParts("fail2zig-native-physical-effect-v2", &.{ &installation.id, &.{@backingInt(installation.backend)}, &wire });
     }
 };

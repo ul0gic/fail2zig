@@ -4,13 +4,13 @@
 // Holds: A staged owner becomes a placement only through the run's own placer, and rollback retires only that placer's placements.
 
 const std = @import("std");
-const shared = @import("shared");
 const ban_scope = @import("../ban/scope.zig");
 const placement = @import("../ban/placement.zig");
 const limits = @import("../ban/limits.zig");
-const canonical_scope_mod = @import("../firewall/scope.zig");
+const rule_scope = @import("../firewall/scope.zig");
 const Error = @import("store.zig").Error;
 const budget = @import("budget.zig");
+const ban_records = @import("ban_records.zig");
 
 pub fn Methods(comptime Store: type) type {
     return struct {
@@ -181,7 +181,7 @@ pub fn Methods(comptime Store: type) type {
 
         pub const StagedOwnerRow = struct { jail: []const u8, scope: [canonical_scope_bytes]u8, lease_kind: u8, deadline_us: ?i64, source_event_us: i64, source_row: u64 };
         pub const StagedHistoryRow = struct { jail: []const u8, scope: [canonical_scope_bytes]u8, event_kind: u8, event_us: i64, bancount: i64, source_row: u64 };
-        pub const canonical_scope_bytes = 92;
+        pub const canonical_scope_bytes = rule_scope.encoded_bytes;
 
         pub fn stageMigrationRows(self: *Store, run_id: [32]u8, owners: []const StagedOwnerRow, history: []const StagedHistoryRow) Error!void {
             if (owners.len > 200_000 or history.len > 200_000) return error.InvalidMigrationRow;
@@ -247,13 +247,20 @@ pub fn Methods(comptime Store: type) type {
         // Does:  Asks the destination whether its policy for a jail excludes a scope, and why; null means the owner may become live.
         pub const MigrationExclusion = struct {
             context: *anyopaque,
-            reason: *const fn (context: *anyopaque, jail: []const u8, scope: canonical_scope_mod.Scope) ?[]const u8,
+            reason: *const fn (context: *anyopaque, jail: []const u8, scope: ban_scope.Scope) ?[]const u8,
         };
-        // Does:  What an activation did; permanent counts the eligible permanent bans that refused it whole, with nothing written.
-        pub const Activation = struct { activated: u64, excluded: u64, permanent: u64 = 0 };
-        // Does:  Makes each eligible staged owner an active placement of origin import placed by the run, after the jail's exclusions.
-        // Holds: One transaction; a permanent ban or a pass of the active cap refuses it whole, and a term past the longest is cut.
-        pub fn activateStagedOwners(self: *Store, run_id: [32]u8, jails: []const []const u8, exclusion: MigrationExclusion, now: i64) Error!Activation {
+        // Does:  Whether this start holds standing sets, and the standing ceiling an activation's permanent bans are counted against.
+        pub const StandingRoom = struct { available: bool, ceiling: u64 };
+        // Does:  Why an activation wrote nothing: its eligible permanent bans need standing that is unavailable, or pass the ceiling.
+        pub const StandingRefusal = union(enum) {
+            unavailable: u64,
+            ceiling: struct { held: i64, ceiling: u64, needed: u64 },
+        };
+        // Does:  What an activation did: placements made, of them standing ones, owners excluded, or the refusal that wrote nothing.
+        pub const Activation = struct { activated: u64, excluded: u64, standing: u64 = 0, refusal: ?StandingRefusal = null };
+        // Does:  Makes each eligible staged owner a placement of origin import placed by the run: standing when permanent, else active.
+        // Holds: One transaction; exclusions apply first, then standing and the active cap are counted, and a refusal rolls it all back.
+        pub fn activateStagedOwners(self: *Store, run_id: [32]u8, jails: []const []const u8, exclusion: MigrationExclusion, room: StandingRoom, now: i64) Error!Activation {
             try self.beginClassWrite(.intake);
             errdefer self.rollback();
             if (self.schema_version < 23) return error.MigrationStorageRequired;
@@ -301,18 +308,19 @@ pub fn Methods(comptime Store: type) type {
             const placer = try self.placerId(.import_run, &runName(run_id));
             var activated: u64 = 0;
             var excluded: u64 = 0;
-            var permanent: u64 = 0;
             var skips = ExclusionRecord{};
             const ledger = self.schema_version >= @import("store.zig").load_repair_schema;
             const Placing = struct { scope: ban_scope.Scope, deadline_us: i64 };
             var placing = std.ArrayListUnmanaged(Placing).empty;
             defer placing.deinit(self.allocator);
+            var standing = std.ArrayListUnmanaged(ban_scope.Scope).empty;
+            defer standing.deinit(self.allocator);
             for (held.items) |item| {
-                const scope = canonical_scope_mod.Scope.decode(&item.scope) catch return error.InvalidMigrationRow;
                 const ban = try stagedScope(&item.scope);
                 // Why: With the activation ledger a rerun skips rows already activated, so it cannot reinstate a ban since retired.
                 if (ledger and !try recordMigrationActivationTx(self, run_id, item.seq, now)) {
-                    if (try runPlacementLive(self, placer, ban, now)) activated += 1;
+                    const live = if (item.lease_kind == 2) try runStandingState(self, placer, ban) != null else try runPlacementLive(self, placer, ban, now);
+                    if (live) activated += 1;
                     continue;
                 }
                 if (item.lease_kind != 2 and (item.deadline_us orelse return error.InvalidMigrationRow) <= now) continue;
@@ -320,21 +328,42 @@ pub fn Methods(comptime Store: type) type {
                 for (jails) |candidate| {
                     if (std.mem.eql(u8, candidate, jail)) break;
                 } else return error.MigrationJailUnknown;
-                if (exclusion.reason(exclusion.context, jail, scope)) |reason| {
+                if (exclusion.reason(exclusion.context, jail, ban)) |reason| {
                     try excludeStagedOwnerTx(self, run_id, item.seq, ledger);
-                    skips.add(jail, scope.subject, reason);
+                    skips.add(jail, ban, reason);
                     excluded += 1;
                     continue;
                 }
                 if (item.lease_kind == 2) {
-                    permanent += 1;
+                    try standing.append(self.allocator, ban);
                     continue;
                 }
                 try placing.append(self.allocator, .{ .scope = ban, .deadline_us = item.deadline_us orelse return error.InvalidMigrationRow });
             }
+            std.mem.sort(ban_scope.Scope, standing.items, {}, struct {
+                fn less(_: void, a: ban_scope.Scope, b: ban_scope.Scope) bool {
+                    return encodedOrder(a, b) == .lt;
+                }
+            }.less);
+            var permanent: usize = 0;
+            for (standing.items) |item| {
+                if (permanent != 0 and encodedOrder(standing.items[permanent - 1], item) == .eq) continue;
+                standing.items[permanent] = item;
+                permanent += 1;
+            }
             if (permanent != 0) {
-                self.rollback();
-                return .{ .activated = 0, .excluded = excluded, .permanent = permanent };
+                const entries = self.currentBanCounts().standing;
+                if (entries < 0) return error.InvalidEffect;
+                const refusal: ?StandingRefusal = if (!room.available)
+                    .{ .unavailable = permanent }
+                else if (@as(u64, @intCast(entries)) + permanent > room.ceiling)
+                    .{ .ceiling = .{ .held = entries, .ceiling = room.ceiling, .needed = permanent } }
+                else
+                    null;
+                if (refusal) |value| {
+                    self.rollback();
+                    return .{ .activated = 0, .excluded = excluded, .refusal = value };
+                }
             }
             // Why: Two staged bans of one scope from different jails are the same placement of the run, kept at the later deadline.
             std.mem.sort(Placing, placing.items, {}, struct {
@@ -363,10 +392,12 @@ pub fn Methods(comptime Store: type) type {
                 }, now);
                 activated += 1;
             }
+            for (standing.items[0..permanent]) |scope| _ = try self.placeStanding(.{ .origin = .import, .placer = placer, .scope = scope }, now);
+            activated += permanent;
             if (excluded != 0) try recordExclusionsTx(self, run_id, skips.text());
             try self.fault(.before_migration_activation_commit);
             try self.commitEffectTransaction(distinct != 0);
-            return .{ .activated = activated, .excluded = excluded };
+            return .{ .activated = activated, .excluded = excluded, .standing = permanent };
         }
 
         // Does:  The placer name of an import run: its 32-byte id in lowercase hex.
@@ -397,6 +428,20 @@ pub fn Methods(comptime Store: type) type {
             const live = try row.row();
             try row.reset();
             return live;
+        }
+
+        // Does:  Returns the state of the run's standing placement on exactly the scope: pending, in force, or null with none.
+        fn runStandingState(self: *Store, placer: i64, scope: ban_scope.Scope) Error!?placement.State {
+            var encoded: [18]u8 = undefined;
+            var row = try self.statement("SELECT max(p.state) FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND p.placer=?2 AND p.origin=5 AND p.state IN (2,3);");
+            defer row.deinit();
+            try row.blob(1, scope.encode(&encoded));
+            try row.int(2, placer);
+            if (!try row.row()) return error.DatabaseFailure;
+            const state = try row.optionalSigned(0);
+            try row.reset();
+            const value = state orelse return null;
+            return if (value == @backingInt(placement.State.standing)) .standing else .standing_pending;
         }
 
         // Does:  Ends an excluded staged owner: its staged and ledger rows go, so no later step can make it live or release it.
@@ -438,17 +483,13 @@ pub fn Methods(comptime Store: type) type {
             const exclusion_detail_bytes = 4096;
             const reserve = 32;
 
-            fn add(self: *ExclusionRecord, jail: []const u8, subject: canonical_scope_mod.Subject, reason: []const u8) void {
-                const width: u8 = if (subject.family == .v4) 32 else 128;
-                const address: shared.IpAddress = switch (subject.family) {
-                    .v4 => .{ .ipv4 = std.mem.readInt(u32, subject.address[0..4], .big) },
-                    .v6 => .{ .ipv6 = std.mem.readInt(u128, &subject.address, .big) },
-                };
+            fn add(self: *ExclusionRecord, jail: []const u8, scope: ban_scope.Scope, reason: []const u8) void {
+                const address = scope.address();
                 const room = self.bytes[self.len .. self.bytes.len - reserve];
-                const line = (if (subject.prefix == width)
+                const line = (if (!scope.range())
                     std.fmt.bufPrint(room, "excluded\t{s}\t{f}\t{s}\n", .{ jail, address, reason })
                 else
-                    std.fmt.bufPrint(room, "excluded\t{s}\t{f}/{d}\t{s}\n", .{ jail, address, subject.prefix, reason })) catch {
+                    std.fmt.bufPrint(room, "excluded\t{s}\t{f}/{d}\t{s}\n", .{ jail, address, scope.prefix, reason })) catch {
                     self.omitted += 1;
                     return;
                 };
@@ -498,26 +539,7 @@ pub fn Methods(comptime Store: type) type {
         }
         // Does:  Reads a staged row's 92-byte scope as the ban scope it names; one narrowed by protocol, port or interface is refused.
         fn stagedScope(bytes: *const [canonical_scope_bytes]u8) Error!ban_scope.Scope {
-            const scope = canonical_scope_mod.Scope.decode(bytes) catch return error.InvalidMigrationRow;
-            const whole = (canonical_scope_mod.Scope{ .subject = scope.subject }).encode() catch return error.InvalidMigrationRow;
-            if (!std.mem.eql(u8, &whole, bytes)) return error.InvalidMigrationRow;
-            const v4 = scope.subject.family == .v4;
-            const set: ban_scope.SetKind = switch (scope.subject.kind) {
-                .host => if (v4) .ipv4_host else .ipv6_host,
-                .network => if (v4) .ipv4_range else .ipv6_range,
-            };
-            return .{ .set = set, .addr = scope.subject.address, .prefix = scope.subject.prefix };
-        }
-
-        // Does:  Writes a ban scope in the 92-byte encoding of a staged row, the form a delta and the staged table compare in.
-        fn stagedBytes(scope: ban_scope.Scope) Error![canonical_scope_bytes]u8 {
-            const v4 = scope.set == .ipv4_host or scope.set == .ipv4_range;
-            const address: shared.IpAddress = if (v4) .{ .ipv4 = std.mem.readInt(u32, scope.addr[0..4], .big) } else .{ .ipv6 = std.mem.readInt(u128, &scope.addr, .big) };
-            const subject = switch (scope.set) {
-                .ipv4_host, .ipv6_host => canonical_scope_mod.Subject.host(address),
-                .ipv4_range, .ipv6_range => canonical_scope_mod.Subject.network(address, scope.prefix) catch return error.InvalidEffect,
-            };
-            return (canonical_scope_mod.Scope{ .subject = subject }).encode() catch error.InvalidEffect;
+            return rule_scope.decode(bytes) catch error.InvalidMigrationRow;
         }
 
         fn encodedOrder(a: ban_scope.Scope, b: ban_scope.Scope) std.math.Order {
@@ -601,7 +623,8 @@ pub fn Methods(comptime Store: type) type {
                     const ban = ban_scope.Scope.decode(try owners.bytes(0)) catch return error.InvalidEffect;
                     if (last) |previous| if (encodedOrder(previous, ban) == .eq) continue;
                     last = ban;
-                    const scope_bytes = try stagedBytes(ban);
+                    // Why: A staged row holds the 92-byte form, so a live ban is compared with the staged table in that form.
+                    const scope_bytes = rule_scope.encode(ban);
                     try unstaged.blob(1, &run_id);
                     try unstaged.text(2, jail);
                     try unstaged.blob(3, &scope_bytes);
@@ -659,7 +682,7 @@ pub fn Methods(comptime Store: type) type {
             }
             try self.commitTransaction();
         }
-        // Does:  Retires the run's active placements as an import rollback, a page of 64 a commit, then marks the run's placer retired.
+        // Does:  Retires the run's active, then standing, placements as an import rollback, a page of 64 a commit, then retires its placer.
         // Holds: Only placements the run placed are retired; every other claim on the same scopes stays.
         pub fn retireMigrationPlacements(self: *Store, run_id: [32]u8, now_us: i64) Error!u64 {
             if (self.schema_version < 23) return error.MigrationStorageRequired;
@@ -684,16 +707,79 @@ pub fn Methods(comptime Store: type) type {
                 }
                 for (held[0..count]) |item| try self.retireActive(item.id, item.scope, .import_rollback, now_us);
                 retired += count;
-                if (count < held.len) {
+                try self.commitEffectTransaction(count != 0);
+                if (count < held.len) break;
+            }
+            var after: i64 = 0;
+            while (true) {
+                try self.beginWrite();
+                errdefer self.rollback();
+                const page = try retireRunStandingPageTx(self, run_id, placer, after, now_us);
+                retired += page.retired;
+                after = page.after;
+                if (page.done) {
                     var row = try self.statement("UPDATE placer SET retired_us=?2 WHERE id=?1 AND retired_us IS NULL;");
                     defer row.deinit();
                     try row.int(1, placer);
                     try row.int(2, now_us);
                     try row.done();
                 }
-                try self.commitEffectTransaction(count != 0);
-                if (count < held.len) return retired;
+                try self.commitTransaction();
+                if (page.done) return retired;
             }
+        }
+
+        // Does:  Retires the run's standing placements on one page of 64 of its staged permanent bans after the sequence number.
+        // Holds: Runs inside the caller's write transaction; each range family a retired placement left gets one wanted_gen raise.
+        fn retireRunStandingPageTx(self: *Store, run_id: [32]u8, placer: i64, after: i64, now_us: i64) Error!struct { after: i64, retired: u64, done: bool } {
+            const page_rows = 64;
+            var scopes: [page_rows]ban_scope.Scope = undefined;
+            var count: usize = 0;
+            var last = after;
+            {
+                // Why: Standing placements are outside placement_work, so the run's are found by membership from its staged permanent bans.
+                var staged = try self.statement("SELECT seq,scope FROM migration_staged_owners WHERE run_id=?1 AND lease_kind=2 AND seq>?2 ORDER BY seq LIMIT ?3;");
+                defer staged.deinit();
+                try staged.blob(1, &run_id);
+                try staged.int(2, after);
+                try staged.int(3, page_rows);
+                while (try staged.row()) {
+                    last = try staged.signed(0);
+                    scopes[count] = try stagedScope(&try effectBlob(&staged, 1, canonical_scope_bytes));
+                    count += 1;
+                }
+            }
+            var retired: u64 = 0;
+            var ranges: [2]bool = .{ false, false };
+            for (scopes[0..count]) |scope| {
+                var encoded: [18]u8 = undefined;
+                var row = try self.statement("UPDATE placement SET state=5,ended_us=?3,end_reason=?4 WHERE id IN (SELECT placement FROM membership WHERE scope=?1) " ++
+                    "AND origin=5 AND placer=?2 AND state=?5 AND scope IS NOT NULL RETURNING id;");
+                defer row.deinit();
+                var changed: u64 = 0;
+                var pending: u64 = 0;
+                // Why: RETURNING reports a row as the update left it, so each old state is updated on its own to count the pending ones.
+                for ([_]placement.State{ .standing_pending, .standing }) |state| {
+                    try row.blob(1, scope.encode(&encoded));
+                    try row.int(2, placer);
+                    try row.int(3, now_us);
+                    try row.int(4, @backingInt(placement.EndReason.import_rollback));
+                    try row.int(5, @backingInt(state));
+                    while (try row.row()) {
+                        changed += 1;
+                        if (state == .standing_pending) pending += 1;
+                    }
+                    try row.reset();
+                }
+                self.ban_delta.addSingles(scope, -@as(i64, @intCast(changed)), -@as(i64, @intCast(pending)));
+                retired += changed;
+                if (changed != 0) if (ban_records.rangeSet(scope)) |set| {
+                    ranges[@intFromBool(set == .ranges6)] = true;
+                };
+            }
+            if (ranges[0]) try self.raiseWantedGen(.ranges4);
+            if (ranges[1]) try self.raiseWantedGen(.ranges6);
+            return .{ .after = last, .retired = retired, .done = count < page_rows };
         }
 
         // Does:  Counts the run's placements that are not yet records: active ones and retiring ones whose removal is unconfirmed.
@@ -752,26 +838,33 @@ pub fn Methods(comptime Store: type) type {
             return try row.row();
         }
 
-        // Does:  Counts the staged bans still due and lists the scopes of those the run holds live, one per staged row.
-        pub fn migrationActivatedScopes(self: *Store, run_id: [32]u8, now_us: i64, output: []ban_scope.Scope) Error!struct { expected: u64, found: usize } {
+        // Does:  What the run holds of its staged bans still due: active scopes listed, standing ones counted and those of them in force.
+        pub const ActivatedScopes = struct { expected: u64, found: usize, standing: u64 = 0, published: u64 = 0 };
+        // Does:  Counts the staged bans still due, lists the scopes the run holds live in active, and counts its standing placements.
+        pub fn migrationActivatedScopes(self: *Store, run_id: [32]u8, now_us: i64, output: []ban_scope.Scope) Error!ActivatedScopes {
             if (self.schema_version < 23) return error.MigrationStorageRequired;
             const placer = try runPlacer(self, run_id);
-            var expected: u64 = 0;
-            var found: usize = 0;
-            var staged = try self.statement("SELECT scope FROM migration_staged_owners WHERE run_id=?1 AND (lease_kind=2 OR deadline_us>?2) ORDER BY seq;");
+            var report = ActivatedScopes{ .expected = 0, .found = 0 };
+            var staged = try self.statement("SELECT scope,lease_kind FROM migration_staged_owners WHERE run_id=?1 AND (lease_kind=2 OR deadline_us>?2) ORDER BY seq;");
             defer staged.deinit();
             try staged.blob(1, &run_id);
             try staged.int(2, now_us);
             while (try staged.row()) {
-                expected += 1;
+                report.expected += 1;
                 const ban = try stagedScope(&try effectBlob(&staged, 0, canonical_scope_bytes));
                 const id = placer orelse continue;
+                if (try staged.signed(1) == 2) {
+                    const state = try runStandingState(self, id, ban) orelse continue;
+                    report.standing += 1;
+                    report.published += @intFromBool(state == .standing);
+                    continue;
+                }
                 if (!try runPlacementLive(self, id, ban, now_us)) continue;
-                if (found == output.len) return error.EffectCapacity;
-                output[found] = ban;
-                found += 1;
+                if (report.found == output.len) return error.EffectCapacity;
+                output[report.found] = ban;
+                report.found += 1;
             }
-            return .{ .expected = expected, .found = found };
+            return report;
         }
     };
 }

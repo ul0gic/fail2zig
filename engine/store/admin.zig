@@ -204,6 +204,9 @@ pub fn Methods(comptime Store: type) type {
             ignore_remove,
             repair_source,
             firewall_withdraw,
+            ban_permanent = 15,
+            promote = 16,
+            release = 17,
         };
         pub const AdminOutcome = enum(u8) { applied = 1, rejected, absent, partial, uncertain };
         pub const admin_request_retention = 4096;

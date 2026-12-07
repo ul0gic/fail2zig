@@ -11,7 +11,11 @@ const durable = @import("../store/store.zig");
 const audit = @import("../platform/audit.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
 const ban_scope = @import("../ban/scope.zig");
+const ban_placement = @import("../ban/placement.zig");
 const query_history = @import("query_history.zig");
+const query_status = @import("query_status.zig");
+const build_options = @import("build_options");
+const diag_mod = @import("../diag/diag.zig");
 const ban_limits = @import("../ban/limits.zig");
 const source_repair = @import("../store/source_repair.zig");
 const ipc = @import("../net/ipc.zig");
@@ -40,31 +44,46 @@ pub fn Methods(comptime Coordinator: type) type {
         const stopRequested = Coordinator.stopRequested;
         pub const max_listed_bans = 256;
         const ignore_unban_wait_ms: u64 = 4000;
-        // Does:  Renders the records an unban ended and up to 8 that still cover its target, read right after its commit.
-        fn unbanRecordsJson(self: *Coordinator, target: ban_scope.Scope, now_us: i64, retired: u32) ![]u8 {
+        // Does:  Renders the records an unban or a release ended and up to 8 that still cover its target, read right after its commit.
+        fn unbanRecordsJson(self: *Coordinator, target: ban_scope.Scope, reason: ban_placement.EndReason, now_us: i64, retired: u32) ![]u8 {
             const released = try self.allocator.alloc(durable.Store.record_reads.Record, retired);
             defer self.allocator.free(released);
-            // Why: The unban reply lists at most 8 of the placements that still cover its target, with remaining_total counting them all.
+            // Why: The reply lists at most 8 of the placements that still cover its target, with remaining_total counting them all.
             var remaining: [8]durable.Store.record_reads.Record = undefined;
-            const counts = try self.store.unbanRecords(target, now_us, released, &remaining);
+            const counts = try self.store.unbanRecords(target, reason, now_us, released, &remaining);
             var bytes: std.Io.Writer.Allocating = .init(self.allocator);
             errdefer bytes.deinit();
             var out: std.json.Stringify = .{ .writer = &bytes.writer };
             try out.beginObject();
-            try out.objectField("released");
+            try out.objectField(if (retired == 0) "covering" else "released");
             try out.beginArray();
             for (released[0..counts.released]) |record| try query_history.writeRecord(&out, record, null, false);
+            if (retired == 0) for (remaining[0..counts.remaining]) |record| try query_history.writeRecord(&out, record, null, false);
             try out.endArray();
-            try out.objectField("remaining");
-            try out.beginArray();
-            for (remaining[0..counts.remaining]) |record| try query_history.writeRecord(&out, record, null, false);
-            try out.endArray();
+            if (retired != 0) {
+                try out.objectField("remaining");
+                try out.beginArray();
+                for (remaining[0..counts.remaining]) |record| try query_history.writeRecord(&out, record, null, false);
+                try out.endArray();
+            }
             try out.endObject();
-            const object = try bytes.toOwnedSlice();
+            return spliceKeys(self, try bytes.toOwnedSlice());
+        }
+        // Does:  Renders a standing placement as the reply's record key; null when the placement is gone.
+        fn placementRecordJson(self: *Coordinator, id: i64) ![]u8 {
+            var bytes: std.Io.Writer.Allocating = .init(self.allocator);
+            errdefer bytes.deinit();
+            var out: std.json.Stringify = .{ .writer = &bytes.writer };
+            try out.beginObject();
+            try out.objectField("record");
+            if (try self.store.placementRecord(id)) |record| try query_history.writeRecord(&out, record, null, false) else try out.write(null);
+            try out.endObject();
+            return spliceKeys(self, try bytes.toOwnedSlice());
+        }
+        fn spliceKeys(self: *Coordinator, object: []u8) ![]u8 {
+            defer self.allocator.free(object);
             // Why: The reply splices these keys into its own object, so the braces of this one are dropped.
-            const keys = try self.allocator.dupe(u8, object[1 .. object.len - 1]);
-            self.allocator.free(object);
-            return keys;
+            return self.allocator.dupe(u8, object[1 .. object.len - 1]);
         }
         pub fn freeAdminRequest(self: *Coordinator, request: *AdminRequest) void {
             if (request.ignore) |ignore_state| self.allocator.destroy(ignore_state);
@@ -125,15 +144,15 @@ pub fn Methods(comptime Coordinator: type) type {
             if (!self.store.reopen_required and self.store.rollback_error_code == null and self.store.api.get_autocommit(self.store.db) != 0) return;
             self.gate.failed(failure, .{ .sqlite_code = self.store.last_error_code, .rollback_code = self.store.rollback_error_code, .reopen_required = true });
         }
-        pub fn adminScope(self: *Coordinator, request: *AdminRequest) !@import("../firewall/scope.zig").Scope {
-            const address = request.address orelse return error.AdminAddressRequired;
-            const canonical = @import("../firewall/scope.zig");
-            const subject = if (request.prefix) |prefix| blk: {
-                const manager = self.effects orelse return error.AdminEnforcementRequired;
-                if (manager.installation.backend == .iptables) return error.AdminNetworkScopeUnsupported;
-                break :blk try canonical.Subject.network(address, prefix);
-            } else canonical.Subject.host(address);
-            return .{ .subject = subject };
+        pub fn adminScope(self: *Coordinator, request: *AdminRequest) !ban_scope.Scope {
+            const host = hostScope(request.address orelse return error.AdminAddressRequired);
+            const prefix = request.prefix orelse return host;
+            const manager = self.effects orelse return error.AdminEnforcementRequired;
+            if (manager.installation.backend == .iptables) return error.AdminNetworkScopeUnsupported;
+            if (prefix > host.prefix) return error.InvalidSubject;
+            const scope = host.containing(prefix);
+            if (!std.mem.eql(u8, &scope.addr, &host.addr)) return error.NonCanonicalNetwork;
+            return scope;
         }
         pub fn executeAdmin(self: *Coordinator, request: *AdminRequest) void {
             const was_clean = self.storeClean();
@@ -348,9 +367,79 @@ pub fn Methods(comptime Coordinator: type) type {
                     request.mutation_committed = true;
                     request.strikes_cleared = unbanned.strikes_cleared;
                     request.remaining_total = try self.store.coveringCount(target, now);
-                    request.unban_records = try unbanRecordsJson(self, target, now, unbanned.retired);
+                    request.unban_records = try unbanRecordsJson(self, target, .unban, now, unbanned.retired);
                     if (self.effects) |manager| request.scope_key = try (try effect_runtime.kernelScope(target)).key(manager.installation);
                     request.expect_absent = true;
+                    request.phase = .awaiting;
+                    request.deadline_ms = monotonic(self) + 2000;
+                    return base;
+                },
+                .ban_permanent, .promote => {
+                    const ipset_missing = query_status.standingUnavailableCause(self.startup_standing, self.startup_backend) != null;
+                    const unavailable = base.withRefusal(.rejected, "standing_unavailable").withReason("standing unavailable: {s}", .{
+                        if (ipset_missing) "ipset is not installed" else "no enforcement backend holds rules",
+                    });
+                    const manager = self.effects orelse return self.adminDetail(request, unavailable, null);
+                    if (!manager.inspector.standing_available) return self.adminDetail(request, unavailable, null);
+                    const target = try standingScope(request);
+                    const ceiling = standingCeiling(self);
+                    const placed = if (kind == .ban_permanent) try self.store.banPermanent(target, request.peer_uid, ceiling, now) else switch (try self.store.promote(target, request.peer_uid, ceiling, now)) {
+                        .done => |done| done,
+                        .refused => |refusal| return self.adminDetail(request, switch (refusal) {
+                            .no_active_ban => base.withRefusal(.absent, "no_active_ban").withReason("no active ban", .{}),
+                            .config_owned => base.withRefusal(.rejected, "config_owned").withReason("{s}", .{ban_origin.refused_config_text}),
+                        }, null),
+                    };
+                    noteStandingEntries(self, ceiling);
+                    switch (placed) {
+                        .ceiling => |held| {
+                            request.ceiling = .{ .held = held, .ceiling = ceiling };
+                            return self.adminDetail(request, base.withRefusal(.rejected, "ceiling").withReason(
+                                "standing ceiling reached: {d} of {d} entries; raise standing_ceiling",
+                                .{ held, ceiling },
+                            ), null);
+                        },
+                        .unchanged => |id| {
+                            noteGlobalIgnored(self, request, target);
+                            request.changed = false;
+                            request.unban_records = try placementRecordJson(self, id);
+                            var view = base;
+                            view.enforced = try self.store.standingPublished(id);
+                            return self.adminDetail(request, view, null);
+                        },
+                        .placed => |id| {
+                            if (comptime build_options.diag) if (kind == .promote) diag_mod.stopPoint(.promote_claimed);
+                            noteGlobalIgnored(self, request, target);
+                            request.mutation_committed = true;
+                            request.changed = true;
+                            request.standing = .{ .publish = id };
+                            manager.standing_publish = 0;
+                            request.phase = .awaiting;
+                            request.deadline_ms = monotonic(self) + 2000;
+                            return base;
+                        },
+                    }
+                },
+                .release => {
+                    const target = try standingScope(request);
+                    const released = try self.store.releaseStanding(target, hostScope(request.address.?), now);
+                    if (released.refusal) |refusal| switch (refusal) {
+                        .config_owned => return self.adminDetail(request, base.withRefusal(.rejected, "config_owned").withReason("{s}", .{ban_origin.refused_config_text}), null),
+                        .no_standing_entry => {
+                            request.unban_records = try unbanRecordsJson(self, target, .release, now, 0);
+                            return self.adminDetail(request, base.withRefusal(.absent, "no_standing_entry").withReason("no standing entry", .{}), null);
+                        },
+                    };
+                    request.mutation_committed = true;
+                    noteStandingEntries(self, standingCeiling(self));
+                    request.strikes_cleared = released.strikes_cleared;
+                    request.remaining_total = try self.store.coveringCount(target, now);
+                    request.unban_records = try unbanRecordsJson(self, target, .release, now, released.retired);
+                    if (self.effects) |manager| if (manager.inspector.standing_available) {
+                        manager.standing_retire = 0;
+                        request.standing = .{ .retire = target };
+                    };
+                    if (request.standing == null) try closeRetiredStanding(self, now);
                     request.phase = .awaiting;
                     request.deadline_ms = monotonic(self) + 2000;
                     return base;
@@ -387,6 +476,42 @@ pub fn Methods(comptime Coordinator: type) type {
                 );
             }
             return self.adminDetail(request, base.withReason("{s}", .{source_repair.headline(outcome)}), null);
+        }
+        // Does:  Closes the retired standing singles of a daemon that holds no standing sets: log-only, or with standing unavailable.
+        // Holds: Every page closes with no kernel call and records no removal, since no standing set of this start held them.
+        fn closeRetiredStanding(self: *Coordinator, now_us: i64) !void {
+            var items: [64]durable.Store.standing_work.Single = undefined;
+            var after: ?i64 = 0;
+            while (after) |cursor| {
+                const page = try self.store.standingRetirePage(cursor, &items);
+                for (items[0..page.kept]) |*item| item.delete = false;
+                if (page.kept != 0) try self.store.closeStandingNow(items[0..page.kept], now_us);
+                after = page.next;
+            }
+        }
+        // Does:  Puts the global ignore list's warning on a standing request whose target it covers: recorded, accepted while ignored.
+        fn noteGlobalIgnored(self: *Coordinator, request: *AdminRequest, target: ban_scope.Scope) void {
+            const source = self.globalIgnored(target) orelse return;
+            var text: [64]u8 = undefined;
+            const written = std.fmt.bufPrint(
+                &request.warning.bytes,
+                "{s} is on the ignore list ({s})",
+                .{ formatAdminTarget(request, &text), ignoreSourceText(source).? },
+            ) catch request.warning.bytes[0..0];
+            request.warning.len = @intCast(written.len);
+        }
+        fn standingCeiling(self: *Coordinator) u64 {
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
+            return self.live_cfg.global.standing_ceiling;
+        }
+        fn noteStandingEntries(self: *Coordinator, ceiling: u64) void {
+            if (comptime build_options.diag) diag_mod.limit(.standing_entries, std.math.cast(u64, self.store.currentBanCounts().standing) orelse 0, ceiling);
+        }
+        // Does:  Returns the scope a standing request names, the address alone or its prefix's range, which any standing backend holds.
+        fn standingScope(request: *const AdminRequest) !ban_scope.Scope {
+            const host = hostScope(request.address orelse return error.AdminAddressRequired);
+            return if (request.prefix) |prefix| host.containing(prefix) else host;
         }
         // Does:  Returns the scope a ban request names, the address alone or its prefix's range, after today's scope refusals.
         fn banScope(self: *Coordinator, request: *AdminRequest) !ban_scope.Scope {
@@ -529,6 +654,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     progress.after = page.after;
                     progress.cause = null;
                     if (page.done) progress.phase = .verifying;
+                    if (page.standing_retired != 0) if (self.effects) |manager| {
+                        manager.standing_retire = 0;
+                    };
                     self.effect_backlog = true;
                 }
                 const readback: AdminReadback = if (self.effects) |manager|
@@ -632,6 +760,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.completeAdmin(request, self.adminDetail(request, reply, null));
                 return;
             }
+            if (request.standing) |wait| return settleStanding(self, request, wait);
             var view = AdminOutcomeView{ .outcome = .partial, .kind = request.kind, .enforced = false };
             var settled = false;
             const readback = adminReadback(manager.status, manager.cached_epoch, self.store.effect_publication_epoch);
@@ -668,6 +797,28 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             self.completeAdmin(request, self.adminDetail(request, view, request.pending_state));
         }
+        // Does:  Settles a standing request once its placement is published or its scope's released singles are closed, or at the deadline.
+        fn settleStanding(self: *Coordinator, request: *AdminRequest, wait: Coordinator.StandingWait) void {
+            const settled = switch (wait) {
+                .publish => |id| self.store.standingPublished(id),
+                .retire => |scope| if (self.store.standingRetiring(scope)) |retiring| !retiring else |failure| failure,
+            } catch |failure| {
+                const view = (AdminOutcomeView{ .outcome = .uncertain, .kind = request.kind }).withReason("standing outcome could not be read: {s}", .{@errorName(failure)});
+                return self.completeAdmin(request, self.adminDetail(request, view, null));
+            };
+            if (!settled and monotonic(self) < request.deadline_ms) return;
+            var view = AdminOutcomeView{ .outcome = if (settled) .applied else .partial, .kind = request.kind, .enforced = settled and wait == .publish };
+            if (!settled) view = view.withReason("intent committed; kernel confirmation not observed within the deadline", .{});
+            if (wait == .publish) {
+                const keys = placementRecordJson(self, wait.publish) catch |failure| blk: {
+                    view = view.withReason("record could not be read: {s}", .{@errorName(failure)});
+                    break :blk null;
+                };
+                if (request.unban_records) |prior| self.allocator.free(prior);
+                request.unban_records = keys;
+            }
+            self.completeAdmin(request, self.adminDetail(request, view, null));
+        }
         const AdminBody = struct {
             schema_version: u32,
             kind: []const u8,
@@ -700,6 +851,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 .migration_activate => "migrate activate",
                 .migration_rollback => "migrate rollback",
                 .firewall_withdraw => "firewall withdraw",
+                .ban_permanent => "ban permanent",
+                .promote => "promote",
+                .release => "release",
             };
         }
         pub fn auditAdmin(request: *const AdminRequest, outcome: []const u8) void {
@@ -776,17 +930,18 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (seconds > shared.types.max_active_term_s) return refuse(a, "duration over 7 days: an active ban lasts at most 7 days; use a permanent ban");
             };
             const needs_jail = switch (kind) {
-                .unban, .history_reset, .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw => false,
+                .unban, .history_reset, .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw, .ban_permanent, .promote, .release => false,
                 else => true,
             };
             if (needs_jail and request.jail_len == 0) return refuse(a, "jail is required");
-            if ((kind == .ban or kind == .unban or kind == .history_reset or kind == .ignore_add or kind == .ignore_remove) and request.address == null) return refuse(a, "address is required");
+            const scoped = kind == .ban or kind == .unban or kind == .ban_permanent or kind == .promote or kind == .release;
+            if ((scoped or kind == .history_reset or kind == .ignore_add or kind == .ignore_remove) and request.address == null) return refuse(a, "address is required");
             if (request.prefix) |prefix| {
                 const address = request.address orelse return refuse(a, "address is required");
                 const max: u8 = if (address == .ipv4) 32 else 128;
                 const ignore_kind = kind == .ignore_add or kind == .ignore_remove;
                 if ((prefix == 0 and !ignore_kind) or prefix > max) return refuse(a, "invalid prefix");
-                if (kind == .ban or kind == .unban) {
+                if (scoped) {
                     var text: [shared.types.IgnoreEntry.max_text_bytes]u8 = undefined;
                     const printed = std.fmt.bufPrint(&text, "{f}/{d}", .{ address, prefix }) catch return refuse(a, "invalid address");
                     _ = shared.types.IgnoreEntry.parseStrict(printed) catch |failure| return refuse(a, switch (failure) {
@@ -866,18 +1021,22 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (ignore_state) |value| if (request.unban) for (value.bans[0..value.ban_count]) |ban| if (ban.lift == .refused) {
                     var scope_buffer: [64]u8 = undefined;
                     var line_buffer: [240]u8 = undefined;
-                    const line = std.fmt.bufPrint(&line_buffer, "{s}: {s}", .{ try formatListSubject(ban.canonical.subject, &scope_buffer), ban.reason orelse "not lifted" }) catch line_buffer[0..0];
+                    const line = std.fmt.bufPrint(&line_buffer, "{s}: {s}", .{ try formatListSubject(ban.canonical, &scope_buffer), ban.reason orelse "not lifted" }) catch line_buffer[0..0];
                     if (wrote_reason) try w.writeByte(',');
                     try std.json.Stringify.encodeJsonString(line, .{}, w);
                     wrote_reason = true;
                 };
                 try w.writeAll("]");
                 if (final) if (view.refusal) |word| try w.print(",\"refusal\":\"{s}\"", .{word});
-                if (final and (kind == .unban or kind == .history_reset)) if (request.strikes_cleared) |cleared| try w.print(",\"strikes_cleared\":{}", .{cleared});
-                // Why: An unban reply that is not a refusal always names what still covers the target, an empty list included.
-                if (final and kind == .unban and view.outcome != .rejected and view.outcome != .absent)
+                if (final and (kind == .unban or kind == .release or kind == .history_reset)) if (request.strikes_cleared) |cleared| try w.print(",\"strikes_cleared\":{}", .{cleared});
+                // Why: An unban or release reply that is not a refusal always names what still covers the target, an empty list included.
+                if (final and (kind == .unban or kind == .release) and view.outcome != .rejected and view.outcome != .absent)
                     try w.print(",{s},\"remaining_total\":{d}", .{ request.unban_records orelse "\"released\":[],\"remaining\":[]", request.remaining_total });
-                if (final and kind == .ban and request.warning.len != 0) {
+                if (final and (kind == .ban_permanent or kind == .promote)) if (request.changed) |changed| try w.print(",\"changed\":{}", .{changed});
+                if (final and (kind == .ban_permanent or kind == .promote or (kind == .release and view.outcome == .absent))) if (request.unban_records) |keys| try w.print(",{s}", .{keys});
+                if (final) if (request.ceiling) |value|
+                    try w.print(",\"standing_entries\":{d},\"ceiling\":{d},\"ceiling_setting\":\"standing_ceiling\"", .{ value.held, value.ceiling });
+                if (final and (kind == .ban or kind == .ban_permanent or kind == .promote) and request.warning.len != 0) {
                     try w.writeAll(",\"warning\":");
                     try std.json.Stringify.encodeJsonString(request.warning.slice(), .{}, w);
                 }
@@ -931,7 +1090,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 var scope_buffer: [64]u8 = undefined;
                 if (i > 0) try w.writeByte(',');
                 try w.writeAll("{\"scope\":");
-                try std.json.Stringify.encodeJsonString(try formatListSubject(ban.canonical.subject, &scope_buffer), .{}, w);
+                try std.json.Stringify.encodeJsonString(try formatListSubject(ban.canonical, &scope_buffer), .{}, w);
                 try w.writeAll(",\"deadline_us\":");
                 if (ban.deadline_us) |deadline| try w.print("{d}", .{deadline}) else try w.writeAll("null");
                 try w.print(

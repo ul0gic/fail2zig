@@ -217,6 +217,14 @@ fn detectAuto(probes: AvailabilityProbes) DetectError!Backend {
     return cause;
 }
 
+// Does:  Tells whether the backend can hold standing sets: always on nftables and ipset, on iptables only when ipset is usable.
+pub fn standingAvailable(tag: BackendTag) bool {
+    return switch (tag) {
+        .nftables, .ipset => true,
+        .iptables => (AvailabilityProbes{}).ipsetAvailable(),
+    };
+}
+
 fn defaultNftablesReason() nftables.ProbeResult {
     return nftables.probeReason();
 }

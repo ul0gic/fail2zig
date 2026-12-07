@@ -47,7 +47,6 @@ pub fn Methods(comptime Manager: type) type {
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             var tokens: [firewall.max_withdraw_messages]firewall.DispatchToken = undefined;
             var removing: usize = 0;
-            var cost: usize = 0;
             var items: [limits.expiry_group]ban_records.Expiry = undefined;
             var closing: usize = 0;
             for (group[0..count]) |index| {
@@ -57,11 +56,9 @@ pub fn Methods(comptime Manager: type) type {
                     closing += 1;
                     continue;
                 }
-                const part = try firewall.withdrawCost((try runtime.kernelScope(row.evidence.scope)).canonical);
-                if (removing == tokens.len or cost + part > firewall.max_withdraw_messages) continue;
+                if (removing == tokens.len) continue;
                 tokens[removing] = try self.token(row, .ensure_absent);
                 removing += 1;
-                cost += part;
             }
             if (removing != 0) {
                 const gone_us = try removeEnded(self, tokens[0..removing], sampled) orelse return true;

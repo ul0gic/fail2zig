@@ -4,6 +4,7 @@
 # Holds: Everything a proof creates or starts is removed or stopped before the script exits, whatever its cases did.
 
 require "etc"
+require "ipaddr"
 require "json"
 require "fileutils"
 require "open3"
@@ -12,8 +13,88 @@ require "tmpdir"
 
 class Proof
   F2Z = ENV.fetch("FAIL2ZIG_BIN", "/usr/local/bin/fail2zig")
+  F2Z_DIAG = ENV["FAIL2ZIG_DIAG_BIN"]
   EVENT_ENV = "FAIL2ZIG_PROOF_EVENTS"
   EVENT_PREFIX = "proof-event\t"
+  PROBE_PORT = 47_123
+  # Why: The kernel object names of each standing set, on nftables and as the ipset suffix after the installation name.
+  STANDING_SLOTS = {
+    "hosts4" => %w[standing_ipv4 h4], "hosts6" => %w[standing_ipv6 h6],
+    "ranges4_a" => %w[standing_net4_a a4], "ranges4_b" => %w[standing_net4_b b4],
+    "ranges6_a" => %w[standing_net6_a a6], "ranges6_b" => %w[standing_net6_b b6],
+    "ignore4_a" => %w[ignore4_a x4], "ignore4_b" => %w[ignore4_b y4],
+    "ignore6_a" => %w[ignore6_a x6], "ignore6_b" => %w[ignore6_b y6],
+    "marker" => %w[standing_marker m6]
+  }.freeze
+  STANDING_NFT_SETS = STANDING_SLOTS.values.map(&:first).freeze
+  # Why: An ipset standing set is the 28-character installation name, an underscore and its two-character suffix.
+  STANDING_IPSET = /\A.{28}_(?:#{STANDING_SLOTS.values.map(&:last).join('|')})\z/
+  LISTENER = <<~'RUBY'
+    port = Integer(ARGV.shift)
+    servers = ARGV.map { |address| TCPServer.new(address, port) }
+    loop { IO.select(servers).first.each { |server| server.accept.close } }
+  RUBY
+  PROBE = <<~'RUBY'
+    source, target, port, seconds = ARGV
+    socket = Socket.new(target.include?(":") ? :INET6 : :INET, :STREAM)
+    socket.bind(Addrinfo.ip(source))
+    address = Addrinfo.tcp(target, port.to_i)
+    begin
+      socket.connect_nonblock(address)
+      puts "open"
+    rescue IO::WaitWritable
+      if IO.select(nil, [socket], nil, seconds.to_f)
+        begin
+          socket.connect_nonblock(address)
+          puts "open"
+        rescue Errno::EISCONN
+          puts "open"
+        rescue SystemCallError => e
+          puts "refused #{e.class.name.split("::").last}"
+        end
+      else
+        puts "blocked"
+      end
+    rescue SystemCallError => e
+      puts "refused #{e.class.name.split("::").last}"
+    end
+  RUBY
+  SERIES = <<~'RUBY'
+    source, target, port, out, stop = ARGV
+    address = Addrinfo.tcp(target, port.to_i)
+    File.open(out, "a") do |file|
+      until File.exist?(stop)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        socket = Socket.new(target.include?(":") ? :INET6 : :INET, :STREAM)
+        socket.bind(Addrinfo.ip(source))
+        outcome = begin
+          socket.connect_nonblock(address)
+          "open"
+        rescue IO::WaitWritable
+          if IO.select(nil, [socket], nil, 0.1)
+            begin
+              socket.connect_nonblock(address)
+              "open"
+            rescue Errno::EISCONN
+              "open"
+            rescue SystemCallError => e
+              "refused #{e.class.name.split("::").last}"
+            end
+          else
+            "blocked"
+          end
+        rescue SystemCallError => e
+          "refused #{e.class.name.split("::").last}"
+        ensure
+          socket.close
+        end
+        file.puts outcome
+        file.flush
+        rest = 0.1 - (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+        sleep rest if rest.positive?
+      end
+    end
+  RUBY
 
   Result = Struct.new(:output, :status) do
     def success? = status.success?
@@ -70,6 +151,12 @@ class Proof
   end
 
   def executable = F2Z
+
+  # Does:  Gives the -Ddiag build of the candidate, whose stop points and compressed clock reach crash seams and long deadlines.
+  def diag_executable
+    refuse_to_run("set FAIL2ZIG_DIAG_BIN to the -Ddiag build of the candidate") unless F2Z_DIAG && File.executable?(F2Z_DIAG)
+    F2Z_DIAG
+  end
 
   # Does:  Starts a daemon as a transient systemd unit under the service account in its own network namespace, stopped when the proof ends.
   def start_daemon(unit, config, capabilities: [], network: "PrivateNetwork=yes", binary: F2Z, extra: [])
@@ -217,7 +304,7 @@ class Proof
     rules = proof_json(command("nsenter", "--net=/proc/#{pid}/ns/net", "nft", "-j", "list", "ruleset"), "read kernel ruleset")
     rules.fetch("nftables").flat_map do |object|
       set = object["set"]
-      next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type"))
+      next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type")) && !STANDING_NFT_SETS.include?(set.fetch("name"))
 
       set.fetch("elem", []).map { |entry| entry.is_a?(Hash) ? entry.fetch("elem").fetch("val") : entry }
     end.sort
@@ -361,9 +448,10 @@ class Proof
     require_success(command("ip", "netns", "add", namespace), "create private firewall namespace")
     on_exit { require_success(command("ip", "netns", "delete", namespace), "delete private firewall namespace") }
     require_success(command("ip", "-n", namespace, "link", "set", "lo", "up"), "enable private loopback")
-    launch = lambda do |unit, selected_config = config|
+    launch = lambda do |unit, selected_config = config, binary: executable, environment: []|
       start_daemon unit, selected_config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH],
-                   network: "NetworkNamespacePath=/run/netns/#{namespace}", extra: extra
+                   network: "NetworkNamespacePath=/run/netns/#{namespace}", binary: binary,
+                   extra: extra + environment.map { |pair| "Environment=#{pair}" }
     end
     {
       unit: "#{namespace}-first.service", unit_prefix: namespace, launch: launch, backend: backend,
@@ -393,19 +481,20 @@ class Proof
     require_success(fixture.fetch(:kernel).call(*args), "kernel #{args.join(' ')}")
   end
 
+  # Does:  Lists the addresses the fixture's active sets or rules hold; standing sets are read by standing_kernel.
   def firewall_peers(fixture)
     case fixture.fetch(:backend)
     when "nftables"
       JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "ruleset")).fetch("nftables").flat_map do |object|
         set = object["set"]
-        next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type"))
+        next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type")) && !STANDING_NFT_SETS.include?(set.fetch("name"))
 
         set.fetch("elem", []).map { |entry| entry.is_a?(Hash) ? entry.fetch("elem").fetch("val") : entry }
       end.sort
     when "ipset"
       firewall_kernel(fixture, "ipset", "save").lines.filter_map do |line|
         fields = line.split
-        fields.fetch(2) if fields.first == "add"
+        fields.fetch(2) if fields.first == "add" && !fields.fetch(1).match?(STANDING_IPSET)
       end.sort
     when "iptables"
       firewall_kernel(fixture, "iptables", "-S").scan(/^-A \S+ -s (\d+\.\d+\.\d+\.\d+)\/32 .*?-j DROP(?:\s|$)/).flatten.sort
@@ -424,6 +513,122 @@ class Proof
     raise "fixture peer has no nftables set" unless set
 
     set.values_at("family", "table", "name")
+  end
+
+  def nft_table(fixture)
+    tables = JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "tables")).fetch("nftables").filter_map { |object| object["table"] }
+    table = tables.find { |row| row.fetch("family") == "inet" }
+    raise "the fixture installed no inet table" unless table
+
+    table.fetch("name")
+  end
+
+  # Does:  Names the kernel object of each standing set on the fixture's backend, keyed by slot (hosts4, ranges4_a, marker and the rest).
+  def standing_names(fixture)
+    return STANDING_SLOTS.transform_values(&:first) if fixture.fetch(:backend) == "nftables"
+
+    installation = firewall_kernel(fixture, "ipset", "list", "-n").lines.filter_map { |name| name.strip[/\A(.{28})_m6\z/, 1] }
+    raise "expected one standing marker set, found #{installation.size}" unless installation.size == 1
+
+    STANDING_SLOTS.transform_values { |(_, suffix)| "#{installation.first}_#{suffix}" }
+  end
+
+  # Does:  Reads the standing sets the kernel holds as slot and sorted elements, a range as address/length; an absent set is left out.
+  def standing_kernel(fixture)
+    if fixture.fetch(:backend) == "nftables"
+      sets = JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "ruleset")).fetch("nftables").filter_map { |object| object["set"] }
+      STANDING_SLOTS.each_with_object({}) do |(slot, (name, _)), held|
+        set = sets.find { |row| row.fetch("family") == "inet" && row.fetch("name") == name }
+        held[slot] = set.fetch("elem", []).map { |entry| standing_element(entry) }.sort if set
+      end
+    else
+      saved = firewall_kernel(fixture, "ipset", "save").lines.map(&:split)
+      names = saved.select { |fields| fields[0] == "create" && fields[1].match?(STANDING_IPSET) }.map { |fields| fields[1] }
+      STANDING_SLOTS.each_with_object({}) do |(slot, (_, suffix)), held|
+        name = names.find { |candidate| candidate.end_with?("_#{suffix}") }
+        held[slot] = saved.select { |fields| fields[0] == "add" && fields[1] == name }.map { |fields| standing_element(fields[2]) }.sort if name
+      end
+    end
+  end
+
+  def standing_element(entry)
+    entry = entry.fetch("elem").fetch("val") if entry.is_a?(Hash) && entry.key?("elem")
+    text = entry.is_a?(Hash) ? "#{entry.fetch('prefix').fetch('addr')}/#{entry.fetch('prefix').fetch('len')}" : entry.to_s
+    address = IPAddr.new(text)
+    address.prefix == (address.ipv4? ? 32 : 128) ? address.to_s : "#{address}/#{address.prefix}"
+  end
+
+  def standing_lookup(fixture, address)
+    proof_json(fixture.fetch(:client).call("lookup", address), "look up #{address}")
+  end
+
+  # Does:  Waits until a standing placement covers the address and every one covering it is published in a confirmed set.
+  def wait_standing(fixture, address, seconds = 15)
+    wait_until(seconds, "the standing entry covering #{address}") do
+      reply = standing_lookup(fixture, address)
+      standing = reply.fetch("placements").select { |row| row.fetch("state") == "standing" }
+      reply.fetch("state") == "standing" && standing.any? && standing.none? { |row| row.fetch("pending") } &&
+        standing.all? { |row| row.dig("set", "confirmed") }
+    end
+  end
+
+  # Does:  Places an operator's standing entry past the lockout guard and waits until it is published in a confirmed set.
+  def place_standing(fixture, target, inside = target.split("/").first)
+    result = fixture.fetch(:client).call("ban", target, "--permanent", "--force")
+    raise "ban #{target} --permanent: exit #{result.status.exitstatus}: #{result.first_line}" unless [0, 4].include?(result.status.exitstatus)
+
+    wait_standing(fixture, inside)
+    result
+  end
+
+  # Does:  Releases the standing entries equal to target and waits until the lookup of an address inside it no longer shows them.
+  def release_standing(fixture, target, inside = target.split("/").first)
+    result = fixture.fetch(:client).call("release", target)
+    raise "release #{target}: exit #{result.status.exitstatus}: #{result.first_line}" unless [0, 4].include?(result.status.exitstatus)
+
+    wait_until(15, "the release of #{target}") do
+      standing_lookup(fixture, inside).fetch("placements").none? { |row| row.fetch("state") == "standing" && row.fetch("entry") == target }
+    end
+    result
+  end
+
+  # Does:  Links a peer namespace to the fixture's by a veth pair, listens on the fixture side and returns connect probes from both sides.
+  def traffic_peer(fixture, hosts:, peers:)
+    namespace = fixture.fetch(:unit_prefix)
+    peer = "#{namespace}-peer"
+    require_success(command("ip", "netns", "add", peer), "create the peer namespace")
+    on_exit { require_success(command("ip", "netns", "delete", peer), "delete the peer namespace") }
+    require_success(command("ip", "-n", namespace, "link", "add", "f2z-host", "type", "veth", "peer", "name", "f2z-peer", "netns", peer),
+                    "link the fixture and peer namespaces")
+    { namespace => [hosts, "f2z-host"], peer => [peers, "f2z-peer"] }.each do |space, (addresses, link)|
+      addresses.each do |address|
+        require_success(command("ip", "-n", space, "address", "add", address, "dev", link, "nodad"), "address #{link} with #{address}")
+      end
+    end
+    [[namespace, "f2z-host"], [peer, "f2z-peer"], [peer, "lo"]].each do |space, link|
+      require_success(command("ip", "-n", space, "link", "set", link, "up"), "bring up #{link}")
+    end
+    listening = hosts.map { |address| address.split("/").first }
+    background "ip", "netns", "exec", namespace, "ruby", "-rsocket", "-e", LISTENER, PROBE_PORT.to_s, *listening, out: File::NULL, err: File::NULL
+    probe = ->(space, source, target) { command("ip", "netns", "exec", space, "ruby", "-rsocket", "-e", PROBE, source, target, PROBE_PORT, 1.5).output.strip }
+    local = ->(source, target) { probe.call(namespace, source, target) }
+    wait_until(10, "the fixture listener") { listening.all? { |address| local.call(address, address) == "open" } }
+    { peer: peer, reach: ->(source, target) { probe.call(peer, source, target) }, local: local }
+  end
+
+  # Does:  Starts one connect attempt from source to target every 100 ms in the peer namespace; the lambda returned stops it and gives each outcome.
+  def probe_series(network, source, target)
+    @series = (@series || 0) + 1
+    dir = scratch_dir "series-#{@series}"
+    out = "#{dir}/outcomes"
+    stop = "#{dir}/stop"
+    File.write out, ""
+    pid = background("ip", "netns", "exec", network.fetch(:peer), "ruby", "-rsocket", "-e", SERIES, source, target, PROBE_PORT.to_s, out, stop)
+    lambda do
+      File.write stop, ""
+      Process.wait(pid)
+      File.readlines(out, chomp: true)
+    end
   end
 
   def operator_fixture(metrics: false, log: false, ignore: nil, missing: false, log_only_short: false)

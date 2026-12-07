@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Turns a detected failure into tracked evidence, a detection ban at the address's strike, or a log-only record.
+// Does:  Turns a detected failure into tracked evidence, an active or standing detection ban at the address's strike, or a log-only record.
 // Holds: Runs inside the record's transaction, so evidence, placement or record commits with the record's receipt and source position.
 
 const std = @import("std");
+const shared = @import("shared");
 const build_options = @import("build_options");
 const diag = @import("../diag/diag.zig");
 const detection = @import("../detect/detection_record.zig");
@@ -48,13 +49,21 @@ pub fn Methods(comptime Store: type) type {
                 self.ban_delta.decided +|= 1;
                 return;
             }
+            const standing_held = std.math.cast(u64, self.currentBanCounts().standing) orelse return error.InvalidRetryState;
+            const active = switch (strike.decide(try self.strikeCount(host, now), false, self.standing.room(standing_held))) {
+                .active => |value| value,
+                .standing => |decided| {
+                    _ = try self.placeStanding(.{ .origin = .detection, .placer = placer, .scope = host, .strike = decided.strike, .match = match }, now);
+                    if (comptime build_options.diag) diag.limit(.standing_entries, standing_held + 1, self.standing.ceiling);
+                    self.standing.owed = true;
+                    self.ban_delta.decided +|= 1;
+                    return self.fault(.after_retry_decision);
+                },
+                .none => return error.InvalidRetryState,
+            };
             const held = self.currentBanCounts().active;
             if (comptime build_options.diag) diag.limit(.banned_subjects, std.math.lossyCast(u64, held), limits.active_cap);
             if (held >= limits.active_cap) return error.RetryCapacity;
-            const active = switch (strike.decide(try self.strikeCount(host, now), false, .unavailable)) {
-                .active => |value| value,
-                .none, .standing => return error.InvalidRetryState,
-            };
             var flags: placement.Flags = .{};
             if (active.held) |room| switch (room) {
                 .ceiling => flags.held_ceiling = true,
@@ -72,6 +81,7 @@ pub fn Methods(comptime Store: type) type {
                 .match = match,
             }, now);
             self.ban_delta.decided +|= 1;
+            if (active.held) |room| self.standing.noteHeld(hostAddress(subject), room, now);
             try self.fault(.after_retry_decision);
         }
 
@@ -134,6 +144,13 @@ pub fn Methods(comptime Store: type) type {
             if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
             self.ban_delta.tracked -= 1;
         }
+    };
+}
+
+fn hostAddress(subject: detection.Subject) shared.IpAddress {
+    return switch (subject) {
+        .v4 => |bytes| .{ .ipv4 = std.mem.readInt(u32, &bytes, .big) },
+        .v6 => |bytes| .{ .ipv6 = std.mem.readInt(u128, &bytes, .big) },
     };
 }
 

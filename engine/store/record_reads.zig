@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Reads ban records for the queries: history pages, the export's three parts, activity windows, offenders and candidates.
+// Does:  Reads ban records for the queries: history and standing pages, lookups, the export, activity windows, offenders and candidates.
 // Holds: A page reads at most examine_rows rows in one read transaction, and every row it returns is decoded and validated first.
 
 const std = @import("std");
@@ -9,6 +9,7 @@ const ban_records = @import("ban_records.zig");
 const placement = @import("../ban/placement.zig");
 const limits = @import("../ban/limits.zig");
 const detection = @import("../detect/detection_record.zig");
+const standing_evidence = @import("standing_evidence.zig");
 const Error = store.Error;
 pub const Scope = ban_records.Scope;
 const decodeEnum = ban_records.decodeEnum;
@@ -21,6 +22,10 @@ const us_per_hour: i64 = 3_600 * us_per_s;
 const max_match_bytes = 2_048;
 
 pub const RecordState = enum { active, standing, closed };
+
+// Does:  The set a standing record is in: name null for a list, which spans the content sets, and since when it is confirmed.
+pub const SetState = struct { name: ?placement.StandingSet, confirmed: bool, confirmed_us: ?i64 };
+const ContentSets = [standing_evidence.families.len]standing_evidence.Evidence;
 
 // Does:  One placement or closed record as the record object shows it, every time absolute in microseconds.
 pub const Record = struct {
@@ -47,6 +52,8 @@ pub const Record = struct {
     removed_us: ?i64,
     end: ?placement.EndReason,
     seq: ?i64,
+    // Does:  The set of a standing record; null for any other.
+    set: ?SetState = null,
 };
 
 // Does:  A history page: the records read and the seq the next page reads below, null when none is left.
@@ -79,6 +86,13 @@ pub const Repeat = struct {
 pub const RepeatCursor = struct { part: u8, pos: i64 };
 pub const RepeatPage = struct { count: usize, next: ?RepeatCursor };
 
+pub const LookupState = enum { standing, active, not_banned };
+// Does:  Where a host stands: its state and strike, how many covers were kept and how many there are.
+pub const Lookup = struct { state: LookupState, strike: u8, window_ends_us: ?i64, count: usize, total: usize };
+
+// Does:  A standing page: the records read and the id the next page reads after, null when none is left.
+pub const StandingPage = struct { count: usize, next: ?i64 };
+
 const record_columns = "r.seq,r.id,r.scope,r.origin,r.strike,r.flags,r.entries,r.uid,r.digest,r.placed_us,r.confirm_ms,r.term_s,r.cut_s,r.promoted_s,r.end_s,r.release_s,r.end_reason,c.kind,c.name";
 const record_placer = 17;
 const placement_columns = "p.id,p.state,p.origin,p.scope,p.strike,p.flags,p.entries,p.uid,p.digest,p.placed_us,p.deadline_us,p.cut_from_us,p.confirmed_us,p.promoted_us,c.kind,c.name,p.ended_us,p.end_reason";
@@ -86,6 +100,8 @@ const placement_placer = 14;
 
 pub fn Methods(comptime Store: type) type {
     return struct {
+        const Evidence = standing_evidence.Methods(Store);
+
         // Does:  Reads closed records newest first below the cursor's seq, keeping those of a host or a jail when one is given.
         pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, out: []Record) Error!HistoryPage {
             if (out.len == 0) return error.InvalidEffect;
@@ -168,6 +184,7 @@ pub fn Methods(comptime Store: type) type {
                     next = .{ .part = 2, .seq0 = next.seq0, .id0 = next.id0, .pos = 0 };
                 },
                 2 => {
+                    const sets = try Evidence.readStandingEvidence(self);
                     var row = try self.statement("SELECT " ++ placement_columns ++ " FROM placement p LEFT JOIN placer c ON c.id=p.placer WHERE p.id>?1 AND p.id<=?2 ORDER BY p.id LIMIT ?3;");
                     defer row.deinit();
                     try row.int(1, next.pos);
@@ -179,7 +196,7 @@ pub fn Methods(comptime Store: type) type {
                         next.pos = try row.signed(0);
                         const record = try decodePlacement(&row) orelse continue;
                         if (record.placed_us > until_us) continue;
-                        out[count] = record;
+                        out[count] = try withSet(record, &sets);
                         count += 1;
                     }
                     const seq1 = try sequenceOf(self, "record");
@@ -196,25 +213,40 @@ pub fn Methods(comptime Store: type) type {
             return page;
         }
 
-        // Does:  Reads what an unban at the instant retired on exactly the target, and up to remaining.len live placements covering it.
-        pub fn unbanRecords(self: *Store, target: Scope, ended_us: i64, released: []Record, remaining: []Record) Error!UnbanCounts {
+        // Does:  Reads one placement as a record; null when it is gone or still loading.
+        pub fn placementRecord(self: *Store, id: i64) Error!?Record {
+            var row = try self.statement("SELECT " ++ placement_columns ++ " FROM placement p LEFT JOIN placer c ON c.id=p.placer WHERE p.id=?1;");
+            defer row.deinit();
+            try row.int(1, id);
+            if (!try row.row()) return null;
+            const record = try decodePlacement(&row) orelse return null;
+            try row.done();
+            if (record.state != .standing) return record;
+            const sets = try Evidence.readStandingEvidence(self);
+            return try withSet(record, &sets);
+        }
+
+        // Does:  Reads what an unban or a release at the instant retired on exactly the target, and up to remaining.len live covers of it.
+        pub fn unbanRecords(self: *Store, target: Scope, reason: placement.EndReason, ended_us: i64, released: []Record, remaining: []Record) Error!UnbanCounts {
             var encoded: [18]u8 = undefined;
             try self.beginRead();
             errdefer self.rollback();
             var counts: UnbanCounts = .{};
             {
                 var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
-                    "WHERE m.scope=?1 AND p.state=5 AND p.end_reason=2 AND p.ended_us=?2 ORDER BY p.id LIMIT ?3;");
+                    "WHERE m.scope=?1 AND p.state=5 AND p.end_reason=?4 AND p.ended_us=?2 ORDER BY p.id LIMIT ?3;");
                 defer row.deinit();
                 try row.blob(1, target.encode(&encoded));
                 try row.int(2, ended_us);
                 try row.int(3, @intCast(released.len));
+                try row.int(4, @backingInt(reason));
                 while (try row.row()) {
                     released[counts.released] = try decodePlacement(&row) orelse return error.InvalidEffect;
                     counts.released += 1;
                 }
             }
             {
+                const sets = try Evidence.readStandingEvidence(self);
                 var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
                     "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2)) ORDER BY p.id LIMIT ?3;");
                 defer row.deinit();
@@ -224,7 +256,7 @@ pub fn Methods(comptime Store: type) type {
                     try row.int(2, ended_us);
                     try row.int(3, @intCast(remaining.len - counts.remaining));
                     while (try row.row()) {
-                        remaining[counts.remaining] = try decodePlacement(&row) orelse return error.InvalidEffect;
+                        remaining[counts.remaining] = try withSet(try decodePlacement(&row) orelse return error.InvalidEffect, &sets);
                         counts.remaining += 1;
                     }
                     try row.reset();
@@ -233,6 +265,99 @@ pub fn Methods(comptime Store: type) type {
             }
             try self.commitTransaction();
             return counts;
+        }
+
+        // Does:  Reads what covers a host: in-force placements before live active ones, newest first in each, with the host's strike.
+        // Holds: One membership probe per prefix length and no walk; every cover is counted and the first out.len in that order kept.
+        pub fn lookup(self: *Store, host: Scope, now_us: i64, out: []Record) Error!Lookup {
+            if (out.len == 0) return error.InvalidEffect;
+            try self.beginRead();
+            errdefer self.rollback();
+            const sets = try Evidence.readStandingEvidence(self);
+            var result = Lookup{ .state = .not_banned, .strike = try self.strikeCount(host, now_us), .window_ends_us = null, .count = 0, .total = 0 };
+            {
+                var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
+                    "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2));");
+                defer row.deinit();
+                var encoded: [18]u8 = undefined;
+                var prefix = host.prefix;
+                while (true) : (prefix -= 1) {
+                    const scope = host.containing(prefix);
+                    try row.blob(1, scope.encode(&encoded));
+                    try row.int(2, now_us);
+                    while (try row.row()) {
+                        var record = try decodePlacement(&row) orelse return error.InvalidEffect;
+                        // Why: A lookup names the entry that covers the address, which for a list edition is one of its members.
+                        record.scope = scope;
+                        result.total += 1;
+                        if (record.state == .standing) result.state = .standing else if (result.state == .not_banned) result.state = .active;
+                        keepCover(out, &result.count, try withSet(record, &sets));
+                    }
+                    try row.reset();
+                    if (prefix == 0) break;
+                }
+            }
+            result.window_ends_us = try strikeWindowEnd(self, host, result.strike);
+            try self.commitTransaction();
+            return result;
+        }
+
+        // Does:  When the host's strike count resets: its latest strike record's end plus the window; null while a detection ban holds it.
+        fn strikeWindowEnd(self: *Store, host: Scope, strike: u8) Error!?i64 {
+            if (strike == 0) return null;
+            var encoded: [18]u8 = undefined;
+            const key = host.encode(&encoded);
+            {
+                var row = try self.statement("SELECT EXISTS(SELECT 1 FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND p.origin=1);");
+                defer row.deinit();
+                try row.blob(1, key);
+                if (!try row.row()) return error.DatabaseFailure;
+                const live = try row.signed(0) != 0;
+                try row.done();
+                if (live) return null;
+            }
+            var row = try self.statement("SELECT placed_us,end_s FROM record WHERE scope=?1 AND end_reason<>11 AND strike>0 ORDER BY seq DESC LIMIT 1;");
+            defer row.deinit();
+            try row.blob(1, key);
+            if (!try row.row()) return error.InvalidEffect;
+            const ended_us = try offset(try row.signed(0), try row.signed(1), us_per_s) orelse return error.InvalidEffect;
+            try row.done();
+            return std.math.add(i64, ended_us, limits.strike_window_s * us_per_s) catch error.InvalidEffect;
+        }
+
+        // Does:  Reads standing placements by id after the cursor: single entries of the origin, or with origin list the editions in force.
+        pub fn standingPage(self: *Store, origin: ?placement.Origin, after: i64, out: []Record) Error!StandingPage {
+            if (out.len == 0) return error.InvalidEffect;
+            try self.beginRead();
+            errdefer self.rollback();
+            const sets = try Evidence.readStandingEvidence(self);
+            var page = StandingPage{ .count = 0, .next = null };
+            {
+                var row = try self.statement("SELECT " ++ placement_columns ++ " FROM placement p LEFT JOIN placer c ON c.id=p.placer WHERE p.id>?1 ORDER BY p.id LIMIT ?2;");
+                defer row.deinit();
+                try row.int(1, after);
+                try row.int(2, limits.examine_rows);
+                var read: usize = 0;
+                var last = after;
+                while (try row.row()) {
+                    read += 1;
+                    last = try row.signed(0);
+                    const record = try decodePlacement(&row) orelse continue;
+                    if (record.state != .standing) continue;
+                    if (if (origin) |wanted| record.origin != wanted else record.origin == .list) continue;
+                    out[page.count] = try withSet(record, &sets);
+                    page.count += 1;
+                    if (page.count == out.len) break;
+                }
+                if (page.count == out.len or read == limits.examine_rows) page.next = last;
+            }
+            try self.commitTransaction();
+            return page;
+        }
+
+        // Does:  Counts the active placements a fourth strike placed while standing was full or unavailable.
+        pub fn promotionsWaiting(self: *Store) Error!i64 {
+            return self.integer("SELECT count(*) FROM placement INDEXED BY placement_work WHERE state<>3 AND state=1 AND flags&6<>0;");
         }
 
         // Does:  Returns the matched text kept for a placement id, copied into the allocator; null when none is kept.
@@ -384,6 +509,50 @@ pub fn Methods(comptime Store: type) type {
             return kind == @backingInt(placement.PlacerKind.jail) and std.mem.eql(u8, try row.bytes(column + 1), name);
         }
     };
+}
+
+// Does:  Gives a standing record its set: its entry's host or range set, or for a list edition all four content sets together.
+fn withSet(record: Record, sets: *const ContentSets) Error!Record {
+    if (record.state != .standing) return record;
+    var shown = record;
+    if (record.origin == .list) {
+        // Why: The rows hold no account of which sets an edition has entries in, so a list is confirmed only when all four are.
+        var oldest: ?i64 = null;
+        var confirmed = true;
+        for (sets[0..4]) |item| if (item.confirmed_us) |at| {
+            oldest = if (oldest) |prior| @min(prior, at) else at;
+        } else {
+            confirmed = false;
+        };
+        shown.set = .{ .name = null, .confirmed = confirmed, .confirmed_us = if (confirmed) oldest else null };
+        return shown;
+    }
+    const scope = record.scope orelse return error.InvalidEffect;
+    const name: placement.StandingSet = switch (scope.set) {
+        .ipv4_host => .hosts4,
+        .ipv6_host => .hosts6,
+        .ipv4_range => .ranges4,
+        .ipv6_range => .ranges6,
+    };
+    const at = sets[@backingInt(name) - 1].confirmed_us;
+    shown.set = .{ .name = name, .confirmed = at != null, .confirmed_us = at };
+    return shown;
+}
+
+// Does:  Keeps a cover in the lookup's order, standing before active and newest first, dropping the last kept when out is full.
+fn keepCover(out: []Record, count: *usize, record: Record) void {
+    var at = count.*;
+    while (at > 0 and coversBefore(record, out[at - 1])) at -= 1;
+    if (at == out.len) return;
+    var index = @min(count.*, out.len - 1);
+    while (index > at) : (index -= 1) out[index] = out[index - 1];
+    out[at] = record;
+    count.* = @min(count.* + 1, out.len);
+}
+
+fn coversBefore(a: Record, b: Record) bool {
+    if ((a.state == .standing) != (b.state == .standing)) return a.state == .standing;
+    return a.id > b.id;
 }
 
 // Does:  Says whether an address at this strike belongs on the list, and why; null when it does not.

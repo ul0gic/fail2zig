@@ -58,6 +58,10 @@ pub const Command = union(enum) {
     diag_clock: DiagClockArgs,
     activity: ActivityArgs,
     @"export": ExportArgs,
+    promote: TargetArgs,
+    release: TargetArgs,
+    lookup: []const u8,
+    standing: StandingArgs,
 
     pub const ScopeKind = enum { host, net };
     pub const ScopeArgs = struct {
@@ -71,6 +75,19 @@ pub const Command = union(enum) {
         duration_s: ?u64 = null,
         scope: ?ScopeArgs = null,
         force: bool = false,
+        permanent: bool = false,
+    };
+
+    pub const TargetArgs = struct {
+        target: []const u8,
+        force: bool = false,
+    };
+
+    pub const StandingOrigin = enum { detection, manual, config, import, list };
+    pub const StandingArgs = struct {
+        origin: ?StandingOrigin = null,
+        limit: ?u32 = null,
+        cursor: ?[]const u8 = null,
     };
 
     pub const UnbanArgs = struct {
@@ -312,6 +329,18 @@ pub fn parse(argv: []const []const u8, diag: *ParseDiag) Error!Parsed {
     if (std.mem.eql(u8, cmd_str, "export")) {
         return parseExport(rest, &globals, diag);
     }
+    if (std.mem.eql(u8, cmd_str, "promote")) {
+        return parseTarget(rest, &globals, diag, .promote);
+    }
+    if (std.mem.eql(u8, cmd_str, "release")) {
+        return parseTarget(rest, &globals, diag, .release);
+    }
+    if (std.mem.eql(u8, cmd_str, "lookup")) {
+        return parseLookup(rest, &globals, diag);
+    }
+    if (std.mem.eql(u8, cmd_str, "standing")) {
+        return parseStanding(rest, &globals, diag);
+    }
 
     const suggestion = closestCommand(cmd_str);
     if (suggestion) |s| {
@@ -392,6 +421,10 @@ fn parseBan(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error
             args.force = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--permanent")) {
+            args.permanent = true;
+            continue;
+        }
         if (std.mem.startsWith(u8, a, "--")) {
             diag.set("unknown flag for 'ban': {s}", .{a});
             return error.UnknownFlag;
@@ -408,11 +441,112 @@ fn parseBan(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error
         diag.set("command 'ban' requires an address or network (usage: ban <address|cidr> --jail <name> [--duration <d>] [--force])", .{});
         return error.MissingArgument;
     }
+    if (args.permanent) {
+        if (args.jail != null or args.duration_s != null or args.scope != null) {
+            diag.set("--permanent takes no --jail, --duration or --scope: a permanent ban is no jail's", .{});
+            return error.InvalidValue;
+        }
+        return Parsed{ .globals = globals.*, .command = .{ .ban = args } };
+    }
     if (args.jail == null) {
         diag.set("command 'ban' requires --jail <name>", .{});
         return error.MissingArgument;
     }
     return Parsed{ .globals = globals.*, .command = .{ .ban = args } };
+}
+
+// Does:  Parses promote and release: one address or network, and for promote the lockout guard's --force.
+fn parseTarget(rest: []const []const u8, globals: *Globals, diag: *ParseDiag, comptime tag: enum { promote, release }) Error!Parsed {
+    const name = @tagName(tag);
+    var echo: [format.diagnostic_max_bytes]u8 = undefined;
+    var args = Command.TargetArgs{ .target = "" };
+    var have_target = false;
+    var k: usize = 0;
+    while (k < rest.len) : (k += 1) {
+        const a = rest[k];
+        if (try takeTrailingGlobal(a, rest, &k, globals, diag)) continue;
+        if (tag == .promote and std.mem.eql(u8, a, "--force")) {
+            args.force = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
+            diag.set("unknown flag for '" ++ name ++ "': {s}", .{format.escapeArgument(&echo, a)});
+            return error.UnknownFlag;
+        }
+        if (!have_target) {
+            args.target = a;
+            have_target = true;
+            continue;
+        }
+        diag.set("command '" ++ name ++ "' takes one address or network, got extra '{s}'", .{format.escapeArgument(&echo, a)});
+        return error.TooManyArguments;
+    }
+    if (!have_target) {
+        const usage = if (tag == .promote) "promote <address|cidr> [--force]" else "release <address|cidr>";
+        diag.set("command '" ++ name ++ "' requires an address or network (usage: {s})", .{usage});
+        return error.MissingArgument;
+    }
+    return Parsed{ .globals = globals.*, .command = @unionInit(Command, name, args) };
+}
+
+fn parseLookup(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
+    var echo: [format.diagnostic_max_bytes]u8 = undefined;
+    var address: ?[]const u8 = null;
+    var k: usize = 0;
+    while (k < rest.len) : (k += 1) {
+        const a = rest[k];
+        if (try takeTrailingGlobal(a, rest, &k, globals, diag)) continue;
+        if (std.mem.startsWith(u8, a, "--")) {
+            diag.set("unknown flag for 'lookup': {s}", .{format.escapeArgument(&echo, a)});
+            return error.UnknownFlag;
+        }
+        if (address != null) {
+            diag.set("command 'lookup' takes one address, got extra '{s}'", .{format.escapeArgument(&echo, a)});
+            return error.TooManyArguments;
+        }
+        address = a;
+    }
+    return Parsed{ .globals = globals.*, .command = .{ .lookup = address orelse {
+        diag.set("command 'lookup' requires an address (usage: lookup <address>)", .{});
+        return error.MissingArgument;
+    } } };
+}
+
+fn parseStanding(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
+    var echo: [format.diagnostic_max_bytes]u8 = undefined;
+    var args = Command.StandingArgs{};
+    var k: usize = 0;
+    while (k < rest.len) : (k += 1) {
+        const a = rest[k];
+        if (try takeTrailingGlobal(a, rest, &k, globals, diag)) continue;
+        if (std.mem.eql(u8, a, "--origin")) {
+            k += 1;
+            if (k >= rest.len) {
+                diag.set("flag --origin requires a value: detection, manual, config, import or list", .{});
+                return error.MissingValue;
+            }
+            args.origin = std.meta.stringToEnum(Command.StandingOrigin, rest[k]) orelse {
+                diag.set("invalid --origin value '{s}' (expected: detection, manual, config, import, list)", .{format.escapeArgument(&echo, rest[k])});
+                return error.InvalidValue;
+            };
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--limit")) {
+            args.limit = try takeLimit(rest, &k, diag);
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--cursor")) {
+            args.cursor = try takeCursor(rest, &k, diag);
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
+            diag.set("unknown flag for 'standing': {s}", .{format.escapeArgument(&echo, a)});
+            return error.UnknownFlag;
+        }
+        diag.set("command 'standing' takes no positional arguments, got '{s}'", .{format.escapeArgument(&echo, a)});
+        return error.TooManyArguments;
+    }
+    return Parsed{ .globals = globals.*, .command = .{ .standing = args } };
 }
 
 fn parseUnban(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
@@ -1104,6 +1238,10 @@ pub const known_commands = [_][]const u8{
     "support-bundle",
     "activity",
     "export",
+    "promote",
+    "release",
+    "lookup",
+    "standing",
 };
 
 pub fn closestCommand(input: []const u8) ?[]const u8 {
@@ -1162,8 +1300,13 @@ pub const help_top =
     \\    stats               Show the retained enforcement statistics snapshot
     \\    jails               List configured jails with source health (--details for thresholds)
     \\    list                List active bans (--jail, --origin filters; --details for counts and matched lines)
-    \\    ban <address|cidr>  Ban an address or network for 1 hour, or --duration up to 7 days
+    \\    ban <address|cidr>  Ban an address or network for 1 hour, or --duration up to 7 days;
+    \\                        --permanent bans it until released
     \\    unban <address|cidr> End an address's active bans and clear its strikes
+    \\    promote <target>    Make an address's active ban a standing (permanent) entry
+    \\    release <target>    End the standing entries that equal an address or network
+    \\    lookup <address>    Show where an address is banned, since when, why and until when
+    \\    standing            Page the standing entries (--origin, --limit, --cursor)
     \\    ignore <sub>        Manage per-jail exclusions: add, remove, list
     \\    history             Page through ended bans, newest first
     \\    history reset <ip>  Clear an address's strikes; its records are kept
@@ -1201,6 +1344,9 @@ pub const help_top =
     \\    fail2zig ban 192.0.2.10 --jail sshd --duration 1h
     \\    fail2zig ban 192.0.2.10 --jail sshd --scope net 192.0.2.0/24
     \\    fail2zig unban 192.0.2.10
+    \\    fail2zig ban 192.0.2.10 --permanent
+    \\    fail2zig lookup 192.0.2.10
+    \\    fail2zig standing --origin detection
     \\    fail2zig activity
     \\    fail2zig export --out /root/bans.jsonl --since 2026-12-01
     \\    fail2zig ignore add 198.51.100.20 --jail sshd --for 2h
@@ -1226,6 +1372,10 @@ pub const help_status =
     \\ROWS:
     \\    Protection          active, log-only, mixed, unknown or DEGRADED (cause)
     \\    Active bans         What the kernel inventory holds right now
+    \\    Standing            Standing entries held against the ceiling, or unavailable
+    \\    Standing sets       Whether every standing set is confirmed (--details: each set)
+    \\    Standing pending    Standing entries recorded but not yet in their kernel sets
+    \\    Records             How long closed records are kept, and when less is held
     \\    History             Retained confirmed events (maintenance trims them)
     \\    Knowledge           fresh, stale or absent, with the age of the last readback
     \\    Pending             Bans and removals the daemon has not yet confirmed
@@ -1340,6 +1490,7 @@ pub const help_ban =
     \\
     \\USAGE:
     \\    fail2zig ban <address|cidr> --jail <name> [--duration <duration>] [--scope host|net <cidr>] [--force]
+    \\    fail2zig ban <address|cidr> --permanent [--force]
     \\
     \\ARGS:
     \\    <address|cidr>      IPv4 or IPv6 address or network (e.g. 192.0.2.10,
@@ -1347,13 +1498,15 @@ pub const help_ban =
     \\                        as --scope net <cidr>
     \\
     \\FLAGS:
-    \\    --jail <name>       Target jail (required)
+    \\    --jail <name>       Target jail (required without --permanent)
     \\    --duration <d>      Ban length: seconds, or a duration such as 2m or 1h30m,
     \\                        at most 7 days (1 hour if omitted)
     \\    --scope host        Ban the single address (default)
     \\    --scope net <cidr>  Ban the given network instead of the host
     \\    --force             Skip the lockout guard: ban even a loopback address, an
     \\                        address of this host or your SSH peer address
+    \\    --permanent         Place a standing entry that stays until released
+    \\                        (fail2zig release); takes no --jail, --duration or --scope
     \\
     \\Without --force, ban refuses a target that is or contains a loopback address,
     \\an address of this host, or the client address of the SSH session it runs in.
@@ -1366,6 +1519,75 @@ pub const help_ban =
     \\An operator's ban adds no strike.
     \\Banning an address on the jail's ignore list is applied with a warning.
     \\A ban set by the jail's banip list cannot be changed here: edit banip.
+    \\A permanent ban is refused when standing is full or, on the iptables backend,
+    \\when ipset is missing. Exit 4 when it is recorded but its kernel set update is
+    \\not yet confirmed: check it with fail2zig lookup.
+    \\
+;
+
+pub const help_promote =
+    \\fail2zig promote — make an address's active ban a standing entry
+    \\
+    \\USAGE:
+    \\    fail2zig promote <address|cidr> [--force]
+    \\
+    \\FLAGS:
+    \\    --force             Skip the lockout guard, as for ban
+    \\
+    \\The active ban whose entry equals the target becomes a standing entry that stays
+    \\until released; its strike count does not change. A target with no active ban is
+    \\refused (exit 1): place a new one with fail2zig ban <address> --permanent.
+    \\A ban set by banip is refused: edit banip. Exit 4 when the standing entry is
+    \\recorded but its kernel set update is not yet confirmed; its active ban blocks
+    \\the address until then, or until that ban's own end.
+    \\
+;
+
+pub const help_release =
+    \\fail2zig release — end the standing entries that equal an address or network
+    \\
+    \\USAGE:
+    \\    fail2zig release <address|cidr>
+    \\
+    \\release ends every standing entry that detection, an operator or an import
+    \\placed on exactly that target, and clears its strikes. It never ends a list's
+    \\entry, a configured one, or a wider or narrower entry; when nothing equals the
+    \\target it says what covers it and how to end that (exit 1). The output names
+    \\each other ban that still blocks the target. It has no lockout guard: it only
+    \\unblocks. Exit 4 when the release is recorded but its removal from the kernel
+    \\set is not yet confirmed.
+    \\
+;
+
+pub const help_lookup =
+    \\fail2zig lookup — show where an address is banned, since when, why and until when
+    \\
+    \\USAGE:
+    \\    fail2zig lookup <address>
+    \\
+    \\The headline says whether the address is STANDING, ACTIVE or NOT BANNED and
+    \\gives its strikes; one block follows for each placement that covers it, at most
+    \\64. For a standing entry, Assurance says the ban is recorded and whether its
+    \\standing set is confirmed; a standing entry is not checked in the kernel one
+    \\address at a time. A network is refused (exit 2): look up one address in it.
+    \\
+;
+
+pub const help_standing =
+    \\fail2zig standing — page the standing entries
+    \\
+    \\USAGE:
+    \\    fail2zig standing [--origin detection|manual|config|import|list] [--limit <n>] [--cursor <token>]
+    \\
+    \\FLAGS:
+    \\    --origin <origin>   Show only entries of one origin; list shows one row for each
+    \\                        list in force, with its count of entries
+    \\    --limit <n>         Rows per page, 1..256 (default 64)
+    \\    --cursor <token>    Continue from the token the previous page printed
+    \\
+    \\Entries are listed in the order they were placed. The last lines give how many
+    \\entries standing holds against its ceiling and whether every standing set is
+    \\confirmed. A page can hold fewer rows than --limit and still name a next page.
     \\
 ;
 
@@ -1412,6 +1634,8 @@ pub const help_list =
     \\
     \\STRIKE is the strike that placed a detection ban: 1, 2, 3, or 4 for a fourth
     \\strike held as a 7-day ban. Every other origin shows -.
+    \\list shows active bans only; when standing entries exist, its last line gives
+    \\their count: read them with fail2zig standing.
     \\
 ;
 
@@ -1717,5 +1941,9 @@ pub fn helpFor(t: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, t, "support-bundle")) return help_support_bundle;
     if (std.mem.eql(u8, t, "activity")) return help_activity;
     if (std.mem.eql(u8, t, "export")) return help_export;
+    if (std.mem.eql(u8, t, "promote")) return help_promote;
+    if (std.mem.eql(u8, t, "release")) return help_release;
+    if (std.mem.eql(u8, t, "lookup")) return help_lookup;
+    if (std.mem.eql(u8, t, "standing")) return help_standing;
     return null;
 }

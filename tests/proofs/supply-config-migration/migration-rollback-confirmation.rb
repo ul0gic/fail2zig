@@ -83,7 +83,7 @@ Proof.run "CTL-080" do
     ban = client.call("ban", peer, "--jail", "live", "--duration", "5m", "--force")
     installed = firewall_peers(iptables)
     config = iptables.fetch(:config)
-    File.write config, File.read(config).sub('bantime = "10m"', 'bantime = "11m"')
+    File.write config, File.read(config).sub("maxretry = 1", "maxretry = 2")
     reload = client.call("reload")
     retained = firewall_peers(iptables)
     wait_until(12, "healthy iptables storage after reload") { firewall_status(iptables).fetch("storage") == "healthy" }

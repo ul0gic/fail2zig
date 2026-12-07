@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Runs, reports and rolls back a fail2ban migration cutover as steps journalled in the fail2zig state file.
+// Does:  Runs, reports and rolls back a fail2ban migration cutover as journalled steps, checking standing room before the stop prompt.
 // Holds: Staging imports only the hash-checked recovery point, and only while every classified filter and action matches the plan.
 
 const std = @import("std");
@@ -14,12 +14,15 @@ const import_mod = @import("../migration/import.zig");
 const continuity = @import("../migration/continuity.zig");
 const snapshot = @import("../migration/sqlite_snapshot.zig");
 const fail2ban_db = @import("../migration/fail2ban_db.zig");
+const ban_scope = @import("../ban/scope.zig");
+const rule_scope = @import("../firewall/scope.zig");
 
 pub const ExitClass = shared.ExitClass;
 pub const Output = enum { json, table };
 
 pub const run_deadline_ns: u64 = 30 * std.time.ns_per_min;
 pub const quiesce_window_ns: u64 = 2 * std.time.ns_per_s;
+const daemon_timeout_ms: u64 = 30_000;
 
 pub const Options = struct {
     plan_path: []const u8,
@@ -345,6 +348,8 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
             return .next;
         },
         .quiesce_source => {
+            // Why: A refusal before fail2ban is stopped costs a configuration change; one at activation costs protection until rollback.
+            if (standingShortfall(ctx, stderr)) |class| return .{ .stop = class };
             const pending = try log.begin(step, "", now);
             faultAfterIntent(step);
             const quiet = try sourceQuiesced(ctx);
@@ -445,6 +450,91 @@ fn activateThroughDaemon(ctx: *Context, stderr: *std.Io.Writer) !Control {
     return .{ .stop = .rejected };
 }
 
+// Does:  Counts the distinct scopes of the staging's permanent owners: the standing entries activation needs before exclusions.
+pub fn permanentScopes(allocator: std.mem.Allocator, staging: *const import_mod.Staging) error{OutOfMemory}!u64 {
+    const Key = @FieldType(import_mod.StagedOwner, "encoded");
+    var keys = std.ArrayListUnmanaged(Key).empty;
+    defer keys.deinit(allocator);
+    for (staging.owners) |owner| if (owner.lease_kind == .permanent) try keys.append(allocator, owner.encoded);
+    std.mem.sort(Key, keys.items, {}, struct {
+        fn less(_: void, a: Key, b: Key) bool {
+            return std.mem.order(u8, &a, &b) == .lt;
+        }
+    }.less);
+    var distinct: u64 = 0;
+    for (keys.items, 0..) |key, index| distinct += @intFromBool(index == 0 or !std.mem.eql(u8, &keys.items[index - 1], &key));
+    return distinct;
+}
+
+// Does:  Refuses the cutover before the stop prompt when the recovery point's permanent bans need standing the daemon cannot give.
+// Holds: Reads only and journals nothing, so a rerun with the same run id checks again once room is made.
+fn standingShortfall(ctx: *Context, stderr: *std.Io.Writer) ?ExitClass {
+    const hex = std.fmt.bytesToHex(ctx.run_id, .lower);
+    const permanent = permanent: {
+        var name_buffer: [64]u8 = undefined;
+        const recovery_path = std.fs.path.join(ctx.allocator, &.{ ctx.options.staging_dir, recoveryPointName(&name_buffer, ctx.run_id) }) catch |err| {
+            stderr.print("migrate cutover: cannot count the permanent bans: {s}\n", .{@errorName(err)}) catch {};
+            return .rejected;
+        };
+        defer ctx.allocator.free(recovery_path);
+        var staging = import_mod.import(ctx.allocator, .{ .snapshot_path = recovery_path, .document = &ctx.loaded.doc, .backend = ctx.options.backend, .now_us = shared.clock.microTimestamp() }) catch |err| {
+            stderr.print("migrate cutover: cannot count the permanent bans: {s}\n", .{@errorName(err)}) catch {};
+            return .rejected;
+        };
+        defer staging.deinit();
+        break :permanent permanentScopes(ctx.allocator, &staging) catch {
+            stderr.writeAll("migrate cutover: cannot count the permanent bans: OutOfMemory\n") catch {};
+            return .rejected;
+        };
+    };
+    if (permanent == 0) return null;
+    var diag: cli.socket.DiagBuf = .{};
+    var client = cli.socket.connect(ctx.allocator, ctx.options.socket_path, daemon_timeout_ms, &diag) catch {
+        stderr.print(
+            "migrate cutover: {d} imported permanent bans need standing entries, and the daemon at {s} is not reachable to check the room ({s}); start fail2zig, then rerun with --run-id {s}\n",
+            .{ permanent, ctx.options.socket_path, diag.message(), &hex },
+        ) catch {};
+        return .unavailable;
+    };
+    defer client.close();
+    const response = client.sendCommand(.{ .status = {} }) catch {
+        stderr.print("migrate cutover: cannot read the standing room from the daemon: {s}\n", .{client.errorMessage()}) catch {};
+        return .unavailable;
+    };
+    defer response.deinit(ctx.allocator);
+    const payload = switch (response) {
+        .ok => |ok| ok.payload,
+        .err => |failure| {
+            stderr.print("migrate cutover: cannot read the standing room from the daemon: {s}\n", .{failure.message}) catch {};
+            return .rejected;
+        },
+    };
+    const Status = struct { standing: struct { available: bool, entries: ?u64, ceiling: u64 } };
+    const status = std.json.parseFromSlice(Status, ctx.allocator, payload, .{ .ignore_unknown_fields = true }) catch {
+        stderr.writeAll("migrate cutover: the daemon's status carries no standing entries, availability and ceiling\n") catch {};
+        return .rejected;
+    };
+    defer status.deinit();
+    const room = status.value.standing;
+    if (!room.available) {
+        stderr.print(
+            "migrate cutover: refused before fail2ban is stopped: standing unavailable: ipset is not installed; {d} imported permanent bans need standing; install ipset, restart fail2zig, then rerun with --run-id {s}\n",
+            .{ permanent, &hex },
+        ) catch {};
+        return .rejected;
+    }
+    const entries = room.entries orelse {
+        stderr.print("migrate cutover: the daemon has not counted its standing entries yet; rerun with --run-id {s}\n", .{&hex}) catch {};
+        return .unavailable;
+    };
+    if (entries +| permanent <= room.ceiling) return null;
+    stderr.print(
+        "migrate cutover: refused before fail2ban is stopped: standing ceiling reached: {d} of {d} entries; raise standing_ceiling; {d} imported permanent bans need standing before exclusions, {d} more than there is room for; reload fail2zig, then rerun with --run-id {s}\n",
+        .{ entries, room.ceiling, permanent, entries +| permanent - room.ceiling, &hex },
+    ) catch {};
+    return .rejected;
+}
+
 const Quiesce = struct { stopped: bool, reason: []const u8 };
 
 fn sourceQuiesced(ctx: *Context) !Quiesce {
@@ -492,9 +582,10 @@ fn observe(raw: ?*anyopaque, step: journal.Step, _: *const durable.Store.Migrati
             const scopes = try ctx.allocator.alloc(durable.ban_records.Scope, 4096);
             defer ctx.allocator.free(scopes);
             const report = try ctx.store.migrationActivatedScopes(ctx.run_id, shared.clock.microTimestamp(), scopes);
+            const found = report.found + report.standing;
             const destination: journal.Protection = if (report.expected == 0)
                 (if (staged.owners == 0) .present else .absent)
-            else if (report.found == report.expected) .present else if (report.found == 0) .absent else .partial;
+            else if (found == report.expected) .present else if (found == 0) .absent else .partial;
             return .{ .destination = destination };
         },
         .rollback => return .{ .source = .unknown },
@@ -763,10 +854,10 @@ fn restoreSource(ctx: *Context, log: *journal.Journal, step: journal.Pending, ex
                 .unsupported => {
                     unsupported += 1;
                     var text: [64]u8 = undefined;
-                    const scope = try @import("../firewall/scope.zig").Scope.decode(&delta.scope);
+                    const scope = try rule_scope.decode(&delta.scope);
                     stderr.print(
                         "migrate rollback: unsupported delta not carried back: jail {s} scope {s} (protocol/port restricted); re-create it on the source by hand\n",
-                        .{ delta.jailName(), try subjectText(&text, scope.subject) },
+                        .{ delta.jailName(), try scopeText(&text, scope) },
                     ) catch {};
                 },
                 .expired, .mapped => {
@@ -936,10 +1027,9 @@ fn sourceFingerprint(ctx: *Context) ![32]u8 {
 }
 
 fn carryBack(conn: fail2ban_db.Connection, delta: durable.Store.MigrationDelta, now_us: i64) !void {
-    const canonical = @import("../firewall/scope.zig");
-    const scope = try canonical.Scope.decode(&delta.scope);
+    const scope = try rule_scope.decode(&delta.scope);
     var ip_buffer: [64]u8 = undefined;
-    const ip = try subjectText(&ip_buffer, scope.subject);
+    const ip = try scopeText(&ip_buffer, scope);
     switch (delta.kind) {
         .unban, .conflict => {
             var stmt = try conn.prepare("DELETE FROM bips WHERE jail=?1 AND ip=?2");
@@ -966,51 +1056,49 @@ fn carryBack(conn: fail2ban_db.Connection, delta: durable.Store.MigrationDelta, 
     }
 }
 
-fn subjectText(buffer: []u8, subject: anytype) ![]const u8 {
-    const full: u8 = if (subject.family == .v4) 32 else 128;
+fn scopeText(buffer: []u8, scope: ban_scope.Scope) ![]const u8 {
     var address_buffer: [48]u8 = undefined;
-    const address = switch (subject.family) {
-        .v4 => try std.fmt.bufPrint(&address_buffer, "{d}.{d}.{d}.{d}", .{ subject.address[0], subject.address[1], subject.address[2], subject.address[3] }),
-        .v6 => blk: {
-            var stream: std.Io.Writer = .fixed(&address_buffer);
-            const bytes = subject.address;
-            if (std.mem.eql(u8, bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) {
-                try stream.print("::ffff:{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
-                break :blk stream.buffered();
-            }
-            var parts: [8]u16 = undefined;
-            for (&parts, 0..) |*part, i| part.* = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .big);
-            // Why: The longest run of two or more zero groups is written as "::" (RFC 5952 section 4.2), with no NAT64 dotted form.
-            var longest_start: usize = parts.len;
-            var longest_len: usize = 0;
-            var run_start: usize = 0;
-            var run_len: usize = 0;
-            for (parts, 0..) |part, i| {
-                if (part != 0) {
-                    run_len = 0;
-                    continue;
-                }
-                if (run_len == 0) run_start = i;
-                run_len += 1;
-                if (run_len > longest_len) {
-                    longest_start = run_start;
-                    longest_len = run_len;
-                }
-            }
-            if (longest_len < 2) longest_start = parts.len;
-            var i: usize = 0;
-            while (i < parts.len) : (i += 1) {
-                if (i == longest_start) {
-                    try stream.writeAll(if (i == 0) "::" else ":");
-                    i += longest_len - 1;
-                    continue;
-                }
-                try stream.print("{x}", .{parts[i]});
-                if (i != parts.len - 1) try stream.writeAll(":");
-            }
+    const address = if (scope.ipv4())
+        try std.fmt.bufPrint(&address_buffer, "{d}.{d}.{d}.{d}", .{ scope.addr[0], scope.addr[1], scope.addr[2], scope.addr[3] })
+    else blk: {
+        var stream: std.Io.Writer = .fixed(&address_buffer);
+        const bytes = scope.addr;
+        if (std.mem.eql(u8, bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff })) {
+            try stream.print("::ffff:{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
             break :blk stream.buffered();
-        },
+        }
+        var parts: [8]u16 = undefined;
+        for (&parts, 0..) |*part, i| part.* = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .big);
+        // Why: The longest run of two or more zero groups is written as "::" (RFC 5952 section 4.2), with no NAT64 dotted form.
+        var longest_start: usize = parts.len;
+        var longest_len: usize = 0;
+        var run_start: usize = 0;
+        var run_len: usize = 0;
+        for (parts, 0..) |part, i| {
+            if (part != 0) {
+                run_len = 0;
+                continue;
+            }
+            if (run_len == 0) run_start = i;
+            run_len += 1;
+            if (run_len > longest_len) {
+                longest_start = run_start;
+                longest_len = run_len;
+            }
+        }
+        if (longest_len < 2) longest_start = parts.len;
+        var i: usize = 0;
+        while (i < parts.len) : (i += 1) {
+            if (i == longest_start) {
+                try stream.writeAll(if (i == 0) "::" else ":");
+                i += longest_len - 1;
+                continue;
+            }
+            try stream.print("{x}", .{parts[i]});
+            if (i != parts.len - 1) try stream.writeAll(":");
+        }
+        break :blk stream.buffered();
     };
-    if (subject.prefix == full) return std.fmt.bufPrint(buffer, "{s}", .{address});
-    return std.fmt.bufPrint(buffer, "{s}/{d}", .{ address, subject.prefix });
+    if (!scope.range()) return std.fmt.bufPrint(buffer, "{s}", .{address});
+    return std.fmt.bufPrint(buffer, "{s}/{d}", .{ address, scope.prefix });
 }

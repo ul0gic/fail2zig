@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Holds the active-ban runtime: one row per scope of active evidence in scope order, and sequences admission, sync and work.
+// Does:  Holds the ban runtime: one row per scope of active evidence in scope order, admission, sync, work and standing batches.
 // Holds: Ready only from a current inventory where every row not yet due is confirmed at its wanted revision and matches the kernel.
 
 const std = @import("std");
@@ -11,9 +11,10 @@ const diag_mod = @import("../diag/diag.zig");
 const durable = @import("../store/store.zig");
 const ban_records = durable.ban_records;
 const ban_scope = @import("../ban/scope.zig");
+const marker = @import("../ban/marker.zig");
+const ban_limits = @import("../ban/limits.zig");
 const effect = @import("../effect/effect.zig");
 const firewall = @import("../firewall/inspection.zig");
-const canonical_scope = @import("../firewall/scope.zig");
 pub const observation = @import("firewall_observation.zig");
 
 pub const EffectDiagnostic = struct {
@@ -153,25 +154,9 @@ pub fn scopeOrder(a: ban_scope.Scope, b: ban_scope.Scope) std.math.Order {
     if (addr != .eq) return addr;
     return std.math.order(a.prefix, b.prefix);
 }
-// Does:  Converts a kernel scope back to the ban scope kernelScope made it from.
-pub fn banScopeOf(scope: effect.Scope) ban_scope.Scope {
-    const subject = scope.canonical.subject;
-    const v4 = subject.family == .v4;
-    const set: ban_scope.SetKind = switch (subject.kind) {
-        .host => if (v4) .ipv4_host else .ipv6_host,
-        .network => if (v4) .ipv4_range else .ipv6_range,
-    };
-    return .{ .set = set, .addr = subject.address, .prefix = subject.prefix };
-}
 // Does:  Converts a ban scope to the kernel scope the firewall layer installs: a host element or a network rule.
 pub fn kernelScope(scope: ban_scope.Scope) effect.Error!effect.Scope {
-    const v4 = scope.set == .ipv4_host or scope.set == .ipv4_range;
-    const address: shared.IpAddress = if (v4) .{ .ipv4 = std.mem.readInt(u32, scope.addr[0..4], .big) } else .{ .ipv6 = std.mem.readInt(u128, &scope.addr, .big) };
-    const subject = switch (scope.set) {
-        .ipv4_host, .ipv6_host => canonical_scope.Subject.host(address),
-        .ipv4_range, .ipv6_range => canonical_scope.Subject.network(address, scope.prefix) catch return error.InvalidEffect,
-    };
-    const result = effect.Scope{ .canonical = .{ .subject = subject } };
+    const result = effect.Scope{ .canonical = scope };
     try result.validate();
     return result;
 }
@@ -220,6 +205,16 @@ pub const Manager = struct {
     last_generation: ?u32 = null,
     view_revision: u64 = 0,
     last_readback_wall_us: ?i64 = null,
+    // Does:  The token the marker set holds after this process's last acknowledged standing batch; read from the store at admission.
+    standing_token: marker.Token = @splat(0),
+    // Does:  The placement id the next publish page reads after; null when no pending single host is owed.
+    standing_publish: ?i64 = 0,
+    // Does:  The placement id the next retire page reads after; null when no retired standing single is owed.
+    standing_retire: ?i64 = 0,
+    standing_rows: []durable.Store.standing_work.Single,
+    standing_scopes: []ban_scope.Scope,
+    // Does:  The standing sets' confirmation, the work queued on them and the global ignore list.
+    standing_state: @import("standing_check.zig").State = .{},
     owned_marks: std.StaticBitSet(firewall.max_inventory_entries) = undefined,
     // Does:  Marks the rows whose lapsed entry a storage outage already tried to remove, so each is tried once.
     outage_tried: std.StaticBitSet(max_rows) = .empty,
@@ -235,6 +230,10 @@ pub const Manager = struct {
         errdefer a.free(rows);
         const scratch = try a.alloc(ban_records.ActiveRow, sync_rows);
         errdefer a.free(scratch);
+        const standing_rows = try a.alloc(durable.Store.standing_work.Single, ban_limits.standing_batch_elements);
+        errdefer a.free(standing_rows);
+        const standing_scopes = try a.alloc(ban_scope.Scope, ban_limits.standing_batch_elements);
+        errdefer a.free(standing_scopes);
         self.* = .{
             .allocator = a,
             .store = store,
@@ -242,6 +241,8 @@ pub const Manager = struct {
             .inspector = try firewall.Inspector.open(a, transportInstallation(installation), .{}),
             .rows = rows,
             .scratch = scratch,
+            .standing_rows = standing_rows,
+            .standing_scopes = standing_scopes,
             .last_wall_us = shared.clock.microTimestamp(),
         };
         return self;
@@ -251,6 +252,9 @@ pub const Manager = struct {
         self.inspector.close();
         self.allocator.free(self.rows);
         self.allocator.free(self.scratch);
+        self.allocator.free(self.standing_rows);
+        self.allocator.free(self.standing_scopes);
+        self.standing_state.deinit(self.allocator);
         self.allocator.destroy(self);
     }
     pub fn attachObservationCache(self: *Manager, cache: *observation.Cache) void {
@@ -393,6 +397,7 @@ pub const Manager = struct {
             .installed => |installed| {
                 self.captureObservation(&installed.snapshot, .admission, self.observationWall(), .not_checked);
                 if (installed.created) std.log.info("{s}: scaffold installed and verified (selector={s})", .{ @tagName(saved.backend), saved.selector() });
+                if (self.inspector.standing_available) self.standing_token = try self.store.readStandingToken();
                 self.admitted = true;
             },
             .uncertain => |failure| {
@@ -499,7 +504,6 @@ pub const Manager = struct {
         var single: ?usize = null;
         var releases: [firewall.max_withdraw_messages]usize = undefined;
         var release_count: usize = 0;
-        var release_cost: usize = 0;
         var pending: u64 = 0;
         var oldest_pending_us: ?i64 = null;
         var overdue: u64 = 0;
@@ -525,11 +529,9 @@ pub const Manager = struct {
             const scope = (try kernelScope(row.evidence.scope)).canonical;
             switch (row.evidence.wanted) {
                 .absent => {
-                    const cost = try firewall.withdrawCost(scope);
-                    if (release_count == releases.len or (release_count != 0 and release_cost + cost > firewall.max_withdraw_messages)) continue;
+                    if (release_count == releases.len) continue;
                     releases[release_count] = index;
                     release_count += 1;
-                    release_cost += cost;
                 },
                 .present => if (firewall.batchable(scope)) {
                     if (install_count == installs.len) continue;
@@ -609,6 +611,14 @@ pub const Manager = struct {
     pub const drainEvents = EffectEventsMethods.drainEvents;
     pub const discardEvents = EffectEventsMethods.discardEvents;
     pub const loseEvents = EffectEventsMethods.loseEvents;
+
+    const StandingBatchMethods = @import("standing_batch.zig").Methods(@This());
+    pub const runStanding = StandingBatchMethods.runStanding;
+    pub const standingStep = StandingBatchMethods.standingStep;
+    const StandingCheckMethods = @import("standing_check.zig").Methods(@This());
+    pub const publishIgnore = StandingCheckMethods.publishIgnore;
+    pub const ignoreCovering = StandingCheckMethods.ignoreCovering;
+    pub const standingView = StandingCheckMethods.standingView;
 };
 
 pub fn transportInstallation(value: effect.Installation) firewall.Installation {

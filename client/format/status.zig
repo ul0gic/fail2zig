@@ -31,6 +31,8 @@ const writeSourcesNarrow = @import("status_sources.zig").writeSourcesNarrow;
 const writeSourcesBoxed = @import("status_sources.zig").writeSourcesBoxed;
 const sourcesWidth = @import("status_sources.zig").sourcesWidth;
 const writeLossTable = @import("status_sources.zig").writeLossTable;
+const standingRows = @import("status_standing.zig").standingRows;
+const plainValue = @import("shared.zig").plainValue;
 
 pub fn formatStatus(
     allocator: std.mem.Allocator,
@@ -83,6 +85,7 @@ fn formatStatusReport(
             if (fmt == .plain) {
                 try writeStatusPlain(writer, parsed.value);
                 if (loss) |report| try writeLossPlain(writer, report);
+                try writeStandingPlain(allocator, writer, payload_json);
             } else {
                 try writeStatusTable(writer, parsed.value, color, columns, details);
                 if (loss) |report| try writeLossTable(writer, report, color, columns);
@@ -193,6 +196,7 @@ fn writeStatusTable(writer: *std.Io.Writer, s: StatusPayload, color: Color, colu
     if (s.memory_admission_bytes != null) try rowLabel(writer, "Memory plan:", formatMemory(s.memory_admission_bytes, null), width);
     try rowLabel(writer, "Parse rate:", formatRate(s.parse_rate), width);
     try rowLabel(writer, "Active bans:", formatOptU32(s.active_bans), width);
+    try standingRows(s, true, BoxedRow{ .writer = writer, .width = width });
     try rowLabel(writer, "History:", formatHistoryCount(s.total_bans), width);
     var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
     try rowLabel(writer, "Knowledge:", formatKnowledge(&knowledge_buffer, s), width);
@@ -257,6 +261,7 @@ fn writeStatusSummary(writer: *std.Io.Writer, s: StatusPayload, color: Color, co
     if (s.storage) |value| try writeStatusNarrowRow(writer, "Storage: ", renderDiagnostic(&diagnostic, value), columns);
     try writeStatusNarrowRow(writer, "Jails: ", formatOptU32(s.jails_active), columns);
     try writeStatusNarrowRow(writer, "Active bans: ", formatOptU32(s.active_bans), columns);
+    try standingRows(s, false, NarrowRow{ .writer = writer, .columns = columns });
     try writeStatusNarrowRow(writer, "History: ", formatHistoryCount(s.total_bans), columns);
     var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
     try writeStatusNarrowRow(writer, "Knowledge: ", formatKnowledge(&knowledge_buffer, s), columns);
@@ -314,6 +319,7 @@ fn writeStatusNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color, col
     try writeStatusNarrowRow(writer, "Protection: ", formatProtection(&protection_buffer, s), columns);
     try writeStatusNarrowRow(writer, "Backend: ", if (s.backend) |backend| renderDiagnostic(&backend_buffer, backend) else "-", columns);
     try writeStatusNarrowRow(writer, "Active bans: ", formatOptU32(s.active_bans), columns);
+    try standingRows(s, true, NarrowRow{ .writer = writer, .columns = columns });
     try writeStatusNarrowRow(writer, "History: ", formatHistoryCount(s.total_bans), columns);
     var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
     try writeStatusNarrowRow(writer, "Knowledge: ", formatKnowledge(&knowledge_buffer, s), columns);
@@ -406,7 +412,46 @@ fn statusWidth(s: StatusPayload) usize {
     if (formatHostAddresses(&summary_buffer, s)) |value| used = @max(used, rowUsed(value) + host_addresses_label.len - label_col);
     if (formatTrackingPool(&summary_buffer, s)) |value| used = @max(used, rowUsed(value) + tracking_pool_label.len - label_col);
     used = @max(used, sourcesWidth(s));
+    var standing_width = RowWidth{};
+    standingRows(s, true, &standing_width) catch |err| switch (err) {};
+    used = @max(used, standing_width.used);
     return @max(44, used + 2);
+}
+
+// Does:  Draws a standing row inside the boxed table.
+const BoxedRow = struct {
+    writer: *std.Io.Writer,
+    width: usize,
+
+    pub fn row(self: BoxedRow, label: []const u8, value: []const u8) !void {
+        try rowLabel(self.writer, label, value, self.width);
+    }
+};
+
+// Does:  Draws a standing row as a summary or narrow line clipped to the terminal.
+const NarrowRow = struct {
+    writer: *std.Io.Writer,
+    columns: usize,
+
+    pub fn row(self: NarrowRow, label: []const u8, value: []const u8) !void {
+        try writeStatusNarrowRow(self.writer, label, value, self.columns);
+    }
+};
+
+// Does:  Measures the widest standing row, so the boxed table is sized before any row is drawn.
+const RowWidth = struct {
+    used: usize = 0,
+
+    pub fn row(self: *RowWidth, label: []const u8, value: []const u8) error{}!void {
+        self.used = @max(self.used, 2 + @max(label.len, label_col) + value.len);
+    }
+};
+
+fn writeStandingPlain(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    for ([_][]const u8{ "active", "standing", "records" }) |key| if (parsed.value.object.get(key)) |member| try plainValue(writer, key, member);
 }
 
 const tracking_pool_label = "Tracking pool: ";

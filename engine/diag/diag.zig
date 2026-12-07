@@ -43,6 +43,8 @@ pub const Section = enum {
     obsolete_reclaim,
     capacity_count,
     diagnostics,
+    standing_batch,
+    ignore_rebuild,
 };
 pub const Counter = enum {
     wakes,
@@ -92,6 +94,8 @@ pub const Counter = enum {
     record_retention_rows,
     record_shed_pages,
     record_shed_rows,
+    standing_batch_elements,
+    standing_echo_events,
 };
 pub const Gauge = enum {
     readback_late_ms,
@@ -112,6 +116,12 @@ pub const Gauge = enum {
     expiry_readback_blocked,
     live_pending,
     retry_projection_pending_state,
+    standing_fill_ms,
+    standing_confirmed_ms,
+    standing_build_ms,
+    standing_build_rows,
+    standing_flush_ms,
+    standing_flush_elements,
 };
 pub const Limit = enum {
     live_bans,
@@ -123,6 +133,8 @@ pub const Limit = enum {
     kernel_elements,
     memory_reservations,
     fds,
+    event_buffer,
+    standing_entries,
 };
 pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, events_overflowed, stop_point, records_removed };
 // Does:  Names the instant directly after one step of a ban's path, where a diag build can stop the process for a kill.
@@ -460,6 +472,13 @@ pub fn startupReady() void {
     const ready_ms = processAgeMs() orelse return;
     gauge(.startup_ready_ms, ready_ms);
     if (ready_ms > slow_startup_ms) event(.slow_startup, .{ .value = ready_ms });
+}
+
+// Does:  Gauges the process age when every standing set is first confirmed; later calls leave the first reading.
+pub fn standingConfirmed() void {
+    if (!attached or state.total.gauges[@backingInt(Gauge.standing_confirmed_ms)] != 0) return;
+    // Why: A zero gauge reads as not yet set, so the first reading is never stored as zero.
+    gauge(.standing_confirmed_ms, @max(1, processAgeMs() orelse return));
 }
 
 fn processAgeMs() ?u64 {

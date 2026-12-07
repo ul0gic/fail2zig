@@ -149,6 +149,8 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn constructEffects(self: *Coordinator, installation: effect.Installation) !void {
             const manager = try effect_runtime.Manager.create(self.allocator, &self.store, installation);
+            errdefer manager.destroy();
+            manager.inspector.standing_available = self.startup_standing;
             manager.wall_context = &self.clock;
             manager.wall = clock_mod.wallRead;
             manager.monotonic_context = &self.clock;
@@ -163,12 +165,19 @@ pub fn Methods(comptime Coordinator: type) type {
                 } else |failure| std.log.warn("firewall nftables: kernel event subscription unavailable ({s}); verifying every {d} s instead", .{ @errorName(failure), verify_interval_ns / std.time.ns_per_s });
             }
             if (self.firewall_observation_cache) |cache| manager.attachObservationCache(cache);
+            try self.publishGlobalIgnoreTo(manager, self.clock.wallUs());
+            // Why: The query thread reads the manager's global ignore list under the mutex, so the pointer changes under it too.
+            self.mutex.lockUncancelable(shared.runtime.io());
             self.effects = manager;
+            self.mutex.unlock(shared.runtime.io());
         }
 
         pub fn destroyEffects(self: *Coordinator) void {
-            if (self.effects) |manager| manager.destroy();
+            self.mutex.lockUncancelable(shared.runtime.io());
+            const effects = self.effects;
             self.effects = null;
+            self.mutex.unlock(shared.runtime.io());
+            if (effects) |manager| manager.destroy();
             if (self.retirement_effect_reservation) |token| self.resources.release(token) catch |failure| {
                 std.log.err("native: retirement effect reservation release failed: {s}", .{@errorName(failure)});
             };
@@ -192,7 +201,13 @@ pub fn Methods(comptime Coordinator: type) type {
             const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
             if (!std.meta.eql(@as(?effect.Installation, saved), self.preflight_installation)) return error.InstallationMismatch;
             switch (preflightBackend(self.allocator, self.live_cfg, true, saved)) {
-                .selected => |selected| if (!std.meta.eql(selected.installation, saved)) return error.InstallationMismatch,
+                .selected => |selected| {
+                    if (!std.meta.eql(selected.installation, saved)) return error.InstallationMismatch;
+                    // Why: A start whose jails were all log-only detected no backend, so this is the start's one standing decision.
+                    self.mutex.lockUncancelable(shared.runtime.io());
+                    defer self.mutex.unlock(shared.runtime.io());
+                    self.startup_standing = selected.standing;
+                },
                 .unavailable => |failure| return failure,
                 .not_needed => return error.NoFirewallBackend,
             }

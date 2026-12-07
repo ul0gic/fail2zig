@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks required backend refusal, observe-only fallback and binding to explicit or recorded backends.
+# Does:  Checks backend refusal, observe-only fallback, binding to recorded backends, and the refusal of standing on iptables without ipset.
 # Holds: Backend tools are masked only inside transient unit mount namespaces.
 
+require "digest"
 require_relative "../proof"
 
 Proof.run "CTL-116" do
@@ -125,5 +126,76 @@ Proof.run "CTL-116" do
               probe_bytes.zero?, closed_readback, degraded_readback]
     [checks.all?, "fail-closed exit=#{code}; refusal cause=#{reason.inspect}; log-only protection=#{protection}; " \
                   "status cause=#{cause.inspect}; ipset probe bytes=#{probe_bytes}"]
+  end
+
+  # Why: Standing on iptables needs ipset at start, so a unit sees a PATH holding every tool but ipset and finds ipset itself masked.
+  bare = scratch_dir "no-ipset"
+  %w[/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin].select { |dir| File.directory?(dir) }.each do |dir|
+    Dir.children(dir).each do |name|
+      link = "#{bare}/#{name}"
+      File.symlink("#{dir}/#{name}", link) unless name.start_with?("ipset") || File.symlink?(link)
+    end
+  end
+  hidden_ipset = ["Environment=PATH=#{bare}", "BindReadOnlyPaths=/usr/bin/false:#{File.realpath('/usr/sbin/ipset')}"]
+  without_ipset = lambda do |fixture, suffix|
+    unit = "#{fixture.fetch(:unit_prefix)}-#{suffix}.service"
+    result = start_daemon unit, fixture.fetch(:config), capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH],
+                          network: "NetworkNamespacePath=/run/netns/#{fixture.fetch(:unit_prefix)}", extra: hidden_ipset
+    [unit, result]
+  end
+  held = lambda do |fixture|
+    state = File.read(fixture.fetch(:config))[/^state_file = "(.+)"$/, 1]
+    files = [state, "#{state}-wal"].select { |path| File.exist?(path) }.to_h { |path| [File.basename(path), Digest::SHA256.file(path).hexdigest] }
+    kernel = ["iptables-save", "ip6tables-save", "ipset"].to_h do |tool|
+      [tool, firewall_kernel(fixture, *(tool == "ipset" ? %w[ipset save] : [tool])).lines.reject { |line| line.start_with?("#") }]
+    end
+    [files, kernel]
+  end
+
+  bare_daemon = firewall_fixture("iptables", name: "no-ipset")
+  holds "accepted: iptables without ipset and with no standing entry starts and reports standing unavailable" do
+    unit, result = without_ipset.call(bare_daemon, "bare")
+    require_success(result, "start iptables without ipset")
+    standing = firewall_status(bare_daemon).fetch("standing")
+    warned = journal(unit).include?("standing unavailable: ipset is not installed; fourth strikes are held as 7-day bans and permanent bans are refused")
+    chain = firewall_kernel(bare_daemon, "iptables", "-S").match?(/^-N f2s_/)
+    sets = firewall_kernel(bare_daemon, "ipset", "list", "-n").lines.size
+    [standing.fetch("available") == false && standing.fetch("unavailable_cause") == "ipset_missing" && warned && !chain && sets.zero?,
+     "available=#{standing.fetch('available')}; cause=#{standing.fetch('unavailable_cause').inspect}; journal line=#{warned}; " \
+     "standing chain=#{chain}; ipset sets #{sets}"]
+  end
+
+  holds "refused: a permanent ban while standing is unavailable" do
+    target = "192.0.2.117"
+    result = bare_daemon.fetch(:client).call("ban", target, "--permanent", "--force")
+    looked = standing_lookup(bare_daemon, target).fetch("state")
+    [result.status.exitstatus == 1 && result.output.include?("standing_unavailable") && looked == "not_banned",
+     "exit #{result.status.exitstatus}: #{result.first_line}; lookup #{looked}"]
+  end
+
+  holds "refused: a permanent banip entry on iptables without ipset starts" do
+    stopped_fixture bare_daemon, "#{bare_daemon.fetch(:unit_prefix)}-bare.service"
+    text = File.read(bare_daemon.fetch(:config))
+    File.write bare_daemon.fetch(:config), text.sub("[jails.live]\n", "[jails.live]\nbanip = [\"192.0.2.118\"]\n")
+    before = held.call(bare_daemon)
+    unit, result = without_ipset.call(bare_daemon, "banip")
+    refused, code = fixture_refused_exit(unit, result)
+    stated = journal(unit).match?(/refusing to start: \d+ permanent bans need ipset on the iptables backend; install ipset and start again/)
+    unchanged = held.call(bare_daemon) == before
+    File.write bare_daemon.fetch(:config), text
+    [refused && stated && unchanged, "exit=#{code}; refusal line=#{stated}; state and kernel unchanged=#{unchanged}"]
+  end
+
+  holds "refused: a stored standing entry on iptables starts once ipset is gone" do
+    kept = firewall_fixture("iptables", name: "kept-standing")
+    require_success(kept.fetch(:launch).call(kept.fetch(:unit)), "start iptables with ipset")
+    place_standing(kept, "192.0.2.119")
+    stopped_fixture kept
+    before = held.call(kept)
+    unit, result = without_ipset.call(kept, "gone")
+    refused, code = fixture_refused_exit(unit, result)
+    stated = journal(unit).include?("refusing to start: 1 permanent bans need ipset on the iptables backend; install ipset and start again")
+    unchanged = held.call(kept) == before
+    [refused && stated && unchanged, "exit=#{code}; refusal line=#{stated}; state and kernel unchanged=#{unchanged}"]
   end
 end

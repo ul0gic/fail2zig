@@ -8,7 +8,7 @@ const native_endian = @import("builtin").cpu.arch.endian();
 const mem = std.mem;
 
 const netlink = @import("netlink.zig");
-const canonical = @import("scope.zig");
+const ban_scope = @import("../ban/scope.zig");
 
 // Why: Unless marked otherwise, the numbers below are from include/uapi/linux/netfilter/nf_tables.h.
 pub const NFT_MSG = struct {
@@ -81,6 +81,8 @@ pub const NFTA_DATA_VALUE: u16 = 1;
 pub const NLA_F_NESTED: u16 = 1 << 15;
 
 pub const NFT_SET_TIMEOUT: u32 = 16;
+pub const NFT_SET_INTERVAL: u32 = 4;
+pub const NFT_SET_ELEM_INTERVAL_END: u32 = 1;
 
 // Why: Key types are nft userspace datatype ids (TYPE_IPADDR, TYPE_IP6ADDR in nftables' include/datatype.h), not kernel values.
 pub const NFT_TYPE = struct {
@@ -131,6 +133,7 @@ pub const NFTA_DATA = struct {
 
 pub const NFTA_VERDICT = struct {
     pub const CODE: u16 = 1;
+    pub const CHAIN: u16 = 2;
 };
 
 pub const NFTA_META = struct {
@@ -140,7 +143,6 @@ pub const NFTA_META = struct {
 
 pub const NFT_META = struct {
     pub const NFPROTO: u32 = 15;
-    pub const L4PROTO: u32 = 16;
 };
 
 pub const NFTA_CMP = struct {
@@ -151,8 +153,6 @@ pub const NFTA_CMP = struct {
 
 pub const NFT_CMP = struct {
     pub const EQ: u32 = 0;
-    pub const LTE: u32 = 3;
-    pub const GTE: u32 = 5;
 };
 
 pub const NFTA_BITWISE = struct {
@@ -165,7 +165,6 @@ pub const NFTA_BITWISE = struct {
 
 pub const NFT_PAYLOAD = struct {
     pub const NETWORK_HEADER: u32 = 1;
-    pub const TRANSPORT_HEADER: u32 = 2;
 };
 
 pub const NFT_REG = struct {
@@ -173,10 +172,12 @@ pub const NFT_REG = struct {
     pub const REG_1: u32 = 1;
 };
 
-// Why: NF_DROP and NF_ACCEPT from include/uapi/linux/netfilter.h.
+// Why: NF_DROP and NF_ACCEPT from include/uapi/linux/netfilter.h; NFT_JUMP and NFT_RETURN from enum nft_verdicts in nf_tables.h.
 pub const NF_VERDICT = struct {
     pub const DROP: u32 = 0;
     pub const ACCEPT: u32 = 1;
+    pub const JUMP: u32 = @bitCast(@as(i32, -3));
+    pub const RETURN: u32 = @bitCast(@as(i32, -5));
 };
 
 // Why: Source address offsets in the IPv4 header (RFC 791 section 3.1) and the IPv6 header (RFC 8200 section 3).
@@ -354,6 +355,60 @@ pub fn buildSetElemDelPayload(
     return buildSetElemPayload(buf, family, table_name, set_name, key_bytes, 0);
 }
 
+// Why: An attribute's length is a u16 (struct nlattr, include/uapi/linux/netlink.h), so one element list stays well under 64 KiB.
+pub const max_element_list_bytes: usize = 60 * 1024;
+pub const StandingElems = struct { payload: []const u8, consumed: usize };
+
+// Does:  Encodes as many of the elements as one element list holds; in an interval set each is its start and its flagged end.
+// Holds: An interval whose end passes the top of the address space has no end element, so it runs to the last address.
+pub fn buildStandingElemsPayload(buf: []u8, table_name: []const u8, set_name: []const u8, interval: bool, elements: []const ban_scope.Scope) netlink.Error!StandingElems {
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
+    offset = try appendStringNul(buf, offset, NFTA_SET_ELEM_LIST.TABLE, table_name);
+    offset = try appendStringNul(buf, offset, NFTA_SET_ELEM_LIST.SET, set_name);
+    const list_start = try beginNested(buf, offset, NFTA_SET_ELEM_LIST.ELEMENTS);
+    offset = list_start;
+    var consumed: usize = 0;
+    for (elements) |scope| {
+        const width: usize = if (scope.set == .ipv4_host or scope.set == .ipv4_range) 4 else 16;
+        var end: [16]u8 = undefined;
+        const has_end = interval and intervalEnd(scope, &end);
+        // Why: Each element is a list element holding a key that holds the value; an end element adds its flags attribute.
+        const need = 3 * NLA_HDRLEN + width + if (has_end) 3 * NLA_HDRLEN + width + NLA_HDRLEN + 4 else 0;
+        if (offset + need > buf.len or offset + need - list_start > max_element_list_bytes) break;
+        offset = try appendElement(buf, offset, scope.addr[0..width], 0);
+        if (has_end) offset = try appendElement(buf, offset, end[0..width], NFT_SET_ELEM_INTERVAL_END);
+        consumed += 1;
+    }
+    offset = try endNested(buf, list_start, offset);
+    return .{ .payload = buf[0..offset], .consumed = consumed };
+}
+
+fn appendElement(buf: []u8, offset: usize, key: []const u8, flags: u32) netlink.Error!usize {
+    const element_start = try beginNested(buf, offset, NFTA_LIST_ELEM);
+    const key_start = try beginNested(buf, element_start, NFTA_SET_ELEM.KEY);
+    var cursor = try appendAttr(buf, key_start, NFTA_DATA_VALUE, key);
+    cursor = try endNested(buf, key_start, cursor);
+    if (flags != 0) cursor = try appendU32BE(buf, cursor, NFTA_SET_ELEM.FLAGS, flags);
+    return endNested(buf, element_start, cursor);
+}
+
+// Does:  Writes the first address after the scope into end; false when the scope reaches the top of its address space.
+fn intervalEnd(scope: ban_scope.Scope, end: *[16]u8) bool {
+    if (scope.set == .ipv4_host or scope.set == .ipv4_range) {
+        const start: u64 = mem.readInt(u32, scope.addr[0..4], .big);
+        const after = start + (@as(u64, 1) << @intCast(32 - @as(u32, scope.prefix)));
+        if (after > std.math.maxInt(u32)) return false;
+        mem.writeInt(u32, end[0..4], @intCast(after), .big);
+        return true;
+    }
+    if (scope.prefix == 0) return false;
+    const start = mem.readInt(u128, &scope.addr, .big);
+    const after = @addWithOverflow(start, @as(u128, 1) << @intCast(128 - @as(u32, scope.prefix)));
+    if (after[1] != 0) return false;
+    mem.writeInt(u128, end, after[0], .big);
+    return true;
+}
+
 pub fn buildDeleteTablePayload(
     buf: []u8,
     family: u8,
@@ -397,6 +452,21 @@ pub fn buildDropRulePayload(
     nfproto: u8,
     saddr_offset: u32,
     saddr_len: u32,
+) netlink.Error![]const u8 {
+    return buildLookupRulePayload(buf, family, table_name, chain_name, set_name, nfproto, saddr_offset, saddr_len, NF_VERDICT.DROP);
+}
+
+// Does:  Builds a rule that gives the verdict to a packet whose source address of the family is in the named set.
+pub fn buildLookupRulePayload(
+    buf: []u8,
+    family: u8,
+    table_name: []const u8,
+    chain_name: []const u8,
+    set_name: []const u8,
+    nfproto: u8,
+    saddr_offset: u32,
+    saddr_len: u32,
+    verdict: u32,
 ) netlink.Error![]const u8 {
     var offset = try writeFamilyHeader(buf, family);
 
@@ -462,7 +532,7 @@ pub fn buildDropRulePayload(
     offset = e4_data_attr;
     const verdict_outer = try beginNested(buf, offset, NFTA_DATA.VERDICT);
     offset = verdict_outer;
-    offset = try appendU32BE(buf, offset, NFTA_VERDICT.CODE, NF_VERDICT.DROP);
+    offset = try appendU32BE(buf, offset, NFTA_VERDICT.CODE, verdict);
     offset = try endNested(buf, verdict_outer, offset);
     offset = try endNested(buf, e4_data_attr, offset);
     offset = try endNested(buf, e4_data, offset);
@@ -472,47 +542,56 @@ pub fn buildDropRulePayload(
     return buf[0..offset];
 }
 
-pub const max_scope_rule_parts: usize = 30;
-pub const ScopeBuildError = netlink.Error || canonical.Error || error{InvalidRulePart};
-pub const RulePart = struct { protocol: ?canonical.Protocol, port: ?canonical.PortRange };
-
-pub fn scopeRulePartCount(scope: canonical.Scope) ScopeBuildError!usize {
-    try scope.validate();
-    const protocols: usize = if (scope.protocols.isAll()) 1 else blk: {
-        var count: usize = 0;
-        inline for (.{ canonical.Protocol.tcp, .udp, .icmp_v4, .icmp_v6 }) |value|
-            count += @intFromBool(scope.protocols.contains(value));
-        break :blk count;
-    };
-    const ports: usize = if (scope.ports.isAll()) 1 else scope.ports.len;
-    const count = std.math.mul(usize, protocols, ports) catch return error.InvalidRulePart;
-    if (count == 0 or count > max_scope_rule_parts) return error.InvalidRulePart;
-    return count;
+// Does:  Builds a rule whose only expression jumps to the named chain of the same table.
+pub fn buildJumpRulePayload(buf: []u8, table_name: []const u8, chain_name: []const u8, target: []const u8) netlink.Error![]const u8 {
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
+    offset = try appendStringNul(buf, offset, NFTA_RULE.TABLE, table_name);
+    offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
+    const exprs_start = try beginNested(buf, offset, NFTA_RULE.EXPRESSIONS);
+    offset = exprs_start;
+    const expr_start = try beginNested(buf, offset, NFTA_LIST_ELEM);
+    offset = expr_start;
+    offset = try appendStringNul(buf, offset, NFTA_EXPR.NAME, "immediate");
+    const data = try beginNested(buf, offset, NFTA_EXPR.DATA);
+    offset = data;
+    offset = try appendU32BE(buf, offset, NFTA_IMMEDIATE.DREG, NFT_REG.VERDICT);
+    const data_attr = try beginNested(buf, offset, NFTA_IMMEDIATE.DATA);
+    offset = data_attr;
+    const verdict = try beginNested(buf, offset, NFTA_DATA.VERDICT);
+    offset = verdict;
+    offset = try appendU32BE(buf, offset, NFTA_VERDICT.CODE, NF_VERDICT.JUMP);
+    offset = try appendStringNul(buf, offset, NFTA_VERDICT.CHAIN, target);
+    offset = try endNested(buf, verdict, offset);
+    offset = try endNested(buf, data_attr, offset);
+    offset = try endNested(buf, data, offset);
+    offset = try endNested(buf, expr_start, offset);
+    offset = try endNested(buf, exprs_start, offset);
+    return buf[0..offset];
 }
 
-pub fn scopeRulePart(scope: canonical.Scope, wanted: usize) ScopeBuildError!RulePart {
-    const count = try scopeRulePartCount(scope);
-    if (wanted >= count) return error.InvalidRulePart;
-    var protocols: [4]?canonical.Protocol = @splat(null);
-    var protocol_count: usize = 0;
-    if (scope.protocols.isAll()) {
-        protocol_count = 1;
-    } else {
-        inline for (.{ canonical.Protocol.tcp, .udp, .icmp_v4, .icmp_v6 }) |value| {
-            if (scope.protocols.contains(value)) {
-                protocols[protocol_count] = value;
-                protocol_count += 1;
-            }
-        }
-    }
-    const port_count: usize = if (scope.ports.isAll()) 1 else scope.ports.len;
-    const protocol_index = wanted / port_count;
-    const port_index = wanted % port_count;
-    return .{
-        .protocol = if (scope.protocols.isAll()) null else protocols[protocol_index],
-        .port = if (scope.ports.isAll()) null else scope.ports.ranges[port_index],
-    };
+// Does:  Builds a chain with no hook, reached only by a jump.
+pub fn buildRegularChainPayload(buf: []u8, table_name: []const u8, chain_name: []const u8) netlink.Error![]const u8 {
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
+    offset = try appendStringNul(buf, offset, NFTA_CHAIN.TABLE, table_name);
+    offset = try appendStringNul(buf, offset, NFTA_CHAIN.NAME, chain_name);
+    return buf[0..offset];
 }
+
+// Does:  Builds a set with no timeout: flags none for hosts and the marker, interval for ranges.
+pub fn buildStandingSetPayload(buf: []u8, table_name: []const u8, set_name: []const u8, set_id: u32, key_type: u32, key_len: u32, interval: bool) netlink.Error![]const u8 {
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
+    offset = try appendStringNul(buf, offset, NFTA_SET.TABLE, table_name);
+    offset = try appendStringNul(buf, offset, NFTA_SET.NAME, set_name);
+    if (interval) offset = try appendU32BE(buf, offset, NFTA_SET.FLAGS, NFT_SET_INTERVAL);
+    offset = try appendU32BE(buf, offset, NFTA_SET.KEY_TYPE, key_type);
+    offset = try appendU32BE(buf, offset, NFTA_SET.KEY_LEN, key_len);
+    offset = try appendU32BE(buf, offset, NFTA_SET.ID, set_id);
+    return buf[0..offset];
+}
+
+// Why: One change deletes at most this many rules carrying one effect id, which bounds its message buffers.
+pub const max_effect_rules: usize = 30;
+pub const ScopeBuildError = netlink.Error || error{InvalidRulePart};
 
 fn appendExpressionStart(buf: []u8, offset: usize, name: []const u8) netlink.Error!struct { list: usize, data: usize, offset: usize } {
     const list = try beginNested(buf, offset, NFTA_LIST_ELEM);
@@ -583,11 +662,9 @@ pub fn buildScopedDropRulePayload(
     buf: []u8,
     table_name: []const u8,
     chain_name: []const u8,
-    scope: canonical.Scope,
-    part_index: usize,
+    scope: ban_scope.Scope,
     userdata: []const u8,
 ) ScopeBuildError![]const u8 {
-    const part = try scopeRulePart(scope, part_index);
     // Why: NFT_USERDATA_MAXLEN is 256.
     if (userdata.len == 0 or userdata.len > 256) return error.InvalidRulePart;
     var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
@@ -597,40 +674,15 @@ pub fn buildScopedDropRulePayload(
     offset = expressions;
 
     offset = try appendMetaLoad(buf, offset, NFT_META.NFPROTO);
-    offset = try appendCompare(buf, offset, NFT_CMP.EQ, &.{if (scope.subject.family == .v4) netlink.NFPROTO.IPV4 else netlink.NFPROTO.IPV6});
-    const address_len: u32 = if (scope.subject.family == .v4) 4 else 16;
-    offset = try appendPayloadLoad(buf, offset, NFT_PAYLOAD.NETWORK_HEADER, if (scope.subject.family == .v4) IPV4_SADDR_OFFSET else IPV6_SADDR_OFFSET, address_len);
-    const width: u8 = if (scope.subject.family == .v4) 32 else 128;
-    if (scope.subject.prefix != width) {
+    offset = try appendCompare(buf, offset, NFT_CMP.EQ, &.{if (scope.ipv4()) netlink.NFPROTO.IPV4 else netlink.NFPROTO.IPV6});
+    const address_len: u32 = if (scope.ipv4()) 4 else 16;
+    offset = try appendPayloadLoad(buf, offset, NFT_PAYLOAD.NETWORK_HEADER, if (scope.ipv4()) IPV4_SADDR_OFFSET else IPV6_SADDR_OFFSET, address_len);
+    if (scope.range()) {
         var mask: [16]u8 = @splat(0);
-        for (0..scope.subject.prefix) |bit_index| mask[bit_index / 8] |= @as(u8, 0x80) >> @intCast(bit_index % 8);
+        for (0..scope.prefix) |bit_index| mask[bit_index / 8] |= @as(u8, 0x80) >> @intCast(bit_index % 8);
         offset = try appendBitwiseMask(buf, offset, mask[0..address_len]);
     }
-    offset = try appendCompare(buf, offset, NFT_CMP.EQ, scope.subject.address[0..address_len]);
-    if (part.protocol) |protocol| {
-        offset = try appendMetaLoad(buf, offset, NFT_META.L4PROTO);
-        // Why: IP protocol numbers from the IANA registry (protocols(5)).
-        const number: u8 = switch (protocol) {
-            .tcp => 6,
-            .udp => 17,
-            .icmp_v4 => 1,
-            .icmp_v6 => 58,
-            .all => return error.InvalidRulePart,
-        };
-        offset = try appendCompare(buf, offset, NFT_CMP.EQ, &.{number});
-    }
-    if (part.port) |port| {
-        // Why: The destination port is bytes 2..4 of both the TCP header (RFC 9293 section 3.1) and the UDP header (RFC 768).
-        offset = try appendPayloadLoad(buf, offset, NFT_PAYLOAD.TRANSPORT_HEADER, 2, 2);
-        var first: [2]u8 = undefined;
-        mem.writeInt(u16, &first, port.first, .big);
-        offset = try appendCompare(buf, offset, if (port.first == port.last) NFT_CMP.EQ else NFT_CMP.GTE, &first);
-        if (port.first != port.last) {
-            var last: [2]u8 = undefined;
-            mem.writeInt(u16, &last, port.last, .big);
-            offset = try appendCompare(buf, offset, NFT_CMP.LTE, &last);
-        }
-    }
+    offset = try appendCompare(buf, offset, NFT_CMP.EQ, scope.addr[0..address_len]);
     offset = try appendDrop(buf, offset);
     offset = try endNested(buf, expressions, offset);
     offset = try appendAttr(buf, offset, NFTA_RULE.USERDATA, userdata);

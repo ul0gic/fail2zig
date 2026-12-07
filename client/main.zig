@@ -156,6 +156,7 @@ pub fn run(
         .diag_clock => |d| return doDiagClock(allocator, parsed.globals, stdout, stderr, color, d),
         .remote_version => return doRequest(allocator, parsed.globals, .{ .version = {} }, stdout, stderr, color, formatVersionCmd),
         .ban => |b| {
+            if (b.permanent) return doStandingMutation(allocator, parsed.globals, stdout, stderr, .ban_permanent, b.ip, !b.force);
             const scope = scopeSpec(b.ip, b.scope, stderr) catch return .client_error;
             const jail_str = b.jail orelse {
                 stderr.writeAll("error: ban requires --jail <name>\n") catch {};
@@ -178,7 +179,34 @@ pub fn run(
             const target_text = if (u.scope) |requested| requested.cidr orelse u.ip else u.ip;
             return doAdmin(allocator, parsed.globals, stdout, stderr, .{ .kind = "unban", .jail = u.jail, .address = scope.address, .prefix = scope.prefix, .target = target_text });
         },
+        .promote => |p| return doStandingMutation(allocator, parsed.globals, stdout, stderr, .promote, p.target, !p.force),
+        .release => |r| return doStandingMutation(allocator, parsed.globals, stdout, stderr, .release, r.target, false),
+        .lookup => |address| {
+            if (std.mem.indexOfScalar(u8, address, '/') != null) {
+                var echo: [format.diagnostic_max_bytes]u8 = undefined;
+                stderr.print("error: lookup takes one address, not a network: {s}\n", .{format.escapeArgument(&echo, address)}) catch {};
+                return .client_error;
+            }
+            _ = parseIp(address, stderr) catch return .client_error;
+            return doQuery(allocator, parsed.globals, stdout, stderr, color, .{ .kind = "lookup", .address = address }, format.formatLookup);
+        },
+        .standing => |request| return doStanding(allocator, parsed.globals, stdout, stderr, color, request),
     }
+}
+
+// Does:  Sends a permanent ban, promote or release of one address or network, after the lockout guard when guarded is true.
+fn doStandingMutation(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, kind: format.StandingKind, target: []const u8, guarded: bool) ExitCode {
+    const scope = scopeSpec(target, null, stderr) catch return .client_error;
+    const entry = shared.types.IgnoreEntry.parse(target) catch {
+        var echo: [format.diagnostic_max_bytes]u8 = undefined;
+        stderr.print("error: invalid address or network '{s}'\n", .{format.escapeArgument(&echo, target)}) catch {};
+        return .client_error;
+    };
+    if (guarded) {
+        if (refuseProtectedBan(allocator, target, stderr)) |refused| return refused;
+    }
+    var canonical_buffer: [shared.types.IgnoreEntry.max_text_bytes]u8 = undefined;
+    return doAdmin(allocator, globals, stdout, stderr, .{ .kind = @tagName(kind), .address = scope.address, .prefix = scope.prefix, .target = entry.canonical(&canonical_buffer) });
 }
 
 const ScopeSpec = struct { address: []const u8, prefix: ?u8 };
@@ -277,6 +305,7 @@ pub const QuerySpec = struct {
     details: bool = false,
     since_us: ?i64 = null,
     until_us: ?i64 = null,
+    origin: ?[]const u8 = null,
 };
 
 pub fn queryCommand(spec: QuerySpec) !shared.Command {
@@ -292,6 +321,7 @@ pub fn queryCommand(spec: QuerySpec) !shared.Command {
         .limit = spec.limit,
         .cursor = spec.cursor,
         .details = @as(?bool, if (spec.details) true else null),
+        .origin = spec.origin,
     }, .{ .emit_null_optional_fields = false }, &stream);
     return .{ .query_v1 = try shared.Command.Body.init(stream.buffered()) };
 }
@@ -301,7 +331,7 @@ pub const unsupported_command = "the running daemon does not support this comman
 fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, spec: QuerySpec, comptime formatter: anytype) ExitCode {
     const command = queryCommand(spec) catch return .client_error;
     const stats = std.mem.eql(u8, spec.kind, "stats");
-    const activity = std.mem.startsWith(u8, spec.kind, "activity");
+    const added = std.mem.startsWith(u8, spec.kind, "activity") or std.mem.eql(u8, spec.kind, "lookup");
     return doRequestWithHint(
         allocator,
         globals,
@@ -310,7 +340,7 @@ fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.
         stderr,
         color,
         formatter,
-        if (stats) "daemon does not support stats; upgrade and restart the fail2zig daemon" else if (activity) unsupported_command else null,
+        if (stats) "daemon does not support stats; upgrade and restart the fail2zig daemon" else if (added) unsupported_command else null,
     );
 }
 
@@ -332,6 +362,7 @@ fn fetchQuery(allocator: std.mem.Allocator, globals: args.Globals, stderr: *std.
         .err => |e| {
             const unsupported = e.code == 400 and std.mem.eql(u8, e.message, "unknown query kind");
             format.formatError(stderr, e.code, if (unsupported) unsupported_command else e.message, globals.output, color) catch {};
+            if (spec.cursor != null and std.mem.indexOf(u8, e.message, "cursor") != null) stderr.writeAll("run the command again without --cursor\n") catch {};
             response.deinit(allocator);
             return .{ .exit = .daemon_error };
         },
@@ -372,6 +403,52 @@ fn doActivity(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.
         return .client_error;
     };
     return .success;
+}
+
+fn doStanding(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, request: args.Command.StandingArgs) ExitCode {
+    const origin: ?[]const u8 = if (request.origin) |value| @tagName(value) else null;
+    const response = switch (fetchQuery(allocator, globals, stderr, color, .{ .kind = "standing", .origin = origin, .limit = request.limit, .cursor = request.cursor })) {
+        .payload => |reply| reply,
+        .exit => |code| return code,
+    };
+    defer response.deinit(allocator);
+    format.formatStanding(allocator, stdout, response.ok.payload, globals.output, color, .{ .origin = origin, .limit = request.limit }) catch |format_err| {
+        const e = outputError(format_err, stdout);
+        if (e == error.BrokenPipe) return .success;
+        stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
+        return .client_error;
+    };
+    return .success;
+}
+
+// Does:  Reads the count of standing entries from status for the last line of the list table; null when the daemon reports none.
+fn readStandingEntries(allocator: std.mem.Allocator, globals: args.Globals, stderr: *std.Io.Writer, color: format.Color) union(enum) { entries: ?u64, exit: ExitCode } {
+    var diag: socket.DiagBuf = .{};
+    var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
+        stderr.print("error: {s}\n", .{diag.message()}) catch {};
+        return .{ .exit = .connection_failed };
+    };
+    defer client.close();
+    const response = client.sendCommand(.{ .status = {} }) catch {
+        stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
+        return .{ .exit = .connection_failed };
+    };
+    defer response.deinit(allocator);
+    const payload = switch (response) {
+        .ok => |ok| ok.payload,
+        .err => |e| {
+            format.formatError(stderr, e.code, e.message, globals.output, color) catch {};
+            return .{ .exit = .daemon_error };
+        },
+    };
+    const Head = struct { standing: ?struct { entries: ?u64 = null } = null };
+    const head = std.json.parseFromSlice(Head, allocator, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+        stderr.writeAll("error: malformed status response from daemon\n") catch {};
+        return .{ .exit = .daemon_error };
+    };
+    defer head.deinit();
+    const standing = head.value.standing orelse return .{ .entries = null };
+    return .{ .entries = standing.entries };
 }
 
 const max_continuity_pages: usize = 512;
@@ -492,6 +569,11 @@ const ListScopePage = struct {
 };
 
 fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8, origin_filter: ?shared.types.Origin, details: bool, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, comptime formatter: anytype) ExitCode {
+    // Why: The table ends with the standing count, which the active list does not carry, so status is read once before the walk.
+    const standing_entries: ?u64 = if (globals.output == .table) switch (readStandingEntries(allocator, globals, stderr, color)) {
+        .entries => |count| count,
+        .exit => |code| return code,
+    } else null;
     var page_arena = std.heap.ArenaAllocator.init(allocator);
     defer page_arena.deinit();
     var payload: std.ArrayListUnmanaged(u8) = .empty;
@@ -624,6 +706,15 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
                 stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
                 return .client_error;
             };
+            if (standing_entries) |count| if (count > 0) {
+                var count_buffer: [32]u8 = undefined;
+                stdout.print("Standing entries: {s}. See: fail2zig standing\n", .{format.formatGrouped(&count_buffer, count)}) catch |write_err| {
+                    const e = outputError(write_err, stdout);
+                    if (e == error.BrokenPipe) return .success;
+                    stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
+                    return .client_error;
+                };
+            };
             return .success;
         };
         if (next.len > cursor_buffer.len) {
@@ -684,7 +775,7 @@ pub const AdminSpec = struct {
     all: bool = false,
     unban: bool = false,
     run_id: ?[]const u8 = null,
-    // Does:  The target as the operator wrote it, named in the lines an unban or a history reset prints; never sent.
+    // Does:  The target named in the lines an unban, a history reset or a standing mutation prints; never sent.
     target: ?[]const u8 = null,
 };
 
@@ -753,7 +844,8 @@ pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std
         .err => |e| e.message,
     };
     if (resp == .err and !isAdminOutcome(allocator, payload)) {
-        format.formatError(stderr, resp.err.code, payload, globals.output, .{ .enabled = false }) catch {};
+        const unsupported = resp.err.code == 400 and std.mem.eql(u8, payload, "unknown admin kind");
+        format.formatError(stderr, resp.err.code, if (unsupported) unsupported_command else payload, globals.output, .{ .enabled = false }) catch {};
         return adminExit(resp);
     }
     const color = format.Color{ .enabled = format.shouldColor(globals.color) };
@@ -879,8 +971,11 @@ const AdminOutcome = struct {
     remaining_total: ?u64 = null,
 };
 
-// Why: The keys an unban, a release or a history reset adds to an outcome, printed in plain output after the keys every outcome has.
-const outcome_plain_keys = [_][]const u8{ "refusal", "strikes_cleared", "released", "remaining", "remaining_total" };
+// Why: The keys an unban, a standing mutation or a history reset adds to an outcome, printed in plain output after the common keys.
+const outcome_plain_keys = [_][]const u8{
+    "refusal",  "changed",          "record",  "strikes_cleared", "released", "remaining", "remaining_total",
+    "covering", "standing_entries", "ceiling", "ceiling_setting",
+};
 
 fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color, spec: AdminSpec) !void {
     if (fmt == .json) {
@@ -888,6 +983,9 @@ fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, paylo
         if (payload.len == 0 or payload[payload.len - 1] != '\n') try writer.writeAll("\n");
         return;
     }
+    if (fmt == .table) if (std.meta.stringToEnum(format.StandingKind, spec.kind)) |kind| {
+        if (try format.writeStandingOutcome(allocator, writer, payload, kind, spec.target orelse "", color, shared.clock.microTimestamp())) return;
+    };
     const parsed = std.json.parseFromSlice(AdminOutcome, allocator, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
         try writer.writeAll("outcome\tunparseable\n");
         try format.writeEscaped(writer, payload);
@@ -924,19 +1022,7 @@ fn writeAdminOutcome(allocator: std.mem.Allocator, writer: *std.Io.Writer, paylo
         }
         if (!applied) return;
         if (outcome.strikes_cleared == true) try writer.writeAll("Strikes cleared.\n");
-        for (outcome.remaining) |record| {
-            var placed_by_buffer: [format.placed_by_max_bytes]u8 = undefined;
-            var entry_buffer: [format.diagnostic_max_bytes]u8 = undefined;
-            try writer.print("Still blocked by: {s}", .{format.placedBy(&placed_by_buffer, record)});
-            if (record.entry != null) try writer.print(" ({s})", .{format.entryText(&entry_buffer, record)});
-            try writer.writeAll(".\n");
-        }
-        const shown: u64 = outcome.remaining.len;
-        const total = outcome.remaining_total orelse shown;
-        if (total > shown) {
-            var count_buffer: [32]u8 = undefined;
-            try writer.print("and {s} more\n", .{format.formatGrouped(&count_buffer, total - shown)});
-        }
+        try format.writeStillBlocked(writer, outcome.remaining, outcome.remaining_total);
         return;
     }
     if (std.mem.eql(u8, spec.kind, "history_reset") and applied) {

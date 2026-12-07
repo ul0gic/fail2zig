@@ -76,7 +76,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 } else diag_mod.limitUnavailable(.state_pages);
             }
             self.mutex.lockUncancelable(shared.runtime.io());
-            self.published_pool = .{ .sample = sample, .pending = false };
+            self.published_pool = .{ .sample = sample, .pending = false, .standing_entries = counts.standing };
             if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, 0);
             self.metrics_state.setPoolSample(true, false, sample.as_of_us);
             self.published_footprint = footprint;
@@ -107,7 +107,7 @@ pub fn Methods(comptime Coordinator: type) type {
         fn ownerConfirmed(self: *const Coordinator, owner: daemon.OperatorOwner, now: i64) bool {
             const manager = self.effects orelse return false;
             if (manager.cached_epoch == null or manager.cached_epoch.? != self.store.effect_publication_epoch) return false;
-            return owner.lease.live(now) and manager.confirmedScope(effect_runtime.banScopeOf(owner.scope), now);
+            return owner.lease.live(now) and manager.confirmedScope(owner.scope.canonical, now);
         }
 
         // Does:  Shows an active claim as its jail's owner of its kernel entry, an import with no jail; null for a list's claim.
@@ -720,6 +720,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (wall_floor) |floor| self.worker_observation.wall_floor_us = if (self.worker_observation.wall_floor_us) |prior| @max(prior, floor) else floor;
             self.worker_observation.publication(observationMs(), self.observationWall(), next_expiry, expiry_current);
             self.published_health = snapshot;
+            self.published_standing = if (self.effects) |manager| manager.standingView() else null;
             if (self.effects) |manager| {
                 self.published_effects = manager.status;
                 self.published_confirmations = manager.counters.bans_confirmed;

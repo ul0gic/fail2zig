@@ -82,6 +82,41 @@ pub const StatusPayload = struct {
     pool_tracking_limit: ?u32 = null,
     pool_ban_limit: ?u32 = null,
     sources: ?[]const SourceEntry = null,
+    standing: ?StandingStatus = null,
+    records: ?RecordsStatus = null,
+};
+
+// Does:  One standing set as status, standing and firewall show report it; entries is the state file's count, never a kernel count.
+pub const StandingSet = struct {
+    name: ?[]const u8 = null,
+    family: ?[]const u8 = null,
+    entries: ?u64 = null,
+    confirmed: ?bool = null,
+    confirmed_us: ?i64 = null,
+    loaded_us: ?i64 = null,
+    reload: ?Reload = null,
+
+    pub const Reload = struct { percent: ?u32 = null };
+};
+
+pub const StandingStatus = struct {
+    available: ?bool = null,
+    unavailable_cause: ?[]const u8 = null,
+    entries: ?u64 = null,
+    ceiling: ?u64 = null,
+    ceiling_setting: ?[]const u8 = null,
+    promotions_waiting: ?u64 = null,
+    pending: ?u64 = null,
+    sets: ?[]const StandingSet = null,
+    load: ?Load = null,
+
+    pub const Load = struct { name: ?[]const u8 = null, state: ?[]const u8 = null, percent: ?u32 = null };
+};
+
+pub const RecordsStatus = struct {
+    retention_asked_s: ?u64 = null,
+    retention_held_s: ?u64 = null,
+    records_since_us: ?i64 = null,
 };
 
 pub const LossEvent = struct {

@@ -18,6 +18,40 @@ pub const Scope = struct {
         return .{ .set = setOf(v4, entry.prefix), .addr = entry.address, .prefix = entry.prefix };
     }
 
+    pub fn ignoreEntry(self: Scope) shared.types.IgnoreEntry {
+        return .{ .family = if (isV4(self.set)) .v4 else .v6, .address = self.addr, .prefix = self.prefix };
+    }
+
+    pub fn host(ip: shared.IpAddress) Scope {
+        var result = Scope{ .set = if (ip == .ipv4) .ipv4_host else .ipv6_host, .addr = @splat(0), .prefix = fullPrefix(ip == .ipv4) };
+        switch (ip) {
+            .ipv4 => |bits| std.mem.writeInt(u32, result.addr[0..4], bits, .big),
+            .ipv6 => |bits| std.mem.writeInt(u128, &result.addr, bits, .big),
+        }
+        return result;
+    }
+
+    // Does:  The scope's whole address, or the first address of its range.
+    pub fn address(self: Scope) shared.IpAddress {
+        if (isV4(self.set)) return .{ .ipv4 = std.mem.readInt(u32, self.addr[0..4], .big) };
+        return .{ .ipv6 = std.mem.readInt(u128, &self.addr, .big) };
+    }
+
+    pub fn ipv4(self: Scope) bool {
+        return isV4(self.set);
+    }
+
+    pub fn range(self: Scope) bool {
+        return isRange(self.set);
+    }
+
+    // Does:  Whether decode could return this value: a host at the full prefix, a range below it with zero host bits, no stray bytes.
+    pub fn valid(self: Scope) bool {
+        var buffer: [18]u8 = undefined;
+        const decoded = decode(self.encode(&buffer)) catch return false;
+        return std.meta.eql(decoded, self);
+    }
+
     pub fn encode(self: Scope, out: *[18]u8) []const u8 {
         const bytes = addressBytes(self.set);
         out[0] = @backingInt(self.set);

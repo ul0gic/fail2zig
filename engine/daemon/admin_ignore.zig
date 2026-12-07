@@ -7,8 +7,6 @@ const std = @import("std");
 const shared = @import("shared");
 const config = @import("../config/config.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
-const effect_runtime = @import("../runtime/effect_runtime.zig");
-const inspection = @import("../firewall/inspection.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
@@ -58,12 +56,6 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn entryLess(_: void, a: shared.types.IgnoreEntry, b: shared.types.IgnoreEntry) bool {
             return a.order(b) == .lt;
         }
-        pub fn subjectEntry(subject: inspection.canonical_scope.Subject) shared.types.IgnoreEntry {
-            return .{ .family = switch (subject.family) {
-                .v4 => .v4,
-                .v6 => .v6,
-            }, .address = subject.address, .prefix = subject.prefix };
-        }
         pub fn banRelation(entry: shared.types.IgnoreEntry, ban: shared.types.IgnoreEntry) ?IgnoreRelation {
             if (entry.family != ban.family) return null;
             if (ban.prefix >= entry.prefix) return if (entry.contains(ban.network())) .inside_entry else null;
@@ -90,7 +82,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var inside: usize = 0;
             for (self.owner_active[range.start..][0..range.len], range.start..) |owner, i| {
                 if (!owner.lease.live(now)) continue;
-                const ban = subjectEntry(owner.scope.canonical.subject);
+                const ban = owner.scope.canonical.ignoreEntry();
                 const relation = banRelation(entry, ban) orelse continue;
                 found[count] = .{ .order = ban, .index = @intCast(i), .relation = relation };
                 count += 1;
@@ -139,7 +131,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     continue;
                 }
                 // Why: The address is ignored by this jail from now on, so its strikes are left as they are and only the ban ends.
-                const lifted = self.store.unbanAddress(effect_runtime.banScopeOf(.{ .canonical = ban.canonical }), null, name, self.clock.wallUs()) catch |failure| {
+                const lifted = self.store.unbanAddress(ban.canonical, null, name, self.clock.wallUs()) catch |failure| {
                     ban.lift = .unknown;
                     ban.reason = @errorName(failure);
                     continue;
@@ -303,6 +295,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (jail) |value| {
                 self.replaceIgnoreList(value, after);
                 installed = true;
+                try self.publishGlobalIgnore(now);
             }
             if (ignore_state.entry_state == .added) {
                 const lifting = if (request.unban) ignore_state.inside_total else 0;
@@ -403,6 +396,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (jail) |value| if (ignoreCell(value) != null) {
                 self.replaceIgnoreList(value, after);
                 installed = true;
+                try self.publishGlobalIgnore(now);
             };
             std.log.info(
                 "native: jail={f} ignore entry removed: {f} (runtime); configuration still covers it: {s}",

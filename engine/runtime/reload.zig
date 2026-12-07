@@ -112,8 +112,9 @@ pub const Classification = struct {
 
 fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, out: *Classification) void {
     inline for (@typeInfo(config.GlobalConfig).@"struct".field_names, @typeInfo(config.GlobalConfig).@"struct".field_types) |field_name, field_type| {
-        // Why: These three are applied live below; any other global field change needs a restart.
-        if (comptime std.mem.eql(u8, field_name, "log_level") or std.mem.eql(u8, field_name, "history_max_matches") or std.mem.eql(u8, field_name, "history_retention")) continue;
+        // Why: These four are applied live below; any other global field change needs a restart.
+        if (comptime std.mem.eql(u8, field_name, "log_level") or std.mem.eql(u8, field_name, "history_max_matches") or
+            std.mem.eql(u8, field_name, "history_retention") or std.mem.eql(u8, field_name, "standing_ceiling")) continue;
         const left = @field(a, field_name);
         const right = @field(b, field_name);
         if (!valuesEqual(field_type, left, right)) out.restart("global.{s}", .{field_name});
@@ -126,6 +127,8 @@ fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, ou
         out.retention_changed = true;
         out.live();
     }
+    // Why: The ceiling is read where a standing entry is admitted, so a new value needs no work beyond the swap of the configuration.
+    if (a.standing_ceiling != b.standing_ceiling) out.live();
 }
 
 fn valuesEqual(comptime T: type, a: T, b: T) bool {

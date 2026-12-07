@@ -14,6 +14,8 @@ const health = @import("../platform/storage_health.zig");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
+const durable = @import("../store/store.zig");
+const StandingConfig = @import("../store/standing_config.zig").Methods(durable.Store);
 const daemon = @import("daemon.zig");
 const tick_wait_ns = daemon.tick_wait_ns;
 const MaintenanceMark = daemon.MaintenanceMark;
@@ -111,6 +113,12 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn tick(self: *Coordinator) !void {
             if (comptime build_options.diag) if (self.effects) |manager| manager.setClockRate(self.clock.rate());
+            self.store.standing.available = if (self.effects) |manager| manager.inspector.standing_available else false;
+            self.store.standing.ceiling = self.live_cfg.global.standing_ceiling;
+            if (self.effects) |manager| if (self.store.standing.owed) {
+                manager.standing_publish = 0;
+                self.store.standing.owed = false;
+            };
             if (self.gate.snapshot().phase != .healthy) {
                 const diag_span = if (comptime build_options.diag) diag_mod.enter(.recovery) else {};
                 defer if (comptime build_options.diag) diag_mod.leave(diag_span);
@@ -164,7 +172,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try applyBanLists(self);
             const now_ms = monotonic(self);
             try self.expireIgnoreEntries(now_ms);
-            self.retrySelfAddresses(now_ms);
+            try self.retrySelfAddresses(now_ms);
             const committed = self.gate.snapshot().committed_records;
             const quiet = view_idle and !self.effect_backlog and !self.maintenance_progress and committed == self.last_committed_records;
             const slow_due = self.published_pool.pending or !quiet or now_ms -| (self.last_slow_tick_ms orelse 0) >= quiet_interval_ms;
@@ -227,6 +235,10 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             // Why: Natural expiries run after this turn's admissions and confirmations, one group per turn, so they never delay a new ban.
             if (self.effects) |manager| if (try manager.expireGroup()) {
+                self.effect_backlog = true;
+            };
+            // Why: One standing batch a turn, after the active work and the expiry group, so a load delays a new ban by one batch at most.
+            if (self.effects) |manager| if (try manager.standingStep()) {
                 self.effect_backlog = true;
             };
             try retainRecords(self, now_ms);
@@ -297,17 +309,36 @@ pub fn Methods(comptime Coordinator: type) type {
                     jail.banlist_pending = false;
                     continue;
                 }
+                var timed: usize = 0;
+                for (0..count) |index| if (entries[index].duration_s != null) {
+                    std.mem.swap(ban_origin.BanListEntry, &entries[timed], &entries[index]);
+                    timed += 1;
+                };
                 const now = self.clock.wallUs();
-                const change = try self.store.applyBanList(jail.name, entries[0..count], now);
-                jail.banlist_pending = change.pending != 0;
+                const change = try self.store.applyBanList(jail.name, entries[0..timed], now);
+                const ceiling = self.live_cfg.global.standing_ceiling;
+                const standing = try StandingConfig.applyStandingBanList(&self.store, jail.name, entries[timed..count], ceiling, now);
+                if (comptime build_options.diag) diag_mod.limit(.standing_entries, std.math.cast(u64, self.store.currentBanCounts().standing) orelse 0, ceiling);
+                if (self.effects) |manager| {
+                    if (standing.added != 0) manager.standing_publish = 0;
+                    if (standing.lifted != 0) manager.standing_retire = 0;
+                }
+                const waiting = change.pending +| standing.pending;
+                const moved = waiting != jail.banlist_waiting;
+                jail.banlist_pending = waiting != 0;
                 jail.banlist_retry_ms = monotonic(self);
-                jail.config_bans +|= change.added;
-                if (change.added != 0 or change.lifted != 0 or change.expired != 0 or change.pending != jail.banlist_waiting)
+                jail.config_bans +|= change.added +| standing.added;
+                if (change.added != 0 or change.lifted != 0 or change.expired != 0 or moved)
                     std.log.info(
                         "native: jail={f} banip applied: {d} added, {d} lifted, {d} unchanged, {d} expired, {d} waiting for the active cap or state-file capacity",
                         .{ shared.types.fmtEscapes(jail.name), change.added, change.lifted, change.unchanged, change.expired, change.pending },
                     );
-                jail.banlist_waiting = change.pending;
+                if (standing.added != 0 or standing.lifted != 0 or (moved and standing.pending != 0))
+                    std.log.info(
+                        "native: jail={f} permanent banip applied: {d} added, {d} lifted, {d} unchanged, {d} waiting for the standing ceiling or state-file capacity",
+                        .{ shared.types.fmtEscapes(jail.name), standing.added, standing.lifted, standing.unchanged, standing.pending },
+                    );
+                jail.banlist_waiting = waiting;
             }
         }
 

@@ -115,6 +115,8 @@ proofs:
       - "accepted: the ban count is unchanged"
       - "accepted: an address added in the foreign table is not reported as a ban"
       - "accepted: a delete in the foreign table leaves the daemon's ban in place"
+      - "accepted: the daemon's standing sets stay confirmed and unreloaded after foreign-family changes to same-named sets"
+      - "accepted: an address added to a foreign same-named standing set is not reported as standing"
     also_proven_by: null
 
   - id: "CTL-088"
@@ -150,7 +152,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001", "BND-004"]
     threats: ["THR-004", "THR-329"]
-    needs: ["root", "ruby", "iproute2", "systemd", "fail2zig service account"]
+    needs: ["root", "ruby", "fail2zig executable", "iproute2", "systemd", "fail2zig service account", "nft"]
     cases:
       - "accepted: the daemon reads the namespace's host address at start"
       - "refused: failures from the host's own address make no decision"
@@ -158,6 +160,9 @@ proofs:
       - "accepted: the same failures from another address make a decision"
       - "accepted: a reload with unchanged configuration picks up the new address and reports it applied"
       - "refused: failures from the address assigned after start make no decision"
+      - "accepted: under a permanent range covering the host, the host's own address connects and looks up as ignored by self"
+      - "refused: under the same range a peer that is not the host's connects"
+      - "accepted: an address assigned after start connects within 60 s of an accepted reload's reply"
     also_proven_by: null
 
   - id: "CTL-091"
@@ -345,6 +350,10 @@ proofs:
       - "refused: a monitor peer's ban"
       - "refused: a monitor peer's unban"
       - "refused: a monitor peer's reload"
+      - "refused: a monitor peer's permanent ban"
+      - "refused: a monitor peer's promotion"
+      - "refused: a monitor peer's release"
+      - "refused: a monitor peer's administrative frame is parsed before it is refused"
       - "refused: a monitor peer's JSON-mode reload printing a non-JSON reply on stdout"
       - "accepted: the daemon logged each refusal and its policy is unchanged"
     also_proven_by: null
@@ -400,6 +409,7 @@ proofs:
       - "accepted: after nft delete table, status leaves fresh within 2 s and every ban returns without a restart"
       - "accepted: after nft flush ruleset, status leaves fresh within 2 s and every ban returns without a restart"
       - "accepted: after nft destroy table, status leaves fresh within 2 s and every ban returns without a restart"
+      - "accepted: after another tool deletes the standing marker set, every standing set is reloaded within 120 s without a restart"
       - "accepted: a ban removed with nft destroy element returns without waiting for the audit"
       - "refused: rebuilding a table whose rules another tool flushed"
       - "accepted: firewall withdraw writes an audit line"
@@ -430,6 +440,9 @@ proofs:
       - "accepted: a guarded ban goes through when every host address was read"
       - "refused: a guarded ban when host address discovery was incomplete"
       - "accepted: --force lets the operator ban anyway"
+      - "refused: a guarded permanent ban when host address discovery was incomplete"
+      - "refused: a guarded promotion when host address discovery was incomplete"
+      - "accepted: --force lets the operator ban permanently and promote anyway"
     also_proven_by: null
 
   - id: "CTL-038"
@@ -691,12 +704,16 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001"]
     threats: ["THR-005"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft","ip"]
     cases:
       - "accepted: built-in jail tracks an eligible peer and enforces at threshold"
       - "accepted: custom jail tracks an eligible peer and enforces at threshold"
       - "refused: built-in exclusion consumes retry capacity or creates a ban"
       - "refused: custom exclusion consumes retry capacity or creates a ban"
+      - "accepted: under a permanent range an address every jail ignores, by equal or wider entries, connects and looks up as ignored"
+      - "refused: under a permanent range an address only one jail ignores connects"
+      - "accepted: the live ignore slot holds the narrowest entry every jail covers and no entry only one jail holds"
+      - "accepted: a reload that makes every jail ignore an address lets it connect within 60 s of the reply"
     also_proven_by: null
 
   - id: "CTL-035"
@@ -920,10 +937,16 @@ proofs:
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "journalctl"]
     cases:
       - "accepted: a complete owned installation enforces"
+      - "accepted: the owned installation holds the standing chain's ten rules in order, its jump after the active drops and eleven sets"
+      - "refused: a restart rebuilds or alters the complete standing structure"
+      - "accepted: a start over the standing objects without their jump completes them"
+      - "refused: a start over a damaged standing chain runs or repairs it"
       - "refused: a second state directory claims the complete installation"
       - "refused: the running daemon repairs incomplete structure as its own"
       - "refused: a foreign namesake is accepted at fail-closed startup"
+      - "refused: an ipset start over a damaged standing chain runs or repairs it"
       - "refused: ipset adopts or modifies a foreign namesake"
+      - "refused: an iptables start over a damaged standing chain runs or repairs it"
       - "refused: iptables adopts or modifies a foreign namesake"
     also_proven_by: null
 
@@ -994,6 +1017,8 @@ proofs:
       - "refused: a monitor reads list"
       - "refused: a monitor reads history"
       - "refused: a monitor reads firewall"
+      - "refused: a monitor reads lookup"
+      - "refused: a monitor reads standing"
       - "refused: monitor config discloses a private address or path"
       - "refused: monitor stats contains the confirmed fixture's private values"
       - "refused: monitor continuity details disclose the rotated source path"
@@ -1051,10 +1076,19 @@ proofs:
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
     cases:
       - "accepted: the client sends an unprotected ban"
+      - "accepted: the client sends an unprotected permanent ban"
       - "refused: loopback reaches the daemon"
       - "refused: interface address reaches the daemon"
       - "refused: SSH peer reaches the daemon"
       - "refused: network covering the SSH peer reaches the daemon"
+      - "refused: a permanent ban of loopback reaches the daemon"
+      - "refused: a promotion of loopback reaches the daemon"
+      - "refused: a permanent ban of interface address reaches the daemon"
+      - "refused: a promotion of interface address reaches the daemon"
+      - "refused: a permanent ban of SSH peer reaches the daemon"
+      - "refused: a promotion of SSH peer reaches the daemon"
+      - "refused: a permanent ban of network covering the SSH peer reaches the daemon"
+      - "refused: a promotion of network covering the SSH peer reaches the daemon"
     also_proven_by: null
 
   - id: "CTL-056"
@@ -1323,6 +1357,10 @@ proofs:
       - "refused: unusable enforcing backends refuse without creating state or socket"
       - "accepted: explicit log-only fallback reports degraded operation"
       - "refused: auto replaces an unavailable recorded iptables backend"
+      - "accepted: iptables without ipset and with no standing entry starts and reports standing unavailable"
+      - "refused: a permanent ban while standing is unavailable"
+      - "refused: a permanent banip entry on iptables without ipset starts"
+      - "refused: a stored standing entry on iptables starts once ipset is gone"
     also_proven_by: null
 
   - id: "CTL-117"
@@ -1537,26 +1575,50 @@ proofs:
       - "refused: a confirmed nftables ban lets the banned IPv4 source connect"
       - "accepted: while 192.0.2.142 is banned on nftables, 192.0.2.143 still connects"
       - "accepted: unban on nftables lets the IPv4 source connect again"
+      - "refused: a standing nftables entry lets the banned IPv4 source connect"
+      - "accepted: release on nftables lets the IPv4 source of a standing entry connect again"
+      - "refused: a standing nftables range 192.0.2.144/29 lets the IPv4 source 192.0.2.150 inside it connect"
+      - "accepted: release of the nftables range lets the IPv4 source inside it connect again"
       - "accepted: before any ban both IPv6 sources connect on nftables"
       - "refused: a confirmed nftables ban lets the banned IPv6 source connect"
       - "accepted: while 2001:db8::142 is banned on nftables, 2001:db8::143 still connects"
       - "accepted: unban on nftables lets the IPv6 source connect again"
+      - "refused: a standing nftables entry lets the banned IPv6 source connect"
+      - "accepted: release on nftables lets the IPv6 source of a standing entry connect again"
+      - "refused: a standing nftables range 2001:db8::150/124 lets the IPv6 source 2001:db8::150 inside it connect"
+      - "accepted: release of the nftables range lets the IPv6 source inside it connect again"
       - "accepted: before any ban both IPv4 sources connect on ipset"
       - "refused: a confirmed ipset ban lets the banned IPv4 source connect"
       - "accepted: while 192.0.2.142 is banned on ipset, 192.0.2.143 still connects"
       - "accepted: unban on ipset lets the IPv4 source connect again"
+      - "refused: a standing ipset entry lets the banned IPv4 source connect"
+      - "accepted: release on ipset lets the IPv4 source of a standing entry connect again"
+      - "refused: a standing ipset range 192.0.2.144/29 lets the IPv4 source 192.0.2.150 inside it connect"
+      - "accepted: release of the ipset range lets the IPv4 source inside it connect again"
       - "accepted: before any ban both IPv6 sources connect on ipset"
       - "refused: a confirmed ipset ban lets the banned IPv6 source connect"
       - "accepted: while 2001:db8::142 is banned on ipset, 2001:db8::143 still connects"
       - "accepted: unban on ipset lets the IPv6 source connect again"
+      - "refused: a standing ipset entry lets the banned IPv6 source connect"
+      - "accepted: release on ipset lets the IPv6 source of a standing entry connect again"
+      - "refused: a standing ipset range 2001:db8::150/124 lets the IPv6 source 2001:db8::150 inside it connect"
+      - "accepted: release of the ipset range lets the IPv6 source inside it connect again"
       - "accepted: before any ban both IPv4 sources connect on iptables"
       - "refused: a confirmed iptables ban lets the banned IPv4 source connect"
       - "accepted: while 192.0.2.142 is banned on iptables, 192.0.2.143 still connects"
       - "accepted: unban on iptables lets the IPv4 source connect again"
+      - "refused: a standing iptables entry lets the banned IPv4 source connect"
+      - "accepted: release on iptables lets the IPv4 source of a standing entry connect again"
+      - "refused: a standing iptables range 192.0.2.144/29 lets the IPv4 source 192.0.2.150 inside it connect"
+      - "accepted: release of the iptables range lets the IPv4 source inside it connect again"
       - "accepted: before any ban both IPv6 sources connect on iptables"
       - "refused: a confirmed iptables ban lets the banned IPv6 source connect"
       - "accepted: while 2001:db8::142 is banned on iptables, 2001:db8::143 still connects"
       - "accepted: unban on iptables lets the IPv6 source connect again"
+      - "refused: a standing iptables entry lets the banned IPv6 source connect"
+      - "accepted: release on iptables lets the IPv6 source of a standing entry connect again"
+      - "refused: a standing iptables range 2001:db8::150/124 lets the IPv6 source 2001:db8::150 inside it connect"
+      - "accepted: release of the iptables range lets the IPv6 source inside it connect again"
       - "refused: with 210 offenders arriving at 4 per second, a ban takes over 10 seconds to reach the kernel or health drops"
     also_proven_by: null
 
@@ -1593,4 +1655,82 @@ proofs:
       - "refused: the client sends an operator's ban of 604,801 s"
       - "refused: the daemon places a ban of 604,801 s asked without the client"
       - "refused: a configured entry of 30 days runs past 7 days, or loses its asked deadline, or goes unreported"
+    also_proven_by: null
+
+  - id: "CTL-121"
+    control: "One ceiling counts every standing entry (promoted, operator, configured, imported and list entries together): default 1,048,576, settable from 0 to 16,777,216. A request that would pass it is refused whole before anything is written, a fourth strike at the ceiling is held as a 7-day ban, and ipset sets are created at the fixed maximum."
+    script: "enforcement-storage/standing-ceiling.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006", "BND-015"]
+    threats: ["THR-367", "THR-381"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "journalctl"]
+    cases:
+      - "accepted: an operator's permanent ban is a standing entry counted against the ceiling and its setting named"
+      - "accepted: a fourth strike with room places one standing entry of strike 4 and no active ban"
+      - "refused: a fourth strike past the ceiling becomes a standing entry instead of a 7-day ban held for room"
+      - "refused: a permanent ban past the ceiling writes a row or a kernel element"
+      - "refused: the client's refusal at the ceiling leaves out the count, the ceiling or the setting that raises it"
+      - "refused: a promotion past the ceiling moves the held ban to standing"
+      - "refused: a reload adding a permanent banip entry past the ceiling is applied in part"
+      - "accepted: lowering the ceiling under the entries held removes none and refuses the next"
+      - "accepted: a ceiling raised by reload admits an entry exactly at it"
+      - "accepted: the largest ceiling, 16,777,216, is applied by reload"
+      - "refused: a ceiling one past the largest is applied by reload or passes the configuration test"
+    also_proven_by: null
+
+  - id: "CTL-124"
+    control: "A move from active to standing runs in a fixed order: the standing claim is made durable, the kernel is confirmed to hold the standing entry, and only then is the active ban retired; a replay after a kill converges on one standing placement with the strike count unchanged."
+    script: "enforcement-storage/standing-move-order.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-370"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)"]
+    cases:
+      - "accepted: a promotion keeps the address dropped and ends as one standing entry with its strike"
+      - "refused: a repeated promotion records the address a second time"
+      - "refused: a kill after promote_claimed leaves 192.0.2.171 reachable, recorded twice or with another strike"
+      - "refused: a kill after promote_published leaves 192.0.2.172 reachable, recorded twice or with another strike"
+      - "refused: a kill after promote_settled leaves 192.0.2.173 reachable, recorded twice or with another strike"
+    also_proven_by: null
+
+  - id: "CTL-127"
+    control: "Range and ignore sets hold only maximal ranges, built whole in a spare slot and switched in; every claim stays in the state file, and a range is reported not confirmed until the build that covers it is in the kernel."
+    script: "enforcement-storage/standing-range-build.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-015"]
+    threats: ["THR-380"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    cases:
+      - "accepted: on nftables nested ranges stay recorded and each family's live slot holds only the widest"
+      - "refused: on nftables a source inside either nested range connects"
+      - "refused: on nftables releasing the wider range lets a source inside the narrower one connect at any moment"
+      - "refused: on nftables content left in the idle slot before a start still drops after it"
+      - "accepted: on nftables nested ignore entries leave only the wider one in the live ignore slot"
+      - "accepted: on ipset nested ranges stay recorded and each family's live slot holds only the widest"
+      - "refused: on ipset a source inside either nested range connects"
+      - "refused: on ipset releasing the wider range lets a source inside the narrower one connect at any moment"
+      - "refused: on ipset content left in the idle slot before a start still drops after it"
+      - "accepted: on ipset nested ignore entries leave only the wider one in the live ignore slot"
+    also_proven_by: null
+
+  - id: "CTL-131"
+    control: "A marker set holds one token that changes with every change of standing content; a standing set is confirmed only while the marker holds the daemon's current token, and on any other marker every set is reloaded, removing stale members as well as adding missing ones, before it is confirmed again."
+    script: "enforcement-storage/standing-stale-copy.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-378"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "ip6tables", "journalctl"]
+    cases:
+      - "accepted: on nftables a restart over the daemon's own standing sets reloads nothing and confirms them"
+      - "refused: on nftables an older copy restored after a flush within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on nftables an older copy restored over the live sets within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on nftables an older copy restored at boot before the daemon starts is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "accepted: on ipset a restart over the daemon's own standing sets reloads nothing and confirms them"
+      - "refused: on ipset an older copy restored after a flush within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on ipset an older copy restored over the live sets within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on ipset an older copy restored at boot before the daemon starts is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "accepted: on iptables a restart over the daemon's own standing sets reloads nothing and confirms them"
+      - "refused: on iptables an older copy restored after a flush within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on iptables an older copy restored over the live sets within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on iptables an older copy restored at boot before the daemon starts is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
     also_proven_by: null

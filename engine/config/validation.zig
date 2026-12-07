@@ -121,7 +121,6 @@ pub const ValidationConstraint = enum {
     entry_duration_rule_files,
     banip_conflict,
     banip_limit,
-    banip_permanent,
 };
 
 pub const ValidationDiagnostic = struct {
@@ -149,7 +148,7 @@ pub const ValidationDiagnostic = struct {
     pub fn render(self: *const ValidationDiagnostic, out: []u8) []const u8 {
         var rendered = ValidationRenderBuffer{ .out = out };
         switch (self.constraint) {
-            .ignoretime_invalid, .ignoretime_rule_files, .banip_invalid, .entry_duration_invalid, .entry_duration_rule_files, .banip_conflict, .banip_limit, .banip_permanent => {
+            .ignoretime_invalid, .ignoretime_rule_files, .banip_invalid, .entry_duration_invalid, .entry_duration_rule_files, .banip_conflict, .banip_limit => {
                 self.renderEntry(&rendered);
                 return rendered.slice();
             },
@@ -187,7 +186,7 @@ pub const ValidationDiagnostic = struct {
             rendered.appendLiteral(validationConstraintText(self.constraint));
             return;
         }
-        if (self.constraint == .entry_duration_rule_files or self.constraint == .banip_permanent) {
+        if (self.constraint == .entry_duration_rule_files) {
             self.renderQuotedEntry(rendered);
             rendered.appendLiteral(": ");
             rendered.appendLiteral(validationConstraintText(self.constraint));
@@ -331,7 +330,6 @@ fn validationConstraintText(constraint: ValidationConstraint) []const u8 {
         .entry_duration_rule_files => "a duration is not supported with rule_files",
         .banip_conflict => "is also in ignoreip",
         .banip_limit => std.fmt.comptimePrint("more than {d} entries", .{native_banip.max_banip_entries}),
-        .banip_permanent => "a permanent entry is not supported yet; give it a duration",
     };
 }
 
@@ -535,7 +533,6 @@ fn validateEntryLists(
         } else {
             _ = shared.types.IgnoreEntry.parse(literal) catch
                 return entryFailure(out, section, .banip, .banip_invalid, jail, literal, error.InvalidBanip);
-            return entryFailure(out, section, .banip, .banip_permanent, jail, literal, error.InvalidBanip);
         }
     }
     for (ignoreip) |literal| if (std.mem.indexOfAny(u8, literal, &std.ascii.whitespace) != null) {

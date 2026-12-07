@@ -9,7 +9,6 @@ const config = @import("../config/config.zig");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
-const inspection = @import("../firewall/inspection.zig");
 const pipeline = @import("../source/record_pipeline.zig");
 const health = @import("../platform/storage_health.zig");
 const ipc = @import("../net/ipc.zig");
@@ -73,15 +72,9 @@ pub fn Methods(comptime Coordinator: type) type {
             return count;
         }
 
-        pub fn formatListSubject(subject: inspection.canonical_scope.Subject, buffer: *[64]u8) ![]const u8 {
-            const address: shared.IpAddress = switch (subject.family) {
-                .v4 => .{ .ipv4 = std.mem.readInt(u32, subject.address[0..4], .big) },
-                .v6 => .{ .ipv6 = std.mem.readInt(u128, &subject.address, .big) },
-            };
-            return switch (subject.kind) {
-                .host => std.fmt.bufPrint(buffer, "{f}", .{address}),
-                .network => std.fmt.bufPrint(buffer, "{f}/{d}", .{ address, subject.prefix }),
-            };
+        pub fn formatListSubject(scope: @import("../ban/scope.zig").Scope, buffer: *[64]u8) ![]const u8 {
+            if (!scope.range()) return std.fmt.bufPrint(buffer, "{f}", .{scope.address()});
+            return std.fmt.bufPrint(buffer, "{f}/{d}", .{ scope.address(), scope.prefix });
         }
 
         pub fn commandAuth(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {

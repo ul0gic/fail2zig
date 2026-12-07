@@ -33,6 +33,16 @@ pub const ActiveBan = struct {
     match: ?[]const u8 = null,
 };
 
+// Does:  One standing single placement to write: an operator's, a configured entry's, an import's or a fourth strike's.
+pub const StandingBan = struct {
+    origin: placement.Origin,
+    placer: ?i64,
+    scope: Scope,
+    strike: u8 = 0,
+    uid: ?i64 = null,
+    match: ?[]const u8 = null,
+};
+
 // Does:  A kernel answer for one active entry: present with its timeout deadline (null for none), or absent.
 pub const Answer = union(enum) { present: ?i64, absent };
 
@@ -58,6 +68,12 @@ const Close = union(enum) { due: i64, retired };
 pub const Counts = struct {
     active: i64 = 0,
     tracked: i64 = 0,
+    // Does:  Standing entries held: in-force placements' entries plus the entries a loading edition declared.
+    standing: i64 = 0,
+    // Does:  Standing placements recorded and not yet published: placements in state standing_pending.
+    pending: i64 = 0,
+    // Does:  In-force single placements in each membership key range, in set kind order: the entries each content set should hold.
+    in_force: [4]i64 = @splat(0),
     // Does:  Detection decisions committed since the counts were read: bans placed and log-only records.
     decided: u64 = 0,
     // Does:  Active placements first confirmed in the kernel since the counts were read.
@@ -67,11 +83,26 @@ pub const Counts = struct {
         return .{
             .active = self.active + other.active,
             .tracked = self.tracked + other.tracked,
+            .standing = self.standing + other.standing,
+            .pending = self.pending + other.pending,
+            .in_force = @as(@Vector(4, i64), self.in_force) + @as(@Vector(4, i64), other.in_force),
             .decided = self.decided +| other.decided,
             .confirmed = self.confirmed +| other.confirmed,
         };
     }
+
+    // Does:  Counts standing singles of one scope entering force (positive) or leaving it (negative), and those of them pending.
+    pub fn addSingles(self: *Counts, scope: Scope, in_force: i64, pending: i64) void {
+        self.standing += in_force;
+        self.in_force[setIndex(scope.set)] += in_force;
+        self.pending += pending;
+    }
 };
+
+// Does:  The index of a membership key range in Counts.in_force, which is also its standing family's index.
+pub fn setIndex(set: ban_scope.SetKind) usize {
+    return @backingInt(set) - 1;
+}
 
 // Does:  One active claim read from its placement: an active placement, or a promoted one not yet published to standing.
 pub const ActiveClaim = struct {
@@ -90,6 +121,15 @@ pub const ClaimCursor = struct { state: placement.State, id: i64 };
 pub const ClaimPage = struct { count: usize, next: ?ClaimCursor };
 // Why: The start count reads its pages onto the opening thread's stack, so they stay small.
 const count_page_rows = 256;
+
+// Does:  The range set a scope's standing claim is built into; null for a host, which its host set holds directly.
+pub fn rangeSet(scope: Scope) ?placement.StandingSet {
+    return switch (scope.set) {
+        .ipv4_range => .ranges4,
+        .ipv6_range => .ranges6,
+        .ipv4_host, .ipv6_host => null,
+    };
+}
 
 pub fn decodeFlags(bits: i64, comptime record: bool) Error!placement.Flags {
     // Why: A placement carries only the first five bits; a record adds was_standing and log_only.
@@ -176,6 +216,56 @@ pub fn Methods(comptime Store: type) type {
             return id;
         }
 
+        // Does:  Writes one standing_pending placement with its membership and counts its hour; a range raises its family's wanted_gen.
+        // Holds: Runs inside the caller's write transaction and adds the placement to the standing entries held once.
+        pub fn placeStanding(self: *Store, ban: StandingBan, now_us: i64) Error!i64 {
+            if (now_us < 0) return error.InvalidEffect;
+            var encoded: [18]u8 = undefined;
+            const scope = ban.scope.encode(&encoded);
+            const id = id: {
+                var row = try self.statement("INSERT INTO placement(state,origin,placer,scope,entries,strike,flags,placed_us,uid) VALUES(2,?1,?2,?3,1,?4,0,?5,?6) RETURNING id;");
+                defer row.deinit();
+                try row.int(1, @backingInt(ban.origin));
+                if (ban.placer) |placer| try row.int(2, placer);
+                try row.blob(3, scope);
+                try row.int(4, ban.strike);
+                try row.int(5, now_us);
+                if (ban.uid) |uid| try row.int(6, uid);
+                if (!try row.row()) return error.DatabaseFailure;
+                const id = try row.signed(0);
+                try row.done();
+                break :id id;
+            };
+            {
+                var row = try self.statement("INSERT INTO membership(scope,placement) VALUES(?1,?2);");
+                defer row.deinit();
+                try row.blob(1, scope);
+                try row.int(2, id);
+                try row.done();
+            }
+            if (rangeSet(ban.scope)) |set| try raiseWantedGen(self, set);
+            {
+                var row = try self.statement("INSERT INTO ban_hours(hour,placed) VALUES(?1,1) ON CONFLICT(hour) DO UPDATE SET placed=placed+1;");
+                defer row.deinit();
+                try row.int(1, @divFloor(now_us, us_per_hour));
+                try row.done();
+            }
+            if (ban.match) |text| try writeMatch(self, id, text);
+            self.ban_delta.addSingles(ban.scope, 1, 1);
+            return id;
+        }
+
+        // Does:  Raises the wanted_gen of a range or ignore set's evidence row and marks the raise, so the runtime queues the set's build.
+        // Holds: Runs inside the caller's write transaction, the one that changes what the set must hold.
+        pub fn raiseWantedGen(self: *Store, set: placement.StandingSet) Error!void {
+            var row = try self.statement("UPDATE standing_evidence SET wanted_gen=wanted_gen+1 WHERE set_id=?1;");
+            defer row.deinit();
+            try row.int(1, @backingInt(set));
+            try row.done();
+            if (self.api.changes(self.db) != 1) return error.InvalidEffect;
+            self.standing.raised = true;
+        }
+
         // Does:  Moves one active placement to retiring with its decided end and gives its scope's evidence a new revision.
         // Holds: Runs inside the caller's write transaction and takes the placement from the active count once.
         pub fn retireActive(self: *Store, id: i64, scope: Scope, reason: placement.EndReason, now_us: i64) Error!void {
@@ -247,7 +337,7 @@ pub fn Methods(comptime Store: type) type {
             return id;
         }
 
-        fn noteRecordHour(self: *Store, seq: i64, now_us: i64) Error!void {
+        pub fn noteRecordHour(self: *Store, seq: i64, now_us: i64) Error!void {
             var row = try self.statement("INSERT INTO ban_hours(hour,placed,first_seq) VALUES(?1,0,?2) ON CONFLICT(hour) DO UPDATE SET first_seq=coalesce(first_seq,excluded.first_seq);");
             defer row.deinit();
             try row.int(1, @divFloor(now_us, us_per_hour));
@@ -308,8 +398,50 @@ pub fn Methods(comptime Store: type) type {
             }
             const tracked = try self.integer("SELECT count(*) FROM detection_evidence;");
             if (tracked < 0) return error.DatabaseFailure;
-            self.ban_counts = .{ .active = active, .tracked = tracked };
+            var held = Counts{ .active = active, .tracked = tracked };
+            var after_id: i64 = 0;
+            while (true) {
+                try self.beginRead();
+                const next = next: {
+                    errdefer self.rollback();
+                    const next = try standingHeldPage(self, after_id, &held);
+                    try self.commitTransaction();
+                    break :next next;
+                };
+                after_id = next orelse break;
+            }
+            self.ban_counts = held;
             self.ban_delta = .{};
+        }
+
+        // Does:  Adds one page of placements after the id to the standing counts; returns the last id read, null after the last page.
+        // Holds: A page reads at most examine_rows rows of placement, whatever state they are in.
+        fn standingHeldPage(self: *Store, after: i64, held: *Counts) Error!?i64 {
+            var row = try self.statement("SELECT id,state,entries,scope FROM placement WHERE id>?1 ORDER BY id LIMIT ?2;");
+            defer row.deinit();
+            try row.int(1, after);
+            try row.int(2, limits.examine_rows);
+            var read: usize = 0;
+            var last = after;
+            while (try row.row()) {
+                read += 1;
+                last = try row.signed(0);
+                const entries = try row.signed(2);
+                if (entries < 0) return error.InvalidEffect;
+                const state = try decodeEnum(placement.State, try row.signed(1));
+                switch (state) {
+                    .standing_pending, .standing, .loading => held.standing += entries,
+                    .active, .retiring => {},
+                }
+                if (state == .standing_pending) held.pending += 1;
+                if (state != .standing_pending and state != .standing) continue;
+                const raw = try row.boundedBytes(3, 18);
+                // Why: A list edition has no scope of its own, so its row cannot say which sets hold its entries.
+                if (raw.len == 0) continue;
+                const scope = Scope.decode(raw) catch return error.InvalidEffect;
+                held.in_force[setIndex(scope.set)] += entries;
+            }
+            return if (read < limits.examine_rows) null else last;
         }
 
         // Does:  Reads active claims in placement_work order after the cursor, at most examine_rows rows; next is null after both states.

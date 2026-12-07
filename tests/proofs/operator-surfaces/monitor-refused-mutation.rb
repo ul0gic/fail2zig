@@ -32,6 +32,32 @@ Proof.run "CTL-045" do
     [!result.success?, "exit #{result.status.exitstatus}: #{result.first_line}"]
   end
 
+  {
+    "permanent ban" => ["ban", "192.0.2.250", "--permanent", "--force"],
+    "promotion" => ["promote", "192.0.2.250", "--force"],
+    "release" => ["release", "192.0.2.250"]
+  }.each do |name, args|
+    holds "refused: a monitor peer's #{name}" do
+      result = as_monitor.call(*args)
+      [result.status.exitstatus == 1 && result.output.include?("mutation requires root or daemon uid"), "exit #{result.status.exitstatus}: #{result.first_line}"]
+    end
+  end
+
+  holds "refused: a monitor peer's administrative frame is parsed before it is refused" do
+    # Why: The frame is the administrative protocol's: kind byte 8, a 32-byte request id, then the little-endian body length and body.
+    script = <<~'RUBY'
+      body = '{"schema_version":1,"kind":"ban_permanent","address":'.b
+      frame = [8].pack("C") + ("\x24".b * 32) + [body.bytesize].pack("V") + body
+      UNIXSocket.open(ARGV.fetch(0)) do |connection|
+        connection.write([frame.bytesize].pack("V") + frame)
+        reply = connection.read(connection.read(4).unpack1("V"))
+        puts reply.getbyte(0).zero? ? 0 : reply.byteslice(1, 2).unpack1("v")
+      end
+    RUBY
+    result = command "ruby", "-rsocket", "-e", script, socket, **monitor
+    [result.output.strip == "403", "protocol status #{result.output.strip} for a truncated ban_permanent body"]
+  end
+
   holds "refused: a monitor peer's JSON-mode reload printing a non-JSON reply on stdout" do
     result = command "bash", "-c", "setpriv --reuid=#{uid "nobody"} --regid=#{Etc.getgrnam("fail2zig").gid} --clear-groups " \
                                    "#{executable} --socket #{socket} --output json reload 2>/tmp/f2z-proof-reload-err; " \
@@ -46,7 +72,11 @@ Proof.run "CTL-045" do
     logged = command("journalctl", "-u", "fail2zig.service", "--since", "-2min", "--no-pager", "-o", "cat").output
                  .scan(/attempted mutation tag \d+; refused/).size
     listed = fail2zig("--socket", socket, "list").output.include?("192.0.2.250")
-    same = after["active_bans"] == before["active_bans"] && after["generation"] == before["generation"]
-    [logged >= 3 && same && !listed, "#{logged} refusals logged; active_bans #{before["active_bans"]} -> #{after["active_bans"]}"]
+    looked = JSON.parse(fail2zig("--socket", socket, "--output", "json", "lookup", "192.0.2.250").output)
+    same = after["active_bans"] == before["active_bans"] && after["generation"] == before["generation"] &&
+           after.dig("standing", "entries") == before.dig("standing", "entries")
+    [logged >= 7 && same && !listed && looked["state"] == "not_banned",
+     "#{logged} refusals logged; active_bans #{before["active_bans"]} -> #{after["active_bans"]}; " \
+     "standing entries #{before.dig("standing", "entries")} -> #{after.dig("standing", "entries")}; lookup #{looked["state"]}"]
   end
 end

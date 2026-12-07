@@ -255,7 +255,7 @@ pub const OperatorOwner = struct {
     strike: u8,
     held: ?enum { ceiling, unavailable },
 };
-pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true };
+pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true, standing_entries: ?i64 = null };
 
 pub const SourceStatus = struct {
     jail: []const u8,
@@ -316,7 +316,7 @@ fn loadZone(a: std.mem.Allocator, root: []const u8, id: []const u8, ambiguity: t
 
 const BackendAdmission = union(enum) {
     not_needed,
-    selected: struct { installation: effect.Installation, persisted: bool },
+    selected: struct { installation: effect.Installation, persisted: bool, standing: bool },
     unavailable: anyerror,
 };
 
@@ -417,6 +417,9 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
         return .{ .unavailable = cause };
     };
     defer probe.close();
+    // Why: Standing is decided once per start, so installing ipset while the daemon runs takes effect at the next start.
+    probe.standing_available = firewall_backend.standingAvailable(transportBackend(candidate.backend));
+    if (!probe.standing_available) std.log.warn("standing unavailable: ipset is not installed; fourth strikes are held as 7-day bans and permanent bans are refused", .{});
     var observed = probe.inspect() catch |cause| {
         std.log.warn("firewall {s}: admission readback failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
         return .{ .unavailable = cause };
@@ -434,7 +437,7 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
             break;
         }
     }
-    return .{ .selected = .{ .installation = candidate, .persisted = persisted != null } };
+    return .{ .selected = .{ .installation = candidate, .persisted = persisted != null, .standing = probe.standing_available } };
 }
 
 const PublishedView = struct {
@@ -487,6 +490,7 @@ pub const Coordinator = struct {
     custom_jails: usize = 0,
     published_effects: ?effect_runtime.Health = null,
     published_view: PublishedView = .{},
+    published_standing: ?@import("../runtime/standing_check.zig").View = null,
     published_stats: query_v1.Stats = .{},
     stats_published_ms: ?u64 = null,
     stats_generation: [32]u8 = @as([32]u8, @splat(0)),
@@ -494,6 +498,8 @@ pub const Coordinator = struct {
     startup_backend: ?effect.Backend = null,
     startup_installation: ?effect.Installation = null,
     startup_installation_persisted: bool = false,
+    // Does:  Whether this start holds standing sets: decided with the backend and kept until the next start.
+    startup_standing: bool = false,
     preflight_schema_version: i64 = 0,
     preflight_installation: ?effect.Installation = null,
     backend_failure: ?anyerror = null,
@@ -663,6 +669,7 @@ pub const Coordinator = struct {
         }
     };
     pub const AdminPhase = enum { staged, executing, awaiting, done };
+    pub const StandingWait = union(enum) { publish: i64, retire: @import("../ban/scope.zig").Scope };
     pub const AdminRequest = struct {
         request_id: [32]u8,
         kind: durable.Store.AdminKind,
@@ -704,8 +711,14 @@ pub const Coordinator = struct {
         strikes_cleared: ?bool = null,
         // Does:  How many live placements still cover an unban's target after it retired its own.
         remaining_total: u64 = 0,
-        // Does:  An unban's released and remaining record arrays as rendered JSON keys, owned by the request.
+        // Does:  The record keys of an unban, release or permanent ban reply, rendered as JSON keys and owned by the request.
         unban_records: ?[]u8 = null,
+        // Does:  What a standing request waits on before it settles: its placement published, or its scope's released singles closed.
+        standing: ?StandingWait = null,
+        // Does:  Whether a permanent ban changed anything; false when the operator's own standing placement already held the scope.
+        changed: ?bool = null,
+        // Does:  The standing entries held when a standing request met the ceiling, and the ceiling it met.
+        ceiling: ?struct { held: i64, ceiling: u64 } = null,
         pub fn jailName(self: *const AdminRequest) []const u8 {
             return self.jail[0..self.jail_len];
         }
@@ -744,7 +757,6 @@ pub const Coordinator = struct {
     pub const ignoreUncertain = AdminIgnoreMethods.ignoreUncertain;
     pub const recordConfiguredCover = AdminIgnoreMethods.recordConfiguredCover;
     pub const entryLess = AdminIgnoreMethods.entryLess;
-    pub const subjectEntry = AdminIgnoreMethods.subjectEntry;
     pub const banRelation = AdminIgnoreMethods.banRelation;
     pub const relatedLess = AdminIgnoreMethods.relatedLess;
     pub const collectRelatedBans = AdminIgnoreMethods.collectRelatedBans;
@@ -766,7 +778,7 @@ pub const Coordinator = struct {
     pub const IgnoreRelation = enum { inside_entry, contains_entry };
     const IgnoreLift = enum { kept, pending, confirmed, incomplete, unknown, refused };
     const IgnoreBan = struct {
-        canonical: inspection.CanonicalScope,
+        canonical: @import("../ban/scope.zig").Scope,
         key: [32]u8,
         deadline_us: ?i64,
         confirmed: bool,
@@ -1141,6 +1153,9 @@ pub const Coordinator = struct {
             .not_needed, .unavailable => null,
         }, .startup_installation_persisted = switch (backend_admission) {
             .selected => |selected| selected.persisted,
+            .not_needed, .unavailable => false,
+        }, .startup_standing = switch (backend_admission) {
+            .selected => |selected| selected.standing,
             .not_needed, .unavailable => false,
         }, .backend_failure = switch (backend_admission) {
             .unavailable => |failure| failure,
@@ -1570,6 +1585,7 @@ pub const Coordinator = struct {
     pub const admitConfigGeneration = StartupMethods.admitConfigGeneration;
     pub const validateAdmission = StartupMethods.validateAdmission;
     pub const plannedGeneration = StartupMethods.plannedGeneration;
+    pub const standingBanListRefusal = StartupMethods.standingBanListRefusal;
     const RetirementMethods = @import("retirement.zig").Methods(@This());
     pub const retireUnconfiguredJails = RetirementMethods.retireUnconfiguredJails;
     pub const retireUnusedSharedDns = RetirementMethods.retireUnusedSharedDns;
@@ -1590,6 +1606,14 @@ pub const Coordinator = struct {
     pub const applyIgnoreDeadlines = IgnoreMethods.applyIgnoreDeadlines;
     pub const rebuildIgnoreLists = IgnoreMethods.rebuildIgnoreLists;
     pub const ignoreSourceText = IgnoreMethods.ignoreSourceText;
+    pub const publishGlobalIgnore = IgnoreMethods.publishGlobalIgnore;
+    pub const publishGlobalIgnoreTo = IgnoreMethods.publishGlobalIgnoreTo;
+    pub const globalIgnored = IgnoreMethods.globalIgnored;
+    pub fn standingView(self: *Coordinator) ?@import("../runtime/standing_check.zig").View {
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
+        return self.published_standing;
+    }
     pub const expireIgnoreEntries = IgnoreMethods.expireIgnoreEntries;
     pub const retrySelfAddresses = IgnoreMethods.retrySelfAddresses;
     const RecoveryMethods = @import("recovery.zig").Methods(@This());

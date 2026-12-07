@@ -11,7 +11,7 @@ const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 const firewall_observation = effect_runtime.observation;
 const retry = @import("../detect/retry.zig");
-const inspection = @import("../firewall/inspection.zig");
+const ban_scope = @import("../ban/scope.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const custom_ignore = @import("../detect/ignore.zig");
@@ -47,7 +47,7 @@ pub const SourceJson = struct {
 pub const legacy_allowance = shared.protocol.max_payload_size - 16;
 pub const legacy_item_bound = (legacy_allowance - 1) / 115;
 pub const LegacyBanItem = struct {
-    scope: inspection.CanonicalScope,
+    scope: ban_scope.Scope,
     jail_slot: u8,
     origin: shared.types.Origin,
     expiry_us: ?i64,
@@ -209,11 +209,8 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.mem.readInt(u16, cursor[31..33], .big);
         }
         pub fn expiredScopeItem(expired: ExpiredBan, index: usize) !query_v1.ScopeItem {
-            const address = expired.entry.network();
-            const full: u8 = if (expired.entry.family == .v4) 32 else 128;
-            const subject = if (expired.entry.prefix == full) inspection.canonical_scope.Subject.host(address) else try inspection.canonical_scope.Subject.network(address, expired.entry.prefix);
             return .{
-                .scope = try query_v1.projectScope(.{ .subject = subject }),
+                .scope = try query_v1.projectScope(ban_scope.Scope.fromEntry(expired.entry)),
                 .lease = .finite,
                 .deadline_us = expired.expires_us,
                 .decision_id = expired.decision_id,
@@ -227,7 +224,7 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn jailNameLess(self: *const Coordinator, a: usize, b: usize) bool {
             return std.mem.lessThan(u8, self.jails[a].name, self.jails[b].name);
         }
-        pub fn firewallOrigin(ctx: ?*anyopaque, scope: inspection.CanonicalScope) ?shared.types.Origin {
+        pub fn firewallOrigin(ctx: ?*anyopaque, scope: ban_scope.Scope) ?shared.types.Origin {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
@@ -501,6 +498,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var config_view: ?query_v1.ConfigView = null;
             var scopes_view: ?query_v1.ScopesView = null;
             var firewall_source: ?query_v1.FirewallSource = null;
+            var standing_view: @TypeOf(self.published_standing) = null;
             var fence: ?CaptureFence = null;
             {
                 self.mutex.lockUncancelable(shared.runtime.io());
@@ -514,6 +512,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         .origin_ctx = self,
                         .origin = firewallOrigin,
                     } } else .{ .unavailable = self.firewall_observation_unavailable };
+                    standing_view = self.published_standing;
                 } else if (requested_kind == .config) config_view = try copyConfig(self, &memory.?, peer_class == .monitor);
             }
             if (requested_kind == .scopes) scopes_view = try copyScopesPage(self, &memory.?, query, &fence.?, &generation);
@@ -530,6 +529,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .scopes = scopes_view,
                     .records = .{ .ctx = self, .render = recordsRender },
                     .firewall = firewall_source,
+                    .standing = standing_view,
                     .ignore = .{ .ctx = self, .render = ignoreRender },
                     .continuity = .{ .ctx = self, .render = continuityRender },
                 },

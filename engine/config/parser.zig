@@ -580,6 +580,13 @@ pub const Parser = struct {
                 const note = try std.fmt.allocPrint(allocator, "is outside {d}..{d}; using {d}", .{ ban_limits.retention_min_s, ban_limits.retention_max_s, held });
                 try self.ignored.append(.{ .section = TOP_GLOBAL, .key = key, .note = note, .entry = try std.fmt.allocPrint(allocator, "{d}", .{n}) });
             }
+        } else if (std.mem.eql(u8, key, "standing_ceiling")) {
+            const n = try asInt(v);
+            if (n < 0 or n > ban_limits.standing_ceiling_max) {
+                self.hint = standing_ceiling_hint;
+                return error.InvalidValue;
+            }
+            self.global.standing_ceiling = @intCast(n);
         } else if (std.mem.eql(u8, key, "history_max_matches")) {
             const n = try asInt(v);
             if (n < 0 or n > 1024) return error.InvalidValue;
@@ -834,6 +841,7 @@ fn parseBanAction(s: []const u8) Error!BanAction {
     return error.InvalidValue;
 }
 
+const standing_ceiling_hint = std.fmt.comptimePrint("global.standing_ceiling: must be between 0 and {d}", .{ban_limits.standing_ceiling_max});
 pub const metrics_port_zero_hint: []const u8 = "metrics_port = 0 does not disable the endpoint; set metrics_enabled = false";
 
 fn parseFirewallSelection(s: []const u8) Error!FirewallSelection {

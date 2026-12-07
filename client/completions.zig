@@ -28,7 +28,7 @@ const bash_script =
     \\    local cur prev words cword
     \\    _init_completion || return
     \\
-    \\    local subcommands="status stats ban unban list jails reload version config history activity export firewall jail ignore repair-source support-bundle rule-test migrate completions help"
+    \\    local subcommands="status stats ban unban promote release lookup standing list jails reload version config history activity export firewall jail ignore repair-source support-bundle rule-test migrate completions help"
     \\    local global_flags="--socket --output --no-color --timeout --help --version"
     \\
     \\    # Flag-value completion for the previous word.
@@ -49,7 +49,12 @@ const bash_script =
     \\            COMPREPLY=( $(compgen -W "host net" -- "$cur") )
     \\            return 0 ;;
     \\        --origin)
-    \\            COMPREPLY=( $(compgen -W "detection manual config" -- "$cur") )
+    \\            case " ${words[*]} " in
+    \\                *" standing "*)
+    \\                    COMPREPLY=( $(compgen -W "detection manual config import list" -- "$cur") ) ;;
+    \\                *)
+    \\                    COMPREPLY=( $(compgen -W "detection manual config" -- "$cur") ) ;;
+    \\            esac
     \\            return 0 ;;
     \\        --out)
     \\            _filedir
@@ -93,9 +98,15 @@ const bash_script =
     \\        firewall)
     \\            COMPREPLY=( $(compgen -W "show --limit --cursor --details withdraw $global_flags" -- "$cur") ) ;;
     \\        ban)
-    \\            COMPREPLY=( $(compgen -W "--jail --duration --scope --force $global_flags" -- "$cur") ) ;;
+    \\            COMPREPLY=( $(compgen -W "--jail --duration --scope --force --permanent $global_flags" -- "$cur") ) ;;
     \\        unban)
     \\            COMPREPLY=( $(compgen -W "--jail --scope $global_flags" -- "$cur") ) ;;
+    \\        promote)
+    \\            COMPREPLY=( $(compgen -W "--force $global_flags" -- "$cur") ) ;;
+    \\        release|lookup)
+    \\            COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") ) ;;
+    \\        standing)
+    \\            COMPREPLY=( $(compgen -W "--origin --limit --cursor $global_flags" -- "$cur") ) ;;
     \\        jail)
     \\            COMPREPLY=( $(compgen -W "enable disable pause resume" -- "$cur") ) ;;
     \\        ignore)
@@ -151,8 +162,12 @@ const zsh_script =
     \\    commands=(
     \\        'status:Show daemon status'
     \\        'stats:Show retained enforcement statistics'
-    \\        'ban:Ban an address or network for up to 7 days'
+    \\        'ban:Ban an address or network for up to 7 days, or permanently'
     \\        'unban:End the active bans on an address and clear its strikes'
+    \\        'promote:Make an active ban a standing (permanent) entry'
+    \\        'release:End the standing entries that equal an address or network'
+    \\        'lookup:Show where an address is banned, since when, why and until when'
+    \\        'standing:Page the standing entries'
     \\        'list:List active bans'
     \\        'jails:List configured jails'
     \\        'reload:Apply supported changes live; restart-only settings require restart'
@@ -199,8 +214,24 @@ const zsh_script =
     \\                        '--duration[Ban length up to 7 days: seconds, or a duration such as 2m or 1h30m]:duration:' \
     \\                        '--scope[Scope: host, or net <cidr>]:scope:(host net)' \
     \\                        '--force[Ban even a loopback, host or SSH peer address]' \
+    \\                        '--permanent[Place a standing entry that stays until released]' \
     \\                        $global_flags \
     \\                        '1:address or cidr:' ;;
+    \\                promote)
+    \\                    _arguments \
+    \\                        '--force[Promote even a loopback, host or SSH peer address]' \
+    \\                        $global_flags \
+    \\                        '1:address or cidr:' ;;
+    \\                release)
+    \\                    _arguments $global_flags '1:address or cidr:' ;;
+    \\                lookup)
+    \\                    _arguments $global_flags '1:address:' ;;
+    \\                standing)
+    \\                    _arguments \
+    \\                        '--origin[Show only entries of one origin]:origin:(detection manual config import list)' \
+    \\                        '--limit[Rows per page (1..256)]:limit:' \
+    \\                        '--cursor[Continue from next_cursor]:cursor:' \
+    \\                        $global_flags ;;
     \\                unban)
     \\                    _arguments \
     \\                        '--jail[End only the bans of that jail]:jail name:' \
@@ -352,8 +383,12 @@ const fish_script =
     \\# Primary subcommands
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'status'       -d 'Show daemon status'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'stats'        -d 'Show retained enforcement statistics'
-    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'ban'          -d 'Ban an address or network for up to 7 days'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'ban'          -d 'Ban an address or network for up to 7 days, or permanently'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'unban'        -d 'End the active bans on an address and clear its strikes'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'promote'      -d 'Make an active ban a standing (permanent) entry'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'release'      -d 'End the standing entries that equal an address or network'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'lookup'       -d 'Show where an address is banned, since when, why and until when'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'standing'     -d 'Page the standing entries'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'list'         -d 'List active bans'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'jails'        -d 'List configured jails'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'reload'       -d 'Apply supported changes live; restart-only settings require restart'
@@ -385,6 +420,11 @@ const fish_script =
     \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l duration -x -d 'Ban length: seconds, or a duration such as 2m or 1h30m'
     \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l scope    -x -a 'host net' -d 'Scope: host, or net <cidr>'
     \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l force    -d 'Ban even a loopback, host or SSH peer address'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l permanent -d 'Place a standing entry that stays until released'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command promote' -l force -d 'Promote even a loopback, host or SSH peer address'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command standing' -l origin -x -a 'detection manual config import list' -d 'Show only entries of one origin'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command standing' -l limit  -x -d 'Rows per page (1..256)'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command standing' -l cursor -x -d 'Continue from next_cursor'
     \\complete -c fail2zig -n '__fail2zig_client_using_command unban' -l jail     -x -d 'End only the bans of that jail'
     \\complete -c fail2zig -n '__fail2zig_client_using_command unban' -l scope    -x -a 'host net' -d 'Scope: host, or net <cidr>'
     \\complete -c fail2zig -f -n '__fail2zig_client_using_command jail' -a 'enable disable pause resume'

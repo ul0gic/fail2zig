@@ -7,7 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const config = @import("../config/config.zig");
 const detection = @import("../detect/detection_record.zig");
-const inspection = @import("../firewall/inspection.zig");
+const ban_scope = @import("../ban/scope.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const custom_ignore = @import("../detect/ignore.zig");
@@ -107,17 +107,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 for (bans[0..jail_count], 0..) |ban, slot| {
                     const found = try readExpired(reader, ban, now, &expired);
                     for (expired[0..found]) |entry| {
-                        const address = entry.entry.network();
-                        const bits: u8 = if (entry.entry.family == .v4) 32 else 128;
-                        const subject = if (entry.entry.prefix == bits) inspection.canonical_scope.Subject.host(address) else try inspection.canonical_scope.Subject.network(
-                            address,
-                            entry.entry.prefix,
-                        );
                         try appendLegacy(
                             items,
                             &count,
                             .{
-                                .scope = .{ .subject = subject },
+                                .scope = ban_scope.Scope.fromEntry(entry.entry),
                                 .jail_slot = @intCast(slot),
                                 .origin = .config,
                                 .expiry_us = entry.expires_us,
@@ -145,7 +139,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     else => |failure| return failure,
                 };
                 var buffer: [64]u8 = undefined;
-                const formatted = try formatListSubject(item.scope.subject, &buffer);
+                const formatted = try formatListSubject(item.scope, &buffer);
                 std.json.Stringify.value(.{ .ip = formatted, .jail = names[item.jail_slot], .origin = @tagName(item.origin), .expired = item.expired, .expiry_us = item.expiry_us, .ban_expiry = if (item.expiry_us) |value| @as(?i64, @divFloor(value, 1_000_000)) else null, .permanent = item.permanent, .ban_count = item.ordinal, .enforced = item.confirmed, .confirmed = item.confirmed }, .{}, writer) catch |raw| switch (sink.failure orelse raw) {
                     error.ResponseTooLarge => return error.SnapshotLimit,
                     else => |failure| return failure,

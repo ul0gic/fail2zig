@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves the client refuses a guarded ban when it could not read every host address, and lets --force through.
+# Does:  Proves the client refuses a guarded ban, permanent ban or promotion when it could not read every host address; --force passes.
 # Holds: The daemon, its firewall and the host addresses live in a network namespace the proof creates and deletes.
 
 require "securerandom"
@@ -58,5 +58,21 @@ Proof.run "CTL-104" do
     result = client.call "ban", target, "--jail", "sshd", "--force"
     listed = client.call("list").output.include?(target)
     [result.success? && listed, "exit #{result.status.exitstatus}; #{target} listed=#{listed}"]
+  end
+
+  permanent = "203.0.113.78"
+  refuses "a guarded permanent ban when host address discovery was incomplete", with: "host address discovery was incomplete" do
+    client.call "ban", permanent, "--permanent"
+  end
+
+  refuses "a guarded promotion when host address discovery was incomplete", with: "host address discovery was incomplete" do
+    client.call "promote", target
+  end
+
+  holds "accepted: --force lets the operator ban permanently and promote anyway" do
+    results = [client.call("ban", permanent, "--permanent", "--force"), client.call("promote", target, "--force")]
+    states = [permanent, target].map { |address| JSON.parse(client.call("--output", "json", "lookup", address).output).fetch("state") }
+    [results.all? { |result| [0, 4].include?(result.status.exitstatus) } && states == %w[standing standing],
+     "exits #{results.map { |result| result.status.exitstatus }.inspect}; lookups #{states.inspect}"]
   end
 end

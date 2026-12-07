@@ -15,6 +15,7 @@ created owner-only, and refuses to overwrite either file.
 |-------|-----------|----------------|
 | `active` | `count=N [jail=NAME sync=full\|off]` | `N` confirmed strike-1 detection bans of one jail (default `sshd`), 1-hour deadlines from now, addresses sequential in 198.19.0.0/16 (`N` at most 65,536); the manifest gives the rows written and the bytes per ban |
 | `records` | `count=N\|fill=1 age=DURATION [step_ms=N match=BYTES jail=NAME sync=full\|off]` | `N` closed strike-1 records ending `step_ms` apart (default 1,000) from `age` ago, each with `match` bytes of matched text (at most the store's matched-text limit), addresses sequential in 10.0.0.0/8; `fill=1` writes until the next frame would be held at the capacity line |
+| `standing` | `count=N [family=ipv4\|ipv6 kind=host\|range origin=manual\|config\|import\|detection sync=full\|off]` | `N` standing single entries of one family (default `ipv4`), kind (default `host`) and origin (default `manual`; `config` and `detection` are placed by jail `sshd`, `detection` at strike 4, `import` by an all-zero run id with no migration row). Hosts are written published (`standing`), ranges pending (`standing_pending`), since only a range build publishes a range. Nothing is written to the kernel, so a daemon started on the state reloads every set. Addresses are sequential: IPv4 hosts from 240.0.0.0, IPv4 /30 ranges from 244.0.0.0, IPv6 hosts from `2001:db8::`, IPv6 /64 ranges from `2001:db8::/64`. `N` is at most 16,777,216, the largest `standing_ceiling`; a state past the capacity line is refused |
 
 `sync=off` turns off synchronous writes on the generator's connection only; it
 speeds construction and says nothing about durability or timing.
@@ -22,4 +23,5 @@ speeds construction and says nothing about durability or timing.
 ```bash
 f2z-load-fixture active .zig-cache/active-1000 count=1000
 f2z-load-fixture records .zig-cache/records-1000 count=1000 age=100d
+f2z-load-fixture standing .zig-cache/standing-1048576 count=1048576 sync=off
 ```

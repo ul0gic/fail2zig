@@ -15,6 +15,7 @@ const colWidth = @import("shared.zig").colWidth;
 const writeCell = @import("shared.zig").writeCell;
 const formatUtc = @import("shared.zig").formatUtc;
 const formatGrouped = @import("shared.zig").formatGrouped;
+const formatSpan = @import("shared.zig").formatSpan;
 const plainObject = @import("shared.zig").plainObject;
 const Forwarding = @import("shared.zig").Forwarding;
 
@@ -178,26 +179,12 @@ fn writeCoverage(writer: *std.Io.Writer, window: Window, records_since_us: ?i64,
     if (covered >= seconds) return writer.writeAll("the whole window");
     var span_buffer: [32]u8 = undefined;
     try color.on(writer, Color.yellow);
-    try writer.print("{s} of it", .{spanText(&span_buffer, covered)});
+    try writer.print("{s} of it", .{formatSpan(&span_buffer, covered)});
     if (records_since_us) |since| {
         var time_buffer: [32]u8 = undefined;
         try writer.print(" (records start {s} UTC)", .{formatUtc(&time_buffer, since)});
     }
     try color.off(writer);
-}
-
-// Does:  Writes a span as its largest unit and the next one when that is not zero: 9d 4h, 4h 10m, 10m.
-fn spanText(buffer: *[32]u8, seconds: u64) []const u8 {
-    const sizes = [_]u64{ 86_400, 3_600, 60, 1 };
-    const suffixes = "dhms";
-    for (sizes, 0..) |size, index| {
-        const count = seconds / size;
-        if (count == 0) continue;
-        const next = if (index + 1 < sizes.len) (seconds % size) / sizes[index + 1] else 0;
-        if (next == 0) return std.fmt.bufPrint(buffer, "{d}{c}", .{ count, suffixes[index] }) catch "-";
-        return std.fmt.bufPrint(buffer, "{d}{c} {d}{c}", .{ count, suffixes[index], next, suffixes[index + 1] }) catch "-";
-    }
-    return "0s";
 }
 
 fn writeSection(comptime Item: type, allocator: std.mem.Allocator, writer: *std.Io.Writer, page: Page(Item), color: Color) !void {

@@ -33,8 +33,8 @@ const fill_divisor: u64 = 3;
 const min_fanout: u64 = 4;
 // Why: balance_nonroot turns at most three siblings into five (sqlite3.c:81492); balance_deeper adds the root's page.
 const pages_per_level: u64 = 2;
-// Why: Schema version 30 creates 76 b-trees, the sqlite_schema rows with a root page: 50 tables with sqlite_sequence and 26 indexes.
-const schema_trees: u64 = 76;
+// Why: Schema version 30 creates 77 b-trees, the sqlite_schema rows with a root page: 50 tables with sqlite_sequence and 27 indexes.
+const schema_trees: u64 = 77;
 // Why: Covers the payload-size, rowid and header-size varints and the 2-byte cell pointer.
 const cell_overhead: u64 = 20;
 // Why: Serial types up to 2 x 16 MiB + 13 fit a 4-byte varint.

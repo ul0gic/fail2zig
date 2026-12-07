@@ -1,74 +1,28 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a confirmed ban on each backend drops the banned address's new TCP connections and an unban lets them through again.
+# Does:  Proves a confirmed ban and a standing entry on each backend drop the address's new TCP connections and their end lets them through.
 # Holds: Reachability is judged only by a real connect from the banned source address, never by reading daemon or kernel state.
 
 require_relative "../proof"
 
-PORT = 47_123
-# Why: A dropped SYN gets no answer, so a connect still pending after this long counts as blocked.
-CONNECT_SECONDS = 1.5
 FAMILIES = {
-  "IPv4" => { host: "192.0.2.1", banned: "192.0.2.142", other: "192.0.2.143", prefix: 24 },
-  "IPv6" => { host: "2001:db8::1", banned: "2001:db8::142", other: "2001:db8::143", prefix: 64 }
+  "IPv4" => { host: "192.0.2.1", banned: "192.0.2.142", other: "192.0.2.143", ranged: "192.0.2.150", range: "192.0.2.144/29", prefix: 24 },
+  "IPv6" => { host: "2001:db8::1", banned: "2001:db8::142", other: "2001:db8::143", ranged: "2001:db8::150", range: "2001:db8::150/124",
+              prefix: 64 }
 }.freeze
-LISTENER = <<~RUBY
-  servers = [TCPServer.new("192.0.2.1", #{PORT}), TCPServer.new("2001:db8::1", #{PORT})]
-  loop { IO.select(servers).first.each { |server| server.accept.close } }
-RUBY
-PROBE = <<~'RUBY'
-  source, target, port, seconds = ARGV
-  socket = Socket.new(target.include?(":") ? :INET6 : :INET, :STREAM)
-  socket.bind(Addrinfo.ip(source))
-  address = Addrinfo.tcp(target, port.to_i)
-  begin
-    socket.connect_nonblock(address)
-    puts "open"
-  rescue IO::WaitWritable
-    if IO.select(nil, [socket], nil, seconds.to_f)
-      begin
-        socket.connect_nonblock(address)
-        puts "open"
-      rescue Errno::EISCONN
-        puts "open"
-      rescue SystemCallError => e
-        puts "refused #{e.class.name.split("::").last}"
-      end
-    else
-      puts "blocked"
-    end
-  rescue SystemCallError => e
-    puts "refused #{e.class.name.split("::").last}"
-  end
-RUBY
 
 Proof.run "CTL-120" do
   %w[nftables ipset iptables].each do |backend|
     fixture = firewall_fixture(backend, name: "traffic-#{backend}")
-    namespace = fixture.fetch(:unit_prefix)
+    hosts = FAMILIES.each_value.map { |family| "#{family.fetch(:host)}/#{family.fetch(:prefix)}" }
+    peers = FAMILIES.each_value.flat_map do |family|
+      family.values_at(:banned, :other, :ranged).map { |address| "#{address}/#{family.fetch(:prefix)}" }
+    end
     # Why: The peer is a second namespace behind a veth pair, so probes cross a real interface from addresses that are not the host's.
-    peer = "#{namespace}-peer"
-    require_success(command("ip", "netns", "add", peer), "create the peer namespace")
-    on_exit { require_success(command("ip", "netns", "delete", peer), "delete the peer namespace") }
-    require_success(command("ip", "-n", namespace, "link", "add", "f2z-host", "type", "veth", "peer", "name", "f2z-peer", "netns", peer),
-                    "link the fixture and peer namespaces")
-    FAMILIES.each_value do |family|
-      require_success(command("ip", "-n", namespace, "address", "add", "#{family.fetch(:host)}/#{family.fetch(:prefix)}", "dev", "f2z-host", "nodad"),
-                      "address the fixture side")
-      [family.fetch(:banned), family.fetch(:other)].each do |address|
-        require_success(command("ip", "-n", peer, "address", "add", "#{address}/#{family.fetch(:prefix)}", "dev", "f2z-peer", "nodad"),
-                        "address the peer side")
-      end
-    end
-    [[namespace, "f2z-host"], [peer, "f2z-peer"], [peer, "lo"]].each do |space, link|
-      require_success(command("ip", "-n", space, "link", "set", link, "up"), "bring up #{link}")
-    end
-    background "ip", "netns", "exec", namespace, "ruby", "-rsocket", "-e", LISTENER, out: File::NULL, err: File::NULL
+    network = traffic_peer(fixture, hosts: hosts, peers: peers)
     require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start #{backend} fixture")
-    reach = lambda do |source, target|
-      command("ip", "netns", "exec", peer, "ruby", "-rsocket", "-e", PROBE, source, target, PORT, CONNECT_SECONDS).output.strip
-    end
-    wait_until(10, "the fixture listener on #{backend}") do
+    reach = network.fetch(:reach)
+    wait_until(10, "the peer path on #{backend}") do
       FAMILIES.each_value.all? { |family| reach.call(family.fetch(:other), family.fetch(:host)) == "open" }
     end
 
@@ -99,6 +53,33 @@ Proof.run "CTL-120" do
         wait_until(8, "the #{label} unban on #{backend}") { firewall_owners_match?(fixture, []) }
         seen = reach.call(banned, target)
         [seen == "open", "banned source after unban #{seen}"]
+      end
+
+      holds "refused: a standing #{backend} entry lets the banned #{label} source connect" do
+        place_standing(fixture, banned)
+        seen = [reach.call(banned, target), reach.call(other, target)]
+        [seen == %w[blocked open] && firewall_peers(fixture).empty?, "standing source #{seen[0]}, other source #{seen[1]}; no active entry"]
+      end
+
+      holds "accepted: release on #{backend} lets the #{label} source of a standing entry connect again" do
+        release_standing(fixture, banned)
+        seen = reach.call(banned, target)
+        [seen == "open", "released source #{seen}"]
+      end
+
+      ranged = family.fetch(:ranged)
+      range = family.fetch(:range)
+      holds "refused: a standing #{backend} range #{range} lets the #{label} source #{ranged} inside it connect" do
+        place_standing(fixture, range)
+        seen = [reach.call(ranged, target), reach.call(other, target)]
+        [seen == %w[blocked open], "source inside the range #{seen[0]}, source outside it #{seen[1]}"]
+      end
+
+      holds "accepted: release of the #{backend} range lets the #{label} source inside it connect again" do
+        release_standing(fixture, range)
+        # Why: A released range leaves the kernel when the next build of its family switches slots, after its placement has closed.
+        wait_until(15, "the released #{label} range to stop dropping") { reach.call(ranged, target) == "open" }
+        [true, "source inside the released range connects"]
       end
     end
   end

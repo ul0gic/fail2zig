@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds each jail's ignore list from literals, runtime entries, deadlines and host addresses, retrying a failed start read of them.
+// Does:  Builds each jail's ignore list and the global one from literals, runtime entries, deadlines and host addresses; retries host read.
 // Holds: Every jail, built-in or custom, excludes the host addresses exactly when it resolves ignoreself; lists swap under the mutex.
 
 const std = @import("std");
@@ -10,6 +10,10 @@ const consumer_plan = @import("../config/consumer_plan.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
+const ban_scope = @import("../ban/scope.zig");
+const effect_runtime = @import("../runtime/effect_runtime.zig");
+const build_options = @import("build_options");
+const diag_mod = @import("../diag/diag.zig");
 const custom_ignore = @import("../detect/ignore.zig");
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
 const daemon = @import("daemon.zig");
@@ -146,13 +150,13 @@ pub fn Methods(comptime Coordinator: type) type {
 
         // Does:  Retries a failed start read of this host's addresses when due and publishes a success the way a reload does.
         // Holds: The delay doubles from 1 s to a 60 s cap; a failed attempt only updates the cause status reports, and logs nothing.
-        pub fn retrySelfAddresses(self: *Coordinator, now_ms: u64) void {
+        pub fn retrySelfAddresses(self: *Coordinator, now_ms: u64) !void {
             const retry = if (self.self_address_retry) |*value| value else return;
             if (now_ms < retry.due_ms) return;
             const failure: anyerror = attempt: {
                 const fresh = shared.self_addresses.read(self.allocator) catch |err| break :attempt err;
                 publishSelfAddresses(self, fresh) catch |err| break :attempt err;
-                return;
+                return publishGlobalIgnore(self, self.clock.wallUs());
             };
             self.mutex.lockUncancelable(shared.runtime.io());
             retry.cause = failure;
@@ -247,6 +251,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 );
                 self.replaceIgnoreList(jail, next);
             }
+            try publishGlobalIgnore(self, now);
             var stored: [256]durable.Store.IgnoreJailCount = undefined;
             const stored_count = try self.store.ignoreEntryJails(&stored);
             for (stored[0..stored_count]) |item| {
@@ -254,6 +259,46 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (findConfigJail(self.live_cfg, name) != null) continue;
                 std.log.warn("native: {d} runtime ignore entries are stored for jail {f}, which is not configured; they are not effective", .{ item.count, shared.types.fmtEscapes(name) });
             }
+        }
+
+        pub fn publishGlobalIgnore(self: *Coordinator, now_us: i64) !void {
+            return publishGlobalIgnoreTo(self, self.effects orelse return, now_us);
+        }
+
+        // Does:  Hands every jail's effective ignore list, or the [defaults] list when no jail holds one, to the manager's global list.
+        // Holds: The global list is replaced under the mutex, so globalIgnored never reads one being freed.
+        pub fn publishGlobalIgnoreTo(self: *Coordinator, manager: *effect_runtime.Manager, now_us: i64) !void {
+            var lists: [daemon.max_jails][]const ignore_set.Item = undefined;
+            var count: usize = 0;
+            for (self.jails) |*jail| {
+                if (jail.retiring) continue;
+                const cell = ignoreCell(jail) orelse continue;
+                lists[count] = cell.*.entries;
+                count += 1;
+            }
+            var defaults: ?*ignore_set.EffectiveIgnore = null;
+            defer if (defaults) |list| list.deinit(self.allocator);
+            if (count == 0) {
+                const cfg = self.live_cfg;
+                const own: []const shared.IpAddress = if (cfg.defaults.ignoreself) self.selfAddressList() else &.{};
+                defaults = try ignore_set.EffectiveIgnore.build(self.allocator, cfg.defaults.ignoreip, &.{}, &.{}, own, now_us);
+                lists[0] = defaults.?.entries;
+                count = 1;
+            }
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
+            const diag_span = if (comptime build_options.diag) diag_mod.enter(.ignore_rebuild) else {};
+            defer if (comptime build_options.diag) diag_mod.leave(diag_span);
+            try manager.publishIgnore(lists[0..count], now_us);
+        }
+
+        // Does:  The source of the global ignore entry covering the scope; null when none does or no firewall manager runs.
+        // Holds: The manager and its list are read under the mutex, so the worker and the query thread may both call it.
+        pub fn globalIgnored(self: *Coordinator, scope: ban_scope.Scope) ?ignore_set.Source {
+            self.mutex.lockUncancelable(shared.runtime.io());
+            defer self.mutex.unlock(shared.runtime.io());
+            const manager = self.effects orelse return null;
+            return manager.ignoreCovering(scope);
         }
 
         pub fn ignoreSourceText(source: ?ignore_set.Source) ?[]const u8 {
@@ -272,12 +317,16 @@ pub fn Methods(comptime Coordinator: type) type {
             var changed: [256]durable.Store.IgnoreJailCount = undefined;
             const count = try self.store.expireIgnoreEntries(now, &changed);
             for (changed[0..count]) |item| std.log.info("native: jail={f} {d} runtime ignore entries expired", .{ shared.types.fmtEscapes(item.jail[0..item.jail_len]), item.count });
+            var rebuilt = false;
             for (self.jails) |*jail| {
                 const cell = ignoreCell(jail) orelse continue;
                 var due = if (cell.*.next_deadline_us) |deadline| deadline <= now else false;
                 for (changed[0..count]) |item| due = due or std.mem.eql(u8, item.jail[0..item.jail_len], jail.name);
-                if (due) try rebuildIgnoreList(self, jail, now);
+                if (!due) continue;
+                try rebuildIgnoreList(self, jail, now);
+                rebuilt = true;
             }
+            if (rebuilt) try publishGlobalIgnore(self, now);
         }
     };
 }

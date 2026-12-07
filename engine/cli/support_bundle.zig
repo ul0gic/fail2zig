@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Collects daemon, configuration, state, firewall, memory, log and host diagnostics into one redacted JSON support bundle.
+// Does:  Collects daemon, configuration, state, firewall, standing, memory, log and host diagnostics into one redacted JSON support bundle.
 // Holds: A root run parses nothing as root, every string is redacted before it is written, and the named output appears only whole.
 
 const std = @import("std");
@@ -286,7 +286,8 @@ fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, jour
 
     var daemon: ObjectMap = .empty;
     try daemon.put(arena, "version", try section(&bundle, "daemon.version", request(&bundle, .{ .version = {} })));
-    const status = request(&bundle, .{ .status = {} });
+    var status = request(&bundle, .{ .status = {} });
+    const standing_status = takeStandingStatus(&status);
     try daemon.put(arena, "status", try section(&bundle, "daemon.status", status));
     try daemon.put(arena, "jails", try section(&bundle, "daemon.jails", request(&bundle, .{ .list_jails = {} })));
     const stats = request(&bundle, try queryCommand("stats", null));
@@ -296,7 +297,9 @@ fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, jour
 
     try root.put(arena, "config", try configSection(&bundle, options.config, loaded, effective));
     try root.put(arena, "state", try stateSection(&bundle, loaded));
-    try root.put(arena, "kernel_readback", try readbackSection(&bundle, stats));
+    var standing_sets: ?Value = null;
+    try root.put(arena, "kernel_readback", try readbackSection(&bundle, stats, &standing_sets));
+    try root.put(arena, "standing", try standingSection(&bundle, standing_status, standing_sets));
     try root.put(arena, "memory", try memorySection(&bundle, loaded, status));
     try root.put(arena, "log", try logSection(&bundle, loaded, options.log_lines, journal));
     try root.put(arena, "host", try hostSection(&bundle));
@@ -468,7 +471,38 @@ fn stateSection(bundle: *Bundle, loaded: ?config_mod.Config) !Value {
     return .{ .object = object };
 }
 
-fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
+const StandingStatus = struct { standing: ?Value, records: ?Value };
+
+// Does:  Moves the standing and records objects out of the status reply, so the standing section holds them and they appear once.
+fn takeStandingStatus(status: *Reply) ?StandingStatus {
+    switch (status.*) {
+        .value => |*value| {
+            if (value.* != .object) return null;
+            return .{
+                .standing = if (value.object.fetchOrderedRemove("standing")) |entry| entry.value else null,
+                .records = if (value.object.fetchOrderedRemove("records")) |entry| entry.value else null,
+            };
+        },
+        .failed => return null,
+    }
+}
+
+// Why: The section holds counts, set names and times only; no list row is read, so no list name or entry reaches the bundle.
+fn standingSection(bundle: *Bundle, status: ?StandingStatus, standing_sets: ?Value) !Value {
+    const arena = bundle.arena;
+    var object: ObjectMap = .empty;
+    if (status) |moved| {
+        try object.put(arena, "standing", moved.standing orelse try bundle.failed("standing.standing", "the daemon's status carries no standing object"));
+        try object.put(arena, "records", moved.records orelse try bundle.failed("standing.records", "the daemon's status carries no records object"));
+    } else {
+        try object.put(arena, "standing", try bundle.failed("standing.standing", "daemon status unavailable"));
+        try object.put(arena, "records", try bundle.failed("standing.records", "daemon status unavailable"));
+    }
+    try object.put(arena, "standing_sets", standing_sets orelse try bundle.failed("standing.standing_sets", "the firewall reply carries no standing sets"));
+    return .{ .object = object };
+}
+
+fn readbackSection(bundle: *Bundle, stats: Reply, standing_sets: *?Value) !Value {
     const arena = bundle.arena;
     var object: ObjectMap = .empty;
     try object.put(arena, "stats", try section(bundle, "kernel_readback.stats", stats));
@@ -502,6 +536,7 @@ fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
             observation = page;
             _ = observation.object.orderedRemove("items");
             _ = observation.object.orderedRemove("next_cursor");
+            if (observation.object.fetchOrderedRemove("standing_sets")) |entry| standing_sets.* = entry.value;
         }
         if (cursor == null) {
             try object.put(arena, "observation", observation);

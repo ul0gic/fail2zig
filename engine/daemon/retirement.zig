@@ -80,6 +80,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     continue;
                 }
                 cursor = page.next;
+                if (page.standing_retired != 0) if (self.effects) |manager| {
+                    manager.standing_retire = 0;
+                };
                 bans_lifted = std.math.add(u32, bans_lifted, page.bans_lifted) catch return error.EffectCapacity;
                 deleted_rows +|= page.deleted_rows;
                 self.startup_retirement_progress +|= 1;
@@ -183,6 +186,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     return false;
                 }
                 jail.removal_cursor = page.next;
+                if (page.standing_retired != 0) if (self.effects) |manager| {
+                    manager.standing_retire = 0;
+                };
                 jail.removal_bans_lifted = std.math.add(u32, jail.removal_bans_lifted, page.bans_lifted) catch return error.EffectCapacity;
                 return false;
             }

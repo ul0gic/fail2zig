@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Renders the owned firewall view: state, readback coverage, last attempt, owned items and table, chain, set and rule structure.
+// Does:  Renders the owned firewall view: state, readback coverage, last attempt, standing sets, owned items and kernel structure.
 // Holds: Each daemon-supplied string in plain and table output passes through renderDiagnostic; JSON output is the daemon's bytes as sent.
 
 const std = @import("std");
@@ -19,6 +19,8 @@ const plainInt = @import("shared.zig").plainInt;
 const scopeAddress = @import("shared.zig").scopeAddress;
 const itemKey = @import("shared.zig").itemKey;
 const formatUtc = @import("shared.zig").formatUtc;
+const formatGrouped = @import("shared.zig").formatGrouped;
+const StandingSet = @import("status_sources.zig").StandingSet;
 
 pub const FirewallInstallation = struct {
     id_hex: ?[]const u8 = null,
@@ -98,6 +100,7 @@ pub const FirewallPayload = struct {
     structure: ?FirewallStructure = null,
     items: ?[]const FirewallItem = null,
     next_cursor: ?[]const u8 = null,
+    standing_sets: ?[]const StandingSet = null,
 };
 
 pub fn formatFirewall(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
@@ -184,6 +187,20 @@ fn writeFirewallPlain(writer: *std.Io.Writer, payload: FirewallPayload) !void {
         try plainInt(writer, try itemKey(&key, index, "deadline_us"), item.deadline_us);
     }
     try firewallPlainText(writer, "next_cursor", payload.next_cursor);
+    for (payload.standing_sets orelse &.{}, 0..) |set, index| {
+        var key: [64]u8 = undefined;
+        try firewallPlainText(writer, try standingKey(&key, index, "name"), set.name);
+        try firewallPlainText(writer, try standingKey(&key, index, "family"), set.family);
+        try plainInt(writer, try standingKey(&key, index, "entries"), set.entries);
+        try plainBool(writer, try standingKey(&key, index, "confirmed"), set.confirmed);
+        try plainInt(writer, try standingKey(&key, index, "confirmed_us"), set.confirmed_us);
+        try plainInt(writer, try standingKey(&key, index, "loaded_us"), set.loaded_us);
+        try plainInt(writer, try standingKey(&key, index, "reload.percent"), if (set.reload) |reload| reload.percent else null);
+    }
+}
+
+fn standingKey(buffer: *[64]u8, index: usize, field_name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "standing_sets.{d}.{s}", .{ index, field_name }) catch error.NameTooLong;
 }
 
 fn writeFirewallTable(writer: *std.Io.Writer, payload: FirewallPayload, color: Color, columns: usize, details: bool) !void {
@@ -225,6 +242,7 @@ fn writeFirewallTable(writer: *std.Io.Writer, payload: FirewallPayload, color: C
     if (details) try writeFirewallSummaryRow(writer, "Generation:   ", if (payload.generation) |value| renderDiagnostic(&diagnostic, value) else "unknown", columns);
 
     if (details) try writeFirewallStructure(writer, payload.structure, color, columns);
+    if (payload.standing_sets) |sets| try writeStandingSets(writer, sets, color, columns);
 
     const items = payload.items orelse &.{};
     try writer.writeAll("\n");
@@ -376,6 +394,85 @@ fn writeFirewallStructureRules(writer: *std.Io.Writer, items: []const FirewallRu
             try writeStructureRow(writer, &.{ row.chain, row.match, row.verdict, value }, &widths);
         }
     }
+}
+
+// Does:  The cells of one standing set: entries the state file holds, and when the set was last confirmed loaded or that it is not.
+const StandingRow = struct {
+    name_buffer: [diagnostic_max_bytes]u8 = undefined,
+    family_buffer: [diagnostic_max_bytes]u8 = undefined,
+    entries_buffer: [32]u8 = undefined,
+    confirmed_buffer: [64]u8 = undefined,
+    cells: [4][]const u8 = undefined,
+
+    fn fill(self: *StandingRow, set: StandingSet) void {
+        self.cells = .{
+            if (set.name) |text| renderDiagnostic(&self.name_buffer, text) else "-",
+            if (set.family) |text| renderDiagnostic(&self.family_buffer, text) else "-",
+            if (set.entries) |count| formatGrouped(&self.entries_buffer, count) else "-",
+            self.lastConfirmed(set),
+        };
+    }
+
+    fn lastConfirmed(self: *StandingRow, set: StandingSet) []const u8 {
+        if (set.confirmed == true) return formatUtc(self.confirmed_buffer[0..32], set.confirmed_us);
+        const reload = set.reload orelse return "NOT CONFIRMED";
+        const percent = reload.percent orelse return "NOT CONFIRMED (reloading)";
+        return std.fmt.bufPrint(&self.confirmed_buffer, "NOT CONFIRMED (reload {d}%)", .{percent}) catch "NOT CONFIRMED";
+    }
+};
+
+const standing_headers = [4][]const u8{ "NAME", "FAMILY", "ENTRIES", "LAST CONFIRMED (UTC)" };
+const standing_gap: usize = 2;
+
+// Why: Entries are the state file's count; nftables reports no element count, so no kernel count is shown.
+fn writeStandingSets(writer: *std.Io.Writer, sets: []const StandingSet, color: Color, columns: usize) !void {
+    if (sets.len == 0) return;
+    var widths: [4]usize = undefined;
+    for (standing_headers, &widths) |header, *width| width.* = header.len;
+    for (sets) |set| {
+        var row: StandingRow = .{};
+        row.fill(set);
+        for (row.cells, &widths) |cell, *width| width.* = @max(width.*, cell.len);
+    }
+    try writer.writeByte('\n');
+    try color.on(writer, Color.bold);
+    try writer.writeAll("Standing sets\n");
+    try color.off(writer);
+    if (sumWidths(&widths) + 3 * standing_gap > columns) {
+        for (sets) |set| {
+            var row: StandingRow = .{};
+            row.fill(set);
+            for (standing_headers, row.cells) |header, cell| {
+                var label: [32]u8 = undefined;
+                try writeFirewallSummaryRow(writer, std.fmt.bufPrint(&label, "{s}: ", .{header}) catch "SET: ", cell, columns);
+            }
+            try writer.writeAll("\n");
+        }
+        return;
+    }
+    try color.on(writer, Color.bold);
+    try writeStandingCells(writer, standing_headers, widths);
+    try color.off(writer);
+    try writer.writeAll("\n");
+    for (sets) |set| {
+        var row: StandingRow = .{};
+        row.fill(set);
+        try writeStandingCells(writer, .{ row.cells[0], row.cells[1], row.cells[2], "" }, widths);
+        if (set.confirmed != true) try color.on(writer, Color.yellow);
+        try writer.writeAll(row.cells[3]);
+        if (set.confirmed != true) try color.off(writer);
+        try writer.writeAll("\n");
+    }
+}
+
+// Why: ENTRIES is a count, so its header and cells are right-aligned to line up the digits.
+fn writeStandingCells(writer: *std.Io.Writer, cells: [4][]const u8, widths: [4]usize) !void {
+    try padRightPrint(writer, cells[0], widths[0] + standing_gap);
+    try padRightPrint(writer, cells[1], widths[1] + standing_gap);
+    try writer.splatByteAll(' ', widths[2] -| cells[2].len);
+    try writer.writeAll(cells[2]);
+    try writer.splatByteAll(' ', standing_gap);
+    try writer.writeAll(cells[3]);
 }
 
 fn structureWidth(value: ?[]const u8) usize {

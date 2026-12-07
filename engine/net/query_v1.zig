@@ -5,9 +5,10 @@
 
 const std = @import("std");
 const shared = @import("shared");
-const canonical_scope = @import("../firewall/scope.zig");
+const ban_scope = @import("../ban/scope.zig");
 const inspection = @import("../firewall/inspection.zig");
 const firewall_observation = @import("../runtime/firewall_observation.zig");
+const standing_check = @import("../runtime/standing_check.zig");
 
 pub const schema_version: u32 = 1;
 pub const max_response_bytes: usize = 1 << 20;
@@ -17,12 +18,14 @@ pub const default_limit: u32 = 64;
 pub const max_jail_bytes: usize = 64;
 pub const max_cursor_bytes: usize = 128;
 
-pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity, records, activity, activity_offenders, activity_candidates };
+pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity, records, activity, activity_offenders, activity_candidates, lookup, standing };
+// Does:  The origin words a standing query filters by; manual is an operator's ban.
+pub const StandingOrigin = enum { detection, manual, config, import, list };
 pub const PeerClass = enum { admin, monitor };
 
 pub fn requiresAdmin(kind: Kind) bool {
     return switch (kind) {
-        .scopes, .history, .firewall, .records, .activity, .activity_offenders, .activity_candidates => true,
+        .scopes, .history, .firewall, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing => true,
         else => false,
     };
 }
@@ -37,6 +40,7 @@ pub const Request = struct {
     cursor: ?[]const u8 = null,
     limit: ?std.json.Value = null,
     details: ?bool = null,
+    origin: ?[]const u8 = null,
 };
 
 pub const Failure = struct { code: u16, message: []const u8 };
@@ -106,19 +110,13 @@ pub const ScopeFields = struct {
 
 pub const ScopeProjectionError = error{InvalidScope};
 
-pub fn projectScope(scope: canonical_scope.Scope) ScopeProjectionError!ScopeFields {
-    scope.validate() catch return error.InvalidScope;
+pub fn projectScope(scope: ban_scope.Scope) ScopeProjectionError!ScopeFields {
+    if (!scope.valid()) return error.InvalidScope;
     return .{
-        .family = switch (scope.subject.family) {
-            .v4 => .v4,
-            .v6 => .v6,
-        },
-        .address = scope.subject.address,
-        .prefix = scope.subject.prefix,
-        .subject_kind = switch (scope.subject.kind) {
-            .host => .host,
-            .network => .network,
-        },
+        .family = if (scope.ipv4()) .v4 else .v6,
+        .address = scope.addr,
+        .prefix = scope.prefix,
+        .subject_kind = if (scope.range()) .network else .host,
     };
 }
 
@@ -203,7 +201,7 @@ pub const FirewallReader = struct {
     ctx: ?*anyopaque,
     read: *const fn (ctx: ?*anyopaque, request: firewall_observation.PageRequest, out: *firewall_observation.Page) anyerror!void,
     origin_ctx: ?*anyopaque = null,
-    origin: ?*const fn (ctx: ?*anyopaque, scope: canonical_scope.Scope) ?shared.types.Origin = null,
+    origin: ?*const fn (ctx: ?*anyopaque, scope: ban_scope.Scope) ?shared.types.Origin = null,
 };
 pub const FirewallSource = union(enum) {
     unavailable: FirewallUnavailableReason,
@@ -265,6 +263,8 @@ pub const Sources = struct {
     scopes: ?ScopesView = null,
     records: ?RecordsView = null,
     firewall: ?FirewallSource = null,
+    // Does:  The standing view the worker last published, which the firewall reply writes as its standing_sets.
+    standing: ?standing_check.View = null,
     ignore: ?IgnoreView = null,
     continuity: ?ContinuityView = null,
 };
@@ -275,8 +275,9 @@ pub const Error = error{OutOfMemory};
 pub const Query = struct {
     kind: Kind,
     jail: ?[]const u8,
-    // Does:  A host the history read keeps the records of, checked to parse as one address.
+    // Does:  The host a history read keeps the records of or a lookup reads, checked to parse as one address.
     address: ?[]const u8 = null,
+    origin: ?StandingOrigin = null,
     since_us: i64 = 0,
     until_us: ?i64 = null,
     cursor: ?[]const u8,
@@ -315,14 +316,20 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
         limit = @intCast(value.integer);
     }
     if (parsed.address) |address| {
-        if (kind != .history) return refuse(400, "address is only accepted for history");
+        if (kind != .history and kind != .lookup) return refuse(400, "address is only accepted for history and lookup");
         _ = shared.IpAddress.parse(address) catch return refuse(400, "address must be one host address");
+    } else if (kind == .lookup) return refuse(400, "address is required");
+    if (kind == .lookup and (parsed.jail != null or parsed.limit != null or parsed.cursor != null)) return refuse(400, "lookup query does not accept jail, limit or cursor");
+    var origin: ?StandingOrigin = null;
+    if (parsed.origin) |text| {
+        if (kind != .standing) return refuse(400, "origin is only accepted for standing");
+        origin = std.meta.stringToEnum(StandingOrigin, text) orelse return refuse(400, "origin must be detection, manual, config, import or list");
     }
     if ((parsed.since_us != null or parsed.until_us != null) and kind != .records) return refuse(400, "since_us and until_us are only accepted for records");
     const since_us = microseconds(parsed.since_us) catch return refuse(400, "since_us and until_us must be integers of 0 or more");
     const until_us = microseconds(parsed.until_us) catch return refuse(400, "since_us and until_us must be integers of 0 or more");
     if (until_us) |until| if (until < since_us orelse 0) return refuse(400, "since_us must not be after until_us");
-    if (parsed.jail != null and (kind == .records or kind == .activity or kind == .activity_offenders or kind == .activity_candidates))
+    if (parsed.jail != null and (kind == .records or kind == .activity or kind == .activity_offenders or kind == .activity_candidates or kind == .standing))
         return refuse(400, "this query does not accept a jail filter");
     if (kind == .activity and (parsed.limit != null or parsed.cursor != null)) return refuse(400, "activity query does not accept limit or cursor");
     if (parsed.cursor) |cursor| {
@@ -343,6 +350,7 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
         .kind = kind,
         .jail = parsed.jail,
         .address = parsed.address,
+        .origin = origin,
         .since_us = since_us orelse 0,
         .until_us = until_us,
         .cursor = parsed.cursor,
@@ -379,8 +387,8 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
         .health => renderHealth(arena, allocator, writer, sources.health, &generation_hex),
         .config => renderConfig(writer, sources.config, peer_class, &generation_hex),
         .scopes => renderScopes(writer, sources.scopes, query.jail, query.cursor, limit, query.details, &generation_hex),
-        .history, .records, .activity, .activity_offenders, .activity_candidates => renderRecords(arena, writer, sources.records, query, &generation_hex),
-        .firewall => renderFirewall(allocator, writer, sources.firewall, query.cursor, @intCast(limit), &generation_hex),
+        .history, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing => renderRecords(arena, writer, sources.records, query, &generation_hex),
+        .firewall => renderFirewall(allocator, writer, sources.firewall, sources.standing, query.cursor, @intCast(limit), &generation_hex),
         .ignore => renderIgnore(arena, writer, sources.ignore, query.jail, peer_class, &generation_hex),
         .continuity => renderContinuity(arena, writer, sources.continuity, query.continuity_cursor, @intCast(limit), peer_class, &generation_hex),
     };
@@ -790,13 +798,21 @@ fn formatAddress(scope: ScopeFields, buffer: *[48]u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{f}", .{address}) catch "?";
 }
 
-fn renderFirewall(allocator: std.mem.Allocator, writer: *std.Io.Writer, source: ?FirewallSource, cursor: ?[]const u8, limit: u16, generation_hex: []const u8) RenderError!void {
+fn renderFirewall(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    source: ?FirewallSource,
+    standing: ?standing_check.View,
+    cursor: ?[]const u8,
+    limit: u16,
+    generation_hex: []const u8,
+) RenderError!void {
     const selected = source orelse return error.SourceUnavailable;
     switch (selected) {
         .unavailable => |reason| {
             // Why: A cursor names an observation; with none available it can only belong to one that is gone.
             if (cursor != null) return error.InvalidatedCursor;
-            return writeUnavailableFirewall(writer, generation_hex, reason);
+            return writeUnavailableFirewall(writer, generation_hex, reason, standing);
         },
         .cache => |reader| {
             const page = allocator.create(firewall_observation.Page) catch return error.OutOfMemory;
@@ -808,12 +824,41 @@ fn renderFirewall(allocator: std.mem.Allocator, writer: *std.Io.Writer, source: 
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.SourceFailed,
             };
-            return writeFirewallPage(writer, generation_hex, page, now_ms, reader);
+            return writeFirewallPage(writer, generation_hex, page, now_ms, reader, standing);
         },
     }
 }
 
-fn writeUnavailableFirewall(writer: *std.Io.Writer, generation_hex: []const u8, reason: FirewallUnavailableReason) RenderError!void {
+// Does:  Writes the published standing sets as an array of status set objects; empty when no firewall manager has published them.
+pub fn writeStandingSets(out: *JsonStream, published: ?standing_check.View) !void {
+    try out.beginArray();
+    if (published) |view| for (view.sets) |set| {
+        try out.beginObject();
+        try out.objectField("name");
+        try out.write(set.name);
+        try out.objectField("family");
+        try out.write(set.family);
+        try out.objectField("entries");
+        try out.write(set.entries);
+        try out.objectField("confirmed");
+        try out.write(set.confirmed);
+        try out.objectField("confirmed_us");
+        try out.write(set.confirmed_us);
+        try out.objectField("loaded_us");
+        try out.write(set.loaded_us);
+        try out.objectField("reload");
+        if (set.reload_percent) |percent| {
+            try out.beginObject();
+            try out.objectField("percent");
+            try out.write(percent);
+            try out.endObject();
+        } else try out.write(null);
+        try out.endObject();
+    };
+    try out.endArray();
+}
+
+fn writeUnavailableFirewall(writer: *std.Io.Writer, generation_hex: []const u8, reason: FirewallUnavailableReason, standing: ?standing_check.View) RenderError!void {
     var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
@@ -831,10 +876,19 @@ fn writeUnavailableFirewall(writer: *std.Io.Writer, generation_hex: []const u8, 
     out.endArray() catch |err| return mapWrite(err);
     out.objectField("next_cursor") catch |err| return mapWrite(err);
     out.write(null) catch |err| return mapWrite(err);
+    out.objectField("standing_sets") catch |err| return mapWrite(err);
+    writeStandingSets(&out, standing) catch |err| return mapWrite(err);
     out.endObject() catch |err| return mapWrite(err);
 }
 
-fn writeFirewallPage(writer: *std.Io.Writer, generation_hex: []const u8, page: *const firewall_observation.Page, now_ms: ?u64, reader: FirewallReader) RenderError!void {
+fn writeFirewallPage(
+    writer: *std.Io.Writer,
+    generation_hex: []const u8,
+    page: *const firewall_observation.Page,
+    now_ms: ?u64,
+    reader: FirewallReader,
+    standing: ?standing_check.View,
+) RenderError!void {
     const metadata = page.metadata;
     const available = metadata.state != .unavailable;
     var out = std.json.Stringify{ .writer = writer };
@@ -885,6 +939,8 @@ fn writeFirewallPage(writer: *std.Io.Writer, generation_hex: []const u8, page: *
     out.objectField("next_cursor") catch |err| return mapWrite(err);
     var cursor_buffer: [max_cursor_bytes]u8 = undefined;
     if (page.nextCursor(&cursor_buffer)) |next| out.write(next) catch |err| return mapWrite(err) else out.write(null) catch |err| return mapWrite(err);
+    out.objectField("standing_sets") catch |err| return mapWrite(err);
+    writeStandingSets(&out, standing) catch |err| return mapWrite(err);
     out.endObject() catch |err| return mapWrite(err);
 }
 
@@ -933,12 +989,19 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
     } else {
         try out.write([_]StructureTable{ .{ .family = "v4", .name = "filter" }, .{ .family = "v6", .name = "filter" } });
     }
+    const standing = metadata.standing == .complete;
+    var standing_chain_buffer: [28]u8 = undefined;
+    const standing_chain = if (metadata.backend == .nftables) inspection.standing.nft_chain else inspection.standing.toolChain(name, &standing_chain_buffer);
     try out.objectField("chains");
+    try out.beginArray();
     if (metadata.backend == .nftables) {
-        try out.write([_]StructureChain{.{ .family = "inet", .table = name, .name = "input", .type = "filter", .hook = "input", .priority = -1, .policy = "accept" }});
-    } else {
-        try out.write([_]StructureChain{ .{ .family = "v4", .table = "filter", .name = name, .type = "regular" }, .{ .family = "v6", .table = "filter", .name = name, .type = "regular" } });
+        try out.write(StructureChain{ .family = "inet", .table = name, .name = "input", .type = "filter", .hook = "input", .priority = -1, .policy = "accept" });
+        if (standing) try out.write(StructureChain{ .family = "inet", .table = name, .name = standing_chain, .type = "regular" });
+    } else for ([_][]const u8{ "v4", "v6" }) |family| {
+        try out.write(StructureChain{ .family = family, .table = "filter", .name = name, .type = "regular" });
+        if (standing) try out.write(StructureChain{ .family = family, .table = "filter", .name = standing_chain, .type = "regular" });
     }
+    try out.endArray();
     try out.objectField("sets");
     try out.beginArray();
     if (metadata.backend == .nftables) {
@@ -948,6 +1011,16 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
         try out.write(StructureSet{ .family = "v4", .table = null, .name = sets[0], .key_type = "hash:ip" });
         try out.write(StructureSet{ .family = "v6", .table = null, .name = sets[1], .key_type = "hash:ip" });
     }
+    if (standing) for (inspection.standing.sets) |set| {
+        var set_buffer: [31]u8 = undefined;
+        if (metadata.backend == .nftables) {
+            const key_type = if (set.v6) "ipv6_addr" else "ipv4_addr";
+            try out.write(StructureSet{ .family = "inet", .table = name, .name = set.nft, .key_type = if (set.kind == .range) (if (set.v6) "ipv6_addr interval" else "ipv4_addr interval") else key_type });
+        } else {
+            const set_name = try inspection.standing.ipsetName(name, set, &set_buffer);
+            try out.write(StructureSet{ .family = if (set.v6) "v6" else "v4", .table = null, .name = set_name, .key_type = if (set.kind == .range) "hash:net" else "hash:ip" });
+        }
+    };
     try out.endArray();
     try out.objectField("rules");
     try out.beginArray();
@@ -962,9 +1035,30 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
                 const match = try std.fmt.bufPrint(&match_buffer, "source in {s}", .{sets[index]});
                 try out.write(StructureRule{ .family = family, .table = "filter", .chain = name, .match = match, .verdict = "drop" });
             }
+            if (standing) try out.write(StructureRule{ .family = family, .table = "filter", .chain = name, .match = "all", .verdict = standing_chain });
             try out.write(StructureRule{ .family = family, .table = "filter", .chain = name, .match = "all (ownership marker)", .verdict = "return" });
         }
     }
+    if (metadata.backend == .nftables and standing) {
+        try out.write(StructureRule{ .family = "inet", .table = name, .chain = "input", .match = "all", .verdict = "jump standing" });
+    }
+    if (standing) for (inspection.standing.rules) |rule| {
+        const set = inspection.standing.sets[rule.set];
+        var set_buffer: [31]u8 = undefined;
+        var match_buffer: [48]u8 = undefined;
+        const set_name = if (metadata.backend == .nftables) set.nft else try inspection.standing.ipsetName(name, set, &set_buffer);
+        const match = if (metadata.backend == .nftables)
+            try std.fmt.bufPrint(&match_buffer, "{s} saddr @{s}", .{ if (set.v6) "ip6" else "ip", set_name })
+        else
+            try std.fmt.bufPrint(&match_buffer, "source in {s}", .{set_name});
+        try out.write(StructureRule{
+            .family = if (metadata.backend == .nftables) "inet" else if (set.v6) "v6" else "v4",
+            .table = if (metadata.backend == .nftables) name else "filter",
+            .chain = standing_chain,
+            .match = match,
+            .verdict = @tagName(rule.verdict),
+        });
+    };
     try out.endArray();
     try out.endObject();
 }
@@ -975,7 +1069,7 @@ fn writeFirewallPlacement(out: anytype, entry: inspection.Entry, metadata: firew
     const installation = inspection.Installation{ .id = metadata.installation_id, .transport = metadata.backend };
     var name_buffer: [28]u8 = undefined;
     const name = installation.name(&name_buffer);
-    const v6 = if (entry.scope) |scope| scope.subject.family == .v6 else entry.address == .ipv6;
+    const v6 = if (entry.scope) |scope| !scope.ipv4() else entry.address == .ipv6;
     const in_set = entry.scope == null and metadata.backend != .iptables;
     var set_buffer: [31]u8 = undefined;
     const set: ?[]const u8 = if (!in_set) null else if (metadata.backend == .nftables)
@@ -1032,9 +1126,9 @@ fn optionalInteger(out: anytype, name: []const u8, value: anytype) !void {
 }
 
 fn writeFirewallItem(out: anytype, entry: inspection.Entry, metadata: firewall_observation.Metadata, reader: FirewallReader) !void {
-    const canonical = entry.scope orelse canonical_scope.Scope{ .subject = canonical_scope.Subject.host(entry.address) };
-    const scope = try projectScope(canonical);
-    const origin = if (reader.origin) |lookup| lookup(reader.origin_ctx, canonical) else null;
+    const held = entry.scope orelse ban_scope.Scope.host(entry.address);
+    const scope = try projectScope(held);
+    const origin = if (reader.origin) |lookup| lookup(reader.origin_ctx, held) else null;
     try out.beginObject();
     try out.objectField("scope");
     try writeScope(out, scope);

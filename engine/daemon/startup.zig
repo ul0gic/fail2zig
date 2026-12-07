@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Opens and admits the state store at startup, reports startup progress and admits the configuration generation.
+// Does:  Opens and admits the state store at startup, reports startup progress, admits the configuration generation and permanent banip.
 // Holds: A state whose schema version or installation differs from the snapshot taken before the backend probe is refused.
 
 const std = @import("std");
@@ -15,6 +15,9 @@ const journal_sessions = @import("../source/journal_session.zig");
 const reload_mod = @import("../runtime/reload.zig");
 const readiness = @import("../platform/readiness.zig");
 const sd_notify = @import("../platform/sd_notify.zig");
+const native_banip = @import("../config/banip.zig");
+const ban_origin = @import("../effect/ban_origin.zig");
+const StandingConfig = @import("../store/standing_config.zig").Methods(durable.Store);
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
 const max_sources_per_jail = daemon.max_sources_per_jail;
@@ -58,6 +61,15 @@ pub fn Methods(comptime Coordinator: type) type {
                 .migration = loadRepairOptions(self),
                 .progress = if (self.startup_progress) |progress| progress.migrationHook() else null,
             });
+            // Why: A standing entry with no set to hold it leaves its address open, so the start is refused before anything is written.
+            if (self.startup_installation != null and !self.startup_standing) {
+                const held: u64 = std.math.cast(u64, self.store.currentBanCounts().standing) orelse 0;
+                const configured = native_banip.permanentCount(self.live_cfg);
+                if (held != 0 or configured != 0) {
+                    std.log.err("refusing to start: {d} permanent bans need ipset on the iptables backend; install ipset and start again", .{held +| configured});
+                    return error.StandingUnavailable;
+                }
+            }
             try self.retireUnconfiguredJails();
             try self.retireUnusedSharedDns();
             try rekeySavedGenerations(self);
@@ -67,6 +79,33 @@ pub fn Methods(comptime Coordinator: type) type {
             const maximum_pending = self.jails.len * max_sources_per_jail;
             if (try self.store.pendingReceiptCount() > maximum_pending) return error.ReceiptLimit;
             self.store.receipt_limit = maximum_pending;
+        }
+
+        // Does:  Refuses a reload whose changed or added jails' permanent banip entries need unavailable standing or pass the ceiling.
+        // Holds: Reads only; an unchanged jail is not weighed, so entries an earlier configuration left waiting never refuse a reload.
+        pub fn standingBanListRefusal(self: *Coordinator, proposed: *const config.Config, changed: []const []const u8, added: []const []const u8) !?Coordinator.ReloadOutcome {
+            if (self.startup_installation == null) return null;
+            var entries: [native_banip.max_banip_entries]ban_origin.BanListEntry = undefined;
+            var adds: i64 = 0;
+            var retires: i64 = 0;
+            for ([_][]const []const u8{ changed, added }) |names| for (names) |name| {
+                const jail_cfg = Coordinator.findConfigJail(proposed, name) orelse continue;
+                if (!jail_cfg.enabled) continue;
+                const count = try native_banip.effectiveBanList(proposed, jail_cfg, &entries);
+                var permanent: usize = 0;
+                for (entries[0..count]) |item| if (item.duration_s == null) {
+                    entries[permanent] = item;
+                    permanent += 1;
+                };
+                if (permanent != 0 and !self.startup_standing) return Coordinator.ReloadOutcome.single(.rejected, "standing unavailable: ipset is not installed", .{});
+                const delta = try StandingConfig.configStandingDelta(&self.store, name, entries[0..permanent]);
+                adds += delta.added;
+                retires += delta.retired;
+            };
+            const held = self.store.currentBanCounts().standing;
+            const ceiling = proposed.global.standing_ceiling;
+            if (adds <= retires or held + adds - retires <= ceiling) return null;
+            return Coordinator.ReloadOutcome.single(.rejected, "standing ceiling reached: {d} of {d} entries; raise standing_ceiling", .{ held, ceiling });
         }
 
         pub fn admitStore(self: *Coordinator) !void {

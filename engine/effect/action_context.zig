@@ -4,7 +4,7 @@
 // Holds: decode accepts only the 1108-byte F2AC version 1 form whose bytes equal the re-encoding of the context they decode to.
 
 const std = @import("std");
-const canonical = @import("../firewall/scope.zig");
+const ban_scope = @import("../ban/scope.zig");
 
 pub const version: u8 = 1;
 pub const encoded_bytes: usize = 1108;
@@ -51,7 +51,7 @@ pub const Input = struct {
     pattern: ?[]const u8 = null,
     source: []const u8,
     occurrence: []const u8,
-    enforcement: ?canonical.Subject = null,
+    enforcement: ?ban_scope.Scope = null,
     correlation: ?[]const u8 = null,
     user: ?[]const u8 = null,
     port: ?u16 = null,
@@ -70,7 +70,7 @@ pub const Context = struct {
     pattern: ?Name,
     source: Name,
     occurrence: Value,
-    enforcement: ?canonical.Subject,
+    enforcement: ?ban_scope.Scope,
     correlation: ?Value,
     user: ?Value,
     port: ?u16,
@@ -111,7 +111,7 @@ pub const Context = struct {
         if (self.pattern) |*value| try value.validate();
         try self.source.validate();
         try self.occurrence.validate();
-        if (self.enforcement) |subject| subject.validate() catch return error.InvalidActionContext;
+        if (self.enforcement) |scope| if (!scope.valid()) return error.InvalidActionContext;
         if (self.correlation) |*value| try value.validate();
         if (self.user) |*value| try value.validate();
         if (self.enforcement == null and self.correlation == null) return error.InvalidActionContext;
@@ -135,11 +135,11 @@ pub const Context = struct {
         if (self.confirmed_history_count != null) out[5] |= 1 << 5;
         if (self.source_digest) out[5] |= 1 << 6;
         if (self.occurrence_digest) out[5] |= 1 << 7;
-        if (self.enforcement) |subject| {
-            out[6] = @backingInt(subject.family);
-            out[7] = @backingInt(subject.kind);
-            out[8] = subject.prefix;
-            @memcpy(out[16..32], &subject.address);
+        if (self.enforcement) |scope| {
+            out[6] = if (scope.ipv4()) 4 else 6;
+            out[7] = if (scope.range()) 2 else 1;
+            out[8] = scope.prefix;
+            @memcpy(out[16..32], &scope.addr);
         }
         // Why: A name slot is a length byte and 64 bytes, a value slot a 2-byte length and 256 bytes, so offsets step by 65 and 258.
         putName(&out, 32, &self.jail);
@@ -163,11 +163,14 @@ pub const Context = struct {
             !std.mem.allEqual(u8, bytes[9..16], 0) or !std.mem.allEqual(u8, bytes[1093..1100], 0))
             return error.InvalidActionContext;
         const flags = bytes[5];
-        const enforcement: ?canonical.Subject = if (flags & (1 << 0) != 0) .{
-            .family = std.enums.fromInt(canonical.Family, bytes[6]) orelse return error.InvalidActionContext,
-            .kind = std.enums.fromInt(canonical.SubjectKind, bytes[7]) orelse return error.InvalidActionContext,
+        const enforcement: ?ban_scope.Scope = if (flags & (1 << 0) != 0) .{
+            .set = switch (bytes[6]) {
+                4 => if (bytes[7] == 1) .ipv4_host else if (bytes[7] == 2) .ipv4_range else return error.InvalidActionContext,
+                6 => if (bytes[7] == 1) .ipv6_host else if (bytes[7] == 2) .ipv6_range else return error.InvalidActionContext,
+                else => return error.InvalidActionContext,
+            },
+            .addr = bytes[16..32].*,
             .prefix = bytes[8],
-            .address = bytes[16..32].*,
         } else null;
         const result = try init(.{
             .jail = try nameSlice(bytes, 32),

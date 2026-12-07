@@ -55,15 +55,10 @@ pub fn Methods(comptime Manager: type) type {
             while (self.stop_cursor < self.count) {
                 var tokens: [firewall.max_withdraw_messages]firewall.DispatchToken = undefined;
                 var batched: usize = 0;
-                var budget: usize = 0;
                 var next = self.stop_cursor;
                 while (next < self.count and batched < tokens.len) : (next += 1) {
-                    const row = self.rows[next];
-                    const cost = try firewall.withdrawCost((try runtime.kernelScope(row.evidence.scope)).canonical);
-                    if (batched != 0 and budget + cost > firewall.max_withdraw_messages) break;
-                    tokens[batched] = try self.token(row, .ensure_absent);
+                    tokens[batched] = try self.token(self.rows[next], .ensure_absent);
                     batched += 1;
-                    budget += cost;
                 }
                 if (batched == 0) {
                     self.stop_cursor = next;

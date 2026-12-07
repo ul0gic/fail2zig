@@ -34,8 +34,12 @@ const readTools = @import("inspection_tool_read.zig").readTools;
 pub const setName = @import("inspection_tool_read.zig").setName;
 
 pub const Transport = enum { nftables, iptables, ipset };
-pub const canonical_scope = @import("scope.zig");
-pub const CanonicalScope = canonical_scope.Scope;
+pub const standing = @import("standing.zig");
+pub const standingEventHosts = @import("inspection_nft_change.zig").standingEventHosts;
+const Token = @import("../ban/marker.zig").Token;
+const Scope = @import("../ban/scope.zig").Scope;
+const rule_scope = @import("scope.zig");
+pub const EventQueue = struct { queued: u32, capacity: u32 };
 pub const Error = error{
     UnknownState,
     ForeignState,
@@ -70,39 +74,23 @@ pub const withdraw_batch_bytes: usize = 8192;
 pub const max_install_messages: usize = 1024;
 pub const install_batch_bytes: usize = 512 * 1024;
 
-pub fn batchable(scope: CanonicalScope) bool {
+pub fn batchable(scope: Scope) bool {
     return hostScope(scope);
 }
 pub const InstallOutcome = struct { result: InstallResult, consumed: usize };
 
-pub fn validateCanonicalScope(_: Transport, scope: CanonicalScope) Error!void {
-    scope.validate() catch return error.UnsupportedScope;
-}
-fn validateRealizedScope(transport: Transport, scope: CanonicalScope) Error!void {
-    try validateCanonicalScope(transport, scope);
+fn validateRealizedScope(scope: Scope) Error!void {
+    if (!scope.valid()) return error.UnsupportedScope;
 }
 
-pub fn subjectAddress(subject: canonical_scope.Subject) shared.IpAddress {
-    return switch (subject.family) {
-        .v4 => .{ .ipv4 = mem.readInt(u32, subject.address[0..4], .big) },
-        .v6 => .{ .ipv6 = mem.readInt(u128, &subject.address, .big) },
-    };
-}
-
-pub fn withdrawCost(scope: CanonicalScope) Error!usize {
-    if (hostScope(scope)) return 1;
-    return nft.scopeRulePartCount(scope) catch error.UnsupportedScope;
-}
-
-pub fn hostScope(scope: CanonicalScope) bool {
+pub fn hostScope(scope: Scope) bool {
     _ = legacyAddress(scope) catch return false;
     return true;
 }
 
-pub fn legacyAddress(scope: CanonicalScope) Error!shared.IpAddress {
-    scope.validate() catch return error.UnsupportedScope;
-    if (scope.subject.kind != .host or !scope.protocols.isAll() or !scope.ports.isAll()) return error.UnsupportedScope;
-    return subjectAddress(scope.subject);
+pub fn legacyAddress(scope: Scope) Error!shared.IpAddress {
+    if (!scope.valid() or scope.range()) return error.UnsupportedScope;
+    return scope.address();
 }
 pub const Installation = struct {
     id: [16]u8,
@@ -124,21 +112,6 @@ pub const Installation = struct {
     }
 };
 
-pub const Scope = struct {
-    address: shared.IpAddress,
-    prefix: u8,
-    protocol: enum { any, tcp, udp } = .any,
-    ports: ?struct { first: u16, last: u16 } = null,
-    direction: enum { input, output, forward } = .input,
-    verdict: enum { drop, reject } = .drop,
-    interface: ?[]const u8 = null,
-    pub fn validate(self: Scope) Error!void {
-        if (self.prefix != (if (self.address == .ipv4) @as(u8, 32) else 128) or
-            self.protocol != .any or self.ports != null or self.direction != .input or
-            self.verdict != .drop or self.interface != null) return error.UnsupportedScope;
-    }
-};
-
 pub const max_inventory_entries: usize = 2 * ban_limits.active_cap;
 const max_inventory_bytes: usize = 64 * 1024 * 1024;
 const max_dump_attempts: usize = 3;
@@ -155,7 +128,7 @@ pub const Limits = struct {
 };
 pub const Entry = struct {
     address: shared.IpAddress,
-    scope: ?CanonicalScope = null,
+    scope: ?Scope = null,
     remaining_ms: ?u64 = null,
     deadline_us: ?i64 = null,
     effect_id: ?[32]u8 = null,
@@ -175,27 +148,22 @@ pub const scoped_comment_payload_bytes: usize = std.base64.standard.Encoder.calc
 pub const scoped_comment_bytes: usize = scoped_comment_prefix.len + scoped_comment_payload_bytes;
 pub const ScopedRuleMetadata = struct {
     effect_id: [32]u8,
-    part: u8,
-    count: u8,
     deadline_us: ?i64,
-    scope: CanonicalScope,
+    scope: Scope,
 
     pub fn encode(self: ScopedRuleMetadata) Error![scoped_rule_metadata_bytes]u8 {
-        self.scope.validate() catch return error.UnsupportedScope;
-        const part_count = nft.scopeRulePartCount(self.scope) catch return error.UnsupportedScope;
-        if (mem.allEqual(u8, &self.effect_id, 0) or self.count != part_count or self.part >= self.count)
-            return error.UnsupportedScope;
+        if (!self.scope.valid() or mem.allEqual(u8, &self.effect_id, 0)) return error.UnsupportedScope;
         if (self.deadline_us) |deadline| if (deadline <= 0) return error.UnsupportedDeadline;
         var bytes = @as([scoped_rule_metadata_bytes]u8, @splat(0));
         @memcpy(bytes[0..4], "F2ZS");
         bytes[4] = 1;
         bytes[5] = @intFromBool(self.deadline_us != null);
-        bytes[6] = self.part;
-        bytes[7] = self.count;
+        // Why: Byte 6 is the rule's part and byte 7 the part count; one rule covers a whole scope, so every installed rule is part 0 of 1.
+        bytes[6] = 0;
+        bytes[7] = 1;
         @memcpy(bytes[8..40], &self.effect_id);
         if (self.deadline_us) |deadline| mem.writeInt(i64, bytes[40..48], deadline, .little);
-        const scope = self.scope.encode() catch return error.UnsupportedScope;
-        @memcpy(bytes[48..140], &scope);
+        @memcpy(bytes[48..140], &rule_scope.encode(self.scope));
         return bytes;
     }
 
@@ -204,21 +172,23 @@ pub const ScopedRuleMetadata = struct {
             return error.UnknownState;
         const value = ScopedRuleMetadata{
             .effect_id = bytes[8..40].*,
-            .part = bytes[6],
-            .count = bytes[7],
             .deadline_us = if (bytes[5] == 1) mem.readInt(i64, bytes[40..48], .little) else null,
-            .scope = canonical_scope.Scope.decode(bytes[48..140]) catch return error.UnknownState,
+            .scope = rule_scope.decode(bytes[48..140]) catch return error.UnknownState,
         };
         const canonical_bytes = value.encode() catch return error.UnknownState;
-        if (!mem.eql(u8, bytes, &canonical_bytes)) return error.UnknownState;
+        // Why: The scope bytes were checked by their own decoder, which reads a full-prefix network as the host it covers.
+        if (!mem.eql(u8, bytes[0..48], canonical_bytes[0..48])) return error.UnknownState;
         return value;
     }
 
     pub fn encodeComment(self: ScopedRuleMetadata) Error![scoped_comment_bytes]u8 {
-        const wire = try self.encode();
+        return commentOf(&try self.encode());
+    }
+
+    fn commentOf(wire: *const [scoped_rule_metadata_bytes]u8) [scoped_comment_bytes]u8 {
         var result: [scoped_comment_bytes]u8 = undefined;
         @memcpy(result[0..scoped_comment_prefix.len], scoped_comment_prefix);
-        _ = std.base64.standard.Encoder.encode(result[scoped_comment_prefix.len..], &wire);
+        _ = std.base64.standard.Encoder.encode(result[scoped_comment_prefix.len..], wire);
         return result;
     }
 
@@ -229,7 +199,7 @@ pub const ScopedRuleMetadata = struct {
         var wire: [scoped_rule_metadata_bytes]u8 = undefined;
         std.base64.standard.Decoder.decode(&wire, payload) catch return error.UnknownState;
         const metadata = try decode(&wire);
-        if (!mem.eql(u8, value, &try metadata.encodeComment())) return error.UnknownState;
+        if (!mem.eql(u8, value, &commentOf(&wire))) return error.UnknownState;
         return metadata;
     }
 };
@@ -239,6 +209,9 @@ pub const Snapshot = struct {
     allocator: mem.Allocator,
     installation: Installation,
     state: enum { absent, owned },
+    standing: standing.Structure = .absent,
+    // Does:  The standing objects the readback saw, as bits of standing.set_bits, ruleBit and chainBit; completion skips them.
+    standing_seen: u32 = 0,
     entries: []Entry,
     capacity: usize = 0,
     fingerprint: [32]u8,
@@ -249,7 +222,7 @@ pub const Snapshot = struct {
         self.allocator.free(self.entries.ptr[0..@max(self.capacity, self.entries.len)]);
         self.* = undefined;
     }
-    pub fn claim(self: *const Snapshot, scope: CanonicalScope, effect_id: [32]u8) Error!Claim {
+    pub fn claim(self: *const Snapshot, scope: Scope, effect_id: [32]u8) Error!Claim {
         return claimEntry(self.entries, scope, effect_id);
     }
     pub fn page(self: *const Snapshot, offset: usize) Error![]const Entry {
@@ -374,7 +347,7 @@ pub const DispatchToken = struct {
     installation: Installation,
     effect_id: [32]u8,
     aggregate_revision: u64,
-    scope: CanonicalScope,
+    scope: Scope,
     operation: EffectOperation,
 };
 pub const EffectResult = union(enum) {
@@ -418,6 +391,14 @@ pub const Inspector = struct {
     dump_interruptions: u64 = 0,
     events: ?nl.NetlinkSocket = null,
     install: ?nl.NetlinkSocket = null,
+    // Does:  Whether this start holds the standing chain and sets, decided once per start; with false none may exist.
+    standing_available: bool = false,
+    // Does:  Counts admissions, so standing work starts over from the presence and marker check after each one.
+    standing_admissions: u32 = 0,
+    // Does:  The standing sets the last admission created, as bits of standing.set_bits: they were absent before it.
+    standing_created: u32 = 0,
+    // Does:  The input line the last failed tool run named as where it stopped; null when it named none.
+    tool_failed_line: ?u32 = null,
     // Does:  The netlink ports of the sockets this inspector changed the kernel through, so events they caused are recognised.
     own_ports: [64]u32 = @as([64]u32, @splat(0)),
     own_port_cursor: u8 = 0,
@@ -458,20 +439,92 @@ pub const Inspector = struct {
     pub fn admitInstallation(self: *Inspector, intent: DurableInstallationIntent) Error!AdmissionResult {
         try intent.validate(self.installation);
         var before = try self.inspect();
-        if (before.state == .owned) return .{ .installed = .{ .snapshot = before, .created = false } };
+        const created = before.state != .owned;
+        if (!created) {
+            const admitted = self.standingAdmissible(before.standing) catch |err| {
+                before.deinit();
+                return err;
+            };
+            if (admitted) {
+                self.standingAdmitted(0);
+                return .{ .installed = .{ .snapshot = before, .created = false } };
+            }
+        }
+        const seen = before.standing_seen;
         before.deinit();
         var timer = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
         self.retained_bytes = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
-        self.createInstallation(&timer, &progress) catch |err| return .{ .uncertain = self.failure(.admission_dispatch, err, progress) };
+        const change = if (created) self.createInstallation(seen, &timer, &progress) else self.createStanding(seen, &timer, &progress);
+        change catch |err| return .{ .uncertain = self.failure(.admission_dispatch, err, progress) };
         var after = self.inspect() catch |err| return .{ .uncertain = self.failure(.admission_verify, err, progress) };
-        if (after.state != .owned) {
+        const admitted = after.state == .owned and (self.standingAdmissible(after.standing) catch false);
+        if (!admitted) {
             after.deinit();
             return .{ .uncertain = self.failure(.admission_verify, error.Incomplete, progress) };
         }
-        return .{ .installed = .{ .snapshot = after, .created = true } };
+        self.standingAdmitted(if (created) standing.set_bits else standing.set_bits & ~seen);
+        return .{ .installed = .{ .snapshot = after, .created = created } };
+    }
+    fn standingAdmitted(self: *Inspector, created: u32) void {
+        if (!self.standing_available) return;
+        self.standing_admissions +%= 1;
+        self.standing_created = created;
+    }
+    // Does:  Tells whether the standing objects read are this start's: all of them when standing is available, none when it is not.
+    fn standingAdmissible(self: *const Inspector, found: standing.Structure) Error!bool {
+        if (!self.standing_available) return if (found == .absent) true else error.ForeignState;
+        return switch (found) {
+            .complete => true,
+            .absent => false,
+            // Why: nftables adds every standing object in one batch that fails whole, so some of them alone were left by another process.
+            .partial => if (self.installation.transport == .nftables) error.ForeignState else false,
+        };
+    }
+
+    // Does:  Sends one standing batch: a change of at most standing_batch_elements elements, each one its set accepts, and the token move.
+    // Holds: A null current token flushes the marker set in place of the strict delete, which only a fresh publication may do.
+    pub fn standingBatch(self: *Inspector, change: standing.Change, current: ?Token, next: Token) Error!void {
+        if (!self.standing_available or change.set >= standing.sets.len or change.set == standing.marker_set) return error.InvalidInstallation;
+        if (change.elements.len > ban_limits.standing_batch_elements) return error.LimitExceeded;
+        if (change.elements.len != 0 and change.op != .add and change.op != .delete) return error.UnsupportedScope;
+        for (change.elements) |element| if (!standing.accepts(standing.sets[change.set], element)) return error.UnsupportedScope;
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
+        self.work_messages = 0;
+        self.live_bytes = 0;
+        var progress = MutationProgress{};
+        return switch (self.installation.transport) {
+            .nftables => self.standingBatchNft(change, current, next, &timer, &progress),
+            .iptables, .ipset => self.standingBatchTools(change, current, next, &timer, &progress),
+        };
+    }
+    // Does:  Tells whether a standing set holds one element: a host of a host set, or an entry of a range set by its start.
+    pub fn standingHolds(self: *Inspector, set: usize, element: Scope) Error!bool {
+        if (!self.standing_available or set >= standing.sets.len or !standing.accepts(standing.sets[set], element)) return error.UnsupportedScope;
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
+        self.work_messages = 0;
+        return switch (self.installation.transport) {
+            .nftables => self.standingHoldsNft(standing.sets[set], element, &timer),
+            .iptables, .ipset => self.standingHoldsTools(standing.sets[set], element, &timer),
+        };
+    }
+    // Does:  Reads the marker set's elements: none, the one token it holds, or more than one.
+    pub fn standingMarker(self: *Inspector) Error!standing.Marker {
+        if (!self.standing_available) return error.InvalidInstallation;
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
+        self.work_messages = 0;
+        return switch (self.installation.transport) {
+            .nftables => self.standingMarkerNft(&timer),
+            .iptables, .ipset => self.standingMarkerTools(&timer),
+        };
+    }
+    // Does:  The event socket's queued bytes and receive buffer size; null without a socket or an answer.
+    pub fn eventQueue(self: *const Inspector) ?EventQueue {
+        const sock = self.events orelse return null;
+        const queue = sock.receiveQueue() orelse return null;
+        return .{ .queued = queue.queued, .capacity = queue.capacity };
     }
 
     pub fn inspectReservedNamespace(self: *Inspector) Error!void {
@@ -524,7 +577,7 @@ pub const Inspector = struct {
 
     pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!struct { present: bool, matches_desired: bool } {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
-        try validateRealizedScope(self.installation.transport, token.scope);
+        try validateRealizedScope(token.scope);
         if (!mem.eql(
             u8,
             &snapshot.installation.id,
@@ -542,7 +595,7 @@ pub const Inspector = struct {
 
     pub fn applyExact(self: *Inspector, token: DispatchToken, clock: ClockSample) Error!EffectResult {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
-        try validateRealizedScope(self.installation.transport, token.scope);
+        try validateRealizedScope(token.scope);
         _ = try self.kernelUnits(token.operation, timingTransport(self.installation.transport, token.scope), clock.wall_us);
         var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         var baseline = try self.inspect();
@@ -559,7 +612,7 @@ pub const Inspector = struct {
     pub fn applyFromBaseline(self: *Inspector, token: DispatchToken, clock: ClockSample, baseline: *const Snapshot) Error!EffectResult {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         const transport = self.installation.transport;
-        try validateRealizedScope(transport, token.scope);
+        try validateRealizedScope(token.scope);
         _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
         if (!mem.eql(u8, &baseline.installation.id, &self.installation.id) or baseline.installation.transport != transport or baseline.state != .owned) return error.InvalidInstallation;
         var elapsed = shared.clock.Timer.start() catch return error.SystemError;
@@ -606,7 +659,7 @@ pub const Inspector = struct {
         if (tokens.len > max_withdraw_messages) return error.LimitExceeded;
         for (tokens) |token| {
             try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
-            try validateRealizedScope(transport, token.scope);
+            try validateRealizedScope(token.scope);
             if (token.operation != .ensure_absent) return error.UnsupportedScope;
             _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
         }
@@ -650,7 +703,7 @@ pub const Inspector = struct {
         if (tokens.len == 0 or tokens.len > max_install_messages) return error.LimitExceeded;
         for (tokens) |token| {
             try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
-            try validateRealizedScope(transport, token.scope);
+            try validateRealizedScope(token.scope);
             if (token.operation != .ensure_present) return error.UnsupportedScope;
             _ = try legacyAddress(token.scope);
             _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
@@ -809,6 +862,7 @@ pub const Inspector = struct {
         return self.runTool(argv, null, timer, progress);
     }
     pub fn runTool(self: *Inspector, argv: []const []const u8, input: ?[]const u8, timer: *shared.clock.Timer, progress: ?*MutationProgress) Error!command.Result {
+        self.tool_failed_line = null;
         try self.checkTime(timer);
         std.Io.Dir.accessAbsolute(shared.runtime.io(), argv[0], .{}) catch return error.ToolUnavailable;
         const remaining = try self.remainingMs(timer);
@@ -833,9 +887,18 @@ pub const Inspector = struct {
         if (result.code != 0) {
             if (std.ascii.findIgnoreCase(result.stderr, "permission denied") != null or
                 std.ascii.findIgnoreCase(result.stderr, "operation not permitted") != null) return error.PermissionDenied;
+            self.tool_failed_line = failedLine(result.stderr);
             return error.UnknownState;
         }
         return result;
+    }
+    // Why: ipset restore reports the input line it stopped at as "Error in line N:" (ipset lib/session.c), batched lines included.
+    fn failedLine(stderr: []const u8) ?u32 {
+        const label = "Error in line ";
+        const at = mem.indexOf(u8, stderr, label) orelse return null;
+        const rest = stderr[at + label.len ..];
+        const end = mem.indexOfScalar(u8, rest, ':') orelse return null;
+        return std.fmt.parseInt(u32, rest[0..end], 10) catch null;
     }
 
     const InspectionNftChangeMethods = @import("inspection_nft_change.zig").Methods(@This());
@@ -849,6 +912,10 @@ pub const Inspector = struct {
     pub const mutateLegacyNft = InspectionNftChangeMethods.mutateLegacyNft;
     pub const mutateScopedNft = InspectionNftChangeMethods.mutateScopedNft;
     pub const createNft = InspectionNftChangeMethods.createNft;
+    pub const createStandingNft = InspectionNftChangeMethods.createStandingNft;
+    pub const standingBatchNft = InspectionNftChangeMethods.standingBatchNft;
+    pub const standingHoldsNft = InspectionNftChangeMethods.standingHoldsNft;
+    pub const standingMarkerNft = InspectionNftChangeMethods.standingMarkerNft;
 
     const InspectionToolChangeMethods = @import("inspection_tool_change.zig").Methods(@This());
     pub const installIpset = InspectionToolChangeMethods.installIpset;
@@ -860,6 +927,11 @@ pub const Inspector = struct {
     pub const listFixedScoped = InspectionToolChangeMethods.listFixedScoped;
     pub const mutateCommand = InspectionToolChangeMethods.mutateCommand;
     pub const createInstallation = InspectionToolChangeMethods.createInstallation;
+    pub const createStandingTools = InspectionToolChangeMethods.createStandingTools;
+    pub const createStanding = InspectionToolChangeMethods.createStanding;
+    pub const standingBatchTools = InspectionToolChangeMethods.standingBatchTools;
+    pub const standingHoldsTools = InspectionToolChangeMethods.standingHoldsTools;
+    pub const standingMarkerTools = InspectionToolChangeMethods.standingMarkerTools;
 };
 
 pub fn reservedName(name: []const u8) bool {

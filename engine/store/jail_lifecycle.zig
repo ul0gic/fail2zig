@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Retires a removed jail in pages: retires its active placements, deletes its rows table by table, then deletes its parent rows.
-// Holds: A page touches at most 64 rows, and parent rows are deleted only after every child table is checked empty for the jail.
+// Does:  Retires a removed jail in pages: its active and config standing placements, its rows table by table, then its parent rows.
+// Holds: A page touches at most 64 rows, config standing placements included; parent rows go only after every child table is empty.
 
 const std = @import("std");
 const effects = @import("../effect/effect.zig");
 const detection = @import("../detect/detection_record.zig");
 const store = @import("store.zig");
+const placement = @import("../ban/placement.zig");
 const Error = store.Error;
 
 pub fn Methods(comptime Store: type) type {
@@ -41,6 +42,8 @@ pub fn Methods(comptime Store: type) type {
             done: bool = false,
             yielded: bool = false,
             withdrawal_required: bool = false,
+            // Does:  Config standing placements retired with the jail, whose host elements the standing retire walk removes.
+            standing_retired: u32 = 0,
         };
 
         fn retirementIntent(row: *store.Stmt) Error!JailRetirementIntent {
@@ -122,12 +125,18 @@ pub fn Methods(comptime Store: type) type {
             var page: JailRetirementPage = .{ .next = cursor };
             while (true) switch (page.next.phase) {
                 .owners => {
-                    const placements = try self.retireJailPlacementsTx(jail, if (intent.keep_ignore_deadlines) .jail_disabled else .jail_retired, page.next.placement_after, max_rows, now_us);
+                    const reason: placement.EndReason = if (intent.keep_ignore_deadlines) .jail_disabled else .jail_retired;
+                    const placements = try self.retireJailPlacementsTx(jail, reason, page.next.placement_after, max_rows, now_us);
                     page.next.placement_after = placements.after;
                     page.bans_lifted = placements.retired;
-                    page.examined = placements.retired;
-                    if (placements.done) page.next.phase = .detection_evidence;
-                    if (placements.retired != 0) break;
+                    if (placements.done) {
+                        // Why: Config standing placements spend what the active ones left of the page, so the page stays within max_rows.
+                        const budget: u8 = @intCast(max_rows - placements.retired);
+                        page.standing_retired = try self.retireJailConfigStandingTx(jail, reason, budget, now_us);
+                        if (page.standing_retired < budget) page.next.phase = .detection_evidence;
+                    }
+                    page.examined = @intCast(placements.retired + page.standing_retired);
+                    if (page.examined != 0) break;
                 },
                 .detection_evidence => {
                     const Child = struct { subject: detection.Subject };

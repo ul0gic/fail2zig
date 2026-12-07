@@ -184,6 +184,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (runtime_retiring or try self.store.jailRetirement(jail_cfg.name) != null)
                     return ReloadOutcome.single(.rejected, "jails.{s}: retirement in progress; retry after completion", .{jail_cfg.name});
             };
+            if (try self.standingBanListRefusal(proposed, classification.banipSlice(), classification.jails.addedSlice())) |refusal| return refusal;
             const removed = classification.jails.removedSlice();
             var reservations: [max_jails]?resource.Token = @as([max_jails]?resource.Token, @splat(null));
             var reserved: usize = 0;
@@ -313,6 +314,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         next_lists[i] = null;
                         self.replaceIgnoreList(jail, list);
                     };
+                    reloadGlobalIgnore(self, &outcome, now);
                     reportHostChange(self, &outcome);
                 }
                 return outcome;
@@ -398,6 +400,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 next_lists[i] = null;
                 self.replaceIgnoreList(jail, list);
             };
+            reloadGlobalIgnore(self, &outcome, now);
             if (host_changed) reportHostChange(self, &outcome);
             if (committed_revision) |_| {} else |err| {
                 outcome.kind = .partial;
@@ -429,6 +432,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 addReason(&outcome, "host addresses could not be refreshed: {s}; the last known host addresses stay excluded", .{@errorName(failure)});
                 return outcome;
             };
+            reloadGlobalIgnore(self, &outcome, self.clock.wallUs());
             reportHostChange(self, &outcome);
             return outcome;
         }
@@ -451,6 +455,13 @@ pub fn Methods(comptime Coordinator: type) type {
             if (a.len != b.len) return false;
             for (a, b) |left, right| if (!left.eql(right)) return false;
             return true;
+        }
+        // Does:  Rebuilds the global ignore list after a reload swapped jail lists; a failure makes the reload partial and names it.
+        fn reloadGlobalIgnore(self: *Coordinator, outcome: *ReloadOutcome, now_us: i64) void {
+            self.publishGlobalIgnore(now_us) catch |failure| {
+                outcome.kind = .partial;
+                addReason(outcome, "the global ignore list was not rebuilt: {s}; standing bans follow the previous list until the next reload", .{@errorName(failure)});
+            };
         }
         fn addReason(outcome: *ReloadOutcome, comptime fmt: []const u8, args: anytype) void {
             if (outcome.reason_count == reload_mod.max_reasons) return;

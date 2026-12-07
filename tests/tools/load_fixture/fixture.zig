@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds schema-30 daemon state files of active bans or closed records through the production Store, for scale scenarios.
+// Does:  Builds schema-30 state files of active bans, closed records or standing entries through the production Store, for scale scenarios.
 // Holds: Generated states and manifests are never overwritten: an existing one is refused, and new ones are created owner-only.
 
 const std = @import("std");
@@ -12,6 +12,7 @@ const durable = engine.core.record_store;
 const usage =
     \\usage: f2z-load-fixture active <out-dir> count=N [jail=NAME sync=full|off]
     \\       f2z-load-fixture records <out-dir> count=N|fill=1 age=DURATION [step_ms=N match=BYTES jail=NAME sync=full|off]
+    \\       f2z-load-fixture standing <out-dir> count=N [family=ipv4|ipv6 kind=host|range origin=manual|config|import|detection sync=full|off]
     \\
 ;
 const second_us: i64 = 1_000_000;
@@ -297,6 +298,168 @@ fn runRecords(allocator: std.mem.Allocator, dir: []const u8, arguments: []const 
     return 0;
 }
 
+const Family = enum { ipv4, ipv6 };
+const Kind = enum { host, range };
+// Does:  The origins a standing fixture entry may have, by the words the record shows; manual is an operator's.
+const StandingOrigin = enum { manual, config, import, detection };
+// Why: The placer name of an import run is its 32-byte run id in hex; the fixture's run is all zeros and has no migration row.
+const fixture_run_name: [64]u8 = @splat('0');
+
+// Does:  Writes count in-force standing single placements of one family, kind and origin through the store's placement methods.
+// Holds: Hosts are marked published in the transaction that places them; ranges stay pending, since only a range build publishes one.
+fn runStanding(allocator: std.mem.Allocator, dir: []const u8, arguments: []const []const u8) !u8 {
+    var count: u32 = 0;
+    var family: Family = .ipv4;
+    var kind: Kind = .host;
+    var origin: StandingOrigin = .manual;
+    var sync_off = false;
+    for (arguments) |argument| {
+        const split = std.mem.indexOfScalar(u8, argument, '=') orelse return error.InvalidOption;
+        const key = argument[0..split];
+        const value = argument[split + 1 ..];
+        if (std.mem.eql(u8, key, "count")) {
+            count = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, key, "family")) {
+            family = std.meta.stringToEnum(Family, value) orelse return error.InvalidOption;
+        } else if (std.mem.eql(u8, key, "kind")) {
+            kind = std.meta.stringToEnum(Kind, value) orelse return error.InvalidOption;
+        } else if (std.mem.eql(u8, key, "origin")) {
+            origin = std.meta.stringToEnum(StandingOrigin, value) orelse return error.InvalidOption;
+        } else if (std.mem.eql(u8, key, "sync")) {
+            sync_off = (std.meta.stringToEnum(SyncMode, value) orelse return error.InvalidOption) == .off;
+        } else return error.InvalidOption;
+    }
+    if (count == 0 or count > engine.core.ban_limits.standing_ceiling_max) return error.InvalidOption;
+    _ = std.c.umask(0o077);
+    const io = shared.runtime.io();
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    try sys.fchmodat(std.posix.AT.FDCWD, dir, 0o700, 0);
+    const path = try std.fmt.allocPrint(allocator, "{s}/fail2zig.sqlite", .{dir});
+    defer allocator.free(path);
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/manifest.json", .{dir});
+    defer allocator.free(manifest_path);
+    for ([_][]const u8{ path, manifest_path }) |existing| {
+        if (std.Io.Dir.cwd().access(io, existing, .{})) |_| return error.FixtureOutputExists else |failure| if (failure != error.FileNotFound) return failure;
+    }
+    var timer = try shared.clock.Timer.start();
+    const now = shared.clock.microTimestamp();
+    var db = try durable.Store.openRuntime(allocator, path);
+    defer db.close();
+    db.runtime_path = path;
+    try db.configureRuntimeLimits();
+    if (sync_off) try db.exec("PRAGMA synchronous=OFF;");
+    try db.prepareCurrentSchema(.{ .maximum_pending = 64, .migration = .{ .state_path = path, .now_us = now, .history_max_matches = 10 } });
+    const placer: ?i64 = switch (origin) {
+        .manual => null,
+        .config, .detection, .import => placer: {
+            try db.beginWrite();
+            const id = db.placerId(if (origin == .import) .import_run else .jail, if (origin == .import) &fixture_run_name else "sshd") catch |failure| {
+                db.rollback();
+                return failure;
+            };
+            try db.commitTransaction();
+            break :placer id;
+        },
+    };
+    const batch_limit = engine.core.ban_limits.standing_batch_elements;
+    var items: [batch_limit]durable.Store.standing_work.Single = undefined;
+    const budget = engine.core.store_budget;
+    var written: u32 = 0;
+    while (written < count) {
+        const batch: u32 = @min(batch_limit, count - written);
+        try db.beginIntakeWrite(budget.ban_pages);
+        for (items[0..batch], written..written + batch) |*item, index| {
+            const scope = standingScope(family, kind, @intCast(index));
+            const ban: durable.ban_records.StandingBan = .{
+                .origin = switch (origin) {
+                    .manual => .operator,
+                    .config => .config,
+                    .import => .import,
+                    .detection => .detection,
+                },
+                .placer = placer,
+                .scope = scope,
+                .strike = if (origin == .detection) 4 else 0,
+            };
+            const id = db.placeStanding(ban, now) catch |failure| {
+                db.rollback();
+                return failure;
+            };
+            item.* = .{ .id = id, .scope = scope };
+        }
+        if (kind == .host) db.publishStanding(items[0..batch], now) catch |failure| {
+            db.rollback();
+            return failure;
+        };
+        try db.commitTransaction();
+        written += batch;
+    }
+
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    var ws: std.json.Stringify = .{ .writer = &output.writer, .options = .{ .whitespace = .indent_2 } };
+    const exe = try std.process.executablePathAlloc(io, allocator);
+    defer allocator.free(exe);
+    var exe_hash: [64]u8 = undefined;
+    try fileSha256(exe, &exe_hash);
+    try ws.beginObject();
+    try ws.objectField("shape");
+    try ws.write("standing");
+    try ws.objectField("generator");
+    try ws.write("tests/tools/load_fixture/fixture.zig");
+    try ws.objectField("generator_sha256");
+    try ws.write(exe_hash[0..]);
+    try ws.objectField("build_mode");
+    try ws.write(@tagName(@import("builtin").mode));
+    try ws.objectField("arguments");
+    try ws.write(arguments);
+    try ws.objectField("construction");
+    try ws.write("production Store methods: placeStanding for every entry, then publishStanding for hosts, 4,096 entries a transaction; no kernel set was written");
+    try ws.objectField("connection_synchronous");
+    try ws.write(if (sync_off) "OFF on the generator connection (construction speed only; not a durability or timing result)" else "FULL (runtime default)");
+    try ws.objectField("entry");
+    try ws.write(.{
+        .family = @tagName(family),
+        .kind = @tagName(kind),
+        .origin = @tagName(origin),
+        .state = if (kind == .host) "standing" else "standing_pending",
+        .placed_us = now,
+        .first_entry = switch (family) {
+            .ipv4 => if (kind == .host) "240.0.0.0" else "244.0.0.0/30",
+            .ipv6 => if (kind == .host) "2001:db8::" else "2001:db8::/64",
+        },
+    });
+    try ws.objectField("written");
+    try ws.write(.{ .placer = @as(u8, @intFromBool(placer != null)), .placement = written, .membership = written });
+    try ws.objectField("footprint");
+    // Why: A per-table dbstat sum walks every page, which a large file cannot finish inside the store's runtime work budget.
+    try ws.write(.{ .file_bytes = try db.integer("PRAGMA page_count;") * try db.integer("PRAGMA page_size;"), .free_pages = try db.integer("PRAGMA freelist_count;") });
+    try ws.objectField("runtime_ms");
+    try ws.write(timer.read() / std.time.ns_per_ms);
+    try ws.endObject();
+    try output.writer.writeByte('\n');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = output.written(), .flags = .{ .permissions = .fromMode(0o600), .exclusive = true } });
+    return 0;
+}
+
+// Why: IPv4 entries are in 240.0.0.0/4 (RFC 6890 section 2.2.2, reserved) and IPv6 in 2001:db8::/32 (RFC 3849), so no peer is ever blocked.
+fn standingScope(family: Family, kind: Kind, index: u32) durable.ban_records.Scope {
+    var addr: [16]u8 = @splat(0);
+    switch (family) {
+        .ipv4 => {
+            const base: u32 = if (kind == .host) 0xf000_0000 else 0xf400_0000;
+            const value = if (kind == .host) base + index else base + index * 4;
+            std.mem.writeInt(u32, addr[0..4], value, .big);
+            return .{ .set = if (kind == .host) .ipv4_host else .ipv4_range, .addr = addr, .prefix = if (kind == .host) 32 else 30 };
+        },
+        .ipv6 => {
+            addr[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
+            if (kind == .host) std.mem.writeInt(u32, addr[12..16], index, .big) else std.mem.writeInt(u32, addr[4..8], index, .big);
+            return .{ .set = if (kind == .host) .ipv6_host else .ipv6_range, .addr = addr, .prefix = if (kind == .host) 128 else 64 };
+        },
+    }
+}
+
 fn recordScope(index: u64) durable.ban_records.Scope {
     var addr: [16]u8 = @splat(0);
     addr[0..4].* = .{ 10, @truncate(index >> 16), @truncate(index >> 8), @truncate(index) };
@@ -344,6 +507,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (argv.len >= 3) {
         if (std.mem.eql(u8, argv[1], "active")) return runActive(allocator, argv[2], argv[3..]);
         if (std.mem.eql(u8, argv[1], "records")) return runRecords(allocator, argv[2], argv[3..]);
+        if (std.mem.eql(u8, argv[1], "standing")) return runStanding(allocator, argv[2], argv[3..]);
     }
     try stderr.writeAll(usage);
     return 2;

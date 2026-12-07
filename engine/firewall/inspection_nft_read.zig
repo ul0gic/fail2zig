@@ -20,6 +20,7 @@ const Builder = @import("inspection_builder.zig").Builder;
 const ScopedGroup = @import("inspection_builder.zig").ScopedGroup;
 const collectScopedGroup = @import("inspection_builder.zig").collectScopedGroup;
 const finishScopedGroups = @import("inspection_builder.zig").finishScopedGroups;
+const standing = @import("standing.zig");
 
 // Why: Bare attribute kinds in this file are enum values from include/uapi/linux/netfilter/nf_tables.h.
 pub const AttrMap = struct {
@@ -182,10 +183,8 @@ fn equalAttributes(a: []const u8, b: []const u8, depth: usize, optional_zero_att
     return false;
 }
 pub fn validateScopedDropRule(table: []const u8, attributes: AttrMap, metadata: ScopedRuleMetadata) Error!void {
-    const part_count = nft.scopeRulePartCount(metadata.scope) catch |err| return scopeBuildError(err);
-    if (part_count != metadata.count) return error.ForeignState;
     var expected_buf: [2048]u8 align(4) = undefined;
-    const expected = nft.buildScopedDropRulePayload(&expected_buf, table, "input", metadata.scope, metadata.part, try attributes.get(7)) catch |err| return scopeBuildError(err);
+    const expected = nft.buildScopedDropRulePayload(&expected_buf, table, "input", metadata.scope, try attributes.get(7)) catch |err| return scopeBuildError(err);
     const expected_attrs = try payloadAttrs(expected, &.{ 1, 2, 4, 7 });
     if (!try equalExpressions(try attributes.get(4), try expected_attrs.get(4))) return error.ForeignState;
 }
@@ -220,6 +219,44 @@ pub fn decodeSetElement(value: []const u8, family_index: usize) Error!Entry {
     return .{ .address = address, .remaining_ms = remaining };
 }
 
+const nft_standing_objects: u32 = standing.set_bits | standing.chainBit(false) | standing.ruleBits(null);
+
+fn validateStandingSet(a: AttrMap, set: standing.Set, seen: u32) Error!void {
+    const flags: u32 = if (a.values[3] != null) try a.number(u32, 3) else 0;
+    const wanted_flags: u32 = if (set.kind == .range) nft.NFT_SET_INTERVAL else 0;
+    if (flags != wanted_flags or try a.number(u32, 4) != (if (set.v6) nft.NFT_TYPE.IPV6_ADDR else nft.NFT_TYPE.IPV4_ADDR) or
+        try a.number(u32, 5) != (if (set.v6) @as(u32, 16) else 4)) return error.ForeignState;
+    if (a.values[11] != null and try a.number(u64, 11) != 0) return error.ForeignState;
+    if (seen & (@as(u32, 1) << @intCast(standing.byNft(set.nft).?)) != 0) return error.UnknownState;
+}
+
+// Does:  Tells whether a rule of the standing chain is the rule at that position of the fixed order, as built.
+fn standingRuleMatches(table: []const u8, a: AttrMap, index: usize) Error!bool {
+    const rule = standing.rules[index];
+    const set = standing.sets[rule.set];
+    var expected_buf: [512]u8 align(4) = undefined;
+    const expected = nft.buildLookupRulePayload(
+        &expected_buf,
+        nl.NFPROTO.INET,
+        table,
+        standing.nft_chain,
+        set.nft,
+        if (set.v6) nl.NFPROTO.IPV6 else nl.NFPROTO.IPV4,
+        if (set.v6) nft.IPV6_SADDR_OFFSET else nft.IPV4_SADDR_OFFSET,
+        if (set.v6) nft.IPV6_SADDR_LEN else nft.IPV4_SADDR_LEN,
+        if (rule.verdict == .drop) nft.NF_VERDICT.DROP else nft.NF_VERDICT.RETURN,
+    ) catch |err| return netlinkError(err);
+    const expected_attrs = try payloadAttrs(expected, &.{ 1, 2, 4 });
+    return equalExpressions(try a.get(4), try expected_attrs.get(4));
+}
+
+fn jumpRuleMatches(table: []const u8, a: AttrMap) Error!bool {
+    var expected_buf: [256]u8 align(4) = undefined;
+    const expected = nft.buildJumpRulePayload(&expected_buf, table, "input", standing.nft_chain) catch |err| return netlinkError(err);
+    const expected_attrs = try payloadAttrs(expected, &.{ 1, 2, 4 });
+    return equalExpressions(try a.get(4), try expected_attrs.get(4));
+}
+
 pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) Error!void {
     var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
     defer sock.close();
@@ -241,6 +278,8 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
         }
     }
     if (!found) return;
+    var standing_seen: u32 = 0;
+    var next_rule: usize = 0;
     var request_buf: [256]u8 align(4) = undefined;
     const request = nft.buildTablePayload(&request_buf, nl.NFPROTO.INET, name) catch |err| return netlinkError(err);
     {
@@ -250,6 +289,13 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
         for (chains.values.items) |payload| {
             const a = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
             if (!mem.eql(u8, try a.text(1), name)) continue;
+            if (mem.eql(u8, try a.text(3), standing.nft_chain)) {
+                if (a.values[4] != null or a.values[5] != null or a.values[7] != null or standing_seen & standing.chainBit(false) != 0) return error.ForeignState;
+                if (a.values[10] != null and try a.number(u32, 10) != 0) return error.ForeignState;
+                standing_seen |= standing.chainBit(false);
+                builder.topology.update(try a.get(2));
+                continue;
+            }
             chain_count += 1;
             if (chain_count != 1 or !mem.eql(u8, try a.text(3), "input") or
                 !mem.eql(u8, try a.text(7), "filter") or try a.number(u32, 5) != 1) return error.ForeignState;
@@ -268,6 +314,12 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
             const a = try nftSetAttrs(payload);
             if (!mem.eql(u8, try a.text(1), name)) continue;
             const set = try a.text(2);
+            if (standing.byNft(set)) |at| {
+                try validateStandingSet(a, standing.sets[at], standing_seen);
+                standing_seen |= @as(u32, 1) << @intCast(at);
+                if (a.values[16]) |handle| builder.topology.update(handle);
+                continue;
+            }
             const index: usize = if (mem.eql(u8, set, "banned_ipv4")) 0 else if (mem.eql(u8, set, "banned_ipv6")) 1 else return error.ForeignState;
             if (seen[index]) return error.UnknownState;
             seen[index] = true;
@@ -290,7 +342,22 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
         for (rules.values.items) |payload| {
             const a = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 6, 7, 8 });
             if (!mem.eql(u8, try a.text(1), name)) continue;
+            if (mem.eql(u8, try a.text(2), standing.nft_chain)) {
+                if (next_rule == standing.rules.len or a.values[7] != null) return error.ForeignState;
+                if (!try standingRuleMatches(name, a, next_rule)) return error.ForeignState;
+                standing_seen |= standing.ruleBit(next_rule);
+                next_rule += 1;
+                builder.topology.update(try a.get(3));
+                continue;
+            }
             if (!mem.eql(u8, try a.text(2), "input")) return error.ForeignState;
+            if (try jumpRuleMatches(name, a)) {
+                // Why: The jump follows both active drop rules, so a standing return can never skip an active drop.
+                if (!seen[0] or !seen[1] or standing_seen & standing.jumpBit(false) != 0 or a.values[7] != null) return error.ForeignState;
+                standing_seen |= standing.jumpBit(false);
+                builder.topology.update(try a.get(3));
+                continue;
+            }
             var matched = false;
             for (0..2) |index| {
                 var expected_buf: [512]u8 align(4) = undefined;
@@ -326,6 +393,8 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
         if (!seen[0] or !seen[1]) return error.ForeignState;
         try finishScopedGroups(builder, scoped.items);
     }
+    builder.standing = try standing.classify(standing_seen, nft_standing_objects, standing.jumpBit(false));
+    builder.standing_seen = standing_seen;
     for (0..2) |index| {
         var element_request_buf: [256]u8 = undefined;
         const query = nft.buildSetQueryPayload(&element_request_buf, name, if (index == 0) "banned_ipv4" else "banned_ipv6") catch |err| return netlinkError(err);

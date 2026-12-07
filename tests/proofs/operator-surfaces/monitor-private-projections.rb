@@ -20,7 +20,9 @@ Proof.run "CTL-048" do
     end
     [paired.all?, "path redacted=#{paired.first}; address redacted=#{paired.last}"]
   end
-  { "list" => ["list"], "history" => ["history"], "firewall" => ["firewall", "show"] }.each do |name, args|
+  {
+    "list" => ["list"], "history" => ["history"], "firewall" => ["firewall", "show"], "lookup" => ["lookup", peer], "standing" => ["standing"]
+  }.each do |name, args|
     holds "refused: a monitor reads #{name}" do
       proof_json(query.call(*args), "administrator #{name}")
       result = query.call(*args, **monitor)

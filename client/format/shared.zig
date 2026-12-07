@@ -539,6 +539,29 @@ pub fn itemKey(buffer: *[64]u8, index: usize, field_name: []const u8) ![]const u
     return std.fmt.bufPrint(buffer, "items.{d}.{s}", .{ index, field_name }) catch error.NameTooLong;
 }
 
+// Does:  Writes a span as its largest unit and the next one when that is not zero: 9d 4h, 4h 10m, 10m.
+pub fn formatSpan(buffer: *[32]u8, seconds: u64) []const u8 {
+    const sizes = [_]u64{ 86_400, 3_600, 60, 1 };
+    const suffixes = "dhms";
+    for (sizes, 0..) |size, index| {
+        const count = seconds / size;
+        if (count == 0) continue;
+        const next = if (index + 1 < sizes.len) (seconds % size) / sizes[index + 1] else 0;
+        if (next == 0) return std.fmt.bufPrint(buffer, "{d}{c}", .{ count, suffixes[index] }) catch "-";
+        return std.fmt.bufPrint(buffer, "{d}{c} {d}{c}", .{ count, suffixes[index], next, suffixes[index + 1] }) catch "-";
+    }
+    return "0s";
+}
+
+// Does:  The time as formatUtc writes it followed by " UTC", or formatUtc's own word when there is no time to print.
+pub fn formatUtcZone(buffer: *[36]u8, us: ?i64) []const u8 {
+    const text = formatUtc(buffer[0..32], us);
+    // Why: formatUtc returns a slice of the buffer only for a printed time; "-" and "out-of-range" are its constant words.
+    if (text.ptr != @as([*]const u8, buffer)) return text;
+    @memcpy(buffer[text.len..][0..4], " UTC");
+    return buffer[0 .. text.len + 4];
+}
+
 pub fn formatUtc(buffer: *[32]u8, confirmed_us: ?i64) []const u8 {
     const us = confirmed_us orelse return "-";
     if (us < 0) return "out-of-range";

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Writes an operator's single bans: a jail's ban of a scope, an unban of an address, and the clearing of an address's strikes.
-// Holds: Each is one commit, and an unban or a reset clears the address's strikes whatever jail the request names.
+// Does:  Writes an operator's single bans: active and permanent bans, unban, release, and the clearing of an address's strikes.
+// Holds: Each is one commit, and an unban, a release or a reset clears the address's strikes whatever jail the request names.
 
 const store = @import("store.zig");
 const budget = @import("budget.zig");
@@ -22,6 +22,19 @@ pub const Unban = struct {
     refusal: ?UnbanRefusal = null,
 };
 
+// Does:  What a permanent ban did: placed a standing placement, found the operator's own on the scope, or met the ceiling at this count.
+pub const PlaceStanding = union(enum) { placed: i64, unchanged: i64, ceiling: i64 };
+
+// Does:  Why a release retired nothing: a configured ban holds exactly the scope, or no releasable standing placement equals it.
+pub const ReleaseRefusal = enum { config_owned, no_standing_entry };
+
+// Does:  What a release did: the standing placements it retired and whether a strike count above 0 was cleared, or why it retired none.
+pub const Release = struct {
+    retired: u32 = 0,
+    strikes_cleared: bool = false,
+    refusal: ?ReleaseRefusal = null,
+};
+
 pub fn Methods(comptime Store: type) type {
     return struct {
         // Does:  Places an operator's active ban of the scope for a jail, ending term_s seconds from now; no strike.
@@ -40,6 +53,76 @@ pub fn Methods(comptime Store: type) type {
                 .uid = uid,
             }, now_us);
             try self.commitEffectTransaction(true);
+        }
+
+        // Does:  Places an operator's permanent ban of the scope as a standing_pending placement with no jail; no strike, nothing ended.
+        // Holds: The ceiling is checked against the entries held before any row is written; a scope the operator holds writes nothing.
+        pub fn banPermanent(self: *Store, scope: Scope, uid: ?i64, ceiling: u64, now_us: i64) Error!PlaceStanding {
+            var encoded: [18]u8 = undefined;
+            try self.beginIntakeWrite(budget.ban_pages);
+            errdefer self.rollback();
+            {
+                var row = try self.statement("SELECT p.id FROM membership m JOIN placement p ON p.id=m.placement " ++
+                    "WHERE m.scope=?1 AND p.origin=2 AND p.state IN (2,3) AND p.scope IS NOT NULL ORDER BY p.id LIMIT 1;");
+                defer row.deinit();
+                try row.blob(1, scope.encode(&encoded));
+                if (try row.row()) {
+                    const id = try row.signed(0);
+                    try row.done();
+                    self.rollback();
+                    return .{ .unchanged = id };
+                }
+            }
+            const held = self.currentBanCounts().standing;
+            if (held < 0) return error.InvalidEffect;
+            if (@as(u64, @intCast(held)) >= ceiling) {
+                self.rollback();
+                return .{ .ceiling = held };
+            }
+            const id = try self.placeStanding(.{ .origin = .operator, .placer = null, .scope = scope, .uid = uid }, now_us);
+            try self.commitTransaction();
+            return .{ .placed = id };
+        }
+
+        // Does:  Retires the standing single placements of origin detection, operator or import whose scope is exactly the target.
+        // Holds: The host's strikes clear in the same commit when one retired placement is a detection's; none retired writes nothing.
+        pub fn releaseStanding(self: *Store, target: Scope, host: Scope, now_us: i64) Error!Release {
+            var encoded: [18]u8 = undefined;
+            const key = target.encode(&encoded);
+            try self.beginWrite();
+            errdefer self.rollback();
+            var retired: u32 = 0;
+            var pending: u32 = 0;
+            var detection = false;
+            {
+                // Why: A promotion still pending holds an active claim, whose end the promotion's own steps settle.
+                var row = try self.statement("UPDATE placement SET state=5,ended_us=?2,end_reason=?3 WHERE id IN (SELECT placement FROM membership WHERE scope=?1) " ++
+                    "AND scope IS NOT NULL AND state=?4 AND (state=3 OR promoted_us IS NULL) AND origin IN (1,2,5) RETURNING origin;");
+                defer row.deinit();
+                // Why: RETURNING reports a row as the update left it, so each old state is updated on its own to count the pending ones.
+                for ([_]placement.State{ .standing_pending, .standing }) |state| {
+                    try row.blob(1, key);
+                    try row.int(2, now_us);
+                    try row.int(3, @backingInt(placement.EndReason.release));
+                    try row.int(4, @backingInt(state));
+                    while (try row.row()) {
+                        retired += 1;
+                        if (state == .standing_pending) pending += 1;
+                        if (try row.signed(0) == @backingInt(placement.Origin.detection)) detection = true;
+                    }
+                    try row.reset();
+                }
+            }
+            if (retired == 0) {
+                const refusal: ReleaseRefusal = if (try holds(self, key, "p.state IN (2,3) AND p.origin=3 AND p.scope IS NOT NULL")) .config_owned else .no_standing_entry;
+                self.rollback();
+                return .{ .refusal = refusal };
+            }
+            if (ban_records.rangeSet(target)) |set| try self.raiseWantedGen(set);
+            self.ban_delta.addSingles(target, -@as(i64, retired), -@as(i64, pending));
+            const cleared = if (detection) try clearStrikesTx(self, host, now_us) else false;
+            try self.commitTransaction();
+            return .{ .retired = retired, .strikes_cleared = cleared };
         }
 
         // Does:  Retires the active detection and operator placements on exactly the target, those of the jail when one is named.

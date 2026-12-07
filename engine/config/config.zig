@@ -121,6 +121,7 @@ pub const GlobalConfig = struct {
     metrics_port: u16 = 9100,
     history_retention: shared.Duration = ban_limits.retention_default_s,
     history_max_matches: u16 = 10,
+    standing_ceiling: u32 = ban_limits.standing_ceiling_default,
     on_no_backend: OnNoBackend = .@"fail-closed",
     firewall: FirewallSelection = .auto,
     timezone_root: []const u8 = "/usr/share/zoneinfo",
