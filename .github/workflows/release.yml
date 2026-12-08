@@ -53,7 +53,6 @@ jobs:
       - uses: ./.github/actions/setup-zig
         id: zig
         with:
-          target: ${{ matrix.target }}
           cache: "false"
       - name: Build and check the executable
         env:

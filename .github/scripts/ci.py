@@ -218,9 +218,9 @@ def build(args):
         print(f"{args.target} {binary} SHA-256 {hashlib.sha256(binary.read_bytes()).hexdigest()}")
         return 0
 
-    return [
-        ("build", [zig(), "build", "install", f"-Dtarget={args.target}", "-Dcpu=baseline", "-Doptimize=ReleaseSafe", "-Dstrip=true",
-                   "-j2", "--summary", "new", "--prefix", str(prefix)]),
+    compile_step = ("build", [zig(), "build", "install", f"-Dtarget={args.target}", "-Dcpu=baseline", "-Doptimize=ReleaseSafe",
+                              "-Dstrip=true", "-j2", "--summary", "new", "--prefix", str(prefix)])
+    return ([] if args.check_existing else [compile_step]) + [
         ("no diagnostic build markers", [zig(), "build", "check-no-diag", f"-Dcheck-binary={binary}"]),
         ("static stripped executable", lambda: release_shape(binary, args.target)),
         ("record", record),
@@ -261,6 +261,7 @@ def main():
     build_part = parts.add_parser("build", help="one release executable, checked for diagnostic markers and its static stripped shape")
     build_part.add_argument("--target", required=True, choices=sorted(MACHINES), help="Zig target triple")
     build_part.add_argument("--out", required=True, help="install prefix; the executable lands in <out>/bin/fail2zig")
+    build_part.add_argument("--check-existing", action="store_true", help="check a restored pull-request executable")
     parts.add_parser("website", help="the website's locked install, type check, lint, unused-code check and build")
     contract_part = parts.add_parser("contract", help="the Ruby contract tests against one executable")
     contract_part.add_argument("--binary", required=True, help="the executable to test")
