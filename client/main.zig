@@ -47,9 +47,9 @@ pub fn run(
     stderr: *std.Io.Writer,
 ) ExitCode {
     var diag: args.ParseDiag = .{};
-    var parsed = args.parse(argv, &diag) catch {
+    var parsed = args.parse(argv, &diag) catch |err| {
         stderr.print("error: {s}\n", .{diag.message()}) catch {};
-        stderr.writeAll("try 'fail2zig --help' for usage\n") catch {};
+        if (err != error.UnknownCommand) stderr.writeAll("try 'fail2zig --help' for usage\n") catch {};
         return .client_error;
     };
 
@@ -595,6 +595,10 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
             .ok => |ok| ok.payload,
             .err => |e| {
                 if (pages == 0) {
+                    if (e.code == 404 and std.mem.eql(u8, e.message, "unknown jail") and globals.output == .table) if (jail) |name| {
+                        format.formatUnknownJail(stderr, name, globals.output, color) catch {};
+                        return .daemon_error;
+                    };
                     format.formatError(stderr, e.code, e.message, globals.output, color) catch {};
                 } else {
                     stderr.print(

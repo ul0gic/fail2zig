@@ -5,7 +5,8 @@
 
 const std = @import("std");
 const shared = @import("shared");
-const cli_format = @import("cli").format;
+const cli = @import("cli");
+const cli_format = cli.format;
 const main = @import("../main.zig");
 const config = @import("../config/config.zig");
 const banip = @import("../config/banip.zig");
@@ -14,7 +15,7 @@ const durable = @import("../store/store.zig");
 const upgrade = @import("../store/upgrade30_count.zig");
 const limits = @import("../ban/limits.zig");
 
-const usage = "Usage: fail2zig upgrade-check [--config path] [--output table|json|plain]\n";
+const usage = std.mem.sliceTo(cli.args.help_upgrade_check, '\n') ++ "\n";
 const Format = enum { table, json, plain };
 const Verdict = enum { proceed, refuse, unknown };
 const Refusal = union(enum) { ipset, unsupported_source, incompatible_development_schema, state_unreadable: anyerror, active_cap };
@@ -51,7 +52,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try stdout.writeAll(usage);
+            try stdout.writeAll(cli.args.help_upgrade_check);
             return .success;
         }
         const separator = std.mem.indexOfScalar(u8, arg, '=');

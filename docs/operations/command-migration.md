@@ -113,7 +113,7 @@ is required and must not substitute fabricated zero values.
 | `set <jail> delignoreip <ip>` | `fail2zig ignore remove <ip> --jail <jail>`; refuses an entry set in the configuration, which is edited in `ignoreip` and applied with `fail2zig reload` | 0 / 1 / 2 / 3 / 5 | `kind` `ignore_remove`, `outcome`, `entry` `removed\|config_only\|absent\|not_removed`, `source`, `still_ignored_by[]`, `reasons[]` |
 | `get <jail> ignoreip` | `fail2zig ignore list [--jail <jail>]`; fail2zig shows the SOURCE (`config`, `runtime` or `config+runtime`) of each entry | 0 / 1 / 2 / 3 | `schema_version` 1, `generation`, `redacted`, `limit`, `jails[]` of `jail`, `enabled`, `count`, `ignore_file`, `entries[]` of `address` and `source`, `unconfigured[]`; addresses are redacted for non-administrators |
 | `set <jail> addignoreip` / `delignoreip` on a custom-rule jail (`rule_files`) | not supported by `ignore add` or `ignore remove`, which refuse it naming `ignore_file`; edit the jail's `ignore_file` and run `fail2zig reload` | 1 | |
-| `set dbpurgeage`, `set dbmaxmatches` | no runtime command; set `history_retention` (restart) and `history_max_matches` (applies on `reload`) in the configuration | | |
+| `set dbpurgeage`, `set dbmaxmatches` | Set `history_retention` and `history_max_matches` in the configuration and apply them with `reload` | | |
 
 ### Jail disable completion
 
@@ -141,7 +141,8 @@ These apply live:
 
 - per-jail `maxretry`, `ignoreip`, `ignoreself`, `ignoretime`, `banip` and
   `history_max_matches`;
-- the global `log_level` and `history_max_matches`;
+- the global `log_level`, `history_max_matches`, `history_retention` and
+  `standing_ceiling`;
 - adding or removing a jail;
 - the contents of a custom jail's `ignore_file`.
 

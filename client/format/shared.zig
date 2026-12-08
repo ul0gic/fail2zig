@@ -258,7 +258,7 @@ pub fn matchedText(buffer: []u8, matches: ?[]const []const u8) []const u8 {
     return if (buffer.len != 0) "-" else "";
 }
 
-fn writeMatchedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
+fn writeWrappedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
     if (chunk.len > width - column.*) {
         try writer.writeAll("\n");
         try writer.writeAll(continuation);
@@ -297,27 +297,39 @@ pub fn writeMatchedLine(writer: *std.Io.Writer, matches: ?[]const []const u8, co
     }
     var column: usize = if (wide) label.len else 0;
     if (matches) |lines| if (lines.len != 0) {
-        const line = lines[0];
-        var unit_buffer: [16]u8 = undefined;
-        var index: usize = 0;
-        while (index < line.len) {
-            const unit = diagnosticUnit(line[index..]);
-            emitUnit(unit_buffer[0..unit.output_len], line[index..][0..unit.input_len], unit);
-            if (unit.kind == .hex and unit.input_len > 1) {
-                // Why: Each \xNN goes out as its own chunk, so a wrap may fall between byte escapes but never inside one.
-                var offset: usize = 0;
-                while (offset < unit.output_len) : (offset += 4) {
-                    try writeMatchedChunk(out, unit_buffer[offset..][0..4], width, continuation, &column);
-                }
-            } else {
-                try writeMatchedChunk(out, unit_buffer[0..unit.output_len], width, continuation, &column);
-            }
-            index += unit.input_len;
-        }
+        try writeWrappedEscaped(out, lines[0], width, continuation, &column);
         try out.writeAll("\n");
         return;
     };
     try out.writeAll("-\n");
+}
+
+pub fn writeWrappedRow(writer: *std.Io.Writer, label: []const u8, value: []const u8, columns: usize) !void {
+    const width = @max(columns, 4);
+    const continuation: []const u8 = if (width >= 6) "  " else "";
+    var column: usize = 0;
+    try writeWrappedEscaped(writer, label, width, continuation, &column);
+    try writeWrappedEscaped(writer, value, width, continuation, &column);
+    try writer.writeAll("\n");
+}
+
+fn writeWrappedEscaped(writer: *std.Io.Writer, line: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
+    var unit_buffer: [16]u8 = undefined;
+    var index: usize = 0;
+    while (index < line.len) {
+        const unit = diagnosticUnit(line[index..]);
+        emitUnit(unit_buffer[0..unit.output_len], line[index..][0..unit.input_len], unit);
+        if (unit.kind == .hex and unit.input_len > 1) {
+            // Why: Each \xNN goes out as its own chunk, so a wrap may fall between byte escapes but never inside one.
+            var offset: usize = 0;
+            while (offset < unit.output_len) : (offset += 4) {
+                try writeWrappedChunk(writer, unit_buffer[offset..][0..4], width, continuation, column);
+            }
+        } else {
+            try writeWrappedChunk(writer, unit_buffer[0..unit.output_len], width, continuation, column);
+        }
+        index += unit.input_len;
+    }
 }
 
 pub fn padRightPrint(writer: *std.Io.Writer, s: []const u8, width: usize) !void {

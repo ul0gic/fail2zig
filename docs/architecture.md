@@ -190,6 +190,19 @@ origins. A single host or canonical network prefix is the scope, across all
 ports and protocols. Active placements carry a deadline. Standing placements
 last until released or withdrawn by their configuration or list.
 
+### Promotion and kernel confirmation
+
+An automatic fourth strike places a standing entry when the address is eligible
+for a new detection ban and standing has room. An operator can use `promote`
+to move an existing active placement to standing. This keeps the original
+placement, origin and strike, and records the operator and time of promotion.
+
+The move starts by saving the pending standing claim. The daemon retires the
+active claim after it has confirmed the standing update in the kernel. During
+that interval the original kernel ban can still reach its original deadline.
+A restart resumes the pending work from the stored claim. See the
+[promotion example](reference/cli-fail2zig-client.md#promote-an-active-ban).
+
 ### Standing sets
 
 A standing chain runs after the active path. There are separate host, range
@@ -600,9 +613,11 @@ reports `RetryCapacity` and preserves the failure's receipt.
 The most recent unforgiven detection placement or closed record for an
 address supplies its strike. The strike window remains open for 30 days
 after the ban ends. Successive detection bans run for one hour, one day
-and seven days. The fourth becomes standing when possible, or another
-seven-day active ban with a reason. Clearing strikes marks them forgiven
-and keeps the history.
+and seven days. A new qualifying detection at strike four creates a standing
+ban when possible, or another seven-day active ban with a reason. Expiry ends
+the active placement. The next detection decision drives escalation. Clearing
+strikes marks them forgiven and keeps the history. See the
+[operator's strike ladder](reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
 
 ### State file pages
 

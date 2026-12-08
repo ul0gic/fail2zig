@@ -1397,54 +1397,69 @@ fn asciiLower(c: u8) u8 {
 }
 
 pub const help_top =
-    \\fail2zig — query and control the fail2zig daemon
+    \\fail2zig — monitor and control intrusion prevention
     \\
     \\USAGE:
-    \\    fail2zig [global-flags] <command> [args]
+    \\    fail2zig [daemon] [options]            Start the daemon in the foreground
+    \\    fail2zig [global flags] <command>      Query or control the daemon
     \\
     \\COMMANDS:
-    \\    status              Show protection-first daemon status (--details for identifiers/metrics)
-    \\    stats               Show the retained enforcement statistics snapshot
-    \\    jails               List configured jails with source health (--details for thresholds)
-    \\    list                List active bans (--jail, --origin filters; --details for counts and matched lines)
-    \\    ban <address|cidr>  Ban an address or network for 1 hour, or --duration up to 7 days;
-    \\                        --permanent bans it until released
-    \\    unban <address|cidr> End an address's active bans and clear its strikes
-    \\    promote <target>    Make an address's active ban a standing (permanent) entry
-    \\    release <target>    End the standing entries that equal an address or network
-    \\    lookup <address>    Show where an address is banned, since when, why and until when
-    \\    standing            Page the standing entries (--origin, --limit, --cursor)
-    \\    blocklist <sub>     Load, remove, list and export block lists: load, remove, list, export
-    \\    ignore <sub>        Manage per-jail exclusions: add, remove, list
-    \\    history             Page through ended bans, newest first
-    \\    history reset <ip>  Clear an address's strikes; its records are kept
-    \\    activity            Bans placed per window, repeat offenders, promotion candidates
-    \\    export --out <path> Write every ban record as JSON Lines
-    \\    firewall show       Inspect sampled fail2zig-owned kernel protection
-    \\    firewall withdraw   Remove fail2zig's kernel rules and hold enforcement off until restart
-    \\    jail <action> <n>   enable, disable, pause or resume a jail
-    \\    reload              Apply supported configuration changes live
-    \\    config              Show the daemon's effective configuration
-    \\    version             Show client and daemon versions
-    \\    completions <sh>    Emit shell-completion script (bash|zsh|fish)
-    \\    help [command]      Show help for a command; <command> --help does the same
+    \\    status                  Show protection, storage and source health
+    \\    stats                   Show the retained enforcement statistics
+    \\    jails                   List configured jails and source health
+    \\    list                    List active bans (see standing for permanent bans)
+    \\    lookup <address>        Show all bans that cover an address
+    \\    standing                List permanent bans
+    \\    ban <address|cidr>      Ban for a fixed time with --jail, or use --permanent
+    \\    unban <address|cidr>    End active bans and clear strikes
+    \\    promote <address|cidr>  Make an active ban permanent
+    \\    release <address|cidr>  End matching standing bans and clear strikes
+    \\    blocklist <action>      Load, remove, list or export blocklists
+    \\    ignore <action>         Add, remove or list per-jail exclusions
+    \\    history                 Show ended bans, newest first
+    \\    history reset <ip>      Clear strikes for an address and keep its records
+    \\    activity                Show ban counts and repeat offenders
+    \\    export --out <path>     Write every ban record as JSON Lines
+    \\    firewall show           Inspect fail2zig-owned kernel rules
+    \\    firewall withdraw       Hold enforcement off until restart
+    \\    jail <action> <name>     Enable, disable, pause or resume a jail
+    \\    reload                  Apply supported config changes live
+    \\    config                  Show the daemon's effective configuration
+    \\    version                 Show client and daemon versions
+    \\    completions <shell>     Print a completion script for bash, zsh or fish
+    \\    help [command]          Show help, just like <command> --help
     \\
-    \\OFFLINE TOOLS (no daemon needed):
-    \\    rule-test           Evaluate a log, one line or the journal against a rule
-    \\    migrate <sub>       Inspect, plan and carry out a fail2ban migration
-    \\    repair-source       Acknowledge a truncated or replaced file source
-    \\    support-bundle      Write a redacted diagnostic bundle for a bug report
-    \\    upgrade-check       Preview the upgrade of the configured state file
+    \\OFFLINE TOOLS:
+    \\    rule-test               Evaluate log input against a rule
+    \\    migrate <action>        Inspect, plan or carry out a migration
+    \\    repair-source           Acknowledge a truncated or replaced file source
+    \\    support-bundle          Write a redacted diagnostic bundle
+    \\    upgrade-check           Preview an upgrade of the configured state file
     \\
     \\GLOBAL FLAGS:
-    \\    --socket <path>     Unix socket path (default: socket_path in
-    \\                        /etc/fail2zig/config.toml, else /run/fail2zig/fail2zig.sock)
-    \\    --output <fmt>      Output format: table (default), json, plain
-    \\    --no-color          Disable ANSI color output (also off when NO_COLOR is set
-    \\                        and not empty)
-    \\    --timeout <ms>      Command timeout (default: 5000)
-    \\    --help, -h          Show this message
-    \\    --version, -V       Print client version and exit
+    \\    --socket <path>         Use a Unix socket (default: the configured path,
+    \\                            or /run/fail2zig/fail2zig.sock)
+    \\    --output <format>       table (default), json or plain
+    \\    --no-color              Disable color (also disabled by nonempty NO_COLOR)
+    \\    --timeout <ms>          Request timeout (default: 5000)
+    \\    --help, -h              Show this message
+    \\    --version, -V           Print the client version and exit
+    \\
+    \\DAEMON AND CONFIGURATION OPTIONS:
+    \\    --config <path>         Read config (default: /etc/fail2zig/config.toml)
+    \\    --foreground            Run in the foreground (the only mode)
+    \\    --validate-config       Validate the configuration and exit
+    \\    --test-config           Alias for --validate-config
+    \\    --import-config [<dir>] Import config (default: /etc/fail2ban)
+    \\    --import-output <path>  Set import output (default: /etc/fail2zig/config.toml)
+    \\
+    \\EXIT CLASSES:
+    \\    0  Success
+    \\    1  Request or local operation refused
+    \\    2  Usage or configuration error
+    \\    3  Daemon or transport unavailable
+    \\    4  Partial durable effect
+    \\    5  Uncertain durable effect
     \\
     \\EXAMPLES:
     \\    fail2zig status

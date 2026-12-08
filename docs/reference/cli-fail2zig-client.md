@@ -1,6 +1,6 @@
 ---
 title: 'fail2zig — administration'
-description: 'Status, ban origins, matched lines, runtime exclusions, firewall observation and withdrawal, online source repair, support bundles and jail controls.'
+description: 'See how fail2zig escalates repeat detections, look up and promote bans, check firewall confirmation and read retained ban history.'
 sidebar_position: 4
 category: Reference
 audience: operator
@@ -129,6 +129,7 @@ fail2zig version
 | `status [--details]`                                                             | Version, protection, storage, backend, state file and tracking pool, paused sources, loss events, counters.   |
 | `jails [--details]`                                                              | Enabled/paused state, source health, configured mode, observed protection and bans per jail.                  |
 | `list [--jail <name>] [--origin detection\|manual\|config] [--details] [--sort]` | Active bans with their origin, optionally restricted to one jail or origin and sorted numerically by address. `--details` adds ban counts and the matched line. |
+| [`lookup <address>`](#look-up-an-ip-address)                                       | Ban status, strikes and the active or standing placements that cover one IP address.                          |
 | `stats [--details]`                                                              | Published worker snapshot, snapshot/readback ages and daemon-start counters.                                  |
 | `history [--jail <name>] [--limit 1..256] [--cursor <token>] [--details]`        | Confirmed history with bounded pagination; each event carries the ban's origin. `--details` adds the matched line. |
 | `firewall show [--limit 1..256] [--cursor <token>] [--details]`                  | Latest retained observation of fail2zig-owned kernel protection, with the owning ban's origin per entry.      |
@@ -332,6 +333,110 @@ are listed by `list`. Standing bans and list editions are listed by `standing`.
 `list --origin detection|manual|config` filters the active view. `list --sort`
 sorts numerically by address, IPv4 before IPv6.
 
+## Active bans, standing bans and strikes
+
+An **active ban** carries a deadline, at most seven days from placement. A
+**standing ban** has no scheduled end. Release it directly or withdraw it
+through the configuration or blocklist that placed it, depending on its origin. Use
+`list` for active bans, `standing` for permanent bans and
+[`lookup`](#look-up-an-ip-address) to see both kinds for one address.
+
+An enforcing jail counts matching failures for each address. When the count
+reaches `maxretry` within `findtime`, the jail uses the address's strike
+count to decide the ban. That strike count is shared across jails.
+
+| Strike | Automatic ban |
+| --- | --- |
+| 1 | Active for 1 hour |
+| 2 | Active for 1 day |
+| 3 | Active for 7 days |
+| 4 | Standing, if standing protection is available and has room |
+
+The next strike requires a new qualifying detection within 30 days after the
+previous detection ban ends. When a seven-day ban ends, the daemon releases
+that active placement. A later qualifying detection can create the standing
+ban. If standing is full or unavailable at strike four, fail2zig places
+another seven-day active ban and reports why promotion is waiting. A detection
+while the address is already covered by a live ban, a decision in a log-only
+jail and an operator's ban all leave the strike count as it was.
+
+The active pool holds 16,384 bans. The separate `standing_ceiling` defaults
+to 1,048,576 entries shared by automatic and manual bans, configured entries,
+imports and blocklists. These limits apply to live protection. Closed records
+have a time-based retention target. See [Ban history and retention](#ban-history-and-retention)
+and [how the daemon and kernel handle bans](../architecture.md#enforcement).
+
+## Look up an IP address
+
+Use `lookup` to check whether an address is banned, who placed the ban and when
+it ends. Pass one IPv4 or IPv6 address and run the command as root or as the
+daemon user. The reply shows up to 64 placements that cover the address,
+including placements for a network that contains it.
+
+### Temporary ban
+
+```bash
+fail2zig lookup 203.0.113.7
+```
+
+```text
+203.0.113.7 is ACTIVE: banned for 59m 59s more. Strikes: 1.
+
+Placement 1 of 1: active
+  Placed by:  jail sshd
+  Entry:      203.0.113.7
+  Placed:     2026-12-08 22:50:22 UTC
+  Confirmed:  2026-12-08 22:50:22 UTC in the kernel
+  Cause:      strike 1
+  Ends:       2026-12-08 23:50:22 UTC (1h term)
+```
+
+The headline gives the time remaining. Each placement shows its own cause,
+deadline and kernel confirmation. A placement awaiting confirmation shows
+`Confirmed: not yet`.
+
+### Permanent ban
+
+```bash
+fail2zig lookup 203.0.113.8
+```
+
+```text
+203.0.113.8 is STANDING: banned until released. Strikes: 0.
+
+Placement 1 of 1: standing
+  Placed by:  operator (uid 0)
+  Entry:      203.0.113.8
+  Placed:     2026-12-08 22:50:23 UTC
+  Cause:      operator's ban
+  Ends:       never
+  Assurance:  standing ban recorded; standing set hosts4 confirmed 2026-12-08 22:50:23 UTC
+              A standing entry is not checked in the kernel one address at a time.
+
+To release placement 1: fail2zig release 203.0.113.8
+```
+
+The assurance row reports confirmation of the kernel set as a whole.
+`STANDING, PENDING` means the placement is recorded and its set update is
+pending. `STANDING but ACCEPTED` means an ignore entry lets connections through
+while the standing placement stays recorded. The release hint appears for
+releasable standing placements on the exact address. See [Standing bans](#standing-bans).
+
+### No ban or invalid input
+
+```bash
+fail2zig lookup 203.0.113.9
+```
+
+```text
+203.0.113.9 is NOT BANNED. Strikes: 0.
+```
+
+`NOT BANNED` is a successful lookup and exits 0. A CIDR network such as
+`203.0.113.0/24` produces a usage error on standard error and exits 2. An
+unreachable daemon exits 3. For scripts, use `--output json` and inspect the
+`state` and `placements` fields on standard output.
+
 ## Firewall observation
 
 ```bash
@@ -442,7 +547,6 @@ address/jail owners deliberately.
 fail2zig ban <address|cidr> --permanent [--force]
 fail2zig promote <address|cidr> [--force]
 fail2zig release <address|cidr>
-fail2zig lookup <address>
 fail2zig standing [--origin detection|manual|config|import|list] [--limit <n>] [--cursor <token>]
 ```
 
@@ -456,18 +560,36 @@ fail2zig standing [--origin detection|manual|config|import|list] [--limit <n>] [
   the target and clears its strikes. It reports any covering placements still
   in effect. Configured entries require a configuration edit and list entries
   require a list change. A target with no releasable exact match exits 1.
-- `lookup` takes a host address and prints `STANDING`, `ACTIVE` or
-  `NOT BANNED`, its current strikes, and up to 64 covering placements. The
-  assurance for a standing placement reports whether its set was confirmed.
-  Confirmation applies to the set as a whole.
 - `standing` gives placements in placement order, with entry, origin, jail,
   strike, placement time and set assurance. Use the prior page's cursor to
   continue, even when it returned fewer rows than requested. Pages hold 1–256
   rows (default 64). `--origin list` shows one row per list edition.
 
 Mutations can return exit 4 when the placement is saved and the kernel update
-is pending. Check `lookup` for the current assurance. On iptables, standing
-requires usable ipset.
+is pending. On iptables, standing requires usable ipset. Check the current
+assurance with [`lookup`](#look-up-an-ip-address).
+
+### Promote an active ban
+
+To make an active ban permanent before it expires, run `promote` as a daemon
+administrator. The target must equal the active entry. A configured `banip`
+entry is changed in the configuration.
+
+```bash
+fail2zig promote 203.0.113.7
+```
+
+```text
+Promoted 203.0.113.7 to standing. It stays banned until released.
+Was: active ban by jail sshd, strike 1, 1h term, 59m 59s left. Strikes unchanged (1).
+```
+
+The follow-up `fail2zig lookup 203.0.113.7` shows `STANDING`, the original
+jail, the operator and time of promotion, and `Ends: never`. The daemon records
+the promotion, confirms the standing set in the kernel and then retires the
+active protection. If `promote` exits 4, use `lookup` to check assurance.
+While the standing update is pending, the original active ban keeps blocking
+until the update succeeds or its original deadline is reached.
 
 ## Blocklists
 
@@ -563,7 +685,7 @@ entries do not count. A jail with custom rules (`rule_files`) keeps its exclusio
 in `ignore_file`; the commands refuse it and name the file. An exclusion never
 unbans anything by itself.
 
-## Jail controls and history
+## Ban history and retention
 
 `history [--address <ip>] [--jail <name>] [--limit <n>] [--cursor <token>] [--details]`
 pages closed records newest first. The columns show address, placer, strike,
@@ -571,6 +693,19 @@ term, placement time, confirmation time, end reason and end time. A carried
 historical record with no recorded end shows `not recorded`. Use
 `--details` for retained matched text. The limits are 1–256 rows per page,
 with a default of 64.
+
+Closed records preserve the original reason and the recorded times for placement,
+kernel confirmation and removal. The retention target is **90 days after a ban
+ends** by default. Set `history_retention` to a value between 30 and 365 days,
+expressed in seconds. State-file pressure can remove older closed records sooner.
+Use `status` to see the retained coverage and `export` to save a copy of the
+records that are still available. For current protection, use `lookup` for the
+address or `firewall show` for the latest inspection of the owned rules.
+See the [configuration reference](config.md#global) and [ban record format](api.md#ban-records).
+
+<span id="jail-controls-and-history"></span>
+
+## Jail controls and strike reset
 
 ```bash
 sudo fail2zig jail pause sshd

@@ -144,61 +144,7 @@ pub fn parseArgs(args: []const []const u8) CliError!CliOptions {
 }
 
 fn printHelp(w: *std.Io.Writer) !void {
-    try w.print(
-        \\fail2zig {s} — modern intrusion prevention
-        \\
-        \\USAGE:
-        \\  fail2zig [daemon] [OPTIONS]                 start the daemon (installed service entry)
-        \\  fail2zig [GLOBALS] <command> [args]         administer a running daemon
-        \\
-        \\COMMANDS:
-        \\  status                    Protection, storage and source health (--details)
-        \\  stats                     Retained enforcement statistics snapshot
-        \\  jails                     Configured jails with source health (--details)
-        \\  list                      Active bans (--jail, --origin detection|manual|config)
-        \\  ban <address|cidr>        Ban for 1 hour, or --duration up to 7 days (--jail <name> required)
-        \\  unban <address|cidr>      End an address's active bans and clear its strikes (--jail)
-        \\  ignore add|remove|list    Per-jail exclusions; ignore add --for <duration> sets an expiry
-        \\  history                   Page through ended bans, newest first
-        \\  history reset <address>   Clear an address's strikes; its records are kept
-        \\  activity                  Bans placed per window, repeat offenders, promotion candidates
-        \\  export --out <path>       Write every ban record as JSON Lines
-        \\  firewall show|withdraw    Inspect owned kernel protection, or remove it until restart
-        \\  jail <action> <name>      enable, disable, pause or resume a jail
-        \\  reload                    Apply supported configuration changes live
-        \\  config                    The daemon's effective configuration
-        \\  version                   Client and daemon versions
-        \\  completions <shell>       Shell completion script (bash|zsh|fish)
-        \\  help [command]            Help for a command; <command> --help does the same
-        \\
-        \\OFFLINE TOOLS (no daemon needed):
-        \\  rule-test                 Evaluate a log, one line or the journal against a rule
-        \\  migrate <sub>             Inspect, plan and carry out a fail2ban migration
-        \\  repair-source             Acknowledge a truncated or replaced file source
-        \\  support-bundle            Write a redacted diagnostic bundle for a bug report
-        \\  upgrade-check             Preview the upgrade of the configured state file
-        \\
-        \\GLOBALS (administration): --socket <path> --output table|json|plain --no-color --timeout <ms>
-        \\
-        \\OPTIONS:
-        \\  --config <path>           Config file (default: /etc/fail2zig/config.toml)
-        \\  --foreground              Run in foreground (only mode)
-        \\  --test-config             Alias for --validate-config
-        \\  --validate-config         Load + validate config, print result, exit
-        \\  --import-config [<dir>]   Import fail2ban config (default: /etc/fail2ban)
-        \\  --import-output <path>    Where to write imported config (default: /etc/fail2zig/config.toml)
-        \\  --version, -V             Print version and exit
-        \\  --help, -h                Print this help and exit
-        \\
-        \\EXIT CLASSES:
-        \\  0   success
-        \\  1   valid request rejected by the daemon or local operation (fail-closed startup,
-        \\      zero enabled jails imported)
-        \\  2   usage, argument, config parse/validation or import parse failure
-        \\  3   daemon/transport unavailable
-        \\  4   partial durable effect              5   uncertain durable effect
-        \\
-    , .{version});
+    try w.writeAll(cli.args.help_top);
 }
 
 pub fn runImport(

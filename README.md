@@ -97,11 +97,12 @@ stored in the state file, and runs out once, across reloads and restarts. `ignor
 gives undated exclusions a default life. `ignoreself` (on by default) excludes the
 host's own addresses, re-read at start and at every reload.
 
-Detection bans follow one strike ladder across jails: 1 hour, 1 day, 7 days,
-then a standing ban. Use `sudo fail2zig ban 203.0.113.7 --permanent` to add one
-manually and `sudo fail2zig release 203.0.113.7` to end it. Use
-[`fail2zig lookup`](docs/reference/cli-fail2zig-client.md#standing-bans) to see
-the active and standing placements covering an address.
+Detection bans follow one strike ladder across jails: 1 hour, 1 day and 7 days.
+A new qualifying detection after the third ban can create a standing ban.
+See the [strike ladder](docs/reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
+Use `sudo fail2zig ban 203.0.113.7 --permanent` to add a standing ban
+manually and `sudo fail2zig release 203.0.113.7` to end it. To see which active
+and standing bans cover an IP, use [`fail2zig lookup`](docs/reference/cli-fail2zig-client.md#look-up-an-ip-address).
 
 `firewall = "auto"` selects a usable backend on first installation and retains
 the recorded backend thereafter. Changing the backend or its network namespace

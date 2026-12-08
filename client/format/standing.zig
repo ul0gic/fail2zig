@@ -152,7 +152,7 @@ fn writeStandingTable(writer: *std.Io.Writer, payload: StandingPayload, color: C
     var ceiling_buffer: [32]u8 = undefined;
     if (payload.entries) |held| if (payload.ceiling) |ceiling|
         try writer.print("Standing holds {s} of {s} entries.\n", .{ formatGrouped(&held_buffer, held), formatGrouped(&ceiling_buffer, ceiling) });
-    try writeSetsLine(writer, payload.sets, color);
+    try writeSetsSummary(writer, payload.sets, color);
     if (payload.next_cursor) |cursor| {
         var origin_buffer: [diagnostic_max_bytes]u8 = undefined;
         try writer.writeAll("Next page: fail2zig standing");
@@ -165,7 +165,7 @@ fn writeStandingTable(writer: *std.Io.Writer, payload: StandingPayload, color: C
 }
 
 // Does:  Says every set is confirmed with the oldest confirmation, or names each set that is not and its reload progress.
-fn writeSetsLine(writer: *std.Io.Writer, sets: []const StandingSet, color: Color) !void {
+fn writeSetsSummary(writer: *std.Io.Writer, sets: []const StandingSet, color: Color) !void {
     if (sets.len == 0) return;
     var oldest: ?i64 = null;
     var unconfirmed: usize = 0;
@@ -173,9 +173,8 @@ fn writeSetsLine(writer: *std.Io.Writer, sets: []const StandingSet, color: Color
         if (set.confirmed != true) unconfirmed += 1;
         if (set.confirmed_us) |at| oldest = if (oldest) |earlier| @min(earlier, at) else at;
     }
-    try writer.writeAll("Sets: ");
     if (unconfirmed == 0) {
-        try writer.writeAll("all ");
+        try writer.writeAll("Sets: all ");
         try color.on(writer, Color.green);
         try writer.writeAll("confirmed");
         try color.off(writer);
@@ -183,17 +182,15 @@ fn writeSetsLine(writer: *std.Io.Writer, sets: []const StandingSet, color: Color
         if (oldest) |at| try writer.print(", oldest {s}", .{formatUtcZone(&time_buffer, at)});
         return writer.writeAll("\n");
     }
-    var written: usize = 0;
+    try writer.writeAll("Sets awaiting confirmation:\n");
     for (sets) |set| {
         if (set.confirmed == true) continue;
         var name_buffer: [diagnostic_max_bytes]u8 = undefined;
-        if (written != 0) try writer.writeAll("; ");
-        written += 1;
-        try writer.print("{s} ", .{renderDiagnostic(&name_buffer, set.name orelse "-")});
+        try writer.print("  {s} ", .{renderDiagnostic(&name_buffer, set.name orelse "-")});
         try color.on(writer, Color.yellow);
         try writer.writeAll("NOT CONFIRMED");
         try color.off(writer);
         if (set.reload) |reload| if (reload.percent) |percent| try writer.print(" (reload {d}%)", .{percent});
+        try writer.writeAll("\n");
     }
-    try writer.writeAll("\n");
 }

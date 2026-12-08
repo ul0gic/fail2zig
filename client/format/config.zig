@@ -6,7 +6,8 @@
 const std = @import("std");
 const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
 const renderDiagnostic = @import("shared.zig").renderDiagnostic;
-const writeEscaped = @import("shared.zig").writeEscaped;
+const writeWrappedRow = @import("shared.zig").writeWrappedRow;
+const terminalColumns = @import("shared.zig").terminalColumns;
 const OutputFormat = @import("shared.zig").OutputFormat;
 const Color = @import("shared.zig").Color;
 const repeatChar = @import("shared.zig").repeatChar;
@@ -95,30 +96,30 @@ fn jailKey(buffer: *[96]u8, name: []const u8, field_name: []const u8) ![]const u
 }
 
 fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !void {
+    const columns = terminalColumns();
     try color.on(writer, Color.bold);
     try writer.writeAll("GLOBAL");
     try color.off(writer);
     try writer.writeAll("\n");
     if (c.redacted orelse false) {
         try color.on(writer, Color.yellow);
-        try writer.writeAll("(paths and addresses redacted for monitor access)\n");
+        try writeWrappedRow(writer, "", "(paths and addresses redacted for monitor access)", columns);
         try color.off(writer);
     }
-    try writeGlobalRow(writer, "  generation       ", c.generation);
+    try writeWrappedRow(writer, "  generation       ", c.generation orelse "-", columns);
     if (c.global) |g| {
-        try writeGlobalRow(writer, "  log_level        ", g.log_level);
-        try writeGlobalRow(writer, "  firewall         ", g.firewall);
-        try writer.print("  metrics          {s}", .{boolStr(g.metrics_enabled)});
-        if (g.metrics_enabled orelse false) {
-            try writer.writeAll(" (");
-            try writeEscaped(writer, g.metrics_bind orelse "-");
-            try writer.print(":{d})", .{g.metrics_port orelse 0});
-        }
-        try writer.writeAll("\n");
-        try writeGlobalRow(writer, "  socket_path      ", g.socket_path);
-        try writeGlobalRow(writer, "  state_file       ", g.state_file);
-        try writeGlobalRow(writer, "  dns_server       ", g.dns_server);
-        try writeGlobalRow(writer, "  timezone_root    ", g.timezone_root);
+        try writeWrappedRow(writer, "  log_level        ", g.log_level orelse "-", columns);
+        try writeWrappedRow(writer, "  firewall         ", g.firewall orelse "-", columns);
+        var metrics_buffer: [diagnostic_max_bytes]u8 = undefined;
+        const metrics = if (g.metrics_enabled orelse false)
+            try std.fmt.bufPrint(&metrics_buffer, "true ({s}:{d})", .{ g.metrics_bind orelse "-", g.metrics_port orelse 0 })
+        else
+            boolStr(g.metrics_enabled);
+        try writeWrappedRow(writer, "  metrics          ", metrics, columns);
+        try writeWrappedRow(writer, "  socket_path      ", g.socket_path orelse "-", columns);
+        try writeWrappedRow(writer, "  state_file       ", g.state_file orelse "-", columns);
+        try writeWrappedRow(writer, "  dns_server       ", g.dns_server orelse "-", columns);
+        try writeWrappedRow(writer, "  timezone_root    ", g.timezone_root orelse "-", columns);
     }
     const jails = c.jails orelse &.{};
     try writer.writeAll("\n");
@@ -134,6 +135,22 @@ fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !voi
     const filter_col = colWidth("FILTER", longestLen(ConfigJail, jails, "filter"));
     const source_col = colWidth("SOURCE", longestLen(ConfigJail, jails, "source"));
     const action_col = colWidth("ACTION", longestLen(ConfigJail, jails, "banaction"));
+    const table_width = name_col + 9 + filter_col + source_col + 30 + action_col;
+    if (table_width > columns) {
+        for (jails) |j| {
+            try writeWrappedRow(writer, "  Jail:       ", j.name orelse "-", columns);
+            try writeWrappedRow(writer, "  State:      ", if (j.enabled orelse false) "enabled" else "disabled", columns);
+            try writeWrappedRow(writer, "  Filter:     ", j.filter orelse "-", columns);
+            try writeWrappedRow(writer, "  Source:     ", j.source orelse "-", columns);
+            try writeWrappedRow(writer, "  Max retry:  ", formatOptU32Local(j.maxretry), columns);
+            try writeWrappedRow(writer, "  Find time:  ", formatDurationU64(j.findtime), columns);
+            try writeWrappedRow(writer, "  Ban time:   ", if (j.bantime_permanent orelse false) "permanent" else formatDurationU64(j.bantime), columns);
+            try writeWrappedRow(writer, "  Action:     ", j.banaction orelse "-", columns);
+            try writer.writeAll("\n");
+        }
+        try writer.print("Total: {d} jails\n", .{jails.len});
+        return;
+    }
     try color.on(writer, Color.bold);
     try padRightPrint(writer, "JAIL", name_col);
     try padRightPrint(writer, "STATE", 9);
@@ -145,7 +162,7 @@ fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !voi
     try padRightPrint(writer, "ACTION", action_col);
     try color.off(writer);
     try writer.writeAll("\n");
-    try repeatChar(writer, '-', name_col + 9 + filter_col + source_col + 30 + action_col);
+    try repeatChar(writer, '-', table_width);
     try writer.writeAll("\n");
     for (jails) |j| {
         var shown: [diagnostic_max_bytes]u8 = undefined;
@@ -162,12 +179,6 @@ fn writeConfigTable(writer: *std.Io.Writer, c: ConfigPayload, color: Color) !voi
         try writer.writeAll("\n");
     }
     try writer.print("Total: {d} jails\n", .{jails.len});
-}
-
-fn writeGlobalRow(writer: *std.Io.Writer, label: []const u8, value: ?[]const u8) !void {
-    try writer.writeAll(label);
-    try writeEscaped(writer, value orelse "-");
-    try writer.writeAll("\n");
 }
 
 fn formatDurationU64(opt: ?u64) []const u8 {

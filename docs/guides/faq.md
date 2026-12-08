@@ -32,6 +32,18 @@ pages against the fixed capacity of 262,144 pages (1 GiB). See [troubleshooting]
 
 ## Bans
 
+### How do I check whether an IP address is banned?
+
+Use `fail2zig lookup` with the IP address to see whether it is banned, what
+placed the ban and when it ends. See [lookup output examples](../reference/cli-fail2zig-client.md#look-up-an-ip-address).
+
+### When does a repeat offender get a permanent ban?
+
+The first three detection bans last one hour, one day and seven days. The
+fourth qualifying detection can create a standing ban within 30 days of the
+previous ban ending. Standing protection needs room in its own pool. See the
+[strike ladder and fallback behavior](../reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
+
 ### How do I ban an address permanently?
 
 Use `sudo fail2zig ban 203.0.113.7 --permanent` or list the address in a
@@ -138,9 +150,9 @@ status and health pages for monitoring. See the
 
 ### How long is history kept?
 
-The default target is 90 days. `history_retention` accepts 30–365 days.
-State-file pressure can shorten the window. `fail2zig history` pages through
-what is retained.
+The default target is 90 days after a ban ends. State-file pressure can shorten
+the window. `fail2zig history` shows the records still available. See
+[history and retention](../reference/cli-fail2zig-client.md#ban-history-and-retention).
 
 ### Can I move from fail2ban without losing my bans?
 
