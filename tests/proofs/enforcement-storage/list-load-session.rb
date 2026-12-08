@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks list staging, refusals and uninterrupted traffic protection during an edition replacement.
+# Does:  Checks list staging, refusals and uninterrupted traffic protection through a committed replacement's recovery.
 # Holds: Every administrative request and traffic probe reaches only the proof's private daemon and network.
 
 require_relative "../proof"
@@ -53,7 +53,7 @@ Proof.run "CTL-125" do
      "entries in the daemon's order=#{entries == list_order(alpha)}; in kernel=#{in_kernel}; membership rows #{before} -> #{members.call}"]
   end
 
-  holds "accepted: replacing a list keeps its shared address blocked and switches the other addresses" do
+  holds "accepted: a committed replacement survives a restart and keeps its shared address blocked" do
     host = "192.0.2.1"
     shared, old_only, new_only = %w[192.0.2.91 192.0.2.92 192.0.2.93]
     network = traffic_peer(daemon, hosts: ["#{host}/24"], peers: [shared, old_only, new_only].map { |address| "#{address}/24" })
@@ -61,18 +61,40 @@ Proof.run "CTL-125" do
     before = members.call
     load_list(daemon, "replacing", [shared, old_only])
     prior = traffic.call
+    replacement = [shared, new_only, *hosts.call("198.18", 512)]
+    input = File.join(scratch_dir("replacement"), "list.txt")
+    File.write input, replacement.join("\n") + "\n"
+    stopped_fixture daemon, unit
+    unit = "#{daemon.fetch(:unit_prefix)}-commit.service"
+    require_success(daemon.fetch(:launch).call(unit, binary: diag_executable, environment: ["F2Z_DIAG_STOP_AT=load_committed"]),
+                    "start the replacement crash fixture")
     samples = probe_series(network, shared, host)
-    load_list(daemon, "replacing", [shared, new_only])
+    background "ip", "netns", "exec", daemon.fetch(:unit_prefix), executable, "--socket", fixture_socket(daemon),
+               "blocklist", "load", input, "--name", "replacing", out: File::NULL, err: File::NULL
+    pid = Integer(require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read the daemon PID"))
+    wait_until(15, "the daemon to stop after replacement commit") do
+      pid.positive? && File.read("/proc/#{pid}/stat").rpartition(")").last.split.first == "T"
+    end
+    require_success(command("systemctl", "kill", "--signal=SIGKILL", unit), "kill the daemon after replacement commit")
+    wait_until(10, "the interrupted replacement unit to end") { !command("systemctl", "is-active", "--quiet", unit).success? }
+    unit = "#{daemon.fetch(:unit_prefix)}-recovered.service"
+    require_success(daemon.fetch(:launch).call(unit), "restart after replacement commit")
+    wait_until(30, "the complete replacement to publish") do
+      row = list_row(daemon, "replacing")
+      row&.values_at("state", "entries", "load") == ["loaded", replacement.size, nil]
+    end
     wait_until(15, "the old-only entry to leave the kernel") { !kernel.call.fetch("hosts4").include?(old_only) }
     outcomes = samples.call
     current = traffic.call
+    recovered = list_entries(daemon, "replacing") == list_order(replacement) && (replacement - kernel.call.fetch("hosts4")).empty?
     removal = admin_request(daemon, "blocklist_remove", name: "replacing")
     wait_until(15, "the fixture list to leave the kernel and store") do
       (kernel.call.fetch("hosts4") & [shared, new_only]).empty? && members.call == before
     end
-    [prior == %w[blocked blocked open] && outcomes.all? { |outcome| outcome == "blocked" } &&
+    [recovered && prior == %w[blocked blocked open] && outcomes.all? { |outcome| outcome == "blocked" } &&
        current == %w[blocked open blocked] && removal.pending? && traffic.call == %w[open open open],
-     "shared address blocked in #{outcomes.count('blocked')} of #{outcomes.size} samples; before #{prior.join(' ')}; after #{current.join(' ')}"]
+     "#{replacement.size} replacement entries recovered=#{recovered}; shared address blocked in #{outcomes.count('blocked')} of #{outcomes.size} samples; " \
+     "before #{prior.join(' ')}; after #{current.join(' ')}"]
   end
 
   holds "refused: a second load or a removal while one load is open, though the first loader's connection closed" do
@@ -229,7 +251,7 @@ Proof.run "CTL-125" do
      "slot free=#{free.code.zero?}; journal line=#{logged}"]
   end
 
-  stopped_fixture(daemon)
+  stopped_fixture(daemon, unit)
   require_success(daemon.fetch(:launch).call("#{daemon.fetch(:unit_prefix)}-second.service"), "restart the load-session fixture")
 
   holds "refused: a 65th list is begun, and a replacement of a held name is not a new list" do

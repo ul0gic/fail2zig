@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
 # Does:  Checks that at the capacity line closed records are shed oldest first, before live bans or tracked failures, as bans are admitted.
-# Holds: The full state is written by the fixture generator into a proof-owned directory; a record's end is its placed time plus end offset.
+# Holds: The full state belongs to the proof's private directory, and a record's end is its placed time plus end offset.
 
 require_relative "../proof"
 
@@ -11,10 +11,18 @@ Proof.run "CTL-025" do
   run = File.dirname(config)
   dir = "#{run}/records"
   state = "#{dir}/fail2zig.sqlite"
-  helper = ENV.fetch("FAIL2ZIG_LOAD_FIXTURE", "/usr/local/bin/f2z-load-fixture")
-  # Why: Records ending 10 days ago or later, a second apart, are inside every allowed retention, so only room can remove them.
-  require_success(command(helper, "records", dir, "fill=1", "age=10d", "match=2048", as: "fail2zig", seconds: 900),
-                  "prepare closed records up to the capacity line")
+  fixtures = ENV["FAIL2ZIG_UPGRADE_FIXTURES"]
+  saved = File.join(fixtures, "retention-capacity.sqlite") if fixtures
+  if saved && File.file?(saved)
+    Dir.mkdir(dir, 0o700)
+    FileUtils.cp(saved, state, preserve: true)
+    FileUtils.chown("fail2zig", "fail2zig", [dir, state])
+  else
+    helper = ENV.fetch("FAIL2ZIG_LOAD_FIXTURE", "/usr/local/bin/f2z-load-fixture")
+    # Why: Records ending 10 days ago or later are inside every allowed retention, so only room can remove them.
+    require_success(command(helper, "records", dir, "fill=1", "age=10d", "match=2048", as: "fail2zig", seconds: 900),
+                    "prepare closed records up to the capacity line")
+  end
   File.write config, File.read(config).sub("#{run}/state.sqlite", state).sub("maxretry = 1", "maxretry = 2")
   sql = ->(query) { fixture_sql(state, query).strip }
   prepared = sql.call("SELECT count(*) FROM record;").to_i
