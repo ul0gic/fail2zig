@@ -165,6 +165,7 @@ pub fn Methods(comptime Manager: type) type {
                     const row = self.rows[index];
                     settled[position] = try self.store.confirmActive(row.evidence.scope, row.evidence.wanted_rev, row.evidence.wanted, now_us);
                 }
+                if (comptime build_options.diag) if (self.store.ban_delta.confirmed != 0) diag_mod.stopPoint(.ban_confirming);
                 try self.store.commitTransaction();
             }
             self.counters.bans_confirmed +|= self.store.ban_counts.confirmed -| confirmed;

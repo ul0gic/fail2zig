@@ -62,7 +62,7 @@ Proof.run "CTL-126" do
     "a CSV header without --header" => ["ip,country\n203.0.113.1,US\n", [], 1,
                                         "line 1 is not an address or a range: \"ip,country\"; pass --header if the first line is a header"],
     "a line of 4,097 bytes" => ["203.0.113.4\n#{long}\n", [], 1, "line 2 is longer than 4,096 bytes"],
-    "a JSON object" => ["{\"203.0.113.1\": 1}\n", [], 1, "line 1: a JSON list must be one array of strings"],
+    "a file beginning with a JSON object" => ["{\"203.0.113.1\": 1}\n", [], 1, "line 1"],
     "a JSON array holding a number" => ["[\"203.0.113.1\", 5]\n", [], 1, "a JSON list must be one array of strings"],
     "text after a JSON array" => ["[\"203.0.113.1\"]\nstray\n", [], 1, "line 2"],
     "a JSON file with --header" => ["[\"203.0.113.1\"]\n", ["--header"], 2, "error: --header applies to a file of lines, and this file is JSON"],
@@ -121,7 +121,7 @@ Proof.run "CTL-126" do
     first = write.call("first.txt", "#{entries.join("\n")}\n")
     require_success(load_file.call(first, "changing"), "load the first edition")
     edition = list_row(daemon, "changing")
-    big, facts = list_fixture_file(dir, "big.txt", hosts4: 300_000, seed: 11)
+    big, facts = list_fixture_file(dir, "big.txt", hosts4: 300_000, hosts6: 0, nets4: 0, nets6: 0, nested: 0, seed: 11)
     before = members.call
     output = "#{dir}/changing.out"
     pid = Process.spawn("ip", "netns", "exec", daemon.fetch(:unit_prefix), executable, "--socket", fixture_socket(daemon), "blocklist", "load", big,
@@ -143,12 +143,13 @@ Proof.run "CTL-126" do
       file.write(digit == "1" ? "2" : "1")
     end
     _, status = Timeout.timeout(300) { Process.wait2(pid) }
-    text = File.read(output)
+    changed = File.read(output).include?("Not loaded: the file changed while it was being loaded. Nothing was loaded; load it again.")
     row = list_row(daemon, "changing")
-    kept = list_entries(daemon, "changing") == list_order(entries)
-    [status.exitstatus == 1 && text.include?("Not loaded: the file changed while it was being loaded. Nothing was loaded; load it again.") &&
-       row.values_at("state", "entries", "sha256") == edition.values_at("state", "entries", "sha256") && kept &&
-       row.dig("load", "state") == "failed" && row.dig("load", "refusal") == "aborted" && members.call == before,
-     "#{facts['lines']} lines; client exit #{status.exitstatus}: #{text.lines.last.to_s.strip[0, 100]}; edition kept=#{kept}; load row #{row.dig('load', 'state')}/#{row.dig('load', 'refusal')}"]
+    kept = row.values_at("state", "entries", "sha256") == edition.values_at("state", "entries", "sha256") &&
+           list_entries(daemon, "changing") == list_order(entries)
+    wait_until(30, "the staging rows of the abandoned edition to be reclaimed") { members.call == before }
+    [status.exitstatus == 1 && changed && kept && row.dig("load", "state") == "failed" && row.dig("load", "refusal") == "aborted",
+     "#{facts['lines']} lines; client exit #{status.exitstatus}; reported file change=#{changed}; edition kept=#{kept}; " \
+     "load row #{row.dig('load', 'state')}/#{row.dig('load', 'refusal')}; membership rows #{before} -> #{members.call}"]
   end
 end

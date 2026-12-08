@@ -195,9 +195,9 @@ pub fn Methods(comptime Store: type) type {
                         const record = try decodeRecord(&row);
                         const ended_us = record.ended_us orelse return error.InvalidEffect;
                         const keep = if (next.part == 1)
-                            ended_us >= since_us and ended_us <= until_us
+                            ended_us >= since_us and ended_us < until_us
                         else
-                            record.id <= next.id0 and record.placed_us <= until_us;
+                            record.id <= next.id0 and record.placed_us < until_us;
                         if (!keep) continue;
                         out[count] = record;
                         count += 1;
@@ -217,7 +217,7 @@ pub fn Methods(comptime Store: type) type {
                         examined += 1;
                         next.pos = try row.signed(0);
                         const record = try decodePlacement(&row) orelse continue;
-                        if (record.placed_us > until_us) continue;
+                        if (record.placed_us >= until_us) continue;
                         out[count] = try withSet(record, &sets);
                         count += 1;
                     }

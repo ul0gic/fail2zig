@@ -1012,6 +1012,19 @@ proofs:
       - "accepted: firewall withdraw records the caller and response outcome"
     also_proven_by: null
 
+  - id: "CTL-106"
+    control: "Audit admitted administrative commands and record one attributable terminal outcome per list load, with no separate audit lines for chunks."
+    script: "operator-surfaces/administrative-audit-new-kinds.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-103"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
+    cases:
+      - "accepted: promote, permanent ban, release, list begin, commit, abort and removal have attributable audit lines"
+      - "accepted: a load has one terminal record on commit, abort, failure or abandonment"
+      - "refused: a chunk writes an audit line"
+    also_proven_by: null
+
   - id: "CTL-048"
     control: "Reject private query kinds for a monitor and redact the sensitive fields of shared socket views."
     script: "operator-surfaces/monitor-private-projections.rb"

@@ -10,6 +10,7 @@ const diag_mod = @import("../diag/diag.zig");
 const durable = @import("../store/store.zig");
 const ipc = @import("../net/ipc.zig");
 const audit = @import("../platform/audit.zig");
+const Field = @import("../platform/logger.zig").Field;
 const load_v1 = @import("../net/load_v1.zig");
 const list_table = @import("../runtime/list_table.zig");
 const list_steps = @import("../runtime/list_steps.zig");
@@ -429,25 +430,26 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             if (ended) |value| return writeLoadAudit(event, value);
             if (!pending and request.list.begun) {
-                std.log.scoped(.audit).info("{f} load_id={d} allow_wide={}", .{ event, request.list.load_id, request.list.allow_wide });
+                audit.writeWithFields(event, [_]Field{
+                    .int("load_id", request.list.load_id),
+                    .boolean("allow_wide", request.list.allow_wide),
+                });
                 return;
             }
             audit.write(event);
         }
 
         fn writeLoadAudit(event: audit.AuditEvent, ended: Ended) void {
-            var received: [20]u8 = undefined;
             const hex: ?[64]u8 = if (ended.digest) |bytes| std.fmt.bytesToHex(bytes, .lower) else null;
-            std.log.scoped(.audit).info("{f} load_id={d} load_uid={d} declared={d} received={s} sha256={s} allow_wide={s} load_outcome={s} cause={s}", .{
-                event,
-                ended.load_id,
-                ended.uid,
-                ended.declared,
-                if (ended.received) |value| std.fmt.bufPrint(&received, "{d}", .{value}) catch "-" else "-",
-                if (hex) |*value| value else "-",
-                if (ended.allow_wide) |value| (if (value) "true" else "false") else "-",
-                ended.outcome,
-                ended.cause orelse "-",
+            audit.writeWithFields(event, [_]Field{
+                .int("load_id", ended.load_id),
+                .uint("load_uid", ended.uid),
+                .uint("declared", ended.declared),
+                if (ended.received) |value| .uint("received", value) else .str("received", "-"),
+                .str("sha256", if (hex) |*value| value else "-"),
+                if (ended.allow_wide) |value| .boolean("allow_wide", value) else .str("allow_wide", "-"),
+                .str("load_outcome", ended.outcome),
+                .str("cause", ended.cause orelse "-"),
             });
         }
 

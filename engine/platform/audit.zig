@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const logger = @import("logger.zig");
+const base_field_count = 6;
 
 pub const AuditEvent = struct {
     command: []const u8,
@@ -29,7 +30,7 @@ pub const AuditEvent = struct {
         }
     }
 
-    pub fn logFields(self: AuditEvent) [6]logger.Field {
+    pub fn logFields(self: AuditEvent) [base_field_count]logger.Field {
         return .{
             logger.Field.str("command", self.command),
             logger.Field.str("target", self.target),
@@ -43,6 +44,31 @@ pub const AuditEvent = struct {
 
 pub fn write(event: AuditEvent) void {
     std.log.scoped(.audit).info("{f}", .{event});
+}
+
+pub fn writeWithFields(event: AuditEvent, fields: anytype) void {
+    const ExtraFields = @TypeOf(fields);
+    const field_count = base_field_count + @typeInfo(ExtraFields).array.len;
+    const Record = struct {
+        event: AuditEvent,
+        fields: ExtraFields,
+
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try self.event.format(writer);
+            for (self.fields) |field| {
+                try writer.print(" {s}=", .{field.key});
+                switch (field.value) {
+                    .string => |value| try writeValue(writer, value),
+                    inline else => |value| try writer.print("{any}", .{value}),
+                }
+            }
+        }
+
+        pub fn logFields(self: @This()) [field_count]logger.Field {
+            return self.event.logFields() ++ self.fields;
+        }
+    };
+    std.log.scoped(.audit).info("{f}", .{Record{ .event = event, .fields = fields }});
 }
 
 fn needsQuote(value: []const u8) bool {

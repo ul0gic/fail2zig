@@ -143,7 +143,17 @@ pub const Limit = enum {
 };
 pub const Event = enum { commit_refused, source_paused, readback_stale, readback_deferred, storage_failed, continuity_loss, slow_startup, headroom_low, events_overflowed, stop_point, records_removed };
 // Does:  Names the instant directly after one step of a ban's path, where a diag build can stop the process for a kill.
-pub const StopPoint = enum { ban_decided, ban_applied, promote_claimed, promote_published, promote_settled, load_staging, load_committed, upgrade_page };
+pub const StopPoint = enum {
+    ban_decided,
+    ban_applied,
+    ban_confirming,
+    promote_claimed,
+    promote_published,
+    promote_settled,
+    load_staging,
+    load_committed,
+    upgrade_page,
+};
 pub const EventDetail = struct {
     subject: []const u8 = "",
     cause: []const u8 = "",

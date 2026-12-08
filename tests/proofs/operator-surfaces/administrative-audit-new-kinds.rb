@@ -46,27 +46,31 @@ Proof.run "CTL-106" do
     began = load_begin(daemon, "audited", 3, entries: entries)
     id = began.body.fetch("load_id")
     ids[:commit] = id
+    wait_until(8, "the begin audit record of load #{id}") { of_load.call(id).any? }
     before = audits.call.size
     sent = entries.each_with_index.map { |entry, index| chunk_request(daemon, id, index, [entry]) }
-    after_chunks = audits.call.size
     committed = load_commit(daemon, id, 3)
     wait_list(daemon, "audited", id)
+    wait_until(8, "the terminal audit record of load #{id}") { terminal.call(of_load.call(id)).any? }
+    chunk_lines = audits.call.drop(before).count { |line| line["request"] != committed.request }
     lines = of_load.call(id)
     end_lines = terminal.call(lines)
     begin_line = lines.find { |line| line["request"] == began.request }
     record = end_lines.first.to_s
-    [sent.all? { |reply| reply.code.zero? } && after_chunks == before && one_line.call("blocklist_load_begin", began).first && lines.size.between?(2, 3) && end_lines.size == 1 &&
+    [sent.all? { |reply| reply.code.zero? } && chunk_lines.zero? && one_line.call("blocklist_load_begin", began).first && lines.size.between?(2, 3) && end_lines.size == 1 &&
        begin_line && begin_line["allow_wide"].to_s == "false" && end_lines.first["load_outcome"] == "commit" && record.include?("audited") && record.include?(label) && end_lines.first["load_uid"].to_s == Process.euid.to_s &&
        one_line.call("blocklist_load_commit", committed).first,
-     "chunk lines #{after_chunks - before}; lines of load #{id}: #{lines.size}; records with an outcome #{end_lines.size}; commit reply #{committed.outcome}"]
+     "chunk lines #{chunk_lines}; lines of load #{id}: #{lines.size}; records with an outcome #{end_lines.size}; commit reply #{committed.outcome}"]
   end
 
   holds "accepted: an abort writes its own audit line as the load's one record" do
     id = load_begin(daemon, "aborted", 2, entries: entries.first(2)).body.fetch("load_id")
     ids[:abort] = id
+    wait_until(8, "the begin audit record of load #{id}") { of_load.call(id).any? }
     before = audits.call.size
     chunk_request(daemon, id, 0, entries.first(1))
     aborted = load_abort(daemon, id)
+    wait_until(8, "the terminal audit record of load #{id}") { terminal.call(of_load.call(id)).any? }
     lines = of_load.call(id)
     end_lines = terminal.call(lines)
     [aborted.code.zero? && one_line.call("blocklist_load_abort", aborted).first && lines.size == 2 && end_lines.size == 1 && end_lines.first["load_outcome"] == "abort" &&

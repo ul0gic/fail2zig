@@ -847,7 +847,7 @@ Use 1 through 256 rows per page and the returned cursor for the next page.
 .BI export " --out path|\- [--since time] [--until time]"
 Write JSON Lines with a header, ban records and an end line. Dates use
 YYYY-MM-DD or UTC timestamps YYYY-MM-DDTHH:MM:SSZ. The bounds default to the
-oldest held record and the start of the command. The closed interval includes
+oldest held record and the start of the command. The half-open interval includes
 the start and excludes the end. Open placements can be followed by their
 closed records under the same ID. Take the last record for each ID.
 A missing end line means the export is incomplete. A named file is created
