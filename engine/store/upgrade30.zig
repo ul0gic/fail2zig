@@ -156,8 +156,11 @@ fn create(self: *Store, options: store.SchemaReadyOptions) Error!void {
     errdefer self.rollback();
     if (try self.integer("PRAGMA user_version;") != count.source_schema) return error.UnsupportedSource;
     try self.exec(current_schema.ban_records_ddl);
+    try self.exec("ALTER TABLE retention_policy RENAME TO retention_policy_before_upgrade;");
+    try self.exec(current_schema.retention_ddl);
     try self.exec(
-        \\ALTER TABLE retention_policy ADD COLUMN shed_through_us INTEGER;
+        \\INSERT INTO retention_policy(id,max_matches) SELECT id,max_matches FROM retention_policy_before_upgrade;
+        \\DROP TABLE retention_policy_before_upgrade;
         \\CREATE TABLE upgrade_legacy_range(scope BLOB NOT NULL, effect_id BLOB NOT NULL, PRIMARY KEY(scope,effect_id)) STRICT,WITHOUT ROWID;
         \\CREATE TABLE upgrade_tracking(id INTEGER PRIMARY KEY CHECK(id=1),eligible INTEGER NOT NULL,carried INTEGER,active INTEGER,standing INTEGER,cut INTEGER,historical INTEGER) STRICT;
         \\INSERT INTO upgrade_tracking(id,eligible) VALUES(1,0);
@@ -207,7 +210,7 @@ fn step(self: *Store, progress: *Progress) Error!usize {
         .admin_receipts => try adminReceiptPage(self, progress.cursor),
         else => return error.InvalidRecord,
     };
-    const next = if (page.rows < limits.upgrade_page_rows) switch (progress.phase) {
+    const next = if (page.rows < limits.upgrade_page_rows and !page.more) switch (progress.phase) {
         .owners => Phase.tracking,
         .tracking => Phase.history,
         .history => Phase.admin_receipts,
@@ -222,7 +225,17 @@ fn step(self: *Store, progress: *Progress) Error!usize {
     return page.rows;
 }
 
-pub const Page = struct { cursor: i64, rows: usize = 0 };
+pub const Page = struct {
+    cursor: i64,
+    rows: usize = 0,
+    more: bool = false,
+
+    // Why: Retained text makes an owner's or a history row's work depend on its address. Commit the cursor before the VM budget runs out.
+    pub fn resumeAfterWork(self: *Page, remaining: u32) bool {
+        self.more = remaining < store.Limits.work_callbacks / 2;
+        return self.more;
+    }
+};
 
 fn adminReceiptPage(self: *Store, cursor: i64) Error!Page {
     var rows = try self.statement(
@@ -253,7 +266,7 @@ fn dropOldTables(self: *Store, progress: Progress) Error!DropPage {
     try self.beginWrite();
     errdefer self.rollback();
     self.work_remaining = drop_callbacks;
-    defer self.work_remaining = 1000;
+    defer self.work_remaining = store.Limits.work_callbacks;
     const summary = try summarize(self);
     const next: Phase = if (summary.standing != 0 or try self.integer("SELECT EXISTS(SELECT 1 FROM upgrade_legacy_range);") != 0) .standing else .done;
     _ = try self.retireJailManifestTx("@history");
@@ -283,6 +296,10 @@ fn dropOldTables(self: *Store, progress: Progress) Error!DropPage {
         \\DROP TABLE retry_retired_totals;
         \\DROP TABLE retry_states;
         \\DROP TABLE policy_summary_clock;
+        \\DROP TABLE action_intents;
+        \\DROP TABLE record_detections;
+        \\DROP TABLE shared_checkpoints;
+        \\DROP TABLE retained_subject_summaries;
         \\DROP INDEX detection_evidence_upgrade_age;
     );
     try advance(self, progress, next, 0);

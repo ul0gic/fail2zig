@@ -245,11 +245,6 @@ pub fn classifyWithRuntime(current: *const config.Config, proposed: *const confi
             out.restart("jails.{s}: policy edit on a disabled jail applies at restart", .{jail.name});
             continue;
         }
-        const source = if (next.source == .auto) proposed.defaults.source else next.source;
-        if (source == .internal) {
-            out.restart("jails.{s}: retry policy is bound to the internal source generation", .{jail.name});
-            continue;
-        }
         const policy = retry_config.fromJail(next, proposed.defaults, max_subjects) catch |err| {
             out.reject("jails.{s}: {s}", .{ jail.name, @errorName(err) });
             continue;

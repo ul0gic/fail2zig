@@ -15,7 +15,6 @@ const placement = @import("../ban/placement.zig");
 const limits = @import("../ban/limits.zig");
 const legacy_scope = @import("../firewall/scope.zig");
 const records = @import("ban_records.zig");
-const methods = records.Methods(Store);
 const Name = @import("../detect/detection_record.zig").Name;
 
 // Why: A page ends on examined owner rows, so inactive rows cannot make its search larger than the page limit.
@@ -67,6 +66,7 @@ pub fn page(self: *Store, cursor: i64, instant_us: i64) Error!upgrade.Page {
         const scope_key = owner.scope.encode(&encoded);
         try carryPlacement(self, owner, scope_key);
         try carryEvidence(self, owner, scope_key);
+        if (result.resumeAfterWork(self.work_remaining)) break;
     }
     return result;
 }
@@ -159,7 +159,7 @@ fn carryPlacement(self: *Store, owner: Owner, scope: []const u8) Error!void {
     if (owner.state == .standing_pending and owner.scope.range()) {
         try self.raiseWantedGen(if (owner.scope.ipv4()) .ranges4 else .ranges6);
     }
-    if (owner.origin == .detection and owner.details.len != 0) try methods.writeMatch(self, id, owner.details);
+    if (owner.origin == .detection and owner.details.len != 0) try @import("history_retention.zig").writeMatch(self, id, scope, placer_id orelse return error.InvalidEffect, owner.details);
     try notePlacementHour(self, owner.placed_us);
 }
 

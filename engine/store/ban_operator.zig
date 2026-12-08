@@ -173,26 +173,6 @@ pub fn Methods(comptime Store: type) type {
             return cleared;
         }
 
-        // Does:  Counts the live placements on the target's scope or a range containing it; an active one counts only before its deadline.
-        pub fn coveringCount(self: *Store, target: Scope, now_us: i64) Error!u64 {
-            var row = try self.statement("SELECT count(*) FROM membership m JOIN placement p ON p.id=m.placement " ++
-                "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2));");
-            defer row.deinit();
-            var total: u64 = 0;
-            var prefix = target.prefix;
-            while (true) : (prefix -= 1) {
-                var encoded: [18]u8 = undefined;
-                try row.blob(1, target.containing(prefix).encode(&encoded));
-                try row.int(2, now_us);
-                if (!try row.row()) return error.DatabaseFailure;
-                const count = try row.signed(0);
-                if (count < 0) return error.DatabaseFailure;
-                total += @intCast(count);
-                try row.reset();
-                if (prefix == 0) return total;
-            }
-        }
-
         fn holds(self: *Store, key: []const u8, comptime where: []const u8) Error!bool {
             var row = try self.statement("SELECT EXISTS(SELECT 1 FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND " ++ where ++ ");");
             defer row.deinit();
@@ -203,7 +183,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Sets forgiven on the address's open detection placements and on its last record with a strike: what the strike rule reads.
         fn clearStrikesTx(self: *Store, host: Scope, now_us: i64) Error!bool {
-            const had = try self.strikeCount(host, now_us) > 0;
+            const had = (try self.strikeCount(host, now_us)).count > 0;
             var encoded: [18]u8 = undefined;
             const key = host.encode(&encoded);
             {

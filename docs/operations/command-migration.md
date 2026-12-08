@@ -257,6 +257,15 @@ activation. Start the destination service explicitly after offline staging, then
 printed resume command against its socket to complete activation. The installer does not
 perform this handoff.
 
+Activation is refused whole when a staged ban's destination jail is disabled, log-only
+(`enforce = false`) or not configured. The daemon answers `rejected` with
+`destination jail is disabled, log-only or unconfigured`, no ban from the run reaches the
+firewall, the run stays staged, and `migrate status` lists the step as `incompatible`.
+For an enforcing jail disabled through the admin command, run `fail2zig jail enable <jail>`.
+Once the destination jail is enforcing, rerun `migrate cutover --run-id` with the original
+run ID to repeat activation. The plan does not show this
+refusal, so check every destination jail before you stop the old service.
+
 ### Rollback
 
 Source restoration must write beside the original fail2ban database and restore its original

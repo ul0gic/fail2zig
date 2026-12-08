@@ -59,11 +59,11 @@ pub fn Methods(comptime Coordinator: type) type {
             const bytes = config.Config.readFile(arena.allocator(), self.config_path, &diag) catch |err|
                 return ReloadOutcome.single(.rejected, "config: {s}: {s}", .{ self.config_path, @errorName(err) });
             const proposed = arena.allocator().create(config.Config) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
-            proposed.* = config.Config.parseDiag(arena.allocator(), bytes, &diag) catch |err| return ReloadOutcome.single(
-                .rejected,
-                "config: {s}:{d}:{d}: {s}",
-                .{ self.config_path, diag.line, diag.col, @errorName(err) },
-            );
+            proposed.* = config.Config.parseDiag(arena.allocator(), bytes, &diag) catch |err| {
+                var out = ReloadOutcome.single(.rejected, "config: {s}:{d}:{d}: {s}", .{ self.config_path, diag.line, diag.col, @errorName(err) });
+                if (diag.hint.len != 0) addReason(&out, "{s}", .{diag.hint});
+                return out;
+            };
             var validation_diag: config.ValidationDiagnostic = .{};
             config.validateDiag(proposed, &validation_diag) catch |err| {
                 var out = ReloadOutcome.single(.rejected, "config: validation failed: {s}", .{@errorName(err)});
@@ -72,6 +72,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 out.reason_count = 2;
                 return out;
             };
+            _ = Coordinator.enabledJailCount(proposed) catch return ReloadOutcome.single(.rejected, "config: enable between 1 and {d} jails", .{max_jails});
             var collision: paths.Collision = .{};
             paths.checkCollisions(arena.allocator(), proposed, &collision) catch |err| return if (err == error.NativePathAlias)
                 ReloadOutcome.single(.rejected, "config: {s} and {s}{s} are the same file", .{ collision.first, collision.second, collision.suffix })
@@ -367,7 +368,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 jail.policy = change.next;
                 jail.rekeyed = !std.mem.eql(u8, &change.generation, &change.next_generation);
             };
-            if (count != 0) self.owner_read_epoch = null;
             if (classification.log_level) |level| log_level.set(std.meta.stringToEnum(std.log.Level, @tagName(level)) orelse .info);
             const old_arena = self.replaceLiveConfigLocked(request.arena, proposed);
             // Why: The classification borrows names from the old configuration, so its arena is freed only when this function returns.
@@ -377,6 +377,8 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             request.arena = null;
             self.jails = self.jail_storage[0 .. base + created];
+            // Why: A newly configured name can already hold a carried ban in the published owner rows.
+            for (self.jails[base..]) |*jail| jail.owner_range = daemon.OperatorOwner.jailRange(self.owner_active[0..self.owner_count], jail.name);
             for (removed) |name| if (self.findJail(name)) |jail| {
                 jail.retiring = true;
             };

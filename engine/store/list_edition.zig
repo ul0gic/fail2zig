@@ -234,10 +234,10 @@ pub fn Methods(comptime Store: type) type {
                 if (self.api.changes(self.db) != 1) return error.InvalidEffect;
             }
             {
-                var retired = try self.statement("UPDATE placer SET retired_us=?2 WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM placement INDEXED BY placement_list WHERE origin=4 AND placer=?1);");
+                var retired = try self.statement("UPDATE placer SET retired_seq=?2 WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM placement INDEXED BY placement_list WHERE origin=4 AND placer=?1);");
                 defer retired.deinit();
                 try retired.int(1, placer);
-                try retired.int(2, now_us);
+                try retired.int(2, seq);
                 try retired.done();
             }
             try self.commitTransaction();

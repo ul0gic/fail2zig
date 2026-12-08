@@ -78,7 +78,14 @@ pub fn Methods(comptime Coordinator: type) type {
                         self.ownership_fenced = true;
                     }
                     try ensureEffects(self);
-                    if (self.effects) |manager| if (!try self.effectSlice(manager)) return false;
+                    if (self.effects) |manager| {
+                        if (!try self.effectSlice(manager)) return false;
+                        self.publishOwners() catch |failure| {
+                            if (failure == error.StaleEffect) return false;
+                            return failure;
+                        };
+                        if (self.owner_rebuild != null) return false;
+                    }
                     try recoverOwnership(ctx);
                 },
                 .sources => {
@@ -375,7 +382,6 @@ pub fn Methods(comptime Coordinator: type) type {
                         settings.journal_origin = switch (jail.plan) {
                             .file => null,
                             .journal => |value| &value.profile,
-                            .internal => null,
                         };
                         jail.consumer = try consumer_runtime.JailRuntime.create(self.allocator, &self.store, self.dns.?, .{
                             .settings = settings,
@@ -421,7 +427,6 @@ pub fn Methods(comptime Coordinator: type) type {
                             }
                             break :blk .{ .journal = try journal_sessions.Session.createDeferred(self.allocator, &self.store, options) };
                         },
-                        .internal => |generation| .{ .internal = generation },
                     };
                     errdefer next.destroy();
                     if (jail.source_snapshot) |snapshot| try next.importRecovery(snapshot);
@@ -429,7 +434,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     jail.rekeyed = false;
                     setJailPaused(jail, !jail.admin_enabled or jail.admin_paused);
                     bindDecay(jail);
-                    if (jail.plan == .internal) try self.store.admitRetry(jail.name, next.generation(), jail.policy);
                     if (jail.consumer != null) {
                         self.consumer_cursor_len = 0;
                         self.consumer_scan_revision = null;
@@ -486,11 +490,6 @@ pub fn Methods(comptime Coordinator: type) type {
 
         fn recoverOwnership(ctx: ?*anyopaque) !void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            self.mutex.lockUncancelable(shared.runtime.io());
-            self.owner_read_epoch = null;
-            self.owner_publication_pending = true;
-            self.owner_rebuild = null;
-            self.mutex.unlock(shared.runtime.io());
             for (self.jails) |*jail| {
                 try self.publishJail(jail);
             }

@@ -127,7 +127,7 @@ pub fn Methods(comptime Store: type) type {
         // Holds: Runs in the caller's transaction and leaves config standing claims of an already retired placer.
         pub fn retireJailConfigStandingTx(self: *Store, jail: []const u8, reason: placement.EndReason, max_rows: u8, now_us: i64) Error!u32 {
             const placer = placer: {
-                var row = try self.statement("SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_us IS NULL;");
+                var row = try self.statement("SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_seq IS NULL;");
                 defer row.deinit();
                 try row.text(1, jail);
                 if (!try row.row()) return 0;

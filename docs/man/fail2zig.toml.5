@@ -452,6 +452,8 @@ entry has no jail prefix). On a jail with
 .BR rule_files ,
 an entry with a duration is refused with
 .BI "jails." name ".ignoreip: '" text "': a duration is not supported with rule_files" .
+Standing bans exempt a literal address or network only when every enabled jail
+ignores it. A custom rule's hostname applies to detection in that jail.
 An edit applies from the next event after
 .B fail2zig reload
 or a restart, and never alters an existing ban. An address may not be in both
@@ -655,6 +657,8 @@ quoting in commands.
 .B enabled
 Boolean. When false, the jail is parsed but not started. Default:
 .IR true .
+Startup and reload require at least one enabled jail. A reload that disables
+or removes the last one keeps the running configuration.
 On restart, disabling a previously used jail retires its retry and source state
 and releases its firewall ownership. Confirmed history, saved runtime ignore
 entries and configured ignore deadlines remain. Re-enabling starts fresh retry

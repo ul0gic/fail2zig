@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Validates a source record and commits it with its detections, ban decision, checkpoints, cursor and receipt in one transaction.
+// Does:  Validates a source record and commits it with its detections, ban decision, checkpoint, cursor and receipt in one transaction.
 // Holds: A replayed occurrence with the stored raw hash returns already_committed unwritten; a different hash fails OccurrenceConflict.
 
 const std = @import("std");
@@ -52,13 +52,8 @@ pub fn Methods(comptime Store: type) type {
                 record.checkpoint.len > Limits.checkpoint_bytes or record.disposition.len > 64) return error.InvalidRecord;
             if (record.source_path) |path| if (path.len > Limits.source_bytes or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidRecord;
             if (record.event_time) |time| if (!std.math.isFinite(time)) return error.InvalidRecord;
-            if (record.action_intent) |intent| if (intent.len > 1024 * 1024) return error.InvalidRecord;
             try record.retry_evidence.validate();
             if (record.retry_evidence.text != null and record.native_retry == null) return error.InvalidRecord;
-            if (record.shared_state) |shared| {
-                if (shared.name.len == 0 or shared.name.len > 4096 or std.mem.indexOfScalar(u8, shared.name, 0) != null) return error.InvalidRecord;
-                if (shared.payload) |payload| if (payload.len > Limits.shared_bytes) return error.InvalidRecord;
-            }
             if (record.consumers) |batch| try batch.validate();
             return detections;
         }
@@ -168,18 +163,6 @@ pub fn Methods(comptime Store: type) type {
                 }
                 if (current_revision != expected or current_revision >= std.math.maxInt(i64)) return error.StaleCheckpoint;
             }
-            if (record.shared_state) |shared| {
-                var current = try self.statement("SELECT revision FROM shared_checkpoints WHERE name=?1;");
-                defer current.deinit();
-                try current.text(1, shared.name);
-                var current_revision: u64 = 0;
-                if (try current.row()) {
-                    const stored_revision = self.api.column_int64(current.ptr, 0);
-                    if (stored_revision <= 0) return error.DatabaseFailure;
-                    current_revision = @intCast(stored_revision);
-                }
-                if (current_revision != shared.expected_revision or (shared.payload != null and current_revision >= std.math.maxInt(i64))) return error.StaleSharedCheckpoint;
-            }
             if (schema >= 12) {
                 if (record.consumer_manifest) |manifest| {
                     if (record.receipt == null and detections.len != 0) return error.ReceiptRequired;
@@ -251,48 +234,8 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(7, @intFromBool(zone.fold_selected));
                 try row.done();
             }
-            for (detections, 0..) |value, ordinal| {
-                var row = try self.statement(if (schema >= 12)
-                    "INSERT INTO record_detections(jail,source,occurrence,version,kind,generation,filter,pattern,pattern_index,family,subject,ordinal) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);"
-                else
-                    "INSERT INTO record_detections(jail,source,occurrence,version,kind,generation,filter,pattern,pattern_index,family,subject) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);");
-                if (schema >= 12) try row.int(12, @intCast(ordinal));
-                defer row.deinit();
-                try row.text(1, record.jail);
-                try row.text(2, record.source);
-                try row.text(3, record.occurrence);
-                try row.int(4, detection.version);
-                try row.int(5, @backingInt(value.kind));
-                try row.blob(6, &value.generation);
-                try row.text(7, value.filter.slice());
-                if (value.pattern != null) try row.text(8, value.pattern.?.slice());
-                if (value.pattern_index) |index| try row.int(9, index);
-                var subject_bytes: [16]u8 = undefined;
-                if (value.subject) |subject| switch (subject) {
-                    .v4 => |address| {
-                        @memcpy(subject_bytes[0..4], &address);
-                        try row.int(10, 4);
-                        try row.blob(11, subject_bytes[0..4]);
-                    },
-                    .v6 => |address| {
-                        @memcpy(&subject_bytes, &address);
-                        try row.int(10, 6);
-                        try row.blob(11, &subject_bytes);
-                    },
-                };
-                try row.done();
-                try self.fault(.after_detection);
-            }
             if (record.native_retry) |admission| {
-                if (!record.retry_suspended) {
-                    if (detections.len == 0) try self.commitDetection(record.*, admission);
-                    for (detections) |value| {
-                        var scalar = record.*;
-                        scalar.native_detection = value;
-                        scalar.native_detections = null;
-                        try self.commitDetection(scalar, admission);
-                    }
-                }
+                if (!record.retry_suspended) try self.commitDetections(record, detections, admission);
             }
             {
                 var stmt = try self.statement("INSERT INTO checkpoints VALUES(?1,?2,1) ON CONFLICT(jail) DO UPDATE SET payload=excluded.payload,revision=checkpoints.revision+1;");
@@ -302,14 +245,6 @@ pub fn Methods(comptime Store: type) type {
                 try stmt.done();
             }
             try self.fault(.after_checkpoint);
-            if (record.shared_state) |shared| if (shared.payload) |payload| {
-                var stmt = try self.statement("INSERT INTO shared_checkpoints VALUES(?1,?2,1) ON CONFLICT(name) DO UPDATE SET payload=excluded.payload,revision=shared_checkpoints.revision+1;");
-                defer stmt.deinit();
-                try stmt.text(1, shared.name);
-                try stmt.blob(2, payload);
-                try stmt.done();
-            };
-            try self.fault(.after_shared_checkpoint);
             if (record.consumers) |batch| try self.writeConsumerBatch(batch);
             if (record.consumer_manifest) |manifest| try self.readyManifest(manifest);
             {
@@ -320,15 +255,6 @@ pub fn Methods(comptime Store: type) type {
                 try stmt.blob(3, record.cursor);
                 try stmt.text(4, record.occurrence);
                 if (record.source_path) |path| try stmt.text(5, path) else try self.check(self.api.bind_null(stmt.ptr, 5));
-                try stmt.done();
-            }
-            if (record.action_intent) |intent| {
-                var stmt = try self.statement("INSERT INTO action_intents(jail,source,occurrence,payload) VALUES(?1,?2,?3,?4);");
-                defer stmt.deinit();
-                try stmt.text(1, record.jail);
-                try stmt.text(2, record.source);
-                try stmt.text(3, record.occurrence);
-                try stmt.blob(4, intent);
                 try stmt.done();
             }
             if (record.receipt != null) {

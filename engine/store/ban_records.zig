@@ -4,11 +4,14 @@
 // Holds: Every stored row is decoded and validated where it is read, and a row that fails is refused as a malformed effect.
 
 const std = @import("std");
+const shared = @import("shared");
 const store = @import("store.zig");
 const ban_scope = @import("../ban/scope.zig");
 const placement = @import("../ban/placement.zig");
+const ban_strike = @import("../ban/strike.zig");
 const limits = @import("../ban/limits.zig");
 const detection = @import("../detect/detection_record.zig");
+const history = @import("history_retention.zig");
 const Error = store.Error;
 pub const Scope = ban_scope.Scope;
 
@@ -64,6 +67,12 @@ pub const Expiry = struct { scope: Scope, gone_us: ?i64 };
 // Does:  Which open placements of a scope a close takes: active ones due by the instant, or active ones an operator or a change retired.
 const Close = union(enum) { due: i64, retired };
 
+// Does:  An address's strike, and the end of the closed record it came from; ended_us null when a placement or nothing carries it.
+pub const Strike = struct { count: u8, ended_us: ?i64 };
+
+// Does:  The last fourth strike a transaction held as a 7-day ban, and how many others it held before that one.
+pub const Held = struct { address: shared.IpAddress, cause: ban_strike.Room, at_us: i64, others: u64 };
+
 // Does:  The counts the one writer keeps in memory: active bans held, addresses with detection evidence, decisions and confirmations.
 pub const Counts = struct {
     active: i64 = 0,
@@ -78,6 +87,8 @@ pub const Counts = struct {
     decided: u64 = 0,
     // Does:  Active placements first confirmed in the kernel since the counts were read.
     confirmed: u64 = 0,
+    // Does:  The fourth strikes the open transaction held as 7-day bans, announced after its commit and never added by plus.
+    held: ?Held = null,
 
     pub fn plus(self: Counts, other: Counts) Counts {
         return .{
@@ -154,7 +165,7 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         // Does:  Returns the placer id of a jail, list or import run name, creating it or taking back a retired row of the same name.
         pub fn placerId(self: *Store, kind: placement.PlacerKind, name: []const u8) Error!i64 {
-            var row = try self.statement("INSERT INTO placer(kind,name) VALUES(?1,?2) ON CONFLICT(kind,name) DO UPDATE SET retired_us=NULL RETURNING id;");
+            var row = try self.statement("INSERT INTO placer(kind,name) VALUES(?1,?2) ON CONFLICT(kind,name) DO UPDATE SET retired_seq=NULL RETURNING id;");
             defer row.deinit();
             try row.int(1, @backingInt(kind));
             try row.text(2, name);
@@ -210,7 +221,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(1, @divFloor(now_us, us_per_hour));
                 try row.done();
             }
-            if (ban.match) |text| try writeMatch(self, id, text);
+            if (ban.match) |text| try history.writeMatch(self, id, scope, ban.placer orelse return error.InvalidEffect, text);
             self.noteScope(ban.scope);
             self.ban_delta.active += 1;
             return id;
@@ -250,7 +261,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(1, @divFloor(now_us, us_per_hour));
                 try row.done();
             }
-            if (ban.match) |text| try writeMatch(self, id, text);
+            if (ban.match) |text| try history.writeMatch(self, id, scope, ban.placer orelse return error.InvalidEffect, text);
             self.ban_delta.addSingles(ban.scope, 1, 1);
             return id;
         }
@@ -288,15 +299,6 @@ pub fn Methods(comptime Store: type) type {
             self.noteScope(scope);
         }
 
-        pub fn writeMatch(self: *Store, id: i64, text: []const u8) Error!void {
-            if (text.len == 0 or text.len > max_match_bytes) return error.InvalidEffect;
-            var row = try self.statement("INSERT INTO cause_detail(id,match) VALUES(?1,?2);");
-            defer row.deinit();
-            try row.int(1, id);
-            try row.blob(2, text);
-            try row.done();
-        }
-
         // Does:  Appends the record of a log-only decision: no placement and no strike, its id drawn from placement's sequence.
         pub fn appendLogOnly(self: *Store, placer: i64, scope: Scope, match: ?[]const u8, now_us: i64) Error!void {
             const id = try nextPlacementId(self);
@@ -318,7 +320,7 @@ pub fn Methods(comptime Store: type) type {
                 break :seq seq;
             };
             try noteRecordHour(self, seq, now_us);
-            if (match) |text| try writeMatch(self, id, text);
+            if (match) |text| try history.writeMatch(self, id, scope.encode(&encoded), placer, text);
         }
 
         // Why: SQLite gives an AUTOINCREMENT row an id above the sqlite_sequence entry, so an id drawn here is never reused (autoinc.html).
@@ -341,6 +343,16 @@ pub fn Methods(comptime Store: type) type {
             var row = try self.statement("INSERT INTO ban_hours(hour,placed,first_seq) VALUES(?1,0,?2) ON CONFLICT(hour) DO UPDATE SET first_seq=coalesce(first_seq,excluded.first_seq);");
             defer row.deinit();
             try row.int(1, @divFloor(now_us, us_per_hour));
+            try row.int(2, seq);
+            try row.done();
+        }
+
+        // Holds: A retired name stays until the record appended by this close has left the head of the journal.
+        pub fn noteRecordPlacer(self: *Store, placer: ?i64, seq: i64) Error!void {
+            const id = placer orelse return;
+            var row = try self.statement("UPDATE placer SET retired_seq=?2 WHERE id=?1 AND retired_seq IS NOT NULL;");
+            defer row.deinit();
+            try row.int(1, id);
             try row.int(2, seq);
             try row.done();
         }
@@ -444,6 +456,28 @@ pub fn Methods(comptime Store: type) type {
             return if (read < limits.examine_rows) null else last;
         }
 
+        const claim_columns = "SELECT p.id,p.state,p.origin,p.scope,p.strike,p.flags,p.placed_us,p.deadline_us,p.confirmed_us,p.promoted_us,c.kind,c.name ";
+
+        // Does:  Reads one changed scope's active claims from the caller's transaction; null asks for the ordinary paged read.
+        pub fn activeClaimsForScope(self: *Store, scope: Scope, out: []ActiveClaim) Error!?usize {
+            var row = try self.statement(claim_columns ++ "FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
+                "WHERE m.scope=?1 AND " ++ active_claim ++ " LIMIT ?2;");
+            defer row.deinit();
+            var encoded: [18]u8 = undefined;
+            try row.blob(1, scope.encode(&encoded));
+            try row.int(2, @intCast(out.len + 1));
+            var count: usize = 0;
+            while (try row.row()) {
+                if (count == out.len) return null;
+                const state = try decodeEnum(placement.State, try row.signed(1));
+                const claim = try decodeClaim(&row, state) orelse return error.InvalidEffect;
+                if (!std.meta.eql(claim.scope, scope)) return error.InvalidEffect;
+                out[count] = claim;
+                count += 1;
+            }
+            return count;
+        }
+
         // Does:  Reads active claims in placement_work order after the cursor, at most examine_rows rows; next is null after both states.
         // Holds: Every claim read is decoded and validated, so a malformed one is refused by any page that passes it.
         pub fn activeClaimPage(self: *Store, after: ?ClaimCursor, out: []ActiveClaim) Error!ClaimPage {
@@ -455,7 +489,7 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const next: ?ClaimCursor = next: {
                 // Why: SQLite uses a partial index only where the WHERE clause implies the index's own, which a bound state cannot show.
-                var row = try self.statement("SELECT p.id,p.state,p.origin,p.scope,p.strike,p.flags,p.placed_us,p.deadline_us,p.confirmed_us,p.promoted_us,c.kind,c.name " ++
+                var row = try self.statement(claim_columns ++
                     "FROM placement p INDEXED BY placement_work LEFT JOIN placer c ON c.id=p.placer WHERE p.state<>3 AND p.state=?1 AND p.id>?2 ORDER BY p.id LIMIT ?3;");
                 defer row.deinit();
                 while (true) {
@@ -716,6 +750,7 @@ pub fn Methods(comptime Store: type) type {
                 break :seq seq;
             };
             try noteRecordHour(self, seq, now_us);
+            try noteRecordPlacer(self, placer, seq);
             {
                 var gone = try self.statement("DELETE FROM membership WHERE scope=?1 AND placement=?2;");
                 defer gone.deinit();
@@ -735,7 +770,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Reads an address's strike: its open detection placement's, else its last strike-bearing record's inside the window.
         // Holds: A forgiven row and a record ended over strike_window_s ago count 0; a forgiven open placement is never passed over.
-        pub fn strikeCount(self: *Store, host: Scope, now_us: i64) Error!u8 {
+        pub fn strikeCount(self: *Store, host: Scope, now_us: i64) Error!Strike {
             var encoded: [18]u8 = undefined;
             const key = host.encode(&encoded);
             {
@@ -747,21 +782,21 @@ pub fn Methods(comptime Store: type) type {
                     _ = try decodeEnum(placement.State, try row.signed(2));
                     const strike = try decodeStrike(try row.signed(0), .detection);
                     const flags = try decodeFlags(try row.signed(1), false);
-                    return if (flags.forgiven) 0 else strike;
+                    return .{ .count = if (flags.forgiven) 0 else strike, .ended_us = null };
                 }
             }
             var row = try self.statement("SELECT strike,flags,origin,placed_us,end_s FROM record " ++
                 "WHERE scope=?1 AND end_reason<>11 AND strike>0 ORDER BY seq DESC LIMIT 1;");
             defer row.deinit();
             try row.blob(1, key);
-            if (!try row.row()) return 0;
+            if (!try row.row()) return .{ .count = 0, .ended_us = null };
             const strike = try decodeStrike(try row.signed(0), try decodeEnum(placement.Origin, try row.signed(2)));
             const flags = try decodeFlags(try row.signed(1), true);
             const end_s = try row.signed(4);
             if (end_s < 0) return error.InvalidEffect;
             const ended_us = std.math.add(i64, try row.signed(3), std.math.mul(i64, end_s, us_per_s) catch return error.InvalidEffect) catch return error.InvalidEffect;
-            if (flags.forgiven or now_us -| ended_us > limits.strike_window_s * us_per_s) return 0;
-            return strike;
+            if (flags.forgiven or now_us -| ended_us > limits.strike_window_s * us_per_s) return .{ .count = 0, .ended_us = null };
+            return .{ .count = strike, .ended_us = ended_us };
         }
     };
 }

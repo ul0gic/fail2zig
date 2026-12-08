@@ -8,6 +8,7 @@ const shared = @import("shared");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
+const effect_view = @import("../runtime/effect_view.zig");
 const durable = @import("../store/store.zig");
 const ban_records = durable.ban_records;
 const ban_limits = @import("../ban/limits.zig");
@@ -20,7 +21,6 @@ const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const sd_notify = @import("../platform/sd_notify.zig");
 const daemon = @import("daemon.zig");
-const max_jails = daemon.max_jails;
 const max_sources_per_jail = daemon.max_sources_per_jail;
 const Source = daemon.Source;
 const EffectMark = daemon.EffectMark;
@@ -146,26 +146,40 @@ pub fn Methods(comptime Coordinator: type) type {
             };
         }
 
-        fn publishOwnerRanges(self: *Coordinator, count: usize) void {
-            var slots: [max_jails]usize = undefined;
-            for (self.jails, 0..) |*jail, i| {
-                jail.owner_range = .{};
-                slots[i] = i;
+        // Holds: All changed scopes are read at one epoch; a missing attribution or a full page falls back to the paged rebuild.
+        fn changedOwners(self: *Coordinator, manager: *effect_runtime.Manager, epoch: u64, now: i64) !?usize {
+            var scopes: [effect_runtime.sync_rows]ban_records.Scope = undefined;
+            const changed = effect_view.changedScopes(&self.store, self.owner_read_epoch, epoch, &scopes) orelse return null;
+            var count: usize = 0;
+            for (self.owner_active[0..self.owner_count]) |owner| {
+                if (!owner.lease.live(now) or std.sort.binarySearch(ban_records.Scope, changed, owner.scope.canonical, effect_runtime.scopeOrder) != null) continue;
+                self.owner_scratch[count] = owner;
+                count += 1;
             }
-            const Order = struct {
-                fn less(jails: []const Jail, left: usize, right: usize) bool {
-                    return std.mem.order(u8, jails[left].name, jails[right].name) == .lt;
+            const kept = count;
+            var claims: [owner_page_rows]ban_records.ActiveClaim = undefined;
+            var read: usize = 0;
+            try self.store.beginRead();
+            {
+                errdefer self.store.rollback();
+                for (changed) |scope| {
+                    const size = try self.store.activeClaimsForScope(scope, claims[read..]) orelse {
+                        self.store.rollback();
+                        return null;
+                    };
+                    read += size;
                 }
-            };
-            std.sort.pdq(usize, slots[0..self.jails.len], @as([]const Jail, self.jails), Order.less);
-            var cursor: usize = 0;
-            for (slots[0..self.jails.len]) |slot| {
-                const jail = &self.jails[slot];
-                while (cursor < count and std.mem.order(u8, self.owner_scratch[cursor].jail.slice(), jail.name) == .lt) cursor += 1;
-                const first = cursor;
-                while (cursor < count and std.mem.eql(u8, self.owner_scratch[cursor].jail.slice(), jail.name)) cursor += 1;
-                jail.owner_range = .{ .start = first, .len = cursor - first };
+                try self.store.commitTransaction();
             }
+            for (claims[0..read]) |claim| {
+                const owner = try ownerOf(manager, claim) orelse continue;
+                if (!owner.lease.live(now)) continue;
+                if (count == self.owner_scratch.len) return error.EffectCapacity;
+                self.owner_scratch[count] = owner;
+                count += 1;
+            }
+            if (count != kept) std.sort.pdq(daemon.OperatorOwner, self.owner_scratch[0..count], {}, ownerLess);
+            return count;
         }
 
         // Holds: Owners are published only if the manager's cached epoch still equals the store's after the read; otherwise StaleEffect.
@@ -194,10 +208,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (state.epoch != expected_epoch) self.owner_rebuild = null;
             }
             if (self.owner_rebuild == null and reread) {
-                self.owner_rebuild = .{ .epoch = expected_epoch };
-                self.mutex.lockUncancelable(shared.runtime.io());
-                self.owner_publication_pending = true;
-                self.mutex.unlock(shared.runtime.io());
+                if (try changedOwners(self, manager, expected_epoch, now)) |updated| {
+                    count = updated;
+                } else {
+                    self.owner_rebuild = .{ .epoch = expected_epoch };
+                    self.mutex.lockUncancelable(shared.runtime.io());
+                    self.owner_publication_pending = true;
+                    self.mutex.unlock(shared.runtime.io());
+                }
             } else if (self.owner_rebuild == null) for (self.owner_active[0..self.owner_count]) |owner| if (owner.lease.live(now)) {
                 self.owner_scratch[count] = owner;
                 count += 1;
@@ -228,7 +246,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (expected_epoch != self.store.effect_publication_epoch or manager.cached_epoch == null or manager.cached_epoch.? != expected_epoch) return error.StaleEffect;
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            publishOwnerRanges(self, count);
+            for (self.jails) |*jail| jail.owner_range = daemon.OperatorOwner.jailRange(self.owner_scratch[0..count], jail.name);
             @memcpy(self.owner_active[0..count], self.owner_scratch[0..count]);
             @memcpy(self.owner_confirmed[0..count], self.owner_scratch_confirmed[0..count]);
             self.owner_count = count;
@@ -242,7 +260,6 @@ pub fn Methods(comptime Coordinator: type) type {
             const cause: ?anyerror = switch (source) {
                 .file => |value| value.repairSnapshot().last_cause orelse value.blocked_cause,
                 .journal => |value| value.repairSnapshot().last_cause orelse value.blockedCause(),
-                .internal => null,
             };
             const healthy = source.healthy();
             const missing = source == .file and source.file.awaitingPath();
@@ -350,7 +367,6 @@ pub fn Methods(comptime Coordinator: type) type {
             const snapshot = switch (jail.session.?) {
                 .file => |session| session.repairSnapshot(),
                 .journal => |session| session.repairSnapshot(),
-                .internal => return,
             };
             std.log.warn(
                 "native: jail={f} source={s} paused at startup: {s}" ++ tail_unrepairable,
@@ -388,7 +404,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (snapshot.phase == .intervention) signature.causes[max_sources_per_jail] = snapshot.last_cause orelse error.SourceInterventionRequired;
                     signature.journal_has_rejections = session.oversizedRejections() != 0;
                 },
-                .internal => {},
             }
             return signature;
         }
@@ -403,7 +418,7 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn refreshSourceStatus(self: *Coordinator, jail: *Jail) !void {
             const source = jail.session orelse return;
             var signature = sourceSignature(source);
-            if (!jail.healthy and source != .internal and std.mem.allEqual(?anyerror, &signature.causes, null)) signature.stuck = jail.source_error;
+            if (!jail.healthy and std.mem.allEqual(?anyerror, &signature.causes, null)) signature.stuck = jail.source_error;
             if (sameSignature(jail.source_signature, signature)) return refreshSourceProgress(self, jail, source);
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
@@ -437,7 +452,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 .journal => |session| for (jail.source_status) |*entry| {
                     entry.oversized_rejections = session.oversizedRejections();
                 },
-                .internal => {},
             }
         }
 
@@ -561,7 +575,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     entry.oversized_rejections = rejected;
                     try list.append(arena, entry);
                 },
-                .internal => {},
             }
             std.sort.pdq(SourceStatus, list.items, {}, sourceStatusLess);
             return list.toOwnedSlice(arena);

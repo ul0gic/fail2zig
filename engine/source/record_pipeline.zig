@@ -36,13 +36,18 @@ pub const Prepared = struct {
     native_retry: ?@import("../detect/retry.zig").Admission = null,
     retry_suspended: bool = false,
     retry_evidence: @import("../detect/retry.zig").Evidence = .{},
-    intent: ?[]const u8 = null,
-    shared_state: ?durable.SharedState = null,
     consumers: ?@import("../detect/consumer.zig").Batch = null,
     consumer_manifest: ?@import("../detect/consumer.zig").Manifest = null,
     context: ?*anyopaque,
     publish: *const fn (?*anyopaque) void,
     release: *const fn (?*anyopaque) void,
+
+    fn malformedBody(self: *const Prepared) bool {
+        if (self.native_detection) |value| return value.kind == .malformed_body;
+        const values = self.native_detections orelse return false;
+        // Why: A malformed body is the detector's fallback when it produced no other outcome for the record.
+        return values.len == 1 and values[0].kind == .malformed_body;
+    }
 };
 pub const Restored = struct {
     context: ?*anyopaque,
@@ -67,6 +72,7 @@ pub const Pipeline = struct {
     candidate_receipt: ?CandidateReceipt = null,
     // Does:  Detection decisions this pipeline's commits made durable: bans placed and log-only records.
     decisions: u64 = 0,
+    unreported_malformed: u64 = 0,
 
     pub fn admit(self: *Pipeline) !void {
         try self.admitClock(false);
@@ -235,8 +241,9 @@ pub const Pipeline = struct {
             return failure;
         };
         var staged: usize = 0;
+        var malformed: u64 = 0;
         const refusal: ?anyerror = for (batch) |record| {
-            self.stageInFrame(&frame, record) catch |cause| break cause;
+            self.stageInFrame(&frame, record, &malformed) catch |cause| break cause;
             staged += 1;
         } else null;
         if (staged == 0) {
@@ -251,13 +258,14 @@ pub const Pipeline = struct {
         }
         const decided = self.store.ban_counts.decided;
         self.store.commitBatch(&frame) catch |failure| return self.frameFailed(failure);
+        self.unreported_malformed +|= malformed;
         self.decisions +|= self.store.ban_counts.decided -| decided;
         acknowledged.* += staged;
         if (self.gate) |gate| for (0..frame.records) |_| gate.committed();
         if (refusal) |cause| if (cause != error.RetryInFreshTransaction) return cause;
     }
 
-    fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, record: records.Record) !void {
+    fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, record: records.Record, malformed: *u64) !void {
         if (try self.alreadyAdmitted(record)) return;
         self.store.openBatchRecord(frame) catch |failure| {
             self.failed(failure);
@@ -291,7 +299,7 @@ pub const Pipeline = struct {
         defer prepared.release(prepared.context);
         try self.admitClock(true);
         const result = self.store.closeBatchRecord(frame, self.storeRecord(record, prepared, receipt)) catch |err| {
-            if (err == error.StaleCheckpoint or err == error.StaleSharedCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
+            if (err == error.StaleCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
             self.failed(err);
             return err;
         };
@@ -302,6 +310,7 @@ pub const Pipeline = struct {
         }
         self.candidate_receipt = null;
         self.revision += 1;
+        malformed.* += @intFromBool(prepared.malformedBody());
         prepared.publish(prepared.context);
     }
 
@@ -338,7 +347,7 @@ pub const Pipeline = struct {
         try self.admit();
         const decided = self.store.ban_counts.decided;
         const result = self.store.commitRecord(self.storeRecord(record, prepared, receipt)) catch |err| {
-            if (err == error.StaleCheckpoint or err == error.StaleSharedCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
+            if (err == error.StaleCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
             self.failed(err);
             return err;
         };
@@ -349,6 +358,7 @@ pub const Pipeline = struct {
             return error.ConcurrentWriter;
         }
         self.revision += 1;
+        self.unreported_malformed +|= @intFromBool(prepared.malformedBody());
         prepared.publish(prepared.context);
         if (self.gate) |gate| gate.committed();
     }
@@ -375,8 +385,6 @@ pub const Pipeline = struct {
             .expected_revision = self.revision,
             .disposition = prepared.disposition,
             .checkpoint = prepared.checkpoint,
-            .action_intent = prepared.intent,
-            .shared_state = prepared.shared_state,
             .consumers = prepared.consumers,
             .consumer_manifest = prepared.consumer_manifest,
         };

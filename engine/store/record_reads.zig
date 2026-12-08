@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Reads ban records for the queries: history and standing pages, lookups, the export, activity windows, offenders and candidates.
-// Holds: A page reads at most examine_rows rows in one read transaction, and every row it returns is decoded and validated first.
+// Holds: A page and all shown with it come from one read transaction of at most examine_rows rows, each decoded and validated first.
 
 const std = @import("std");
 const store = @import("store.zig");
@@ -54,6 +54,10 @@ pub const Record = struct {
     seq: ?i64,
     // Does:  The set of a standing record; null for any other.
     set: ?SetState = null,
+    // Does:  A committed list edition's content_sets mask, bit set id less one per set it has entries in; null on any other record.
+    content_sets: ?u4,
+    // Does:  The matched text, read only for a detailed history page; null when none is kept or the policy hides it.
+    match: ?[]const u8 = null,
 };
 
 // Does:  A history page: the records read and the seq the next page reads below, null when none is left.
@@ -62,13 +66,13 @@ pub const HistoryPage = struct { count: usize, next: ?i64 };
 // Does:  Where an export stands: the part, the numbers its first read fixed, seq1 once the open scan ended, and the next row.
 // Holds: pos is the next seq to return in parts 1 and 3, a seq that existed when the cursor was made, and the last id read in part 2.
 pub const ExportCursor = struct { part: u8, seq0: i64, id0: i64, seq1: i64 = 0, pos: i64 };
-pub const ExportPage = struct { count: usize, next: ?ExportCursor, incomplete: bool };
+pub const ExportPage = struct { count: usize, next: ?ExportCursor, incomplete: bool, records_since_us: ?i64 };
 
 pub const Window = struct { seconds: i64, placed: i64, covered_s: i64 };
 pub const activity_windows = [_]i64{ 3_600, 86_400, 604_800, 2_592_000 };
 pub const Activity = struct { windows: [activity_windows.len]Window, records_since_us: ?i64 };
 
-pub const UnbanCounts = struct { released: usize = 0, remaining: usize = 0 };
+pub const UnbanCounts = struct { released: usize = 0, remaining: usize = 0, total: u64 = 0 };
 
 pub const RepeatList = enum { offenders, candidates };
 pub const RepeatCause = enum { strike_three, ceiling, unavailable };
@@ -95,25 +99,37 @@ pub const StandingPage = struct { count: usize, next: ?i64 };
 
 const record_columns = "r.seq,r.id,r.scope,r.origin,r.strike,r.flags,r.entries,r.uid,r.digest,r.placed_us,r.confirm_ms,r.term_s,r.cut_s,r.promoted_s,r.end_s,r.release_s,r.end_reason,c.kind,c.name";
 const record_placer = 17;
-const placement_columns = "p.id,p.state,p.origin,p.scope,p.strike,p.flags,p.entries,p.uid,p.digest,p.placed_us,p.deadline_us,p.cut_from_us,p.confirmed_us,p.promoted_us,c.kind,c.name,p.ended_us,p.end_reason";
+const placement_columns = "p.id,p.state,p.origin,p.scope,p.strike,p.flags,p.entries,p.uid,p.digest,p.placed_us,p.deadline_us,p.cut_from_us,p.confirmed_us,p.promoted_us,c.kind,c.name,p.ended_us,p.end_reason,p.content_sets";
 const placement_placer = 14;
+const record_match = 19;
+// Why: Text shows only while the current policy keeps some for the record's jail, so a limit reloaded to zero hides it at once.
+const visible_match = "(SELECT max_matches FROM retention_policy WHERE id=1)>0 " ++
+    "AND NOT EXISTS(SELECT 1 FROM history_jail_limits l WHERE l.jail=c.name AND l.max_matches=0)";
+const match_join = " LEFT JOIN cause_detail d ON d.id=r.id AND " ++ visible_match;
+const history_selects = [2][2][:0]const u8{
+    .{ historySelect(false, false), historySelect(false, true) },
+    .{ historySelect(true, false), historySelect(true, true) },
+};
+
+// Does:  Builds the history select, by address or over every record, joining the matched text when details are asked.
+fn historySelect(comptime by_host: bool, comptime details: bool) [:0]const u8 {
+    // Why: record_scope leaves out log-only records, so a read by address uses it only with the same condition.
+    return "SELECT " ++ record_columns ++ (if (details) ",d.match" else "") ++ " FROM record r" ++ (if (by_host) " INDEXED BY record_scope" else "") ++
+        " LEFT JOIN placer c ON c.id=r.placer" ++ (if (details) match_join else "") ++
+        (if (by_host) " WHERE r.scope=?1 AND r.end_reason<>11 AND r.seq<?2" else " WHERE r.seq<?2") ++ " ORDER BY r.seq DESC LIMIT ?3;";
+}
 
 pub fn Methods(comptime Store: type) type {
     return struct {
         const Evidence = standing_evidence.Methods(Store);
 
-        // Does:  Reads closed records newest first below the cursor's seq, keeping those of a host or a jail when one is given.
-        pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, out: []Record) Error!HistoryPage {
+        // Does:  Reads closed records newest first below the cursor's seq, of a host or a jail when given, the text copied into details.
+        pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, details: ?std.mem.Allocator, out: []Record) Error!HistoryPage {
             if (out.len == 0) return error.InvalidEffect;
             try self.beginRead();
             errdefer self.rollback();
             const page: HistoryPage = page: {
-                // Why: record_scope leaves out log-only records, so a read by address uses it only with the same condition.
-                var row = try self.statement(if (host != null)
-                    "SELECT " ++ record_columns ++ " FROM record r INDEXED BY record_scope LEFT JOIN placer c ON c.id=r.placer " ++
-                        "WHERE r.scope=?1 AND r.end_reason<>11 AND r.seq<?2 ORDER BY r.seq DESC LIMIT ?3;"
-                else
-                    "SELECT " ++ record_columns ++ " FROM record r LEFT JOIN placer c ON c.id=r.placer WHERE r.seq<?2 ORDER BY r.seq DESC LIMIT ?3;");
+                var row = try self.statement(history_selects[@intFromBool(host != null)][@intFromBool(details != null)]);
                 defer row.deinit();
                 var encoded: [18]u8 = undefined;
                 if (host) |scope| try row.blob(1, scope.encode(&encoded));
@@ -128,6 +144,11 @@ pub fn Methods(comptime Store: type) type {
                     last = try row.signed(0);
                     if (jail) |name| if (!try placedByJail(&row, record_placer, name)) continue;
                     out[count] = try decodeRecord(&row);
+                    if (details) |allocator| {
+                        const text = try row.boundedBytes(record_match, max_match_bytes);
+                        // Why: The writer never stores empty text, so an empty column is the join's null: none kept or hidden.
+                        if (text.len != 0) out[count].match = try allocator.dupe(u8, text);
+                    }
                     count += 1;
                 }
                 break :page .{ .count = count, .next = if (examined == limits.examine_rows) last else null };
@@ -142,6 +163,7 @@ pub fn Methods(comptime Store: type) type {
             if (out.len == 0 or since_us > until_us) return error.InvalidEffect;
             try self.beginRead();
             errdefer self.rollback();
+            const records_since_us = try recordsSince(self);
             var next = cursor orelse first: {
                 const seq0 = try sequenceOf(self, "record");
                 break :first ExportCursor{ .part = 1, .seq0 = seq0, .id0 = try sequenceOf(self, "placement"), .pos = try firstSeqFrom(self, since_us, seq0) };
@@ -160,15 +182,15 @@ pub fn Methods(comptime Store: type) type {
                     var first = resumed and count == 0 and examined == 0;
                     while (true) {
                         if (!try row.row()) {
-                            if (first and next.pos <= bound) break :page .{ .count = count, .next = null, .incomplete = true };
+                            if (first and next.pos <= bound) break :page .{ .count = count, .next = null, .incomplete = true, .records_since_us = records_since_us };
                             break;
                         }
                         const seq = try row.signed(0);
                         // Why: The cursor names a row that existed; a read that starts past it lost rows to retention in between.
-                        if (first and seq != next.pos) break :page .{ .count = count, .next = null, .incomplete = true };
+                        if (first and seq != next.pos) break :page .{ .count = count, .next = null, .incomplete = true, .records_since_us = records_since_us };
                         first = false;
                         next.pos = seq;
-                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next, .incomplete = false };
+                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next, .incomplete = false, .records_since_us = records_since_us };
                         examined += 1;
                         const record = try decodeRecord(&row);
                         const ended_us = record.ended_us orelse return error.InvalidEffect;
@@ -180,7 +202,7 @@ pub fn Methods(comptime Store: type) type {
                         out[count] = record;
                         count += 1;
                     }
-                    if (next.part == 3) break :page .{ .count = count, .next = null, .incomplete = false };
+                    if (next.part == 3) break :page .{ .count = count, .next = null, .incomplete = false, .records_since_us = records_since_us };
                     next = .{ .part = 2, .seq0 = next.seq0, .id0 = next.id0, .pos = 0 };
                 },
                 2 => {
@@ -191,7 +213,7 @@ pub fn Methods(comptime Store: type) type {
                     try row.int(2, next.id0);
                     try row.int(3, @intCast(limits.examine_rows - examined + 1));
                     while (try row.row()) {
-                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next, .incomplete = false };
+                        if (count == out.len or examined == limits.examine_rows) break :page .{ .count = count, .next = next, .incomplete = false, .records_since_us = records_since_us };
                         examined += 1;
                         next.pos = try row.signed(0);
                         const record = try decodePlacement(&row) orelse continue;
@@ -204,7 +226,7 @@ pub fn Methods(comptime Store: type) type {
                     if (seq1 > next.seq0) {
                         const head = try self.integer("SELECT coalesce(min(seq),0) FROM record;");
                         // Why: seq grows by one per record, so a head past seq0+1 means records part 3 needs left before it read them.
-                        if (head == 0 or head > next.seq0 + 1) break :page .{ .count = count, .next = null, .incomplete = true };
+                        if (head == 0 or head > next.seq0 + 1) break :page .{ .count = count, .next = null, .incomplete = true, .records_since_us = records_since_us };
                     }
                 },
                 else => return error.InvalidEffect,
@@ -226,7 +248,7 @@ pub fn Methods(comptime Store: type) type {
             return try withSet(record, &sets);
         }
 
-        // Does:  Reads what an unban or a release at the instant retired on exactly the target, and up to remaining.len live covers of it.
+        // Does:  Reads what an unban or release at the instant retired on the target, and its live covers: all counted, remaining.len kept.
         pub fn unbanRecords(self: *Store, target: Scope, reason: placement.EndReason, ended_us: i64, released: []Record, remaining: []Record) Error!UnbanCounts {
             var encoded: [18]u8 = undefined;
             try self.beginRead();
@@ -247,20 +269,15 @@ pub fn Methods(comptime Store: type) type {
             }
             {
                 const sets = try Evidence.readStandingEvidence(self);
-                var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
-                    "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2)) ORDER BY p.id LIMIT ?3;");
-                defer row.deinit();
-                var prefix = target.prefix;
-                while (counts.remaining < remaining.len) : (prefix -= 1) {
-                    try row.blob(1, target.containing(prefix).encode(&encoded));
-                    try row.int(2, ended_us);
-                    try row.int(3, @intCast(remaining.len - counts.remaining));
-                    while (try row.row()) {
-                        remaining[counts.remaining] = try withSet(try decodePlacement(&row) orelse return error.InvalidEffect, &sets);
-                        counts.remaining += 1;
-                    }
-                    try row.reset();
-                    if (prefix == 0) break;
+                var walk = try coverWalk(self, target, ended_us);
+                defer walk.row.deinit();
+                while (try walk.next()) |cover| {
+                    counts.total += 1;
+                    if (counts.remaining == remaining.len) continue;
+                    var record = cover.record;
+                    record.scope = cover.entry;
+                    remaining[counts.remaining] = try withSet(record, &sets);
+                    counts.remaining += 1;
                 }
             }
             try self.commitTransaction();
@@ -268,61 +285,36 @@ pub fn Methods(comptime Store: type) type {
         }
 
         // Does:  Reads what covers a host: in-force placements before live active ones, newest first in each, with the host's strike.
-        // Holds: One membership probe per prefix length and no walk; every cover is counted and the first out.len in that order kept.
+        // Holds: One membership probe per prefix length; each placement covering it counts once and the first out.len in that order kept.
         pub fn lookup(self: *Store, host: Scope, now_us: i64, out: []Record) Error!Lookup {
             if (out.len == 0) return error.InvalidEffect;
             try self.beginRead();
             errdefer self.rollback();
             const sets = try Evidence.readStandingEvidence(self);
-            var result = Lookup{ .state = .not_banned, .strike = try self.strikeCount(host, now_us), .window_ends_us = null, .count = 0, .total = 0 };
+            const strike = try self.strikeCount(host, now_us);
+            // Why: The count resets a window after the record that carries it ended; a strike an open placement carries has no reset yet.
+            const window_ends_us = if (strike.ended_us) |ended_us| std.math.add(i64, ended_us, limits.strike_window_s * us_per_s) catch return error.InvalidEffect else null;
+            var result = Lookup{ .state = .not_banned, .strike = strike.count, .window_ends_us = window_ends_us, .count = 0, .total = 0 };
             {
-                var row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
-                    "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2));");
-                defer row.deinit();
-                var encoded: [18]u8 = undefined;
-                var prefix = host.prefix;
-                while (true) : (prefix -= 1) {
-                    const scope = host.containing(prefix);
-                    try row.blob(1, scope.encode(&encoded));
-                    try row.int(2, now_us);
-                    while (try row.row()) {
-                        var record = try decodePlacement(&row) orelse return error.InvalidEffect;
-                        // Why: A lookup names the entry that covers the address, which for a list edition is one of its members.
-                        record.scope = scope;
-                        result.total += 1;
-                        if (record.state == .standing) result.state = .standing else if (result.state == .not_banned) result.state = .active;
-                        keepCover(out, &result.count, try withSet(record, &sets));
-                    }
-                    try row.reset();
-                    if (prefix == 0) break;
+                var walk = try coverWalk(self, host, now_us);
+                defer walk.row.deinit();
+                while (try walk.next()) |cover| {
+                    var record = cover.record;
+                    // Why: A lookup names the entry that covers the address, which for a list edition is one of its members.
+                    record.scope = cover.entry;
+                    result.total += 1;
+                    if (record.state == .standing) result.state = .standing else if (result.state == .not_banned) result.state = .active;
+                    keepCover(out, &result.count, try withSet(record, &sets));
                 }
             }
-            result.window_ends_us = try strikeWindowEnd(self, host, result.strike);
             try self.commitTransaction();
             return result;
         }
 
-        // Does:  When the host's strike count resets: its latest strike record's end plus the window; null while a detection ban holds it.
-        fn strikeWindowEnd(self: *Store, host: Scope, strike: u8) Error!?i64 {
-            if (strike == 0) return null;
-            var encoded: [18]u8 = undefined;
-            const key = host.encode(&encoded);
-            {
-                var row = try self.statement("SELECT EXISTS(SELECT 1 FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND p.origin=1);");
-                defer row.deinit();
-                try row.blob(1, key);
-                if (!try row.row()) return error.DatabaseFailure;
-                const live = try row.signed(0) != 0;
-                try row.done();
-                if (live) return null;
-            }
-            var row = try self.statement("SELECT placed_us,end_s FROM record WHERE scope=?1 AND end_reason<>11 AND strike>0 ORDER BY seq DESC LIMIT 1;");
-            defer row.deinit();
-            try row.blob(1, key);
-            if (!try row.row()) return error.InvalidEffect;
-            const ended_us = try offset(try row.signed(0), try row.signed(1), us_per_s) orelse return error.InvalidEffect;
-            try row.done();
-            return std.math.add(i64, ended_us, limits.strike_window_s * us_per_s) catch error.InvalidEffect;
+        fn coverWalk(self: *Store, target: Scope, now_us: i64) Error!CoverWalk {
+            const row = try self.statement("SELECT " ++ placement_columns ++ " FROM membership m JOIN placement p ON p.id=m.placement LEFT JOIN placer c ON c.id=p.placer " ++
+                "WHERE m.scope=?1 AND (p.state IN (2,3) OR (p.state=1 AND p.deadline_us>?2)) ORDER BY p.id;");
+            return .{ .row = row, .target = target, .now_us = now_us, .prefix = target.prefix };
         }
 
         // Does:  Reads standing placements by id after the cursor: single entries of the origin, or with origin list the editions in force.
@@ -362,7 +354,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Returns the matched text kept for a placement id, copied into the allocator; null when none is kept.
         pub fn recordMatch(self: *Store, allocator: std.mem.Allocator, id: i64) !?[]u8 {
-            var row = try self.statement("SELECT match FROM cause_detail WHERE id=?1;");
+            var row = try self.statement("SELECT d.match FROM cause_detail d JOIN placer c ON c.id=d.placer WHERE d.id=?1 AND " ++ visible_match ++ ";");
             defer row.deinit();
             try row.int(1, id);
             if (!try row.row()) return null;
@@ -511,18 +503,18 @@ pub fn Methods(comptime Store: type) type {
     };
 }
 
-// Does:  Gives a standing record its set: its entry's host or range set, or for a list edition all four content sets together.
+// Does:  Gives a standing record its set: its entry's host or range set, or for a list edition the content sets it has entries in.
 fn withSet(record: Record, sets: *const ContentSets) Error!Record {
     if (record.state != .standing) return record;
     var shown = record;
     if (record.origin == .list) {
-        // Why: The rows hold no account of which sets an edition has entries in, so a list is confirmed only when all four are.
+        const mask = record.content_sets orelse return error.InvalidEffect;
         var oldest: ?i64 = null;
         var confirmed = true;
-        for (sets[0..4]) |item| if (item.confirmed_us) |at| {
-            oldest = if (oldest) |prior| @min(prior, at) else at;
-        } else {
-            confirmed = false;
+        for (sets[0..4], 0..) |item, index| if ((mask >> @intCast(index)) & 1 != 0) {
+            if (item.confirmed_us) |at| {
+                oldest = if (oldest) |prior| @min(prior, at) else at;
+            } else confirmed = false;
         };
         shown.set = .{ .name = null, .confirmed = confirmed, .confirmed_us = if (confirmed) oldest else null };
         return shown;
@@ -538,6 +530,49 @@ fn withSet(record: Record, sets: *const ContentSets) Error!Record {
     shown.set = .{ .name = name, .confirmed = at != null, .confirmed_us = at };
     return shown;
 }
+
+// Does:  Walks the live placements covering a target, most specific prefix first, each once with the entry it covers through.
+// Holds: A list edition met at several prefixes is yielded once, at the most specific of its members, which the walk meets first.
+const CoverWalk = struct {
+    row: store.Stmt,
+    target: Scope,
+    now_us: i64,
+    // Does:  The prefix length probed next; null once the probe at length 0 is bound.
+    prefix: ?u8,
+    // Does:  The entry bound to the statement while its rows are read; null between probes.
+    entry: ?Scope = null,
+    encoded: [18]u8 = undefined,
+    lists: [limits.list_limit + 1]i64 = undefined,
+    list_count: usize = 0,
+
+    fn next(walk: *CoverWalk) Error!?struct { record: Record, entry: Scope } {
+        while (true) {
+            const entry = walk.entry orelse bind: {
+                const prefix = walk.prefix orelse return null;
+                walk.prefix = if (prefix == 0) null else prefix - 1;
+                const probe = walk.target.containing(prefix);
+                try walk.row.blob(1, probe.encode(&walk.encoded));
+                try walk.row.int(2, walk.now_us);
+                walk.entry = probe;
+                break :bind probe;
+            };
+            if (!try walk.row.row()) {
+                try walk.row.reset();
+                walk.entry = null;
+                continue;
+            }
+            const record = try decodePlacement(&walk.row) orelse return error.InvalidEffect;
+            if (record.origin == .list) {
+                if (std.mem.indexOfScalar(i64, walk.lists[0..walk.list_count], record.id) != null) continue;
+                // Why: At most list_limit editions are in force and one more is switching in, so another is a state no writer makes.
+                if (walk.list_count == walk.lists.len) return error.InvalidEffect;
+                walk.lists[walk.list_count] = record.id;
+                walk.list_count += 1;
+            }
+            return .{ .record = record, .entry = entry };
+        }
+    }
+};
 
 // Does:  Keeps a cover in the lookup's order, standing before active and newest first, dropping the last kept when out is full.
 fn keepCover(out: []Record, count: *usize, record: Record) void {
@@ -630,6 +665,7 @@ fn decodeRecord(row: *store.Stmt) Error!Record {
         .removed_us = try offset(placed_us, try row.optionalSigned(15), us_per_s),
         .end = end,
         .seq = try row.signed(0),
+        .content_sets = null,
     };
 }
 
@@ -648,6 +684,9 @@ fn decodePlacement(row: *store.Stmt) Error!?Record {
     if (placed_us < 0) return error.InvalidEffect;
     const confirmed_us = try row.optionalSigned(12);
     const kind, const name = try decodePlacer(row, placement_placer);
+    const content_sets: ?u4 = if (try row.optionalSigned(18)) |raw| std.math.cast(u4, raw) orelse return error.InvalidEffect else null;
+    if (content_sets != null and origin != .list) return error.InvalidEffect;
+    if (origin == .list and shown == .standing and (content_sets orelse 0) == 0) return error.InvalidEffect;
     return .{
         .id = try row.signed(0),
         .state = shown,
@@ -675,5 +714,6 @@ fn decodePlacement(row: *store.Stmt) Error!?Record {
         .removed_us = null,
         .end = if (state == .retiring) try decodeEnum(placement.EndReason, try row.signed(17)) else null,
         .seq = null,
+        .content_sets = content_sets,
     };
 }

@@ -217,7 +217,8 @@ pub const Parser = struct {
         // Why: A jail fed by the daemon's own ban history counts repeat offenders, which the strike system now does, so it never starts.
         var kept: usize = 0;
         for (self.jails.items) |j| {
-            if (j.source == .internal) {
+            // Why: The daemon reads an explicit auto as the [defaults] source, so auto under an internal default is that history too.
+            if (j.source == .internal or (j.source == .auto and self.defaults.source == .internal)) {
                 try self.ignored.append(.{ .section = TOP_JAILS, .key = j.name, .note = "repeat offenders are handled by the strike system" });
                 continue;
             }

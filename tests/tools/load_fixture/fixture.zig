@@ -17,7 +17,6 @@ const usage =
 ;
 const second_us: i64 = 1_000_000;
 // Why: Active fixture addresses fill 198.19.0.0/16, one address per ban.
-const active_addresses = 1 << 16;
 const batch_records = durable.Store.attribution_batch;
 
 const SyncMode = enum { full, off };
@@ -45,7 +44,7 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
             sync_off = (std.meta.stringToEnum(SyncMode, value) orelse return error.InvalidOption) == .off;
         } else return error.InvalidOption;
     }
-    if (count == 0 or count > active_addresses) return error.InvalidOption;
+    if (count == 0 or count > engine.core.ban_limits.active_cap) return error.InvalidOption;
     _ = std.c.umask(0o077);
     const io = shared.runtime.io();
     try std.Io.Dir.cwd().createDirPath(io, dir);
@@ -166,7 +165,7 @@ const match_text: [durable.ban_records.max_match_bytes]u8 = @splat('m');
 
 // Does:  Writes closed strike-1 records ending step_ms apart from age ago, each with match bytes of matched text, through the store.
 // Holds: Each record's address is distinct and its end is past; fill=1 stops once a record frame would be refused at the capacity line.
-fn runRecords(allocator: std.mem.Allocator, dir: []const u8, arguments: []const []const u8) !u8 {
+fn runRecords(allocator: std.mem.Allocator, dir: []const u8, arguments: []const []const u8, stderr: *std.Io.Writer) !u8 {
     var count: u64 = 0;
     var fill = false;
     var age_s: u64 = 0;
@@ -236,7 +235,10 @@ fn runRecords(allocator: std.mem.Allocator, dir: []const u8, arguments: []const 
         if (fill and try db.intakeHeld(budget.record_pages)) break;
         const batch: usize = @intCast(@min(items.len, limit - written));
         const last_end = first_end + @as(i64, @intCast(written + batch - 1)) * step_us;
-        if (last_end >= now) return error.FixtureCapacityNotReached;
+        if (last_end >= now) {
+            try stderr.print("records: wrote {d} records. The next batch reaches the present. Increase age or reduce step_ms.\n", .{written});
+            return 1;
+        }
         try db.beginWrite();
         for (items[0..batch], 0..) |*item, offset| {
             const end = first_end + @as(i64, @intCast(written + offset)) * step_us;
@@ -251,7 +253,10 @@ fn runRecords(allocator: std.mem.Allocator, dir: []const u8, arguments: []const 
         if (try db.closeExpired(items[0..batch], last_end) != batch) return error.FixtureUnexpectedValue;
         written += batch;
     }
-    if (fill and !try db.intakeHeld(budget.record_pages)) return error.FixtureCapacityNotReached;
+    if (fill and !try db.intakeHeld(budget.record_pages)) {
+        try stderr.print("records: wrote all {d} distinct addresses before reaching capacity. Increase match bytes.\n", .{written});
+        return 1;
+    }
 
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -468,7 +473,7 @@ fn recordScope(index: u64) durable.ban_records.Scope {
 
 // Holds: A ban is placed at strike 1 only after the store reads the address's strike as 0, so the fixture never writes a ladder it skipped.
 fn placeFirstStrike(db: *durable.Store, placer: i64, scope: durable.ban_records.Scope, deadline: i64, now: i64) !void {
-    if (try db.strikeCount(scope, now) != 0) return error.FixtureUnexpectedValue;
+    if ((try db.strikeCount(scope, now)).count != 0) return error.FixtureUnexpectedValue;
     _ = try db.placeActive(.{ .origin = .detection, .placer = placer, .scope = scope, .strike = 1, .deadline_us = deadline }, now);
 }
 
@@ -506,7 +511,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stderr = &stderr_writer.interface;
     if (argv.len >= 3) {
         if (std.mem.eql(u8, argv[1], "active")) return runActive(allocator, argv[2], argv[3..]);
-        if (std.mem.eql(u8, argv[1], "records")) return runRecords(allocator, argv[2], argv[3..]);
+        if (std.mem.eql(u8, argv[1], "records")) return runRecords(allocator, argv[2], argv[3..], stderr);
         if (std.mem.eql(u8, argv[1], "standing")) return runStanding(allocator, argv[2], argv[3..]);
     }
     try stderr.writeAll(usage);

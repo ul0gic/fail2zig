@@ -720,10 +720,9 @@ pub fn Methods(comptime Store: type) type {
                 retired += page.retired;
                 after = page.after;
                 if (page.done) {
-                    var row = try self.statement("UPDATE placer SET retired_us=?2 WHERE id=?1 AND retired_us IS NULL;");
+                    var row = try self.statement("UPDATE placer SET retired_seq=(SELECT coalesce(max(seq),0) FROM record) WHERE id=?1 AND retired_seq IS NULL;");
                     defer row.deinit();
                     try row.int(1, placer);
-                    try row.int(2, now_us);
                     try row.done();
                 }
                 try self.commitTransaction();

@@ -12,6 +12,7 @@ const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const ban_scope = @import("../ban/scope.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
+const standing_ignore = @import("../runtime/standing_ignore.zig");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const custom_ignore = @import("../detect/ignore.zig");
@@ -41,7 +42,6 @@ pub fn Methods(comptime Coordinator: type) type {
             return switch (jail.plan) {
                 .file => |plan| plan.ignore_cell,
                 .journal => |plan| plan.ignore_cell,
-                .internal => null,
             };
         }
 
@@ -265,25 +265,21 @@ pub fn Methods(comptime Coordinator: type) type {
             return publishGlobalIgnoreTo(self, self.effects orelse return, now_us);
         }
 
-        // Does:  Hands every jail's effective ignore list, or the [defaults] list when no jail holds one, to the manager's global list.
+        // Does:  Supplies each configured jail's effective addresses to the global intersection.
         // Holds: The global list is replaced under the mutex, so globalIgnored never reads one being freed.
         pub fn publishGlobalIgnoreTo(self: *Coordinator, manager: *effect_runtime.Manager, now_us: i64) !void {
-            var lists: [daemon.max_jails][]const ignore_set.Item = undefined;
+            var lists: [daemon.max_jails]standing_ignore.JailList = undefined;
             var count: usize = 0;
             for (self.jails) |*jail| {
                 if (jail.retiring) continue;
-                const cell = ignoreCell(jail) orelse continue;
-                lists[count] = cell.*.entries;
+                if (ignoreCell(jail)) |cell| {
+                    lists[count] = .{ .builtin = cell.*.entries };
+                } else {
+                    const assets = jail.custom_plan orelse return error.ConsumerRuntimeNotReady;
+                    const snapshot = if (jail.consumer) |consumer| consumer.ignores.live else assets.initial_ignore;
+                    lists[count] = .{ .custom = .{ .entries = snapshot.entries, .host = assets.host_addresses } };
+                }
                 count += 1;
-            }
-            var defaults: ?*ignore_set.EffectiveIgnore = null;
-            defer if (defaults) |list| list.deinit(self.allocator);
-            if (count == 0) {
-                const cfg = self.live_cfg;
-                const own: []const shared.IpAddress = if (cfg.defaults.ignoreself) self.selfAddressList() else &.{};
-                defaults = try ignore_set.EffectiveIgnore.build(self.allocator, cfg.defaults.ignoreip, &.{}, &.{}, own, now_us);
-                lists[0] = defaults.?.entries;
-                count = 1;
             }
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());

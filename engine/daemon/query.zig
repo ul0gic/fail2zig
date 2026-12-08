@@ -23,7 +23,6 @@ const resource = @import("../runtime/resource_budget.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
-const Jail = daemon.Jail;
 
 pub const LossJson = struct { sequence: u64, wall_us: i64, reason: []const u8, inode: u64, committed_offset: u64, observed_size: ?u64 };
 pub const SourceJson = struct {
@@ -65,7 +64,7 @@ const config_capture_bytes = query_v1.max_response_bytes + (query_v1.max_respons
 const match_capture_bytes = query_v1.max_items_per_page * retry.max_evidence_text_bytes;
 // Why: A records page holds its decoded rows in the query's arena, so the query's cost counts the largest page.
 const records_capture_bytes = query_v1.max_records_per_page * @sizeOf(durable.Store.record_reads.Record) + capture_padding;
-const scopes_capture_bytes = max_jails * 64 + (max_jails + 1) * @sizeOf(query_v1.JailScopes) + query_v1.max_items_per_page * @sizeOf(query_v1.ScopeItem) + native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
+const scopes_capture_bytes = query_v1.max_items_per_page * (64 + @sizeOf(query_v1.ScopesView.Group) + @sizeOf(query_v1.ScopeItem)) + native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
 const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
 // Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
 const scopes_page_attempts: usize = 3;
@@ -150,11 +149,9 @@ pub fn Methods(comptime Coordinator: type) type {
             return result;
         }
         fn fenceMatches(self: *const Coordinator, fence: *const CaptureFence) bool {
-            if (!std.mem.eql(
-                u8,
-                &fence.generation,
-                &self.published_generation,
-            ) or fence.epoch != self.owner_read_epoch or !std.meta.eql(fence.mark, self.published_owners_mark) or fence.health_generation != self.published_health.generation or fence.pending != self.owner_publication_pending or fence.count != self.jails.len) return false;
+            if (!std.mem.eql(u8, &fence.generation, &self.published_generation) or fence.epoch != self.owner_read_epoch or
+                !std.meta.eql(fence.mark, self.published_owners_mark) or fence.health_generation != self.published_health.generation or
+                fence.pending != self.owner_publication_pending or fence.count != self.jails.len) return false;
             for (self.jails, fence.names[0..fence.count]) |jail, name| if (!std.mem.eql(u8, jail.name, name.slice())) return false;
             return true;
         }
@@ -304,127 +301,135 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
             };
         }
-        // Holds: Every return to the mutex checks the fence first, so a page never joins rows from two publications.
+        const ScopeGroup = struct { slot: u32, name: detection.Name, owners: daemon.OwnerRange, configured: bool, enforcing: bool };
+
+        const ScopeGroups = struct {
+            slot: u32 = 0,
+            after: usize = 0,
+
+            // Does:  Visits configured jails, imports, then the remaining jail names in the sorted publication.
+            fn next(walk: *ScopeGroups, self: *Coordinator, fence: *const CaptureFence) ?ScopeGroup {
+                const slot = walk.slot;
+                walk.slot += 1;
+                if (slot < fence.count) {
+                    const jail = &self.jails[slot];
+                    const enforcing = self.jailEnforces(jail);
+                    return .{ .slot = slot, .name = fence.names[slot], .owners = if (enforcing) jail.owner_range else .{}, .configured = true, .enforcing = enforcing };
+                }
+                const owners = self.owner_active[0..self.owner_count];
+                if (slot == fence.count) {
+                    const imports = daemon.OperatorOwner.jailRange(owners, "");
+                    walk.after = imports.len;
+                    return .{ .slot = slot, .name = .{ .len = 0 }, .owners = imports, .configured = false, .enforcing = self.owner_active.len != 0 };
+                }
+                while (walk.after < owners.len) {
+                    const first = walk.after;
+                    const name = owners[first].jail;
+                    walk.after += 1;
+                    if (walk.after < owners.len and std.mem.eql(u8, owners[walk.after].jail.slice(), name.slice())) {
+                        walk.after += std.sort.partitionPoint(daemon.OperatorOwner, owners[walk.after..], name.slice(), daemon.OperatorOwner.throughJail);
+                    }
+                    if (self.findJail(name.slice()) != null) continue;
+                    return .{ .slot = slot, .name = name, .owners = .{ .start = first, .len = walk.after - first }, .configured = false, .enforcing = true };
+                }
+                return null;
+            }
+        };
+
+        // Holds: Every group is copied under the same publication fence, and every stored row comes from one read transaction.
         fn copyScopes(self: *Coordinator, memory: *CaptureMemory, query: query_v1.Query, fence: *const CaptureFence) !query_v1.ScopesView {
             const allocator = memory.fixed.allocator();
-            // Why: The group after the jails holds the imported bans, which no jail placed.
-            const jails = try allocator.alloc(query_v1.JailScopes, fence.count + 1);
-            for (jails[0..fence.count], fence.names[0..fence.count]) |*jail, name| jail.* = .{ .name = try memory.text(name.slice()), .items = &.{}, .count = 0 };
-            jails[fence.count] = .{ .name = null, .items = &.{}, .count = 0 };
-            const window = query_v1.scopesWindow(query);
-            var selected: ?usize = null;
-            if (window.jail) |name| {
-                for (fence.names[0..fence.count], 0..) |jail_name, i| if (std.mem.eql(u8, jail_name.slice(), name)) {
-                    selected = i;
-                    break;
-                };
-                if (selected == null) return .{ .jails = jails };
-            }
-            const first: usize = if (window.cursor_jail) |slot| slot else selected orelse 0;
-            if (first > fence.count or (selected != null and selected.? != first)) return .{ .jails = jails };
-            const storage = try allocator.alloc(query_v1.ScopeItem, window.limit);
-            var filled: usize = 0;
-            var now: i64 = undefined;
-            var known: bool = undefined;
-            self.mutex.lockUncancelable(shared.runtime.io());
-            if (!fenceMatches(self, fence)) {
-                self.mutex.unlock(shared.runtime.io());
-                return error.InvalidatedCursor;
-            }
-            now = self.observationWall() orelse self.start_us;
-            known = self.confirmationKnown(monotonic(self));
-            self.mutex.unlock(shared.runtime.io());
+            const cursor = if (query.cursor) |text| (try query_v1.Cursor.decode(text)).keyset else null;
+            const storage = try allocator.alloc(query_v1.ScopeItem, query.limit);
+            const groups = try allocator.alloc(query_v1.ScopesView.Group, query.limit);
             const reader = if (self.history_reader) |*value| value else return error.HistoryUnavailable;
             try beginConfigRead(reader, fence.generation);
             errdefer reader.rollback();
+            const now, const known = sample: {
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
+                break :sample .{ self.observationWall() orelse self.start_us, self.confirmationKnown(monotonic(self)) };
+            };
             var expired: [native_banip.max_banip_entries]ExpiredBan = undefined;
-            var i = first;
-            while (i <= fence.count) : (i += 1) {
-                if (selected != null and selected.? != i) break;
-                var live: usize = undefined;
+            var walk = ScopeGroups{};
+            var selected = false;
+            var resumed = false;
+            var filled: usize = 0;
+            var grouped: usize = 0;
+            var next: ?query_v1.Cursor = null;
+            while (true) {
+                var ban: ?BanCapture = null;
                 var start: usize = 0;
-                var live_fills = false;
-                var ban: BanCapture = undefined;
-                // Why: Imported bans have no configured entries, so their group reads no expired rows.
-                var configured = false;
-                {
+                var live_take: usize = 0;
+                const group = capture: {
                     self.mutex.lockUncancelable(shared.runtime.io());
                     defer self.mutex.unlock(shared.runtime.io());
                     if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
-                    if (i < fence.count) {
-                        const jail = &self.jails[i];
-                        if (self.jailEnforces(jail) and fence.pending) return error.HistoryUnavailable;
-                        live = if (self.jailEnforces(jail)) jail.owner_range.len else 0;
-                        configured = true;
-                    } else {
-                        // Why: A daemon started without a firewall backend keeps no owner view; its publication stays pending.
-                        if (self.owner_active.len != 0 and fence.pending) return error.HistoryUnavailable;
-                        live = importRange(self).len;
+                    const group = walk.next(self, fence) orelse break;
+                    if (query.jail) |jail| if (!std.mem.eql(u8, jail, group.name.slice())) continue;
+                    selected = true;
+                    if (cursor) |position| {
+                        if (query.jail != null and group.slot != position.jail) return error.InvalidatedCursor;
+                        if (group.slot < position.jail) continue;
+                        if (group.slot == position.jail) {
+                            start = self.keysetStart(group.owners, position.key.slice());
+                            resumed = true;
+                        }
                     }
-                    start = if (i == first and window.cursor_jail != null) self.keysetStart(if (i < fence.count) &self.jails[i] else null, window.cursor_key.slice(), live) else 0;
-                    // Why: With the page full, one more live row proves another page exists, so its payload is not read.
-                    if (filled == storage.len and live > start) {
-                        jails[i].count = live;
-                        break;
+                    if (group.enforcing and fence.pending) return error.HistoryUnavailable;
+                    const remaining = storage.len - filled;
+                    live_take = @min(remaining, group.owners.len -| start);
+                    for (storage[filled..][0..live_take], 0..) |*item, offset| {
+                        const index = group.owners.start + start + offset;
+                        const owner = self.owner_active[index];
+                        item.* = .{
+                            .scope = try query_v1.projectScope(owner.scope.canonical),
+                            .lease = if (owner.lease == .permanent) .permanent else .finite,
+                            .deadline_us = if (owner.lease == .finite) owner.lease.finite else null,
+                            .decision_id = owner.decision_id,
+                            .confirmed = self.owner_confirmed[index] and known and owner.lease.live(now),
+                            .ban_count = owner.ordinal,
+                            .key = query_v1.ItemKey.init(&owner.key),
+                            .origin = owner.origin,
+                            .placement_id = owner.placement_id,
+                            .strike = owner.strike,
+                            .held = if (owner.held) |held| @tagName(held) else null,
+                        };
                     }
-                    // Why: Live rows that run past the page fill it and prove another page exists, so configured bans are not read.
-                    live_fills = live > start and live - start > storage.len - filled;
-                    if (live_fills) configured = false;
-                    if (configured) ban = try self.captureBan(memory, fence.names[i].slice());
-                }
-                const expired_count = if (configured) try readExpired(reader, ban, now, &expired) else 0;
-                // Why: Expired rows hold their own values, and only the newest allocation can be returned, so this precedes any match text.
-                if (configured) allocator.free(ban.entries);
-                const total = live + expired_count;
+                    if (group.configured and group.owners.len -| start <= remaining) ban = try self.captureBan(memory, fence.names[group.slot].slice());
+                    break :capture group;
+                };
+                const expired_count = if (ban) |value| try readExpired(reader, value, now, &expired) else 0;
+                if (ban) |value| allocator.free(value.entries);
+                const total = group.owners.len + expired_count;
                 if (start > total) return error.InvalidatedCursor;
                 const take = @min(storage.len - filled, total - start);
                 const items = storage[filled..][0..take];
-                var k: usize = 0;
-                var enforcing: bool = undefined;
-                const live_take = @min(take, live -| start);
-                {
-                    self.mutex.lockUncancelable(shared.runtime.io());
-                    defer self.mutex.unlock(shared.runtime.io());
-                    if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
-                    const jail: ?*Jail = if (i < fence.count) &self.jails[i] else null;
-                    enforcing = if (jail) |value| self.jailEnforces(value) else true;
-                    if (enforcing) {
-                        const range = if (jail) |value| value.owner_range else importRange(self);
-                        for (items[0..live_take], 0..) |*item, offset| {
-                            const index = range.start + start + offset;
-                            const owner = self.owner_active[index];
-                            item.* = .{
-                                .scope = try query_v1.projectScope(owner.scope.canonical),
-                                .lease = if (owner.lease == .permanent) .permanent else .finite,
-                                .deadline_us = if (owner.lease == .finite) owner.lease.finite else null,
-                                .decision_id = owner.decision_id,
-                                .confirmed = self.owner_confirmed[index] and known and owner.lease.live(now),
-                                .ban_count = owner.ordinal,
-                                .key = query_v1.ItemKey.init(&owner.key),
-                                .origin = owner.origin,
-                                .placement_id = owner.placement_id,
-                                .strike = owner.strike,
-                                .held = if (owner.held) |held| @tagName(held) else null,
-                            };
-                        }
-                    }
-                    k = live_take;
+                for (items[live_take..], 0..) |*item, offset| {
+                    const i = start + live_take - group.owners.len + offset;
+                    item.* = try expiredScopeItem(expired[i], i);
                 }
-                if (window.details and enforcing) {
-                    for (items[0..live_take]) |*item| if (item.placement_id) |id| {
-                        item.match = try reader.recordMatch(allocator, id);
+                if (take != 0) {
+                    if (query.details) for (items[0..live_take]) |*item| {
+                        item.match = try reader.recordMatch(allocator, item.placement_id.?);
                     };
+                    groups[grouped] = .{ .jail = if (group.name.len == 0) null else try memory.text(group.name.slice()), .items = items };
+                    grouped += 1;
+                    filled += take;
                 }
-                while (k < items.len) : (k += 1) items[k] = try expiredScopeItem(expired[start + k - live], start + k - live);
-                jails[i] = .{ .name = jails[i].name, .items = items, .count = total, .offset = start };
-                filled += take;
-                if (filled == storage.len and start + take < total) break;
+                if (start + take < total) {
+                    next = .{ .keyset = .{ .jail = group.slot, .key = if (take == 0) .{} else items[take - 1].key } };
+                    break;
+                }
+                if (query.jail != null) break;
             }
+            if (query.jail != null and !selected) return error.UnknownJail;
+            if (cursor != null and !resumed) return error.InvalidatedCursor;
             try reader.commitTransaction();
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
             if (!fenceMatches(self, fence)) return error.InvalidatedCursor;
-            return .{ .jails = jails };
+            return .{ .groups = groups[0..grouped], .next = next };
         }
         // Does:  Copies a scopes page; a cursorless request whose publication moved mid-copy is recopied from a fresh fence.
         // Holds: Each attempt starts from an empty capture and a fence taken under the mutex, so a page holds one publication's rows.
@@ -451,6 +456,8 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             return queryResponseInner(self, a, query, peer_class) catch |failure| switch (failure) {
                 error.ResponseTooLarge => .{ .err = .{ .code = 413, .message = try a.dupe(u8, "response exceeds 1 MiB") } },
+                error.BadCursor => .{ .err = .{ .code = 400, .message = try a.dupe(u8, "cursor is malformed") } },
+                error.UnknownJail => .{ .err = .{ .code = 404, .message = try a.dupe(u8, "unknown jail") } },
                 error.InvalidatedCursor => .{ .err = .{ .code = 409, .message = try a.dupe(u8, query_v1.conflictMessage(query.cursor != null)) } },
                 error.HistoryUnavailable => .{ .err = .{ .code = 503, .message = try a.dupe(u8, "query source is not available") } },
                 else => return failure,
@@ -555,22 +562,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 .failure => |failure| .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
             };
         }
-        // Does:  Gives the published owners of imported bans; an import has no jail name, so they sort before every jail's range.
-        fn importRange(self: *const Coordinator) daemon.OwnerRange {
-            const Jailless = struct {
-                fn before(_: void, owner: daemon.OperatorOwner) bool {
-                    return owner.jail.len == 0;
-                }
-            };
-            return .{ .len = std.sort.partitionPoint(daemon.OperatorOwner, self.owner_active[0..self.owner_count], {}, Jailless.before) };
-        }
-        // Does:  Finds where a cursor resumes inside a jail's rows, or inside the imported bans when jail is null.
-        pub fn keysetStart(self: *const Coordinator, jail: ?*const Jail, cursor: []const u8, live: usize) usize {
-            if (expiredIndex(cursor)) |index| return live + index + 1;
-            // Why: A jail that does not enforce publishes no live rows, so its cursor resumes at the start.
-            const owners: daemon.OwnerRange = if (jail) |value| (if (self.jailEnforces(value)) value.owner_range else return 0) else importRange(self);
+        // Does:  Finds where a cursor resumes inside a group's live owners, or past them among its expired rows.
+        pub fn keysetStart(self: *const Coordinator, owners: daemon.OwnerRange, cursor: []const u8) usize {
+            if (expiredIndex(cursor)) |index| return owners.len + index + 1;
             var low: usize = 0;
-            var high = live;
+            var high = owners.len;
             while (low < high) {
                 const middle = low + (high - low) / 2;
                 const key = query_v1.ItemKey.init(&self.owner_active[owners.start + middle].key);

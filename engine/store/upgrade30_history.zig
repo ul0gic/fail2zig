@@ -112,9 +112,10 @@ pub fn historyPage(self: *Store, cursor: i64) Error!upgrade.Page {
             break :seq seq;
         };
         const details = try rows.boundedBytes(6, records.max_match_bytes);
-        if (details.len != 0) try methods.writeMatch(self, id, details);
+        if (details.len != 0) try @import("history_retention.zig").writeMatch(self, id, scope.encode(&encoded), placer_id, details);
         try owners.notePlacementHour(self, placed);
         try self.noteRecordHour(seq, confirmed);
+        if (result.resumeAfterWork(self.work_remaining)) break;
     }
     return result;
 }

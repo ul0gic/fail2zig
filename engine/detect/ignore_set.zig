@@ -6,6 +6,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const types = shared.types;
+const Cidr = @import("cidr.zig").Cidr;
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
 
 pub const max_entries_per_part: usize = 128;
@@ -19,6 +20,20 @@ pub const Item = struct {
     expires_us: ?i64 = null,
     expired: bool = false,
 };
+
+pub fn networkEntry(network: Cidr) types.IgnoreEntry {
+    var address = @as([16]u8, @splat(0));
+    return switch (network) {
+        .v4 => |value| blk: {
+            std.mem.writeInt(u32, address[0..4], value.net, .big);
+            break :blk .{ .family = .v4, .address = address, .prefix = @intCast(@popCount(value.mask)) };
+        },
+        .v6 => |value| blk: {
+            std.mem.writeInt(u128, &address, value.net, .big);
+            break :blk .{ .family = .v6, .address = address, .prefix = @intCast(@popCount(value.mask)) };
+        },
+    };
+}
 
 pub fn configuredEntries(configured: []const []const u8, default_duration_s: ?u64, out: []types.TimedEntry) error{InvalidStaticIgnore}!usize {
     var count: usize = 0;
@@ -143,7 +158,7 @@ pub const EffectiveIgnore = struct {
         return .{ .entry = entry, .source = source, .expires_us = expires_us, .expired = expired };
     }
 
-    fn hostEntry(address: shared.IpAddress) types.IgnoreEntry {
+    pub fn hostEntry(address: shared.IpAddress) types.IgnoreEntry {
         var bytes = @as([16]u8, @splat(0));
         return switch (address) {
             .ipv4 => |bits| blk: {

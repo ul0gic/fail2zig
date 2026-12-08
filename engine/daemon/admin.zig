@@ -44,13 +44,14 @@ pub fn Methods(comptime Coordinator: type) type {
         const stopRequested = Coordinator.stopRequested;
         pub const max_listed_bans = 256;
         const ignore_unban_wait_ms: u64 = 4000;
-        // Does:  Renders the records an unban or a release ended and up to 8 that still cover its target, read right after its commit.
-        fn unbanRecordsJson(self: *Coordinator, target: ban_scope.Scope, reason: ban_placement.EndReason, now_us: i64, retired: u32) ![]u8 {
+        // Does:  Renders the records an unban or release ended and up to 8 still covering its target, and counts all of them, in one read.
+        fn unbanRecordsJson(self: *Coordinator, target: ban_scope.Scope, reason: ban_placement.EndReason, now_us: i64, retired: u32, remaining_total: *u64) ![]u8 {
             const released = try self.allocator.alloc(durable.Store.record_reads.Record, retired);
             defer self.allocator.free(released);
             // Why: The reply lists at most 8 of the placements that still cover its target, with remaining_total counting them all.
             var remaining: [8]durable.Store.record_reads.Record = undefined;
             const counts = try self.store.unbanRecords(target, reason, now_us, released, &remaining);
+            remaining_total.* = counts.total;
             var bytes: std.Io.Writer.Allocating = .init(self.allocator);
             errdefer bytes.deinit();
             var out: std.json.Stringify = .{ .writer = &bytes.writer };
@@ -366,8 +367,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (unbanned.retired == 0) return self.adminDetail(request, base.withRefusal(.absent, "no_active_ban").withReason("no active ban", .{}), null);
                     request.mutation_committed = true;
                     request.strikes_cleared = unbanned.strikes_cleared;
-                    request.remaining_total = try self.store.coveringCount(target, now);
-                    request.unban_records = try unbanRecordsJson(self, target, .unban, now, unbanned.retired);
+                    request.unban_records = try unbanRecordsJson(self, target, .unban, now, unbanned.retired, &request.remaining_total);
                     if (self.effects) |manager| request.scope_key = try (try effect_runtime.kernelScope(target)).key(manager.installation);
                     request.expect_absent = true;
                     request.phase = .awaiting;
@@ -426,15 +426,14 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (released.refusal) |refusal| switch (refusal) {
                         .config_owned => return self.adminDetail(request, base.withRefusal(.rejected, "config_owned").withReason("{s}", .{ban_origin.refused_config_text}), null),
                         .no_standing_entry => {
-                            request.unban_records = try unbanRecordsJson(self, target, .release, now, 0);
+                            request.unban_records = try unbanRecordsJson(self, target, .release, now, 0, &request.remaining_total);
                             return self.adminDetail(request, base.withRefusal(.absent, "no_standing_entry").withReason("no standing entry", .{}), null);
                         },
                     };
                     request.mutation_committed = true;
                     noteStandingEntries(self, standingCeiling(self));
                     request.strikes_cleared = released.strikes_cleared;
-                    request.remaining_total = try self.store.coveringCount(target, now);
-                    request.unban_records = try unbanRecordsJson(self, target, .release, now, released.retired);
+                    request.unban_records = try unbanRecordsJson(self, target, .release, now, released.retired, &request.remaining_total);
                     if (self.effects) |manager| if (manager.inspector.standing_available) {
                         manager.standing_retire = 0;
                         request.standing = .{ .retire = target };

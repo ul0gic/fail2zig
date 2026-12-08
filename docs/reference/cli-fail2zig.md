@@ -255,7 +255,7 @@ create a shared-memory file and an empty WAL beside the database.
 | Exit | Result |
 | --- | --- |
 | 0 | Proceed, first install, or already upgraded |
-| 1 | Refused for more than 16,384 temporary bans, state below schema 29, or standing needed on iptables without ipset. An unreadable state also exits 1 with an unknown verdict. |
+| 1 | Refused for more than 16,384 temporary bans, state below schema 29, an incompatible development layout, or standing needed on iptables without ipset. An unreadable state also exits 1 with an unknown verdict. |
 | 2 | Invalid configuration or command line |
 
 `--output json` returns an object with `schema_version` (1), `version`,
@@ -266,7 +266,8 @@ create a shared-memory file and an empty WAL beside the database.
 `ipset_usable`, `ipset_cause`), `standing` (`needed`, `available`,
 `entries_after`, `ceiling`), `verdict` and `refusals`. Verdicts are `proceed`,
 `refuse` and `unknown`. Refusal words are `ipset`, `unsupported_source`,
-`state_unreadable` and `active_cap`. `--output plain` uses the same keys.
+`incompatible_development_schema`, `state_unreadable` and `active_cap`.
+`--output plain` uses the same keys.
 See the [upgrade guide](../guides/upgrading.md) for what to do with the result.
 
 ## Support bundle

@@ -162,42 +162,11 @@ pub const ScopeItem = struct {
     held: ?[]const u8 = null,
 };
 
-// Does:  One jail's items as a window: items starts at offset; count is the jail's total, or its live rows when the page ends inside them.
-pub const JailScopes = struct {
-    // Does:  The jail's name; null for the group of imported bans, which no jail placed and no jail filter selects.
-    name: ?[]const u8,
-    items: []const ScopeItem,
-    count: ?usize = null,
-    offset: usize = 0,
-
-    fn total(self: JailScopes) usize {
-        return self.count orelse self.items.len;
-    }
-    fn at(self: JailScopes, index: usize) ScopeItem {
-        return self.items[index - self.offset];
-    }
-};
-
-pub const ScopesWindow = struct { jail: ?[]const u8, cursor_jail: ?u32, cursor_key: ItemKey = .{}, limit: u32, details: bool = false };
-
-// Does:  Gives the paging window of an admitted scopes query, so the source loads only that window.
-pub fn scopesWindow(query: Query) ScopesWindow {
-    var window = ScopesWindow{ .jail = query.jail, .cursor_jail = null, .limit = query.limit, .details = query.details };
-    if (query.cursor) |text| {
-        // Why: An undecodable cursor is left for handle to refuse; until then the window starts at the first item.
-        const cursor = Cursor.decode(text) catch return window;
-        switch (cursor) {
-            .keyset => |keyset| {
-                window.cursor_jail = keyset.jail;
-                window.cursor_key = keyset.key;
-            },
-        }
-    }
-    return window;
-}
-
+// Does:  One bounded page of active and expired bans, with its position already resolved by the owner of the data.
 pub const ScopesView = struct {
-    jails: []const JailScopes,
+    pub const Group = struct { jail: ?[]const u8, items: []const ScopeItem };
+    groups: []const Group,
+    next: ?Cursor = null,
 };
 
 // Does:  Renders the keys of a record read after the envelope; the query carries its filters and cursor text.
@@ -429,7 +398,7 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
         .status => renderPassthrough(arena, allocator, writer, sources.status, &generation_hex),
         .health => renderHealth(arena, allocator, writer, sources.health, &generation_hex),
         .config => renderConfig(writer, sources.config, peer_class, &generation_hex),
-        .scopes => renderScopes(writer, sources.scopes, query.jail, query.cursor, limit, query.details, &generation_hex),
+        .scopes => renderScopes(writer, sources.scopes, query.details, &generation_hex),
         .history, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing => renderRecords(arena, writer, sources.records, query, &generation_hex),
         .blocklists, .blocklist_plan, .blocklist_entries => renderRecords(arena, writer, sources.lists, query, &generation_hex),
         .firewall => renderFirewall(allocator, writer, sources.firewall, sources.standing, query.cursor, @intCast(limit), &generation_hex),
@@ -736,76 +705,23 @@ fn stringList(out: anytype, name: []const u8, values: []const []const u8, redact
     try out.endArray();
 }
 
-// Does:  Renders one page of ban scopes; the view arrives already positioned at the cursor through each jail's offset.
-fn renderScopes(writer: *std.Io.Writer, view: ?ScopesView, jail_filter: ?[]const u8, cursor_text: ?[]const u8, limit: u32, details: bool, generation_hex: []const u8) RenderError!void {
+fn renderScopes(writer: *std.Io.Writer, view: ?ScopesView, details: bool, generation_hex: []const u8) RenderError!void {
     const scopes = view orelse return error.SourceUnavailable;
-    var first_jail: u32 = 0;
-    var last_jail: u32 = @intCast(scopes.jails.len);
-    if (jail_filter) |name| {
-        const index = findJail(scopes, name) orelse return error.UnknownJail;
-        first_jail = index;
-        last_jail = index + 1;
-    }
-    var jail_index = first_jail;
-    var item_index: u32 = 0;
-    if (cursor_text) |text| {
-        const cursor = try Cursor.decode(text);
-        switch (cursor) {
-            .keyset => |keyset| {
-                if (keyset.jail < first_jail or keyset.jail >= last_jail) return error.InvalidatedCursor;
-                const resumed = scopes.jails[keyset.jail];
-                if (resumed.offset > resumed.total()) return error.InvalidatedCursor;
-                jail_index = keyset.jail;
-                item_index = @intCast(resumed.offset);
-            },
-        }
-    }
-    var last_key: ?ItemKey = null;
-
     var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
     envelope(&out, generation_hex) catch |err| return mapWrite(err);
     out.objectField("items") catch |err| return mapWrite(err);
     out.beginArray() catch |err| return mapWrite(err);
-    var emitted: u32 = 0;
-    while (jail_index < last_jail and emitted < limit) {
-        const jail = scopes.jails[jail_index];
-        while (item_index < jail.total() and emitted < limit) : (item_index += 1) {
-            const item = jail.at(item_index);
-            writeScopeItem(&out, jail.name, item, details) catch |err| return mapWrite(err);
-            // Why: The next cursor is built from the last item's key, so an item without one cannot be paged past.
-            if (item.key.len == 0) return error.SourceFailed;
-            last_key = item.key;
-            emitted += 1;
-        }
-        if (item_index >= jail.total()) {
-            jail_index += 1;
-            item_index = 0;
-        }
-    }
+    for (scopes.groups) |group| for (group.items) |item| {
+        writeScopeItem(&out, group.jail, item, details) catch |err| return mapWrite(err);
+    };
     out.endArray() catch |err| return mapWrite(err);
-    while (jail_index < last_jail and item_index >= scopes.jails[jail_index].total()) {
-        jail_index += 1;
-        item_index = 0;
-    }
     out.objectField("next_cursor") catch |err| return mapWrite(err);
-    if (jail_index < last_jail) {
+    if (scopes.next) |next| {
         var buffer: [max_cursor_bytes]u8 = undefined;
-        // Why: An empty key means the start of that jail; otherwise the cursor resumes after the last item written.
-        const key = if (item_index == 0) ItemKey{} else last_key orelse return error.SourceFailed;
-        const next = (Cursor{ .keyset = .{ .jail = jail_index, .key = key } }).encode(&buffer);
-        out.write(next) catch |err| return mapWrite(err);
-    } else {
-        out.write(null) catch |err| return mapWrite(err);
-    }
+        out.write(next.encode(&buffer)) catch |err| return mapWrite(err);
+    } else out.write(null) catch |err| return mapWrite(err);
     out.endObject() catch |err| return mapWrite(err);
-}
-
-fn findJail(scopes: ScopesView, name: []const u8) ?u32 {
-    for (scopes.jails, 0..) |jail, i| {
-        if (jail.name) |jail_name| if (std.mem.eql(u8, jail_name, name)) return @intCast(i);
-    }
-    return null;
 }
 
 fn writeScopeItem(out: anytype, jail: ?[]const u8, item: ScopeItem, details: bool) !void {

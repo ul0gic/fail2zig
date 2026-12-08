@@ -303,7 +303,7 @@ pub fn Methods(comptime Manager: type) type {
 
         // Does:  Replaces the global ignore list from every enabled jail's effective list and marks the families whose content changed.
         // Holds: The first list after a start marks both families, so a configuration changed while stopped is built at once.
-        pub fn publishIgnore(self: *Manager, lists: []const []const ignore_set.Item, now_us: i64) !void {
+        pub fn publishIgnore(self: *Manager, lists: []const standing_ignore.JailList, now_us: i64) !void {
             const state = &self.standing_state;
             const next = try standing_ignore.compute(self.allocator, lists, now_us);
             const changed4 = !state.ignore_ready or !standing_ignore.sameEntries(state.ignore.v4, next.v4);

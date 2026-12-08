@@ -163,7 +163,7 @@ pub fn Methods(comptime Store: type) type {
         // Holds: Runs in the caller's transaction and leaves standing placements and active claims of an already retired placer.
         pub fn retireJailPlacementsTx(self: *Store, jail: []const u8, reason: placement.EndReason, after: i64, max_rows: u8, now_us: i64) Error!JailPlacementPage {
             const placer = placer: {
-                var row = try self.statement("SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_us IS NULL;");
+                var row = try self.statement("SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_seq IS NULL;");
                 defer row.deinit();
                 try row.text(1, jail);
                 if (!try row.row()) return .{ .after = after, .done = true };
@@ -208,7 +208,7 @@ pub fn Methods(comptime Store: type) type {
         // Does:  Tells whether the jail holds an active placement that this retirement still owes.
         pub fn jailHoldsActive(self: *Store, jail: []const u8) Error!bool {
             var row = try self.statement("SELECT EXISTS(SELECT 1 FROM placement INDEXED BY placement_work WHERE state<>3 AND state=1 AND placer=" ++
-                "(SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_us IS NULL));");
+                "(SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_seq IS NULL));");
             defer row.deinit();
             try row.text(1, jail);
             if (!try row.row()) return error.DatabaseFailure;

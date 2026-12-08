@@ -15,7 +15,6 @@ pub const admin_receipts_ddl =
 ;
 
 pub const ddl =
-    \\CREATE TABLE action_intents(jail TEXT NOT NULL,source TEXT NOT NULL,occurrence TEXT NOT NULL,payload BLOB NOT NULL,status TEXT NOT NULL DEFAULT 'pending',PRIMARY KEY(jail,source,occurrence),FOREIGN KEY(jail,source,occurrence) REFERENCES records(jail,source,occurrence));
     \\CREATE TABLE admin_revision(id INTEGER NOT NULL PRIMARY KEY CHECK(id=1),mutation_revision INTEGER NOT NULL CHECK(typeof(mutation_revision)='integer' AND mutation_revision>=0));
     \\CREATE TABLE checkpoints(jail TEXT PRIMARY KEY NOT NULL,payload BLOB NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
     \\CREATE TABLE config_generation_jails(generation BLOB NOT NULL REFERENCES config_generations(generation) ON DELETE CASCADE,jail TEXT NOT NULL CHECK(typeof(jail)='text' AND length(jail) BETWEEN 1 AND 64),digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=32),allowlist_snapshot BLOB NOT NULL CHECK(typeof(allowlist_snapshot)='blob' AND length(allowlist_snapshot)<=65536),PRIMARY KEY(generation,jail)) WITHOUT ROWID;
@@ -38,24 +37,9 @@ pub const ddl =
     \\CREATE TABLE migration_steps(run_id BLOB NOT NULL REFERENCES migration_runs(run_id),seq INTEGER NOT NULL CHECK(typeof(seq)='integer' AND seq>=1),step INTEGER NOT NULL CHECK(step BETWEEN 1 AND 9),intent BLOB NOT NULL CHECK(typeof(intent)='blob' AND length(intent)<=4096),outcome INTEGER NOT NULL CHECK(outcome BETWEEN 0 AND 7),detail BLOB NOT NULL CHECK(typeof(detail)='blob' AND length(detail)<=4096),started_us INTEGER NOT NULL CHECK(typeof(started_us)='integer' AND started_us>=0),finished_us INTEGER CHECK(finished_us IS NULL OR (typeof(finished_us)='integer' AND finished_us>=started_us)),PRIMARY KEY(run_id,seq),CHECK((outcome=0 AND finished_us IS NULL) OR (outcome>0 AND finished_us IS NOT NULL))) WITHOUT ROWID;
     \\CREATE TABLE pending_receipts(jail TEXT NOT NULL,source TEXT NOT NULL,generation BLOB NOT NULL CHECK(length(generation)=32),occurrence TEXT NOT NULL,raw_hash BLOB NOT NULL CHECK(length(raw_hash)=32),cursor BLOB NOT NULL,receipt_us INTEGER NOT NULL CHECK(typeof(receipt_us)='integer'),PRIMARY KEY(jail,source));
     \\CREATE TABLE receipt_clock(id INTEGER PRIMARY KEY CHECK(id=1),floor_us INTEGER CHECK(floor_us IS NULL OR typeof(floor_us)='integer'));
-    \\CREATE TABLE record_detections(
-    \\jail TEXT NOT NULL,source TEXT NOT NULL,occurrence TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(typeof(ordinal)='integer' AND ordinal BETWEEN 0 AND 15),
-    \\version INTEGER NOT NULL CHECK(typeof(version)='integer' AND version=1),
-    \\kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 1 AND 12),
-    \\generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=32),
-    \\filter TEXT NOT NULL CHECK(typeof(filter)='text' AND length(filter) BETWEEN 1 AND 64),
-    \\pattern TEXT CHECK(pattern IS NULL OR (typeof(pattern)='text' AND length(pattern) BETWEEN 1 AND 64)),
-    \\pattern_index INTEGER CHECK(pattern_index IS NULL OR (typeof(pattern_index)='integer' AND pattern_index BETWEEN 0 AND 65535)),
-    \\family INTEGER CHECK(family IS NULL OR (typeof(family)='integer' AND family IN (4,6))),
-    \\subject BLOB CHECK(subject IS NULL OR (typeof(subject)='blob' AND ((family=4 AND length(subject)=4) OR (family=6 AND length(subject)=16)))),
-    \\CHECK(((kind<=3 OR kind>=7) AND pattern IS NULL AND pattern_index IS NULL AND family IS NULL AND subject IS NULL) OR (kind BETWEEN 4 AND 6 AND pattern IS NOT NULL AND pattern_index IS NOT NULL AND family IS NOT NULL AND subject IS NOT NULL)),
-    \\PRIMARY KEY(jail,source,occurrence,ordinal),FOREIGN KEY(jail,source,occurrence) REFERENCES records(jail,source,occurrence));
     \\CREATE TABLE records(jail TEXT NOT NULL,source TEXT NOT NULL,occurrence TEXT NOT NULL,raw_hash BLOB NOT NULL CHECK(length(raw_hash)=32),cursor BLOB NOT NULL,event_time BLOB CHECK(event_time IS NULL OR length(event_time)=8),timestamp_us TEXT,disposition TEXT NOT NULL,receipt_us INTEGER CHECK(receipt_us IS NULL OR typeof(receipt_us)='integer'),receipt_generation BLOB CHECK((receipt_generation IS NULL AND receipt_us IS NULL) OR (receipt_generation IS NOT NULL AND length(receipt_generation)=32 AND receipt_us IS NOT NULL)),native_time_kind INTEGER CHECK(native_time_kind IS NULL OR (typeof(native_time_kind)='integer' AND native_time_kind BETWEEN 1 AND 11 AND receipt_us IS NOT NULL)),original_us INTEGER CHECK(original_us IS NULL OR (typeof(original_us)='integer' AND native_time_kind IS NOT NULL)),effective_us INTEGER CHECK(effective_us IS NULL OR (typeof(effective_us)='integer' AND native_time_kind BETWEEN 1 AND 6)),inferred_year INTEGER CHECK(inferred_year IS NULL OR (typeof(inferred_year)='integer' AND inferred_year BETWEEN 1 AND 9999 AND original_us IS NOT NULL AND native_time_kind IN (1,3,4,6,11))),zone_digest BLOB CHECK(zone_digest IS NULL OR (typeof(zone_digest)='blob' AND length(zone_digest)=32 AND native_time_kind IS NOT NULL)),zone_offset_seconds INTEGER CHECK(zone_offset_seconds IS NULL OR (typeof(zone_offset_seconds)='integer' AND zone_offset_seconds BETWEEN -2147483647 AND 2147483647)),zone_ambiguity INTEGER CHECK(zone_ambiguity IS NULL OR (typeof(zone_ambiguity)='integer' AND zone_ambiguity BETWEEN 0 AND 2)),zone_fold INTEGER CHECK(zone_fold IS NULL OR (typeof(zone_fold)='integer' AND zone_fold BETWEEN 0 AND 1)),source_generation BLOB,source_sequence INTEGER,PRIMARY KEY(jail,source,occurrence));
-    \\CREATE TABLE retained_subject_summaries(family INTEGER NOT NULL CHECK(family IN(4,6)),subject BLOB NOT NULL CHECK(typeof(subject)='blob' AND length(subject)=CASE family WHEN 4 THEN 4 ELSE 16 END),detail_count INTEGER NOT NULL CHECK(typeof(detail_count)='integer' AND detail_count>0),evidence_bytes INTEGER NOT NULL CHECK(typeof(evidence_bytes)='integer' AND evidence_bytes>=0),earliest_sequence INTEGER NOT NULL CHECK(typeof(earliest_sequence)='integer' AND earliest_sequence>0),earliest_evidence_sequence INTEGER CHECK(earliest_evidence_sequence IS NULL OR earliest_evidence_sequence>=earliest_sequence),evaluated_generation INTEGER NOT NULL CHECK(typeof(evaluated_generation)='integer' AND evaluated_generation>=0),candidate_sequence INTEGER CHECK(candidate_sequence IS NULL OR candidate_sequence>=earliest_sequence),PRIMARY KEY(family,subject));
-    \\CREATE TABLE retention_policy(id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL CHECK(typeof(generation)='integer' AND generation>0),max_matches INTEGER NOT NULL CHECK(typeof(max_matches)='integer' AND max_matches BETWEEN 0 AND 1024),state INTEGER NOT NULL CHECK(state IN(1,2)),sweep_cursor INTEGER NOT NULL CHECK(typeof(sweep_cursor)='integer' AND sweep_cursor>=0),retry_evidence_sweep_cursor INTEGER DEFAULT 0,history_subject_sweep_cursor INTEGER DEFAULT 0,shed_through_us INTEGER);
     \\CREATE TABLE retry_clock(id INTEGER PRIMARY KEY CHECK(id=1),floor_us INTEGER CHECK(floor_us IS NULL OR typeof(floor_us)='integer'));
     \\CREATE TABLE retry_policies(jail TEXT PRIMARY KEY NOT NULL,generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=32),policy BLOB NOT NULL CHECK(typeof(policy)='blob' AND length(policy)=32));
-    \\CREATE TABLE shared_checkpoints(name TEXT PRIMARY KEY NOT NULL,payload BLOB NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
     \\CREATE TABLE source_cursors(jail TEXT NOT NULL,source TEXT NOT NULL,cursor BLOB NOT NULL,occurrence TEXT NOT NULL,path TEXT,PRIMARY KEY(jail,source));
     \\CREATE TABLE source_maintenance(jail TEXT NOT NULL,source TEXT NOT NULL,generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=32),head_sequence INTEGER NOT NULL CHECK(typeof(head_sequence)='integer' AND head_sequence>=1 AND head_sequence<9223372036854775807),reject_below_sequence INTEGER NOT NULL CHECK(typeof(reject_below_sequence)='integer' AND reject_below_sequence>=1 AND reject_below_sequence<=head_sequence+1),cleanup_revision INTEGER NOT NULL CHECK(typeof(cleanup_revision)='integer' AND cleanup_revision>=0),sweep_sequence INTEGER NOT NULL CHECK(typeof(sweep_sequence)='integer' AND sweep_sequence>=0 AND sweep_sequence<reject_below_sequence),PRIMARY KEY(jail,source,generation));
     \\CREATE TABLE source_repairs(token BLOB PRIMARY KEY NOT NULL CHECK(typeof(token)='blob' AND length(token)=32),jail TEXT NOT NULL CHECK(typeof(jail)='text' AND length(jail) BETWEEN 1 AND 64),source TEXT NOT NULL CHECK(typeof(source)='text' AND length(source) BETWEEN 1 AND 16384),generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=32),prior_cursor_sha256 BLOB NOT NULL CHECK(typeof(prior_cursor_sha256)='blob' AND length(prior_cursor_sha256)=32),prior_checkpoint_revision INTEGER NOT NULL CHECK(typeof(prior_checkpoint_revision)='integer' AND prior_checkpoint_revision>=0),file_device INTEGER NOT NULL CHECK(typeof(file_device)='integer'),file_inode INTEGER NOT NULL CHECK(typeof(file_inode)='integer'),file_size INTEGER NOT NULL CHECK(typeof(file_size)='integer' AND file_size>=0),file_prefix_sha256 BLOB NOT NULL CHECK(typeof(file_prefix_sha256)='blob' AND length(file_prefix_sha256)=32),new_incarnation BLOB NOT NULL CHECK(typeof(new_incarnation)='blob' AND length(new_incarnation)=16),outcome INTEGER NOT NULL CHECK(typeof(outcome)='integer' AND outcome>0),committed_us INTEGER NOT NULL CHECK(typeof(committed_us)='integer'));
@@ -64,7 +48,6 @@ pub const ddl =
     \\CREATE TABLE config_timed_entries(list INTEGER NOT NULL CHECK(list IN (1,2)),jail TEXT NOT NULL CHECK(typeof(jail)='text' AND length(jail) BETWEEN 1 AND 64),address TEXT NOT NULL CHECK(typeof(address)='text' AND length(address) BETWEEN 1 AND 64),duration_s INTEGER NOT NULL CHECK(duration_s BETWEEN 1 AND 3162240000),first_applied_us INTEGER NOT NULL CHECK(first_applied_us>0),expires_us INTEGER NOT NULL CHECK(expires_us>first_applied_us),PRIMARY KEY(list,jail,address,duration_s)) WITHOUT ROWID;
     \\CREATE INDEX consumer_requirement_identity ON consumer_requirements(kind,jail,source,rule,generation,format);
     \\CREATE UNIQUE INDEX records_source_order ON records(jail,source,source_generation,source_sequence) WHERE source_sequence IS NOT NULL;
-    \\CREATE INDEX retained_subject_candidates ON retained_subject_summaries(candidate_sequence) WHERE candidate_sequence IS NOT NULL;
     \\CREATE INDEX source_repairs_committed ON source_repairs(committed_us,token);
     \\CREATE INDEX continuity_loss_events_source ON continuity_loss_events(jail,path,sequence);
     \\CREATE TRIGGER maintenance_source_insert AFTER INSERT ON source_maintenance BEGIN UPDATE maintenance_clock SET revision=revision+1 WHERE id=1; END;
@@ -72,14 +55,20 @@ pub const ddl =
     \\CREATE TRIGGER records_source_order_insert BEFORE INSERT ON records WHEN NOT ((NEW.source_generation IS NULL AND NEW.source_sequence IS NULL) OR (typeof(NEW.source_generation)='blob' AND length(NEW.source_generation)=32 AND typeof(NEW.source_sequence)='integer' AND NEW.source_sequence>0)) BEGIN SELECT RAISE(ABORT,'invalid source order'); END;
     \\CREATE TRIGGER records_source_order_update BEFORE UPDATE OF source_generation,source_sequence ON records WHEN NOT ((NEW.source_generation IS NULL AND NEW.source_sequence IS NULL) OR (typeof(NEW.source_generation)='blob' AND length(NEW.source_generation)=32 AND typeof(NEW.source_sequence)='integer' AND NEW.source_sequence>0)) BEGIN SELECT RAISE(ABORT,'invalid source order'); END;
     \\CREATE TRIGGER zone_provenance_update BEFORE UPDATE OF zone_digest,zone_offset_seconds,zone_ambiguity,zone_fold ON records WHEN NOT ((NEW.zone_digest IS NULL AND NEW.zone_offset_seconds IS NULL AND NEW.zone_ambiguity IS NULL AND NEW.zone_fold IS NULL) OR (NEW.zone_digest IS NOT NULL AND NEW.zone_offset_seconds IS NOT NULL AND NEW.zone_ambiguity IS NOT NULL AND NEW.zone_fold IS NOT NULL)) BEGIN SELECT RAISE(ABORT,'incomplete zone provenance'); END;
-++ jail_limits_ddl ++ jail_retirements_ddl ++ ban_records_ddl ++ admin_receipts_ddl;
+++ retention_ddl ++ jail_limits_ddl ++ jail_retirements_ddl ++ ban_records_ddl ++ admin_receipts_ddl;
+
+// Holds: A null sweep_after marks a completed policy sweep. An empty blob sorts before every encoded scope.
+pub const retention_ddl =
+    \\CREATE TABLE retention_policy(id INTEGER PRIMARY KEY CHECK(id=1),max_matches INTEGER NOT NULL CHECK(max_matches BETWEEN 0 AND 1024),sweep_after BLOB,shed_through_us INTEGER) STRICT;
+;
 
 pub const ban_records_ddl =
-    \\CREATE TABLE placer(id INTEGER PRIMARY KEY AUTOINCREMENT,kind INTEGER NOT NULL,name TEXT NOT NULL,retired_us INTEGER,UNIQUE(kind,name)) STRICT;
-    \\CREATE TABLE placement(id INTEGER PRIMARY KEY AUTOINCREMENT,state INTEGER NOT NULL,origin INTEGER NOT NULL,placer INTEGER,scope BLOB,entries INTEGER NOT NULL,strike INTEGER NOT NULL,flags INTEGER NOT NULL,placed_us INTEGER NOT NULL,deadline_us INTEGER,cut_from_us INTEGER,confirmed_us INTEGER,promoted_us INTEGER,ended_us INTEGER,end_reason INTEGER,uid INTEGER,digest BLOB) STRICT;
+    \\CREATE TABLE placer(id INTEGER PRIMARY KEY AUTOINCREMENT,kind INTEGER NOT NULL,name TEXT NOT NULL,retired_seq INTEGER,UNIQUE(kind,name)) STRICT;
+    \\CREATE TABLE placement(id INTEGER PRIMARY KEY AUTOINCREMENT,state INTEGER NOT NULL,origin INTEGER NOT NULL,placer INTEGER,scope BLOB,entries INTEGER NOT NULL,strike INTEGER NOT NULL,flags INTEGER NOT NULL,placed_us INTEGER NOT NULL,deadline_us INTEGER,cut_from_us INTEGER,confirmed_us INTEGER,promoted_us INTEGER,ended_us INTEGER,end_reason INTEGER,uid INTEGER,digest BLOB,content_sets INTEGER) STRICT;
     \\CREATE INDEX placement_work ON placement(state) WHERE state<>3;
     \\CREATE INDEX placement_list ON placement(placer) WHERE origin=4;
     \\CREATE INDEX placement_config ON placement(placer) WHERE origin=3;
+    \\CREATE INDEX placement_placer ON placement(placer) WHERE placer IS NOT NULL;
     \\CREATE TABLE membership(scope BLOB NOT NULL,placement INTEGER NOT NULL,PRIMARY KEY(scope,placement)) STRICT,WITHOUT ROWID;
     \\CREATE TABLE active_evidence(scope BLOB NOT NULL PRIMARY KEY,wanted_rev INTEGER NOT NULL,confirmed_rev INTEGER NOT NULL,confirmed_present INTEGER NOT NULL,confirmed_deadline_us INTEGER,confirmed_us INTEGER) STRICT,WITHOUT ROWID;
     \\CREATE TABLE standing_evidence(set_id INTEGER PRIMARY KEY,wanted_gen INTEGER NOT NULL,built_gen INTEGER NOT NULL,live_slot INTEGER NOT NULL,probe BLOB,loaded_us INTEGER,confirmed_us INTEGER) STRICT;
@@ -87,7 +76,8 @@ pub const ban_records_ddl =
     \\CREATE TABLE record(seq INTEGER PRIMARY KEY AUTOINCREMENT,id INTEGER NOT NULL,scope BLOB,origin INTEGER NOT NULL,placer INTEGER,strike INTEGER NOT NULL,flags INTEGER NOT NULL,entries INTEGER NOT NULL,uid INTEGER,digest BLOB,placed_us INTEGER NOT NULL,confirm_ms INTEGER,term_s INTEGER,cut_s INTEGER,promoted_s INTEGER,end_s INTEGER NOT NULL,release_s INTEGER,end_reason INTEGER NOT NULL) STRICT;
     \\CREATE INDEX record_scope ON record(scope) WHERE end_reason<>11;
     \\CREATE INDEX record_repeat ON record(seq) WHERE strike>=2;
-    \\CREATE TABLE cause_detail(id INTEGER PRIMARY KEY,match BLOB NOT NULL) STRICT;
+    \\CREATE TABLE cause_detail(id INTEGER PRIMARY KEY,scope BLOB NOT NULL,placer INTEGER NOT NULL,match BLOB NOT NULL) STRICT;
+    \\CREATE INDEX cause_detail_scope ON cause_detail(scope);
     \\CREATE TABLE ban_hours(hour INTEGER PRIMARY KEY,placed INTEGER NOT NULL,first_seq INTEGER) STRICT;
     \\CREATE TABLE upgrade_state(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL,cursor INTEGER NOT NULL,instant_us INTEGER NOT NULL) STRICT;
 ;
@@ -104,7 +94,7 @@ pub const seeds =
     \\INSERT INTO admin_revision VALUES(1,0);
 ;
 
-pub const retention_seed = "INSERT INTO retention_policy(id,generation,max_matches,state,sweep_cursor,retry_evidence_sweep_cursor,history_subject_sweep_cursor) VALUES(1,1,?1,2,0,0,0);";
+pub const retention_seed = "INSERT INTO retention_policy(id,max_matches) VALUES(1,?1);";
 
 // Why: A retirement row keeps the obligation across a crash, independent of the caller's in-memory page cursor.
 pub const jail_retirements_ddl =

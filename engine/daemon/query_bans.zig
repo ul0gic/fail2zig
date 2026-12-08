@@ -224,25 +224,6 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn hostnameLess(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
-        fn ignoreNetwork(network: Cidr) shared.types.IgnoreEntry {
-            var address = @as([16]u8, @splat(0));
-            return switch (network) {
-                .v4 => |value| blk: {
-                    std.mem.writeInt(u32, address[0..4], value.net, .big);
-                    break :blk .{ .family = .v4, .address = address, .prefix = @intCast(@popCount(value.mask)) };
-                },
-                .v6 => |value| blk: {
-                    std.mem.writeInt(u128, &address, value.net, .big);
-                    break :blk .{ .family = .v6, .address = address, .prefix = @intCast(@popCount(value.mask)) };
-                },
-            };
-        }
-        fn ignoreSelf(address: shared.IpAddress) shared.types.IgnoreEntry {
-            return ignoreNetwork(switch (address) {
-                .ipv4 => |value| .{ .v4 = .{ .net = value, .mask = std.math.maxInt(u32) } },
-                .ipv6 => |value| .{ .v6 = .{ .net = value, .mask = std.math.maxInt(u128) } },
-            });
-        }
         // Why: buildIgnore puts configured entries before ignore_file values, so the first configured_count entries are configuration.
         fn copyCustomIgnore(memory: *CaptureMemory, snapshot: *const custom_ignore.Snapshot, configured_count: usize, host: []const shared.IpAddress) !IgnoreProjection {
             if (snapshot.entries.len > custom_ignore.max_entries or configured_count > snapshot.entries.len) return error.IgnoreLimit;
@@ -255,7 +236,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (index < configured_count) {
                     switch (entry) {
                         .network => |network| {
-                            items[count] = .{ .entry = ignoreNetwork(network), .source = .config };
+                            items[count] = .{ .entry = ignore_set.networkEntry(network), .source = .config };
                             count += 1;
                         },
                         .hostname => |name| {
@@ -266,12 +247,12 @@ pub fn Methods(comptime Coordinator: type) type {
                         .self => return error.InvalidIgnoreEntry,
                     }
                 } else if (entry == .self) {
-                    items[count] = .{ .entry = ignoreSelf(entry.self), .source = .self };
+                    items[count] = .{ .entry = ignore_set.EffectiveIgnore.hostEntry(entry.self), .source = .self };
                     count += 1;
                 }
             }
             for (host) |address| {
-                items[count] = .{ .entry = ignoreSelf(address), .source = .self };
+                items[count] = .{ .entry = ignore_set.EffectiveIgnore.hostEntry(address), .source = .self };
                 count += 1;
             }
             return .{ .items = items[0..count], .hostnames = hostnames[0..names] };
@@ -286,7 +267,7 @@ pub fn Methods(comptime Coordinator: type) type {
             for (literals) |literal| {
                 if (literal.len == 0 or literal.len > 254 or std.mem.indexOfAny(u8, literal, " \t\r\n\x00") != null) return error.InvalidIgnoreEntry;
                 if (Cidr.parse(literal)) |network| {
-                    items[count] = .{ .entry = ignoreNetwork(network), .source = .config };
+                    items[count] = .{ .entry = ignore_set.networkEntry(network), .source = .config };
                     count += 1;
                 } else |_| {
                     const name = dns.Name.init(literal) catch return error.InvalidIgnoreEntry;

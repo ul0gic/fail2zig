@@ -35,7 +35,7 @@ pub fn Methods(comptime Store: type) type {
             for (binds, 1..) |value, index| if (self.api.bind_int64(statement, @intCast(index), value) != 0) return null;
             // Why: Each sample gets a full progress budget, and the caller's remaining budget is restored afterwards.
             const saved = self.work_remaining;
-            self.work_remaining = 1000;
+            self.work_remaining = @import("store.zig").Limits.work_callbacks;
             defer self.work_remaining = saved;
             if (self.api.step(statement) != 100 or self.api.column_type(statement, 0) == 5) return null;
             return std.math.cast(u64, self.api.column_int64(statement, 0));

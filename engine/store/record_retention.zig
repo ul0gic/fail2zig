@@ -14,7 +14,7 @@ const Error = store.Error;
 const us_per_s: i64 = 1_000_000;
 const us_per_hour: i64 = 3_600 * us_per_s;
 
-// Does:  What one retention pass removed, and whether the head still held a record past the retention when it stopped.
+// Does:  How many records a pass removed and whether record or matched-text cleanup needs a further pass.
 pub const Pass = struct { removed: u32, more: bool };
 // Does:  One page shed for room: the records removed and the end of the newest of them, which shed_through_us now holds.
 pub const Shed = struct { removed: u32, through_us: i64 };
@@ -38,19 +38,17 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(1, @divFloor(cutoff_us, us_per_hour));
                 try row.done();
             }
-            {
-                var row = try self.statement("DELETE FROM placer WHERE retired_us IS NOT NULL AND retired_us<?1 AND NOT EXISTS(SELECT 1 FROM placement p WHERE p.placer=placer.id);");
-                defer row.deinit();
-                try row.int(1, try oldestEnd(self) orelse now_us);
-                try row.done();
-            }
+            try self.exec("DELETE FROM placer WHERE retired_seq IS NOT NULL " ++
+                "AND NOT EXISTS(SELECT 1 FROM record WHERE seq<=placer.retired_seq) " ++
+                "AND NOT EXISTS(SELECT 1 FROM placement WHERE placement.placer=placer.id);");
+            const more_matches = try @import("history_retention.zig").sweepMatches(self);
             try self.commitTransaction();
             if (comptime build_options.diag) {
                 diag.count(.record_retention_passes, 1);
                 diag.count(.record_retention_rows, head.count);
                 if (head.count != 0) diag.event(.records_removed, .{ .subject = "retention", .value = head.count });
             }
-            return .{ .removed = head.count, .more = head.more };
+            return .{ .removed = head.count, .more = head.more or more_matches };
         }
 
         // Does:  Sheds the oldest page of records whatever their age, while intake is closed and a record frame would still be refused.
@@ -122,15 +120,6 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             try row.int(1, through);
             try row.done();
-        }
-
-        fn oldestEnd(self: *Store) Error!?i64 {
-            var row = try self.statement("SELECT placed_us,end_s FROM record ORDER BY seq LIMIT 1;");
-            defer row.deinit();
-            if (!try row.row()) return null;
-            const end_us = try endOf(try row.signed(0), try row.signed(1));
-            try row.done();
-            return end_us;
         }
     };
 }

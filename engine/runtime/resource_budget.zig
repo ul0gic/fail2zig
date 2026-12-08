@@ -260,7 +260,7 @@ pub fn timezoneCost(count: usize) Error!Component {
 pub fn storeWorkspace() Component {
     return .{
         .live = .{ .fds = 4 },
-        .workspace = .{ .bytes = store.Limits.checkpoint_bytes + store.Limits.shared_bytes + consumer.max_prepared_bytes + store.Limits.sqlite_row_bytes, .allocations = 128 },
+        .workspace = .{ .bytes = store.Limits.checkpoint_bytes + consumer.max_prepared_bytes + store.Limits.sqlite_row_bytes, .allocations = 128 },
         .workspace_kind = .storage,
     };
 }

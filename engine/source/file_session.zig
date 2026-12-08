@@ -178,6 +178,7 @@ pub const Session = struct {
     recorded_loss: ?files.LossEvent = null,
     recorded_loss_text: ?[]u8 = null,
     limit_notice_ms: ?u64 = null,
+    last_text_notice_ms: ?u64 = null,
     limit_notified: usize = 0,
 
     fn validateOptions(options: Options, specs: []const Spec) !void {
@@ -209,13 +210,7 @@ pub const Session = struct {
         return processor;
     }
 
-    pub fn create(allocator: std.mem.Allocator, store: *durable.Store, options: Options, specs: []const Spec) !*Session {
-        return createInternal(allocator, store, options, specs, false);
-    }
     pub fn createDeferred(allocator: std.mem.Allocator, store: *durable.Store, options: Options, specs: []const Spec) !*Session {
-        return createInternal(allocator, store, options, specs, true);
-    }
-    fn createInternal(allocator: std.mem.Allocator, store: *durable.Store, options: Options, specs: []const Spec, deferred: bool) !*Session {
         const admitted = store.receipt_limit orelse return error.ReceiptStorageRequired;
         if (store.schema_version < 4 or store.schema_version > durable.latest_schema) return error.NativeTimeStorageRequired;
         if (options.detection != null and store.schema_version < 6) return error.DetectionStorageRequired;
@@ -266,13 +261,6 @@ pub const Session = struct {
         receipt_clock.generation = self.processor.generation;
         self.pipe = .{ .store = store, .jail = self.sources.jail, .processor = self.processor.adapter(), .gate = options.gate, .receipts = receipt_clock };
         try self.pipe.restore(allocator);
-        if (deferred) return self;
-        try store.visitSources(self.pipe.jail, restoreSource, self);
-        try store.visitPendingReceipts(restorePending, self);
-        if (try store.revision(self.pipe.jail) != self.pipe.revision) return error.StaleCheckpoint;
-        try self.sources.discover();
-        try self.initializeRepairs();
-        self.admission_phase = .ready;
         return self;
     }
     pub fn destroy(self: *Session) void {
@@ -993,16 +981,6 @@ pub const Session = struct {
             if (record.oversized_bytes != null) records.warnOversized(record, self.session.pipe.jail, self.session.nowMs(), &self.source.last_oversized_notice_ms);
         }
 
-        fn single(record: records.Record, context: ?*anyopaque) !void {
-            const self: *Acknowledgment = @ptrCast(@alignCast(context.?));
-            if (record.oversized_bytes != null) {
-                // Why: Reserving and finishing the rejection together keeps a long record out of pending-receipt verification.
-                var acknowledged: usize = 0;
-                return run(&.{record}, &acknowledged, self);
-            }
-            return pipeline.Pipeline.acknowledge(record, &self.session.pipe);
-        }
-
         fn run(batch: []const records.Record, acknowledged: *usize, context: ?*anyopaque) !void {
             const self: *Acknowledgment = @ptrCast(@alignCast(context.?));
             acknowledged.* = 0;
@@ -1148,14 +1126,6 @@ pub const Session = struct {
         return @intFromBool(delivered);
     }
 
-    fn restoreSource(source: []const u8, path: []const u8, cursor: []const u8, context: ?*anyopaque) !void {
-        const self: *Session = @ptrCast(@alignCast(context.?));
-        if (path.len == 0) return error.InvalidFileCursor;
-        const parsed = try std.json.parseFromSlice(files.Resume, self.allocator, cursor, .{});
-        defer parsed.deinit();
-        try self.sources.addResume(path, source, parsed.value);
-        if (!try self.sources.sources.items[self.sources.sources.items.len - 1].verifyContinuity()) return error.ResumeLost;
-    }
     fn restorePending(identity: durable.ReceiptIdentity, _: time.Timestamp, context: ?*anyopaque) !void {
         const self: *Session = @ptrCast(@alignCast(context.?));
         if (!std.mem.eql(u8, identity.jail, self.pipe.jail)) return;
@@ -1169,15 +1139,26 @@ pub const Session = struct {
         return error.PendingSourceMissing;
     }
     fn logNotices(self: *Session) void {
-        if (self.processor.encodingNotice(self.nowMs())) |count| std.log.scoped(.source_text).warn(
-            "jail {s}: encoding damage in {d} committed records; invalid text replaced for matching, records exceeding decoded bounds excluded",
-            .{ self.pipe.jail, count },
-        );
-        if (self.processor.timeNotice(self.nowMs())) |notice| std.log.scoped(.source_time).warn(
+        const now = self.nowMs();
+        if (self.processor.timeNotice(now)) |notice| std.log.scoped(.source_time).warn(
             "jail {s}: rejected source records: missing timestamp={d}, malformed text/timestamp={d}, future timestamp={d}; records excluded from detection evidence",
             .{ self.pipe.jail, notice.missing_since_notice, notice.malformed_since_notice, notice.future_since_notice },
         );
         self.limitNotice();
+        if (self.last_text_notice_ms) |last| if (now -| last < std.time.ms_per_min) return;
+        const replaced = self.processor.takeEncodingNotice();
+        const malformed = self.pipe.unreported_malformed;
+        if (replaced == 0 and malformed == 0) return;
+        self.last_text_notice_ms = now;
+        self.pipe.unreported_malformed = 0;
+        if (replaced != 0) std.log.scoped(.source_text).warn(
+            "jail {s}: encoding damage in {d} committed records; invalid text replaced for matching, records exceeding decoded bounds excluded",
+            .{ self.pipe.jail, replaced },
+        );
+        if (malformed != 0) std.log.scoped(.source_text).warn(
+            "jail {s}: {d} records the jail's filter could not read (malformed_body) excluded from detection; fail2zig rule-test on the log shows each line",
+            .{ self.pipe.jail, malformed },
+        );
     }
     fn limitNotice(self: *Session) void {
         var unread: usize = 0;
@@ -1197,29 +1178,5 @@ pub const Session = struct {
                 .{ self.pipe.jail, shared.types.fmtEscapes(spec.pattern), spec.unread, self.sources.max_sources },
             );
         }
-    }
-    pub fn poll(self: *Session, budget: usize) !usize {
-        defer self.logNotices();
-        if (budget == 0 or budget > self.sources.max_sources) return error.InvalidPollBudget;
-        self.pipe.admit() catch |err| {
-            if (err == error.ReceiptClockReversed) self.sources.health = .clock_failed;
-            return err;
-        };
-        try self.sources.discover();
-        const count = self.sources.sources.items.len;
-        if (count == 0) return 0;
-        var delivered: usize = 0;
-        for (0..@min(budget, count)) |_| {
-            const index = self.next_source % count;
-            self.next_source = (index + 1) % count;
-            const source = &self.sources.sources.items[index];
-            var acknowledgment = Acknowledgment{ .session = self, .source = source, .pending = null };
-            if (source.poll(Acknowledgment.single, &acknowledgment) catch |err| {
-                self.next_source = index;
-                self.sources.health = if (err == error.ReceiptClockReversed) .clock_failed else source.health;
-                return err;
-            }) delivered += 1;
-        }
-        return delivered;
     }
 };

@@ -7,10 +7,16 @@ const std = @import("std");
 const shared = @import("shared");
 const ban_scope = @import("../ban/scope.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
+const custom_ignore = @import("../detect/ignore.zig");
 const IgnoreEntry = shared.types.IgnoreEntry;
 
 // Does:  One entry of the global list and the source of the jail entry it was taken from.
 pub const Entry = struct { entry: IgnoreEntry, source: ignore_set.Source };
+
+pub const JailList = union(enum) {
+    builtin: []const ignore_set.Item,
+    custom: struct { entries: []const custom_ignore.Entry, host: []const shared.IpAddress },
+};
 
 // Does:  The global list by address family, each part sorted and maximal.
 pub const List = struct {
@@ -58,9 +64,12 @@ fn covered(list: []const Entry, entry: IgnoreEntry) bool {
 }
 
 // Does:  Computes the global list: entries of any list that every list covers, reduced to the maximal ones; empty for no lists.
-pub fn compute(allocator: std.mem.Allocator, lists: []const []const ignore_set.Item, now_us: i64) error{OutOfMemory}!List {
+pub fn compute(allocator: std.mem.Allocator, lists: []const JailList, now_us: i64) error{OutOfMemory}!List {
     var total: usize = 0;
-    for (lists) |list| total += list.len;
+    for (lists) |list| total += switch (list) {
+        .builtin => |items| items.len,
+        .custom => |snapshot| snapshot.entries.len + snapshot.host.len,
+    };
     const reduced = try allocator.alloc(Entry, total);
     defer allocator.free(reduced);
     const bounds = try allocator.alloc([]const Entry, lists.len);
@@ -68,11 +77,27 @@ pub fn compute(allocator: std.mem.Allocator, lists: []const []const ignore_set.I
     var used: usize = 0;
     for (lists, bounds) |list, *bound| {
         const start = used;
-        for (list) |item| {
-            if (item.expired) continue;
-            if (item.expires_us) |deadline| if (deadline <= now_us) continue;
-            reduced[used] = .{ .entry = item.entry, .source = item.source };
-            used += 1;
+        switch (list) {
+            .builtin => |items| for (items) |item| {
+                if (item.expired) continue;
+                if (item.expires_us) |deadline| if (deadline <= now_us) continue;
+                reduced[used] = .{ .entry = item.entry, .source = item.source };
+                used += 1;
+            },
+            .custom => |snapshot| {
+                for (snapshot.entries) |item| {
+                    reduced[used] = switch (item) {
+                        .network => |network| .{ .entry = ignore_set.networkEntry(network), .source = .config },
+                        .self => |address| .{ .entry = ignore_set.EffectiveIgnore.hostEntry(address), .source = .self },
+                        .hostname => continue,
+                    };
+                    used += 1;
+                }
+                for (snapshot.host) |address| {
+                    reduced[used] = .{ .entry = ignore_set.EffectiveIgnore.hostEntry(address), .source = .self };
+                    used += 1;
+                }
+            },
         }
         std.sort.pdq(Entry, reduced[start..used], {}, lessThan);
         used = start + reduce(reduced[start..used]);

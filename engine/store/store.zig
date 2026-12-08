@@ -24,7 +24,7 @@ pub const SchemaReadyOptions = struct {
     migration: load_repair.Options,
     progress: ?@import("../platform/sd_notify.zig").Hook = null,
 };
-pub const max_native_detections = 16;
+pub const max_native_detections = detection.max_record_outcomes;
 pub const Db = opaque {};
 const Statement = opaque {};
 const Destructor = ?*const fn (?*anyopaque) callconv(.c) void;
@@ -82,6 +82,7 @@ pub const Error = retry.Error || consumers.Error || effects.Error || action_cont
     OpenFailed,
     UnsafePermissions,
     ForeignDatabase,
+    IncompatibleDevelopmentSchema,
     UnsupportedSchema,
     UnsupportedSource,
     DatabaseFailure,
@@ -97,7 +98,6 @@ pub const Error = retry.Error || consumers.Error || effects.Error || action_cont
     InvalidRecord,
     OccurrenceConflict,
     StaleCheckpoint,
-    StaleSharedCheckpoint,
     InjectedFailure,
     OutOfMemory,
     ReceiptStorageRequired,
@@ -240,13 +240,11 @@ pub const CommitStage = enum {
     after_source_sequence,
     after_record,
     after_checkpoint,
-    after_shared_checkpoint,
     before_commit,
     before_receipt_commit,
     after_receipt_commit,
     after_receipt_delete,
     before_inference_schema_commit,
-    after_detection,
     after_retry_state,
     after_retry_decision,
     after_consumer_delta,
@@ -255,9 +253,9 @@ pub const CommitStage = enum {
     before_consumer_input_commit,
 };
 pub const Limits = struct {
+    pub const work_callbacks: u32 = 1000;
     pub const pending_receipts = 4096;
     pub const checkpoint_bytes = 16 * 1024 * 1024;
-    pub const shared_bytes = 4 * 1024 * 1024;
     pub const cursor_bytes = 65536;
     pub const source_bytes = 16384;
     pub const sqlite_row_bytes = checkpoint_bytes + 128 * 1024;
@@ -277,11 +275,6 @@ pub const ReceiptIdentity = struct {
     }
 };
 pub const Receipt = struct { time: native_time.Timestamp, generation: [32]u8 };
-pub const SharedState = struct {
-    name: []const u8,
-    expected_revision: u64,
-    payload: ?[]const u8 = null,
-};
 pub const Record = struct {
     jail: []const u8,
     source: []const u8,
@@ -302,8 +295,6 @@ pub const Record = struct {
     expected_revision: u64 = 0,
     disposition: []const u8,
     checkpoint: []const u8,
-    action_intent: ?[]const u8 = null,
-    shared_state: ?SharedState = null,
     consumers: ?consumers.Batch = null,
     zone_provenance: ?native_record.Provenance = null,
     effects_clock: ?effects.Clock = null,
@@ -346,7 +337,7 @@ pub const Store = struct {
     admission: budget.Class = .obligation,
     intake_closed: bool = false,
     runtime_path: ?[]const u8 = null,
-    work_remaining: u32 = 1000,
+    work_remaining: u32 = Limits.work_callbacks,
     cleanup_cursor: i64 = 0,
     cleanup_cycle_deleted: bool = false,
     source_header_cursor: i64 = 0,
@@ -405,7 +396,7 @@ pub const Store = struct {
         if (stat.size < 16 * 1024 * 1024) return;
         const checkpoint_span = if (comptime build_options.diag) diag_mod.enter(.checkpoint) else {};
         defer if (comptime build_options.diag) diag_mod.leave(checkpoint_span);
-        self.work_remaining = 1000;
+        self.work_remaining = Limits.work_callbacks;
         var row = try self.statement("PRAGMA wal_checkpoint(TRUNCATE);");
         defer row.deinit();
         if (!try row.row()) return error.DatabaseFailure;
@@ -467,7 +458,7 @@ pub const Store = struct {
     fn beginStartupOperation(self: *Store) Error!void {
         try self.usable();
         if (!self.startupAdmissionActive()) return error.DatabaseFailure;
-        self.work_remaining = 1000;
+        self.work_remaining = Limits.work_callbacks;
         try self.exec("SAVEPOINT native_startup_operation;");
         self.ban_delta_mark = self.ban_delta;
         self.startup_operation = true;
@@ -498,6 +489,7 @@ pub const Store = struct {
         self.startup_operation = false;
     }
     fn keepBanDelta(self: *Store) void {
+        if (self.ban_delta.held) |held| self.standing.noteHeld(held);
         self.ban_counts = self.ban_counts.plus(self.ban_delta);
         self.ban_delta = .{};
     }
@@ -653,6 +645,7 @@ pub const Store = struct {
     pub const placeStanding = BanRecordsMethods.placeStanding;
     pub const raiseWantedGen = BanRecordsMethods.raiseWantedGen;
     pub const noteRecordHour = BanRecordsMethods.noteRecordHour;
+    pub const noteRecordPlacer = BanRecordsMethods.noteRecordPlacer;
     pub const confirmActive = BanRecordsMethods.confirmActive;
     pub const activePage = BanRecordsMethods.activePage;
     pub const activeScope = BanRecordsMethods.activeScope;
@@ -663,13 +656,13 @@ pub const Store = struct {
     pub const currentBanCounts = BanRecordsMethods.currentBanCounts;
     pub const readBanCounts = BanRecordsMethods.readBanCounts;
     pub const activeClaimPage = BanRecordsMethods.activeClaimPage;
-    pub const commitDetection = @import("ban_decision.zig").Methods(@This()).commitDetection;
+    pub const activeClaimsForScope = BanRecordsMethods.activeClaimsForScope;
+    pub const commitDetections = @import("ban_decision.zig").Methods(@This()).commitDetections;
     pub const ban_operator = @import("ban_operator.zig");
     const BanOperatorMethods = ban_operator.Methods(@This());
     pub const banOperator = BanOperatorMethods.banOperator;
     pub const unbanAddress = BanOperatorMethods.unbanAddress;
     pub const clearStrikes = BanOperatorMethods.clearStrikes;
-    pub const coveringCount = BanOperatorMethods.coveringCount;
     const StandingEvidenceMethods = @import("standing_evidence.zig").Methods(@This());
     pub const readStandingToken = StandingEvidenceMethods.readStandingToken;
     pub const storeStandingToken = StandingEvidenceMethods.storeStandingToken;
@@ -789,10 +782,6 @@ pub const Store = struct {
     const HistoryRetentionMethods = @import("history_retention.zig").Methods(@This());
     pub const JailRetentionLimit = HistoryRetentionMethods.JailRetentionLimit;
     pub const RetentionUpdate = HistoryRetentionMethods.RetentionUpdate;
-    pub const RetentionPolicy = HistoryRetentionMethods.RetentionPolicy;
-    pub const readRetentionPolicy = HistoryRetentionMethods.readRetentionPolicy;
-    pub const effectiveHistoryLimitTx = HistoryRetentionMethods.effectiveHistoryLimitTx;
-    pub const historyLimitForJailTx = HistoryRetentionMethods.historyLimitForJailTx;
     pub const applyRetentionPolicyTx = HistoryRetentionMethods.applyRetentionPolicyTx;
     pub const setRetentionPolicies = HistoryRetentionMethods.setRetentionPolicies;
 
@@ -893,6 +882,8 @@ pub const Store = struct {
     pub const openRuntimeDetailed = OpenMethods.openRuntimeDetailed;
     pub const openReadOnly = OpenMethods.openReadOnly;
     pub const openReadOnlyDetailed = OpenMethods.openReadOnlyDetailed;
+    pub const openBeforeStart = OpenMethods.openBeforeStart;
+    pub const releaseBeforeStart = OpenMethods.releaseBeforeStart;
     pub const countUpgradeClasses = @import("upgrade30_count.zig").countUpgradeClasses;
     pub const InstallationSnapshot = OpenMethods.InstallationSnapshot;
     pub const installationSnapshotDetailed = OpenMethods.installationSnapshotDetailed;
@@ -932,7 +923,6 @@ pub const Store = struct {
     pub const revision = SourcePositionsMethods.revision;
     pub const Snapshot = SourcePositionsMethods.Snapshot;
     pub const snapshot = SourcePositionsMethods.snapshot;
-    pub const sharedSnapshot = SourcePositionsMethods.sharedSnapshot;
     pub const checkpoint = SourcePositionsMethods.checkpoint;
     pub const visitSources = SourcePositionsMethods.visitSources;
     pub const SourcePosition = SourcePositionsMethods.SourcePosition;
@@ -969,7 +959,7 @@ pub const Store = struct {
         if (self.reopen_required) return error.ReopenRequired;
     }
     pub fn rollback(self: *Store) void {
-        self.work_remaining = 1000;
+        self.work_remaining = Limits.work_callbacks;
         self.ban_delta = if (self.startup_admission and self.startup_operation) self.ban_delta_mark else .{};
         self.admission = .obligation;
         if (self.api.get_autocommit(self.db) != 0) {
@@ -996,7 +986,7 @@ pub const Store = struct {
     }
     pub fn exec(self: *Store, sql: [:0]const u8) Error!void {
         try self.usable();
-        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = 1000;
+        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = Limits.work_callbacks;
         const rc = self.api.exec(self.db, sql, null, null, null);
         if (rc != 0 and std.mem.eql(u8, sql, "COMMIT;") and
             (self.api.get_autocommit(self.db) != 0 or rc & 0xff == 10 or rc & 0xff == 11)) self.reopen_required = true;
@@ -1004,7 +994,7 @@ pub const Store = struct {
     }
     pub fn statement(self: *Store, sql: [:0]const u8) Error!Stmt {
         try self.usable();
-        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = 1000;
+        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = Limits.work_callbacks;
         if (!self.runtime_limits) return self.prepare(sql);
         const cache = self.statement_cache orelse return self.prepare(sql);
         const hash = std.hash.Wyhash.hash(0, sql);

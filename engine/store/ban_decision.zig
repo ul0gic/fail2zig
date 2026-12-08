@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Turns a detected failure into tracked evidence, an active or standing detection ban at the address's strike, or a log-only record.
+// Does:  Turns a record's detected failures into tracked evidence, active or standing detection bans at the strike, or log-only records.
 // Holds: Runs inside the record's transaction, so evidence, placement or record commits with the record's receipt and source position.
 
 const std = @import("std");
@@ -20,18 +20,26 @@ const us_per_s: i64 = 1_000_000;
 
 pub fn Methods(comptime Store: type) type {
     return struct {
+        // Does:  Advances the retry clock once for a record, then counts each of its candidate outcomes against the jail's evidence.
+        // Holds: The advance precedes every evidence read of the record, so the clock's floor is the record's processing time throughout.
+        pub fn commitDetections(self: *Store, record: *const Record, detections: []const detection.Outcome, admission: retry.Admission) Error!void {
+            if (admission.processing_us) |now| try advanceRetryClock(self, now);
+            var occurrence: ?[32]u8 = null;
+            for (detections) |detected| try commitCandidate(self, record, detected, admission, &occurrence);
+        }
+
         // Does:  Counts one candidate failure of a jail's address; at maxretry it places a ban, or a record when the jail does not enforce.
         // Holds: A decision deletes the address's evidence row, and an address a live placement covers gets no ban and no strike.
-        pub fn commitDetection(self: *Store, record: Record, admission: retry.Admission) Error!void {
-            if (admission.processing_us) |now| try advanceRetryClock(self, now);
-            const detected = record.native_detection orelse return;
+        fn commitCandidate(self: *Store, record: *const Record, detected: detection.Outcome, admission: retry.Admission, occurrence: *?[32]u8) Error!void {
             if (detected.kind != .candidate) return;
             const outcome = record.native_time_outcome orelse return error.InvalidRecord;
             if (outcome != .eligible) return error.InvalidRecord;
             const now = admission.processing_us orelse return error.InvalidRecord;
             const subject = detected.subject orelse return error.InvalidRecord;
-            const previous = try readEvidence(self, record.jail, subject, admission.policy);
-            const attempt = retry.Attempt{ .at_us = outcome.eligible.timestamp.us, .occurrence = retry.occurrenceKey(record.source, record.occurrence) };
+            const previous = try readEvidence(self, record.jail, subject, admission.policy, now);
+            const key = occurrence.* orelse retry.occurrenceKey(record.source, record.occurrence);
+            occurrence.* = key;
+            const attempt = retry.Attempt{ .at_us = outcome.eligible.timestamp.us, .occurrence = key };
             const next = try retry.advanceWithEvidence(admission.policy, previous, subject, attempt, now, record.retry_evidence);
             if (next.disposition == .duplicate) return;
             if (next.decision == null) {
@@ -43,14 +51,14 @@ pub fn Methods(comptime Store: type) type {
             const host = hostScope(subject);
             if (try self.covered(host, now)) return;
             const placer = try self.placerId(.jail, record.jail);
-            const match = if (record.retry_evidence.text) |text| (if (try self.effectiveHistoryLimitTx(record.jail) == 0) null else text) else null;
+            const match = record.retry_evidence.text;
             if (!admission.enforces()) {
                 try self.appendLogOnly(placer, host, match, now);
                 self.ban_delta.decided +|= 1;
                 return;
             }
             const standing_held = std.math.cast(u64, self.currentBanCounts().standing) orelse return error.InvalidRetryState;
-            const active = switch (strike.decide(try self.strikeCount(host, now), false, self.standing.room(standing_held))) {
+            const active = switch (strike.decide((try self.strikeCount(host, now)).count, false, self.standing.room(standing_held))) {
                 .active => |value| value,
                 .standing => |decided| {
                     _ = try self.placeStanding(.{ .origin = .detection, .placer = placer, .scope = host, .strike = decided.strike, .match = match }, now);
@@ -81,7 +89,10 @@ pub fn Methods(comptime Store: type) type {
                 .match = match,
             }, now);
             self.ban_delta.decided +|= 1;
-            if (active.held) |room| self.standing.noteHeld(hostAddress(subject), room, now);
+            if (active.held) |room| {
+                const others = if (self.ban_delta.held) |prior| prior.others +| 1 else 0;
+                self.ban_delta.held = .{ .address = hostAddress(subject), .cause = room, .at_us = now, .others = others };
+            }
             try self.fault(.after_retry_decision);
         }
 
@@ -94,7 +105,7 @@ pub fn Methods(comptime Store: type) type {
             if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
         }
 
-        fn readEvidence(self: *Store, jail: []const u8, subject: detection.Subject, policy: retry.Policy) Error!?retry.State {
+        fn readEvidence(self: *Store, jail: []const u8, subject: detection.Subject, policy: retry.Policy, now_us: i64) Error!?retry.State {
             var row = try self.statement("SELECT last_processed_us,attempts FROM detection_evidence WHERE jail=?1 AND family=?2 AND subject=?3;");
             defer row.deinit();
             try row.text(1, jail);
@@ -102,7 +113,7 @@ pub fn Methods(comptime Store: type) type {
             if (!try row.row()) return null;
             var state = retry.State{ .last_processed_us = try row.signed(0) };
             try state.decodeAttempts(try row.boundedBytes(1, retry.max_attempts * retry.attempt_bytes), policy);
-            if (state.count == 0 or state.last_processed_us > ((try self.readRetryClock()) orelse return error.InvalidRetryState)) return error.InvalidRetryState;
+            if (state.count == 0 or state.last_processed_us > now_us) return error.InvalidRetryState;
             return state;
         }
 

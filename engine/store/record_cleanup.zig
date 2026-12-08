@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Deletes spent detection record groups and maintenance headers in bounded batches and validates maintenance headers.
-// Holds: The record a source cursor names, and a record an action intent still names, are never deleted.
+// Does:  Deletes spent detection records and maintenance headers in bounded batches and validates maintenance headers.
+// Holds: The record a source cursor names is never deleted.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -11,7 +11,6 @@ const store = @import("store.zig");
 const Error = store.Error;
 const Stmt = store.Stmt;
 const Limits = store.Limits;
-const max_native_detections = store.max_native_detections;
 const max_batch_records = @import("group_commit.zig").max_batch_records;
 
 pub fn Methods(comptime Store: type) type {
@@ -22,7 +21,6 @@ pub fn Methods(comptime Store: type) type {
         pub const max_cleanup_groups = 256;
         // Why: An interrupted write rolls back the whole transaction (sqlite3.h), so a group starts only while this many callbacks remain.
         const cleanup_work_reserve: u32 = 500;
-        const max_group_rows = 1 + max_native_detections;
         fn recordIsCursorAnchor(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8) Error!bool {
             var anchor = try self.statement("SELECT occurrence FROM source_cursors WHERE jail=?1 AND source=?2;");
             defer anchor.deinit();
@@ -31,14 +29,6 @@ pub fn Methods(comptime Store: type) type {
             if (!try anchor.row()) return false;
             if (self.api.column_type(anchor.ptr, 0) != 3) return error.InvalidMaintenanceState;
             return std.mem.eql(u8, try anchor.boundedBytes(0, 16384), occurrence);
-        }
-        fn recordCleanupPinned(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8) Error!bool {
-            var action = try self.statement("SELECT 1 FROM action_intents WHERE jail=?1 AND source=?2 AND occurrence=?3 LIMIT 1;");
-            defer action.deinit();
-            try action.text(1, jail);
-            try action.text(2, source);
-            try action.text(3, occurrence);
-            return try action.row();
         }
         fn orderedIdentity(row: *Stmt, jail: []const u8, source: []const u8, generation: [32]u8) Error!ReceiptIdentity {
             if (row.store.api.column_type(row.ptr, 0) != 3 or row.store.api.column_type(row.ptr, 2) != 4) return error.InvalidMaintenanceState;
@@ -105,13 +95,8 @@ pub fn Methods(comptime Store: type) type {
                 }
                 // Why: The record source_cursors still names is never deleted, and this watermark sweep cannot skip it, so it stops there.
                 if (try recordIsCursorAnchor(self, jail, source, occurrence)) break;
-                // Why: A pinned record keeps its row but drops its sequence, so the watermark can advance past it.
-                if (try recordCleanupPinned(self, jail, source, occurrence)) {
-                    try detachRecord(self, jail, source, occurrence);
-                } else {
-                    _ = try deleteRecordGroup(self, jail, source, occurrence, max_group_rows) orelse return error.InvalidMaintenanceState;
-                    deleted += 1;
-                }
+                try deleteRecord(self, jail, source, occurrence);
+                deleted += 1;
                 next.sweep_sequence = sequence;
             }
             if (next.sweep_sequence == current.sweep_sequence) return deleted;
@@ -247,8 +232,8 @@ pub fn Methods(comptime Store: type) type {
                     // Why: advanceSourceSequence requires the newest retained sequence to equal head, so the head record is kept.
                     if (sequenced.sequence == state.head_sequence) continue;
                 }
-                if (try recordIsCursorAnchor(self, jail, source, occurrence) or try recordCleanupPinned(self, jail, source, occurrence)) continue;
-                _ = try deleteRecordGroup(self, jail, source, occurrence, max_group_rows) orelse return error.InvalidMaintenanceState;
+                if (try recordIsCursorAnchor(self, jail, source, occurrence)) continue;
+                try deleteRecord(self, jail, source, occurrence);
                 deleted += 1;
             }
             if (deleted != 0 or headers_deleted != 0) try self.finishCleanupClock(clock, now);
@@ -265,41 +250,15 @@ pub fn Methods(comptime Store: type) type {
             if (headers != null and !self.source_header_sweep_done) return .scanned;
             return if (wrapped and !cycle_deleted) .idle else .scanned;
         }
-        fn countRecordChildren(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8, comptime table: []const u8) Error!usize {
-            var row = try self.statement("SELECT count(*) FROM " ++ table ++ " WHERE jail=?1 AND source=?2 AND occurrence=?3;");
-            defer row.deinit();
-            try row.text(1, jail);
-            try row.text(2, source);
-            try row.text(3, occurrence);
-            if (!try row.row()) return error.InvalidMaintenanceState;
-            const count = try row.signed(0);
-            if (count < 0 or count > max_native_detections) return error.InvalidRecord;
-            return @intCast(count);
-        }
-        fn recordGroupRows(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8) Error!usize {
-            return 1 + try countRecordChildren(self, jail, source, occurrence, "record_detections");
-        }
-        fn deleteRecordGroup(self: *Store, jail: []const u8, source: []const u8, occurrence_view: []const u8, budget: usize) Error!?usize {
-            const group_rows = try recordGroupRows(self, jail, source, occurrence_view);
-            if (group_rows > budget) return null;
-            var occurrence_buffer: [16384]u8 = undefined;
-            @memcpy(occurrence_buffer[0..occurrence_view.len], occurrence_view);
-            const occurrence = occurrence_buffer[0..occurrence_view.len];
-            var deleted: usize = 0;
-            inline for (.{ "record_detections", "records" }) |table| {
-                var remove = try self.statement("DELETE FROM " ++ table ++ " WHERE jail=?1 AND source=?2 AND occurrence=?3;");
-                defer remove.deinit();
-                try remove.text(1, jail);
-                try remove.text(2, source);
-                try remove.text(3, occurrence);
-                try remove.done();
-                const changed = self.api.changes(self.db);
-                if (changed < 0 or changed > budget - deleted) return error.InvalidMaintenanceState;
-                deleted += @intCast(changed);
-                try self.fault(.after_cleanup_delete);
-            }
-            if (deleted != group_rows) return error.InvalidMaintenanceState;
-            return deleted;
+        fn deleteRecord(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8) Error!void {
+            var remove = try self.statement("DELETE FROM records WHERE jail=?1 AND source=?2 AND occurrence=?3;");
+            defer remove.deinit();
+            try remove.text(1, jail);
+            try remove.text(2, source);
+            try remove.text(3, occurrence);
+            try remove.done();
+            if (self.api.changes(self.db) != 1) return error.InvalidMaintenanceState;
+            try self.fault(.after_cleanup_delete);
         }
         pub const RetiredRecordProgress = struct { examined: u16 = 0, deleted_rows: u16 = 0, done: bool = false };
         pub fn retireRecordGroupsTx(self: *Store, intent: Store.JailRetirementIntent, max_rows: u8, clock: effects.Clock) Error!RetiredRecordProgress {
@@ -358,18 +317,10 @@ pub fn Methods(comptime Store: type) type {
                 progress.examined += 1;
                 const state: ?SourceMaintenance = if (attached) try self.sourceMaintenance(jail, source, generation) orelse return error.InvalidMaintenanceState else null;
                 if (state) |current| if (sequence <= current.sweep_sequence or sequence > current.head_sequence) return error.InvalidMaintenanceState;
-                {
-                    var action = try self.statement("SELECT 1 FROM action_intents WHERE jail=?1 AND source=?2 AND occurrence=?3 LIMIT 1;");
-                    defer action.deinit();
-                    try action.text(1, jail);
-                    try action.text(2, source);
-                    try action.text(3, occurrence);
-                    if (try action.row()) return error.MaintenancePinned;
-                }
-                const group_rows = try recordGroupRows(self, jail, source, occurrence);
                 const bytes = jail.len + source.len + occurrence.len + cursor_len + 64;
-                if (bytes > 1024 * 1024 - keys or (progress.deleted_rows != 0 and group_rows > max_rows - progress.deleted_rows)) break;
-                progress.deleted_rows += @intCast(try deleteRecordGroup(self, jail, source, occurrence, group_rows) orelse return error.InvalidMaintenanceState);
+                if (bytes > 1024 * 1024 - keys) break;
+                try deleteRecord(self, jail, source, occurrence);
+                progress.deleted_rows += 1;
                 if (state) |current| {
                     var next = current;
                     next.sweep_sequence = sequence;
@@ -385,15 +336,6 @@ pub fn Methods(comptime Store: type) type {
                 try self.fault(.before_cleanup_commit);
             }
             return progress;
-        }
-        fn detachRecord(self: *Store, jail: []const u8, source: []const u8, occurrence: []const u8) Error!void {
-            var row = try self.statement("UPDATE records SET source_generation=NULL,source_sequence=NULL WHERE jail=?1 AND source=?2 AND occurrence=?3;");
-            defer row.deinit();
-            try row.text(1, jail);
-            try row.text(2, source);
-            try row.text(3, occurrence);
-            try row.done();
-            if (self.api.changes(self.db) != 1) return error.InvalidMaintenanceState;
         }
         pub const MaintenanceValidation = struct {
             phase: enum { headers, done } = .headers,

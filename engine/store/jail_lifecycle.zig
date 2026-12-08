@@ -314,10 +314,9 @@ pub fn Methods(comptime Store: type) type {
             }
             {
                 // Why: The jail's placer row stays while a record or a standing placement names it; the retention pass reclaims it later.
-                var row = try self.statement("UPDATE placer SET retired_us=?2 WHERE kind=1 AND name=?1;");
+                var row = try self.statement("UPDATE placer SET retired_seq=(SELECT coalesce(max(seq),0) FROM record) WHERE kind=1 AND name=?1;");
                 defer row.deinit();
                 try row.text(1, jail);
-                try row.int(2, now);
                 try row.done();
             }
             try deleteRetirementParent(self, "DELETE FROM jail_retirements WHERE jail=?1;", jail);

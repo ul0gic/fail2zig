@@ -68,7 +68,6 @@ pub const Processor = struct {
     encoding_replaced: u64 = 0,
     staged_encoding_replaced: u64 = 0,
     reported_encoding_replaced: u64 = 0,
-    last_encoding_notice_ms: ?u64 = null,
     detector: ?detection.Consumer = null,
     journal_detector: ?detection.JournalConsumer = null,
     staged_detector: ?detection.StagedConsumer = null,
@@ -192,12 +191,9 @@ pub const Processor = struct {
         return self.encoding_replaced;
     }
 
-    pub fn encodingNotice(self: *Processor, now_ms: u64) ?u64 {
+    pub fn takeEncodingNotice(self: *Processor) u64 {
         const count = self.encoding_replaced -| self.reported_encoding_replaced;
-        if (count == 0) return null;
-        if (self.last_encoding_notice_ms) |last| if (now_ms < last or now_ms - last < 60_000) return null;
         self.reported_encoding_replaced = self.encoding_replaced;
-        self.last_encoding_notice_ms = now_ms;
         return count;
     }
 
@@ -417,7 +413,7 @@ pub const Processor = struct {
                     consumer.context,
                 );
                 self.consumer_stage = .{ .context = prepared.context, .publish = prepared.publish, .release = prepared.release };
-                if (prepared.outcomes.len == 0 or prepared.outcomes.len > 16) return error.InvalidDetection;
+                if (prepared.outcomes.len == 0 or prepared.outcomes.len > detection.max_record_outcomes) return error.InvalidDetection;
                 for (prepared.outcomes) |value| try value.validate(outcome.?);
                 detections = prepared.outcomes;
                 consumer_batch = prepared.consumers;

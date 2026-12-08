@@ -4,7 +4,6 @@
 // Holds: A promotion keeps its active claim until its standing entry is published, and is refused before any write when standing is full.
 
 const std = @import("std");
-const shared = @import("shared");
 const store = @import("store.zig");
 const ban_records = @import("ban_records.zig");
 const ban_operator = @import("ban_operator.zig");
@@ -35,18 +34,19 @@ pub const Standing = struct {
         return .available;
     }
 
-    // Does:  Writes the line for a fourth strike held as a 7-day ban, at most once a minute with the count of the others since.
-    pub fn noteHeld(self: *Standing, address: shared.IpAddress, cause: strike.Room, now_us: i64) void {
-        if (self.held_warned_us) |last| if (now_us >= last and now_us - last < held_line_interval_us) {
-            self.held_unreported +|= 1;
+    // Does:  Writes the line for committed fourth strikes held as 7-day bans, at most once a minute with the count of the others since.
+    pub fn noteHeld(self: *Standing, held: ban_records.Held) void {
+        if (self.held_warned_us) |last| if (held.at_us >= last and held.at_us - last < held_line_interval_us) {
+            self.held_unreported +|= held.others +| 1;
             return;
         };
-        const reason = if (cause == .ceiling) "standing ceiling reached" else "standing unavailable";
-        if (self.held_unreported == 0) {
-            std.log.warn("fourth strike for {f} held as a 7-day ban: {s}", .{ address, reason });
-        } else std.log.warn("fourth strike for {f} held as a 7-day ban: {s}; {d} others held since the last line", .{ address, reason, self.held_unreported });
+        const others = self.held_unreported +| held.others;
+        const reason = if (held.cause == .ceiling) "standing ceiling reached" else "standing unavailable";
+        if (others == 0) {
+            std.log.warn("fourth strike for {f} held as a 7-day ban: {s}", .{ held.address, reason });
+        } else std.log.warn("fourth strike for {f} held as a 7-day ban: {s}; {d} others held since the last line", .{ held.address, reason, others });
         self.held_unreported = 0;
-        self.held_warned_us = now_us;
+        self.held_warned_us = held.at_us;
     }
 };
 

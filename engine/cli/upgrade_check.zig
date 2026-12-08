@@ -17,7 +17,7 @@ const limits = @import("../ban/limits.zig");
 const usage = "Usage: fail2zig upgrade-check [--config path] [--output table|json|plain]\n";
 const Format = enum { table, json, plain };
 const Verdict = enum { proceed, refuse, unknown };
-const Refusal = union(enum) { ipset, unsupported_source, state_unreadable: anyerror, active_cap };
+const Refusal = union(enum) { ipset, unsupported_source, incompatible_development_schema, state_unreadable: anyerror, active_cap };
 const Backend = struct {
     name: ?firewall.BackendTag = null,
     ipset_usable: ?bool = null,
@@ -112,7 +112,16 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 
 fn readState(allocator: std.mem.Allocator, cfg: *const config.Config, result: *Result) !void {
     var diagnostic: durable.OpenDiagnostic = .{};
-    var state = durable.Store.openReadOnlyDetailed(allocator, result.state.path, &diagnostic) catch |failure| {
+    const authority = @import("../config/paths.zig").lockStateIfPresent(result.state.path) catch null;
+    defer if (authority) |file| file.close(shared.runtime.io());
+    var state = durable.Store.openBeforeStart(allocator, result.state.path, authority, .readonly, &diagnostic) catch |failure| {
+        if (failure == error.IncompatibleDevelopmentSchema) {
+            result.state.schema_version = durable.latest_schema;
+            result.state.written_by = "an earlier 0.5.0 development build";
+            result.verdict = .refuse;
+            result.refusal = .incompatible_development_schema;
+            return;
+        }
         if (diagnostic.posix_cause == .file_not_found and (diagnostic.stage == .file_stat or diagnostic.stage == .parent_open)) {
             result.missing = true;
             result.backend = inspectBackend(cfg.global.firewall, null);
@@ -255,7 +264,7 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         }
     }
     const refusal_tag = if (result.refusal) |refusal| std.meta.activeTag(refusal) else null;
-    if (refusal_tag != .state_unreadable and refusal_tag != .unsupported_source) {
+    if (refusal_tag != .state_unreadable and refusal_tag != .unsupported_source and refusal_tag != .incompatible_development_schema) {
         try w.writeAll("\nStanding\n");
         if (result.backend.name) |backend| {
             if (result.backend.ipset_cause) |cause| {
@@ -275,6 +284,7 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         return;
     }) {
         .unsupported_source => try w.writeAll("\nResult: do not upgrade yet. Upgrade to 0.4.14 first.\n"),
+        .incompatible_development_schema => try w.writeAll("\nResult: refused. This development database has an incompatible layout. Use its original build or restore the 0.4.14 backup.\n"),
         .ipset => try w.writeAll("\nResult: do not upgrade yet. Install ipset, then run this check again.\n"),
         .active_cap => {
             var digits: [32]u8 = undefined;

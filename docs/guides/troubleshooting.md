@@ -197,6 +197,18 @@ match. The daemon logs the source and byte count at most once per minute per
 source. Inspect the producer's logging format if ordinary events exceed the
 limit.
 
+A jail also matches nothing when its filter cannot read the lines, while its
+source still shows `ok`. The daemon logs this at most once a minute per jail:
+
+```text
+warning(source_text): jail sshd: 4 records the jail's filter could not read (malformed_body) excluded from detection; fail2zig rule-test on the log shows each line
+```
+
+These records add no failures. With a `syslog` or `iso8601` timestamp, the
+usual cause is a line without the `host tag[pid]:` prefix after the timestamp,
+such as one with a `facility.priority` word between the host and the tag. Run
+`rule-test` below on the same file to see each line.
+
 An incomplete file line waits for its newline. If a journal source pauses,
 check the cause in `status` and the daemon log. A malformed JSON entry or
 a missing, repeated or invalid top-level `__CURSOR` leaves the previous

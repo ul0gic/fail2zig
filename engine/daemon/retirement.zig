@@ -174,6 +174,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (finished == null) return false;
                     logJailRemoved(jail.name, jail.removal_bans_lifted);
                     try removeJail(self, index);
+                    try self.gate.requestRebuild();
                     return true;
                 }
                 const now = self.clock.wallUs();
@@ -211,10 +212,8 @@ pub fn Methods(comptime Coordinator: type) type {
             std.mem.copyForwards(Jail, self.jails[index..], self.jails[index + 1 ..]);
             self.jails = self.jail_storage[0 .. self.jails.len - 1];
             self.refreshRetirementHook();
-            self.owner_read_epoch = null;
             self.mutex.unlock(shared.runtime.io());
             self.releaseJail(&gone);
-            try self.gate.requestRebuild();
         }
 
         pub fn retirementStep(self: *Coordinator) !void {
@@ -224,7 +223,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.retire_jail = (self.retire_jail + 1) % self.jails.len;
                 if (jail.retiring) continue;
                 const session = jail.session orelse continue;
-                if (session == .internal) continue;
                 const now_us = self.clock.wallUs();
                 const generation = session.generation();
                 const effect_revision = try self.store.maintenanceEffectRevision();

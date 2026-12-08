@@ -153,6 +153,9 @@ The client refuses a socket in a directory that other users can write, and one w
 .TP
 .B \-\-no\-color
 Disable ANSI colour.
+Colour is also off when standard output is not a terminal, or when
+.B NO_COLOR
+is set and not empty.
 .TP
 .BI \-\-timeout " ms"
 Time limit for each request to the daemon, from connecting to the last byte of the response;
@@ -1363,6 +1366,14 @@ host addresses or its ignore list); a skipped ban never becomes a firewall rule,
 report and
 .B status
 list it with its reason and the total.
+Activation is refused whole when a staged ban's destination jail is disabled, log-only
+.RB ( "enforce = false" )
+or not configured: the daemon answers
+.BR rejected ,
+no ban from the run reaches the firewall and the run stays staged.
+Enable the jail, set it to enforce or configure it, then rerun the same
+.B cutover \-\-run\-id
+command, which repeats activation.
 .B status
 (\fB\-\-plan \-\-state\-file \-\-staging\-dir \-\-backend nftables|ipset|iptables \-\-run\-id\fR) reports a run from its journal and the state file. Like
 .B cutover
@@ -1749,6 +1760,12 @@ the recorded upgrade instant. The journal reports eligible tracking that did
 not fit. For rollback and backup recovery see docs/guides/upgrading.md.
 .
 .SH ENVIRONMENT
+.TP
+.B NO_COLOR
+Read by the administration commands: set and not empty, it turns colour off, as
+.B \-\-no\-color
+does.
+An empty value is ignored.
 .TP
 .B NOTIFY_SOCKET
 Set by

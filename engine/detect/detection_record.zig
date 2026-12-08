@@ -86,6 +86,7 @@ pub const Subject = union(enum) {
         }
     }
 };
+pub const max_record_outcomes = 16;
 pub const Outcome = struct {
     kind: Kind,
     generation: [32]u8,

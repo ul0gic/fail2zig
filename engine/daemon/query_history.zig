@@ -71,13 +71,10 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                     const host: ?reads.Scope = if (query.address) |text| reads.Scope.fromEntry(shared.types.IgnoreEntry.parse(text) catch return error.BadCursor) else null;
                     const records = try arena.alloc(Record, query.limit);
-                    const page = try reader.historyPage(query.jail, host, before, records);
+                    const page = try reader.historyPage(query.jail, host, before, if (query.details) arena else null, records);
                     try out.objectField("items");
                     try out.beginArray();
-                    for (records[0..page.count]) |record| {
-                        const match = if (query.details) try reader.recordMatch(arena, record.id) else null;
-                        try writeRecord(out, record, match, query.details);
-                    }
+                    for (records[0..page.count]) |record| try writeRecord(out, record, record.match, query.details);
                     try out.endArray();
                     try out.objectField("next_cursor");
                     if (page.next) |seq| try out.write(try encodeCursor(&buffer, 'H', &.{seq})) else try out.write(null);
@@ -96,7 +93,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     const records = try arena.alloc(Record, query.limit);
                     const page = try reader.exportPage(cursor, query.since_us, until_us, records);
                     try out.objectField("records_since_us");
-                    try out.write(try reader.recordsSince());
+                    try out.write(page.records_since_us);
                     try out.objectField("incomplete");
                     try out.write(page.incomplete);
                     try out.objectField("items");

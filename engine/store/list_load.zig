@@ -11,6 +11,12 @@ const placement = @import("../ban/placement.zig");
 const limits = @import("../ban/limits.zig");
 const Error = store.Error;
 const Scope = ban_records.Scope;
+const SetKind = @import("../ban/scope.zig").SetKind;
+
+// Does:  The bit of a content set in an edition's content_sets mask: a scope's set byte is its standing set id, bit 0 for set 1.
+pub fn setBit(kind: SetKind) u4 {
+    return @as(u4, 1) << @intCast(@backingInt(kind) - 1);
+}
 
 // Does:  One open edition of a list as the load and removal rules weigh it.
 pub const Edition = struct { id: i64, state: placement.State, entries: u64, placed_us: i64 };
@@ -128,9 +134,10 @@ pub fn Methods(comptime Store: type) type {
             return added;
         }
 
-        // Does:  Commits a load: the edition it replaces retires as replaced, the loading edition comes into force with its staged entries.
+        // Does:  Commits a load: the edition it replaces retires as replaced, the loading edition comes into force with entries and sets.
         // Holds: One transaction; each range family the new edition touches, and both when one is replaced, gains a wanted_gen.
-        pub fn commitListLoad(self: *Store, edition: i64, placer: i64, staged: u64, ranges: [2]bool, now_us: i64) Error!Commit {
+        pub fn commitListLoad(self: *Store, edition: i64, placer: i64, staged: u64, sets: u4, now_us: i64) Error!Commit {
+            if (staged == 0 or sets == 0) return error.InvalidEffect;
             try self.beginWrite();
             errdefer self.rollback();
             var commit = Commit{};
@@ -140,27 +147,29 @@ pub fn Methods(comptime Store: type) type {
                 commit.replaced_entries += prior.entries;
             }
             const declared = declared: {
-                var row = try self.statement("UPDATE placement SET state=2 WHERE id=?1 AND state=4 RETURNING entries;");
+                var row = try self.statement("SELECT entries FROM placement WHERE id=?1 AND placer=?2 AND origin=4 AND state=4;");
                 defer row.deinit();
                 try row.int(1, edition);
+                try row.int(2, placer);
                 if (!try row.row()) return error.InvalidEffect;
                 const value = try entriesOf(try row.signed(0));
                 try row.done();
                 break :declared value;
             };
             {
-                var row = try self.statement("UPDATE placement SET entries=?2,placed_us=?3 WHERE id=?1;");
+                var row = try self.statement("UPDATE placement SET state=2,entries=?2,placed_us=?3,content_sets=?4 WHERE id=?1;");
                 defer row.deinit();
                 try row.int(1, edition);
                 try row.int(2, @intCast(staged));
                 try row.int(3, now_us);
+                try row.int(4, sets);
                 try row.done();
             }
             self.ban_delta.standing += @as(i64, @intCast(staged)) - @as(i64, @intCast(declared));
             self.ban_delta.pending += 1;
-            // Why: Which range families a stored edition touches is not kept, so replacing one rebuilds both range families.
-            if (ranges[0] or commit.replaced != 0) try self.raiseWantedGen(.ranges4);
-            if (ranges[1] or commit.replaced != 0) try self.raiseWantedGen(.ranges6);
+            // Why: Replacing an edition rebuilds both range families, so what the kernel holds never rests on a stored content_sets mask.
+            if (sets & setBit(.ipv4_range) != 0 or commit.replaced != 0) try self.raiseWantedGen(.ranges4);
+            if (sets & setBit(.ipv6_range) != 0 or commit.replaced != 0) try self.raiseWantedGen(.ranges6);
             try self.commitTransaction();
             return commit;
         }
@@ -186,7 +195,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         // Does:  Retires the list's edition in force as removed; null when the list has none.
-        // Holds: One transaction, which raises both range families, since which ones the edition touches is not kept.
+        // Holds: One transaction, which raises both range families whatever the edition's stored content_sets mask says.
         pub fn removeList(self: *Store, placer: i64, now_us: i64) Error!?Edition {
             try self.beginWrite();
             errdefer self.rollback();

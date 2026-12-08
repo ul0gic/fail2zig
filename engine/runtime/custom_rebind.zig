@@ -83,7 +83,6 @@ fn oldGeneration(allocator: std.mem.Allocator, jail: anytype, parent: [32]u8, in
             const processor = try journal_session.Session.prepareProcessor(allocator, options, &scratch, .{ .us = 0 });
             break :blk processor.generation;
         },
-        .internal => error.CustomLegacyIdentityMismatch,
     };
 }
 fn proves(allocator: std.mem.Allocator, jail: anytype, parent: [32]u8, payload: []const u8, saved: retry.Admission, resolver: ?[32]u8, progress: Progress) !bool {
@@ -154,7 +153,6 @@ pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytyp
             } };
         },
         .journal => .journal,
-        .internal => return error.CustomLegacyIdentityMismatch,
     };
     var target = durable.Store.CustomRebindTarget{
         .jail = try detection.Name.init(jail.name),

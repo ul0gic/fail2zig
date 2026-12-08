@@ -300,7 +300,8 @@ Other failures resolve as follows:
   postdates the send.
 - A kernel-rejected nftables batch is a non-mutation retried from a fresh readback.
 - Transient readback and mutation signals (an interrupted dump, a two-pass disagreement,
-  a timeout) retry with bounded backoff and never pause ingestion.
+  a timeout, an iptables or ipset tool that exits non-zero) retry with bounded backoff and
+  never pause ingestion. Tool output that cannot be parsed is not retried.
 - A scoped rule group whose parts are missing, duplicated or dated inconsistently (an
   interrupted multi-command mutation) is repaired by re-dispatch, bounded to rules that
   validate as the daemon's own; anything else remains foreign.

@@ -248,7 +248,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .{ list.entries_sent, session.received, session.declared },
                 ), null);
             }
-            const commit = try LoadMethods.commitListLoad(&self.store, session.load_id, session.placer, session.staged, session.ranges, now_us);
+            const commit = try LoadMethods.commitListLoad(&self.store, session.load_id, session.placer, session.staged, session.sets, now_us);
             request.mutation_committed = true;
             if (comptime build_options.diag) diag_mod.stopPoint(.load_committed);
             self.list_work.session = null;
@@ -618,7 +618,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (held.next_chunk != 0 and chunk.chunk == held.next_chunk - 1) return .{ .received = held.received };
             if (chunk.chunk != held.next_chunk) return .{ .refused = Refused.init(.rejected, "chunk_order", null, "chunk {d} is out of order; chunk {d} is expected", .{ chunk.chunk, held.next_chunk }) };
             var scopes: [limits.chunk_entries]Scope = undefined;
-            var ranges = held.ranges;
+            var sets = held.sets;
             for (chunk.scopes(), 0..) |entry, index| {
                 const scope = entry orelse {
                     try failLoad(self, held, "bad_entry", now_us);
@@ -629,7 +629,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     var text: [64]u8 = undefined;
                     return .{ .refused = Refused.init(.rejected, "too_wide", index, "entry {s} is wider than a list entry may be (/{d})", .{ scope.ignoreEntry().canonical(&text), limit }) };
                 };
-                if (scope.range()) ranges[@intFromBool(!scope.ipv4())] = true;
+                sets |= list_load.setBit(scope.set);
                 scopes[index] = scope;
             }
             if (held.received + chunk.count > held.declared) {
@@ -654,7 +654,7 @@ pub fn Methods(comptime Coordinator: type) type {
             session.staged += added;
             session.received += chunk.count;
             session.next_chunk += 1;
-            session.ranges = ranges;
+            session.sets = sets;
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
             if (self.list_table.find(session.name.slice())) |row| if (row.load.load_id == session.load_id) {

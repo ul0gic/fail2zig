@@ -299,7 +299,6 @@ pub fn retryable(cause: anyerror) bool {
         error.OutOfMemory,
         error.ReopenRequired,
         error.StaleCheckpoint,
-        error.StaleSharedCheckpoint,
         error.StaleConsumerCheckpoint,
         error.StaleMaintenance,
         error.RestoreRequired,

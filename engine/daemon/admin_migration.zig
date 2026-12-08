@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Activates and rolls back migrated owners, standing ones included, and settles each run against kernel readback.
-// Holds: An owner goes live only when this host's policy for its jail does not exclude it; applied means every live owner is in the kernel.
+// Holds: An owner goes live only in an enforcing jail whose policy does not exclude it; applied means every live owner is in the kernel.
 
 const std = @import("std");
 const effect = @import("../effect/effect.zig");
@@ -48,23 +48,25 @@ pub fn Methods(comptime Coordinator: type) type {
                     null,
                 );
             }
-            var jails: [64][]const u8 = undefined;
+            var jails: [@import("daemon.zig").max_jails][]const u8 = undefined;
             var count: usize = 0;
             for (self.jails) |*jail| {
-                if (jail.retiring or !jail.admin_enabled) continue;
-                if (count == jails.len) return error.AdminJailCapacity;
+                if (jail.retiring or !jail.admin_enabled or !self.jailEnforces(jail)) continue;
                 jails[count] = jail.name;
                 count += 1;
             }
             const seq = try self.store.beginMigrationStep(run_id, .activate_owners, "", now);
             const ceiling = standingCeiling(self);
             const activation = self.store.activateStagedOwners(run_id, jails[0..count], .{ .context = self, .reason = migrationExclusion }, .{ .available = manager.inspector.standing_available, .ceiling = ceiling }, now) catch |err| {
+                if (err == error.MigrationJailUnknown) {
+                    const refused = base.withOutcome(.rejected).withReason(
+                        "destination jail is disabled, log-only or unconfigured. The run stays staged. Rerun when the destination jail is enforcing.",
+                        .{},
+                    );
+                    try self.store.finishMigrationStep(run_id, seq, .incompatible, refused.reason.slice(), null, self.clock.wallUs());
+                    return self.adminDetail(request, refused, null);
+                }
                 try self.store.finishMigrationStep(run_id, seq, .operational_failure, @errorName(err), null, self.clock.wallUs());
-                if (err == error.MigrationJailUnknown) return self.adminDetail(
-                    request,
-                    base.withOutcome(.rejected).withReason("destination jail is disabled or unconfigured; enable/configure it before activation", .{}),
-                    null,
-                );
                 return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("activation failed: {s}", .{@errorName(err)}), null);
             };
             if (activation.refusal) |refusal| {

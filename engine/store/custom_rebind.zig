@@ -321,7 +321,6 @@ pub fn Methods(comptime Store: type) type {
                 "SELECT 1 FROM source_cursors WHERE jail=?1 LIMIT 1;",
                 "SELECT 1 FROM source_maintenance WHERE jail=?1 LIMIT 1;",
                 "SELECT 1 FROM consumer_manifests WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM action_intents WHERE jail=?1 LIMIT 1;",
                 "SELECT 1 FROM consumer_requirements WHERE manifest_jail=?1 LIMIT 1;",
             }) |sql| {
                 var row = try self.statement(sql);

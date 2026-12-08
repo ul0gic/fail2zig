@@ -170,7 +170,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     } };
                 },
                 .journal => .journal,
-                .internal => .none,
             };
         }
 
@@ -190,13 +189,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (legacy_policy.maxretry != policy.maxretry or legacy_policy.window_us != policy.window_us or legacy_policy.enforce != policy.enforce)
                     return error.RetryGenerationMismatch;
                 legacy_policy.max_subjects = policy.max_subjects;
-                const legacy = switch (jail.plan) {
-                    .internal => try internalGeneration(jail.name, legacy_policy, .identity),
-                    else => blk: {
-                        jail.policy = legacy_policy;
-                        defer jail.policy = policy;
-                        break :blk try self.plannedGeneration(jail, .planned);
-                    },
+                const legacy = blk: {
+                    jail.policy = legacy_policy;
+                    defer jail.policy = policy;
+                    break :blk try self.plannedGeneration(jail, .planned);
                 };
                 if (!std.mem.eql(u8, &saved.generation, &legacy)) return error.SourceGenerationMismatch;
                 _ = try self.store.rekeySavedGenerations(jail.name, legacy, planned, cursorRekey(jail, legacy, planned), policy);
@@ -207,8 +203,8 @@ pub fn Methods(comptime Coordinator: type) type {
         fn retireLegacyRepeatOffenderPlacers(self: *Coordinator) !void {
             try self.store.beginWrite();
             errdefer self.store.rollback();
-            var row = try self.store.statement("UPDATE placer SET retired_us=(SELECT instant_us FROM upgrade_state WHERE id=1) " ++
-                "WHERE kind=1 AND name=?1 AND retired_us IS NULL;");
+            var row = try self.store.statement("UPDATE placer SET retired_seq=(SELECT coalesce(max(seq),0) FROM record) " ++
+                "WHERE kind=1 AND name=?1 AND retired_seq IS NULL;");
             defer row.deinit();
             for (self.live_cfg.ignored) |setting| {
                 if (!std.mem.eql(u8, setting.section, "jails")) continue;
@@ -323,7 +319,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 settings.journal_origin = switch (jail.plan) {
                     .file => null,
                     .journal => |value| &value.profile,
-                    .internal => null,
                 };
                 settings.monotonic_ms = monotonic;
                 settings.authority_revision = if (self.dns_server != null) 1 else 0;
@@ -355,7 +350,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     const processor = try journal_sessions.Session.prepareProcessor(self.allocator, options, &scratch, .{ .us = 0 });
                     break :blk processor.generation;
                 },
-                .internal => |generation| if (mode == .legacy) try internalGeneration(jail.name, jail.policy, .stored) else generation,
             };
         }
     };

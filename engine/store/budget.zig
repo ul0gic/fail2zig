@@ -33,8 +33,8 @@ const fill_divisor: u64 = 3;
 const min_fanout: u64 = 4;
 // Why: balance_nonroot turns at most three siblings into five (sqlite3.c:81492); balance_deeper adds the root's page.
 const pages_per_level: u64 = 2;
-// Why: Schema version 30 creates 77 b-trees, the sqlite_schema rows with a root page: 50 tables with sqlite_sequence and 27 indexes.
-const schema_trees: u64 = 77;
+// Why: Schema version 30 creates 70 b-trees, the sqlite_schema rows with a root page: 46 tables with sqlite_sequence and 24 indexes.
+const schema_trees: u64 = 70;
 // Why: Covers the payload-size, rowid and header-size varints and the 2-byte cell pointer.
 const cell_overhead: u64 = 20;
 // Why: Serial types up to 2 x 16 MiB + 13 fit a 4-byte varint.
@@ -84,8 +84,6 @@ const occurrence: u64 = 16384;
 const cursor: u64 = store.Limits.cursor_bytes;
 const timestamp_text: u64 = 20;
 const disposition: u64 = 64;
-const shared_name: u64 = 4096;
-const action_intent: u64 = 1024 * 1024;
 const config_path: u64 = 4096;
 const allowlist_snapshot: u64 = 65536;
 const config_jails: u64 = 64;
@@ -95,11 +93,12 @@ const scope_key: u64 = 18;
 
 // Why: The rows below are the ban record tables as the schema-30 DDL declares them, one entry per row and per index entry.
 const placer = entry(4, 3 * int + owner_jail).plus(index(2, int + owner_jail));
-const placement_row = entry(17, scope_key + hash + 15 * int).plus(index(1, int));
+// Why: A list or config placement can enter its origin index, placement_work and placement_placer together.
+const placement_row = entry(18, scope_key + hash + 16 * int).plus(index(1, int).times(3));
 const membership = entry(2, scope_key + int);
 const active_evidence = entry(6, scope_key + 5 * int);
 const ban_hour = entry(3, 3 * int);
-const cause = entry(2, int + ban_records.max_match_bytes);
+const cause = entry(4, 2 * int + scope_key + ban_records.max_match_bytes).plus(index(1, scope_key));
 const record_row = entry(18, scope_key + hash + 16 * int);
 const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts).plus(index(3, record_jail + int + subject));
 
@@ -114,7 +113,7 @@ const confirm = Cost{ .cell_bytes = 3 * int };
 // Why: Retiring fills ended_us and end_reason on the placement.
 const retire = Cost{ .cell_bytes = 2 * int };
 // Does:  Closing one placement: the record with its two index entries and its hour row; the open rows it deletes free space.
-const close = record_row.plus(index(1, scope_key)).plus(index(1, int)).plus(ban_hour);
+const close = record_row.plus(index(1, scope_key)).plus(index(1, int)).plus(ban_hour).plus(.{ .cell_bytes = int });
 // Does:  The obligations one held active ban carries until it is a record: its confirmation, its retirement and its close.
 const held_ban = confirm.plus(retire).plus(close);
 const record = entry(20, record_jail + source + occurrence + 4 * hash + cursor + 10 * int + timestamp_text + disposition)
@@ -122,8 +121,6 @@ const record = entry(20, record_jail + source + occurrence + 4 * hash + cursor +
     .plus(entry(5, record_jail + source + cursor + occurrence + source)).plus(index(2, record_jail + source))
     .plus(entry(7, record_jail + source + 2 * hash + occurrence + cursor + int)).plus(index(2, record_jail + source))
     .plus(entry(3, record_jail + store.Limits.checkpoint_bytes + int)).plus(index(1, record_jail))
-    .plus(entry(3, shared_name + store.Limits.shared_bytes + int)).plus(index(1, shared_name))
-    .plus(entry(5, record_jail + source + occurrence + action_intent + disposition)).plus(index(3, record_jail + source + occurrence))
     .plus(entry(9, 4 * int + record_jail + 2 * source + hash + consumer.max_payload).plus(index(5, int + record_jail + 2 * source + hash)).times(consumer.max_deltas))
     .plus(detection.times(store.max_native_detections));
 const ignore_entry = entry(6, owner_jail + 4 * int + subject);

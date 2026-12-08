@@ -80,8 +80,8 @@ pub const Session = struct {
     // Does:  Distinct entries staged as membership rows, the edition's entries at its commit.
     staged: u64 = 0,
     next_chunk: u64 = 0,
-    // Does:  Whether a staged entry is an IPv4 range and an IPv6 range, so the commit raises the families the edition touches.
-    ranges: [2]bool = .{ false, false },
+    // Does:  The content sets the staged entries are in, one bit per set id, which the commit stores and raises the range families of.
+    sets: u4 = 0,
     // Does:  The monotonic millisecond of the begin or the last chunk naming this load; the idle limit counts from it.
     last_ms: u64,
 };

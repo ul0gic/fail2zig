@@ -210,7 +210,7 @@ pub const Journal = struct {
             .partial => .{ .rollback_required = .{ .reason = "partial-effect-recorded", .step = last.step } },
             .rollback_failed => .{ .refuse = .{ .reason = "rollback-failed-manual-recovery", .step = last.step } },
             .uncertain => .{ .refuse = .{ .reason = "uncertain-effect-recorded", .step = last.step } },
-            // Why: The daemon refuses an activation that standing cannot hold before writing anything, so the run stays staged for a retry.
+            // Why: The daemon refuses an activation the destination cannot take before writing anything, so the run stays staged to retry.
             .incompatible => if (last.step == .activate_owners and self.run.state == .staged)
                 .{ .repeat_step = .activate_owners }
             else

@@ -10,6 +10,33 @@ const ban_scope = @import("../ban/scope.zig");
 const runtime = @import("effect_runtime.zig");
 const Row = runtime.Row;
 
+// Does:  Returns the distinct scopes named by every commit since the last publication, or null when a full read is needed.
+pub fn changedScopes(store: *const durable.Store, after: ?u64, current: u64, out: []ban_scope.Scope) ?[]const ban_scope.Scope {
+    const cached = after orelse return null;
+    if (current < cached or current - cached > durable.Store.attribution_ring) return null;
+    var count: usize = 0;
+    var epoch = cached;
+    while (epoch < current) {
+        epoch += 1;
+        const change = store.attributedChange(epoch) orelse return null;
+        if (change.count > out.len - count) return null;
+        @memcpy(out[count..][0..change.count], change.slice());
+        count += change.count;
+    }
+    std.sort.pdq(ban_scope.Scope, out[0..count], {}, scopeLess);
+    var unique: usize = 0;
+    for (out[0..count]) |scope| {
+        if (unique != 0 and std.meta.eql(out[unique - 1], scope)) continue;
+        out[unique] = scope;
+        unique += 1;
+    }
+    return out[0..unique];
+}
+
+fn scopeLess(_: void, a: ban_scope.Scope, b: ban_scope.Scope) bool {
+    return runtime.scopeOrder(a, b) == .lt;
+}
+
 pub fn Methods(comptime Manager: type) type {
     return struct {
         // Does:  Does one step of bringing the view level with the store; false when it was already current.
@@ -58,37 +85,21 @@ pub fn Methods(comptime Manager: type) type {
 
         // Does:  Re-reads the scopes the commits after cached_epoch named and merges them in; false when attribution cannot name them all.
         fn catchUp(self: *Manager, current: u64) !bool {
-            const cached = self.cached_epoch orelse return false;
-            if (current < cached or current - cached > durable.Store.attribution_ring) return false;
-            var changed: [runtime.sync_rows]ban_scope.Scope = undefined;
-            var count: usize = 0;
-            var epoch = cached + 1;
-            while (epoch <= current) : (epoch += 1) {
-                const change = self.store.attributedChange(epoch) orelse return false;
-                if (change.count > changed.len - count) return false;
-                @memcpy(changed[count..][0..change.count], change.slice());
-                count += change.count;
-            }
-            std.sort.pdq(ban_scope.Scope, changed[0..count], {}, scopeLess);
-            var unique: usize = 0;
-            for (changed[0..count]) |scope| {
-                if (unique != 0 and std.meta.eql(changed[unique - 1], scope)) continue;
-                changed[unique] = scope;
-                unique += 1;
-            }
+            var scopes: [runtime.sync_rows]ban_scope.Scope = undefined;
+            const changed = changedScopes(self.store, self.cached_epoch, current, &scopes) orelse return false;
             const now_us = (try self.clock()).prepared_us;
             var found: usize = 0;
             try self.store.beginRead();
             {
                 errdefer self.store.rollback();
-                for (changed[0..unique]) |scope| if (try self.store.activeScope(scope)) |evidence| {
+                for (changed) |scope| if (try self.store.activeScope(scope)) |evidence| {
                     self.scratch[found] = evidence;
                     found += 1;
                 };
                 try self.store.commitTransaction();
             }
             var placed: [runtime.sync_rows]usize = undefined;
-            try merge(self, changed[0..unique], self.scratch[0..found], now_us, placed[0..found]);
+            try merge(self, changed, self.scratch[0..found], now_us, placed[0..found]);
             for (placed[0..found]) |index| self.rows[index].matched = try self.compareRow(self.rows[index]);
             self.cached_epoch = current;
             self.counters.incremental_updates += 1;
@@ -128,9 +139,6 @@ pub fn Methods(comptime Manager: type) type {
             return .{ .evidence = evidence, .key = try (try runtime.kernelScope(evidence.scope)).key(self.installation), .matched = false, .read_us = now_us };
         }
 
-        fn scopeLess(_: void, a: ban_scope.Scope, b: ban_scope.Scope) bool {
-            return scopeOrder(a, b) == .lt;
-        }
         const scopeOrder = runtime.scopeOrder;
     };
 }

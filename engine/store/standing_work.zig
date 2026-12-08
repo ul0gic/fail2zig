@@ -252,6 +252,7 @@ pub fn Methods(comptime Store: type) type {
                     break :seq seq;
                 };
                 try self.noteRecordHour(seq, now_us);
+                try self.noteRecordPlacer(placer, seq);
                 {
                     var gone = try self.statement("DELETE FROM membership WHERE scope=?1 AND placement=?2;");
                     defer gone.deinit();

@@ -17,7 +17,7 @@ const embedded_api = @import("store.zig").embedded_api;
 const sqliteError = @import("store.zig").sqliteError;
 const latest_schema = @import("store.zig").latest_schema;
 const load_repair_schema = @import("store.zig").load_repair_schema;
-const upgrade_source_schema = @import("upgrade30_count.zig").source_schema;
+const upgrade = @import("upgrade30_count.zig");
 
 fn openPosixCause(failure: anyerror) OpenPosixCause {
     if (failure == error.AccessDenied) return .access_denied;
@@ -59,35 +59,65 @@ pub fn Methods(comptime Store: type) type {
             return openExistingDetailed(allocator, path, &ignored);
         }
         pub fn openExistingDetailed(allocator: std.mem.Allocator, path: []const u8, diagnostic: *OpenDiagnostic) Error!Store {
-            return openImpl(allocator, path, .existing, diagnostic);
+            return openImpl(allocator, path, .existing, null, diagnostic);
         }
 
         pub fn openRuntime(allocator: std.mem.Allocator, path: []const u8) Error!Store {
             var ignored = OpenDiagnostic{};
-            return openImpl(allocator, path, .runtime, &ignored);
+            return openImpl(allocator, path, .runtime, null, &ignored);
         }
         pub fn openRuntimeDetailed(allocator: std.mem.Allocator, path: []const u8, diagnostic: *OpenDiagnostic) Error!Store {
-            return openImpl(allocator, path, .runtime, diagnostic);
+            return openImpl(allocator, path, .runtime, null, diagnostic);
         }
         pub fn openReadOnly(allocator: std.mem.Allocator, path: []const u8) Error!Store {
             var ignored = OpenDiagnostic{};
-            return openImpl(allocator, path, .readonly, &ignored);
+            return openImpl(allocator, path, .readonly, null, &ignored);
         }
         pub fn openReadOnlyDetailed(allocator: std.mem.Allocator, path: []const u8, diagnostic: *OpenDiagnostic) Error!Store {
-            return openImpl(allocator, path, .readonly, diagnostic);
+            return openImpl(allocator, path, .readonly, null, diagnostic);
+        }
+
+        // Holds: After the read closes, releaseBeforeStart or closing authority lets SQLite writers in. Live journals use normal reads.
+        pub fn openBeforeStart(allocator: std.mem.Allocator, path: []const u8, authority: ?std.Io.File, mode: enum { preflight, readonly }, diagnostic: *OpenDiagnostic) Error!Store {
+            const open_mode: OpenMode = if (mode == .preflight) .preflight else .readonly;
+            if (authority) |file| {
+                var lock = std.mem.zeroes(std.os.linux.Flock);
+                lock.type = std.os.linux.F.WRLCK;
+                // Why: An OFD write lock over the whole file conflicts with SQLite's POSIX locks, including an offline cutover's.
+                if (sys.fcntl(file.handle, std.os.linux.F.OFD_SETLK, @intFromPtr(&lock))) |_| {
+                    // Why: An isolated -shm is a transient index, whose committed pages live only in the WAL (sqlite3.c, wal-index).
+                    const clean = for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
+                        var buf: [std.fs.max_path_bytes]u8 = undefined;
+                        const side = std.fmt.bufPrint(&buf, "{s}{s}", .{ path, suffix }) catch break false;
+                        _ = sys.fstatat(std.posix.AT.FDCWD, side, std.posix.AT.SYMLINK_NOFOLLOW) catch |failure| {
+                            if (failure == error.FileNotFound) continue;
+                            break false;
+                        };
+                        break false;
+                    } else true;
+                    if (clean) return openImpl(allocator, path, open_mode, file, diagnostic);
+                    try releaseBeforeStart(file);
+                } else |_| {}
+            }
+            return openImpl(allocator, path, open_mode, null, diagnostic);
+        }
+
+        pub fn releaseBeforeStart(file: std.Io.File) Error!void {
+            var lock = std.mem.zeroes(std.os.linux.Flock);
+            lock.type = std.os.linux.F.UNLCK;
+            _ = sys.fcntl(file.handle, std.os.linux.F.OFD_SETLK, @intFromPtr(&lock)) catch return error.OpenFailed;
         }
 
         pub const InstallationSnapshot = struct {
             schema_version: i64,
             installation: ?effects.Installation,
             upgrade_pending: bool = false,
+            counts: upgrade.Counts = .{},
         };
 
-        pub fn installationSnapshotDetailed(allocator: std.mem.Allocator, path: []const u8, diagnostic: *OpenDiagnostic) Error!InstallationSnapshot {
-            var store = try openImpl(allocator, path, .preflight, diagnostic);
-            defer store.close();
+        pub fn installationSnapshotDetailed(store: *Store, diagnostic: *OpenDiagnostic) Error!InstallationSnapshot {
             store.last_error_code = null;
-            const installation = if (store.schema_version >= upgrade_source_schema)
+            const installation = if (store.schema_version >= upgrade.source_schema)
                 store.readInstallation() catch |failure| return openFailure(diagnostic, .installation_read, failure, null, store.last_error_code)
             else
                 null;
@@ -98,12 +128,17 @@ pub fn Methods(comptime Store: type) type {
                 .schema_version = store.schema_version,
                 .installation = installation,
                 .upgrade_pending = upgrade_pending,
+                .counts = if (store.schema_version == upgrade.source_schema)
+                    store.countUpgradeClasses(shared.clock.microTimestamp()) catch |failure|
+                        return openFailure(diagnostic, .schema_inspection, failure, null, store.last_error_code)
+                else
+                    .{},
             };
         }
 
         const OpenMode = enum { runtime, readonly, preflight, existing };
         // Holds: Opens only a regular file owned by the caller's euid, mode 0600 or tighter, in a parent no group or other user can write.
-        fn openImpl(allocator: std.mem.Allocator, path: []const u8, open_mode: OpenMode, diagnostic: *OpenDiagnostic) Error!Store {
+        fn openImpl(allocator: std.mem.Allocator, path: []const u8, open_mode: OpenMode, guard: ?std.Io.File, diagnostic: *OpenDiagnostic) Error!Store {
             diagnostic.* = .{};
             const runtime = open_mode == .runtime;
             if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
@@ -114,6 +149,7 @@ pub fn Methods(comptime Store: type) type {
             const parent_stat = sys.fstat(parent.handle) catch |failure|
                 return openFailure(diagnostic, .parent_stat, error.OpenFailed, openPosixCause(failure), null);
             const reader_uid = std.os.linux.geteuid();
+            const reading = open_mode == .readonly or open_mode == .preflight;
             const root_reader = open_mode == .readonly and reader_uid == 0;
             if ((parent_stat.uid != reader_uid and !root_reader) or parent_stat.mode & 0o022 != 0)
                 return openFailure(diagnostic, .parent_permissions, error.UnsafePermissions, null, null);
@@ -128,15 +164,24 @@ pub fn Methods(comptime Store: type) type {
             };
             if (!std.posix.S.ISREG(stat.mode))
                 return openFailure(diagnostic, .file_type, error.UnsafePermissions, null, null);
+            if (guard) |file| {
+                const held = sys.fstat(file.handle) catch |failure|
+                    return openFailure(diagnostic, .file_identity_recheck, error.OpenFailed, openPosixCause(failure), null);
+                if (held.dev != stat.dev or held.ino != stat.ino)
+                    return openFailure(diagnostic, .file_identity_changed, error.OpenFailed, null, null);
+            }
             if (stat.mode & 0o077 != 0 or (stat.uid != reader_uid and !root_reader))
                 return openFailure(diagnostic, .file_permissions, error.UnsafePermissions, null, null);
             const api = embedded_api;
-            const filename = allocator.dupeSentinel(u8, path, 0) catch
+            const immutable = guard != null;
+            // Why: An empty URI authority keeps a Linux path starting with // in the path component.
+            const uri = std.Uri{ .scheme = "file", .host = if (path[0] == '/') .empty else null, .path = .{ .raw = path }, .query = .{ .percent_encoded = "immutable=1" } };
+            const filename = (if (immutable) allocator.printSentinel("{f}", .{uri}, 0) else allocator.dupeSentinel(u8, path, 0)) catch
                 return openFailure(diagnostic, .path_copy, error.OutOfMemory, null, null);
             defer allocator.free(filename);
             var db: ?*Db = null;
-            const access_flags: c_int = if (open_mode == .readonly or open_mode == .preflight) 1 else 2;
-            // Why: Flags are SQLITE_OPEN_READONLY 1 or READWRITE 2, with FULLMUTEX 0x10000 and NOFOLLOW 0x01000000 (sqlite3.h).
+            const access_flags: c_int = if (immutable) 0x41 else if (reading) 1 else 2;
+            // Why: READONLY 1, READWRITE 2, URI 0x40, FULLMUTEX 0x10000 and NOFOLLOW 0x01000000 are SQLite open flags.
             const opened = api.open(filename, &db, access_flags | 0x10000 | 0x01000000, null);
             if (opened != 0 or db == null) {
                 if (db) |handle| _ = api.close(handle);
@@ -209,7 +254,13 @@ pub fn Methods(comptime Store: type) type {
                 if (migration_rows != 1) return openFailure(diagnostic, .schema_validation, error.UnsupportedSchema, null, null);
             }
             self.schema_version = schema;
-            if (open_mode == .readonly or open_mode == .preflight) {
+            if (schema == latest_schema) {
+                // Why: Earlier development layouts used the same user_version and lack the scope-ordered retention cursor.
+                const current_layout = self.integer("SELECT EXISTS(SELECT 1 FROM pragma_table_info('retention_policy') WHERE name='sweep_after');") catch |failure|
+                    return openFailure(diagnostic, .schema_inspection, failure, null, self.last_error_code);
+                if (current_layout == 0) return openFailure(diagnostic, .schema_validation, error.IncompatibleDevelopmentSchema, null, null);
+            }
+            if (reading) {
                 if (application == 0 and open_mode == .readonly)
                     return openFailure(diagnostic, .schema_validation, error.ForeignDatabase, null, null);
                 self.last_error_code = null;

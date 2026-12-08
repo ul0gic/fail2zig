@@ -1,60 +1,123 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Stores the matched-text retention policy: the global limit and each jail's override.
-// Holds: A policy change replaces every jail override and advances the policy generation in the caller's write transaction.
+// Holds: The caller's transaction replaces the jail overrides and starts cleanup at the first scope.
 
 const std = @import("std");
 const detection = @import("../detect/detection_record.zig");
 const store = @import("store.zig");
 const Error = store.Error;
+const max_matches = 1024;
+
+// Holds: All three decision paths and the upgrade enforce both quotas before their transaction can commit.
+pub fn writeMatch(self: *store.Store, id: i64, scope: []const u8, placer: i64, text: []const u8) Error!void {
+    if (text.len == 0 or text.len > @import("ban_records.zig").max_match_bytes) return error.InvalidEffect;
+    const global, const jail, const pending = limits: {
+        var row = try self.statement("SELECT r.max_matches,min(r.max_matches,coalesce(l.max_matches,r.max_matches)),coalesce(?2>r.sweep_after,0) " ++
+            "FROM retention_policy r JOIN placer c ON c.id=?1 LEFT JOIN history_jail_limits l ON l.jail=c.name WHERE r.id=1;");
+        defer row.deinit();
+        try row.int(1, placer);
+        try row.blob(2, scope);
+        if (!try row.row()) return error.InvalidApplicationHistoryRow;
+        break :limits .{ try row.signed(0), try row.signed(1), try row.signed(2) != 0 };
+    };
+    if (jail < 0 or global > max_matches) return error.InvalidApplicationHistoryRow;
+    if (jail == 0) return;
+    {
+        var row = try self.statement("INSERT INTO cause_detail(id,scope,placer,match) VALUES(?1,?2,?3,?4);");
+        defer row.deinit();
+        try row.int(1, id);
+        try row.blob(2, scope);
+        try row.int(3, placer);
+        try row.blob(4, text);
+        try row.done();
+    }
+    // Why: While the sweep is pending, excess text from another jail must not displace a permitted older line.
+    if (pending) {
+        var row = try self.statement(
+            \\DELETE FROM cause_detail WHERE id IN (
+            \\  SELECT id FROM (
+            \\    SELECT d.id,l.max_matches,row_number() OVER(PARTITION BY d.placer ORDER BY d.id DESC) AS n
+            \\    FROM cause_detail d JOIN placer c ON c.id=d.placer JOIN history_jail_limits l ON l.jail=c.name
+            \\    WHERE d.scope=?1 AND l.max_matches<?2
+            \\  ) WHERE n>max_matches);
+        );
+        defer row.deinit();
+        try row.blob(1, scope);
+        try row.int(2, global);
+        try row.done();
+    } else if (jail < global) {
+        var row = try self.statement("DELETE FROM cause_detail WHERE scope=?1 AND placer=?2 AND id<=(" ++
+            "SELECT id FROM cause_detail WHERE scope=?1 AND placer=?2 ORDER BY id DESC LIMIT 1 OFFSET ?3);");
+        defer row.deinit();
+        try row.blob(1, scope);
+        try row.int(2, placer);
+        try row.int(3, jail);
+        try row.done();
+    }
+    var row = try self.statement("DELETE FROM cause_detail WHERE scope=?1 AND id<=(" ++
+        "SELECT id FROM cause_detail WHERE scope=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2);");
+    defer row.deinit();
+    try row.blob(1, scope);
+    try row.int(2, global);
+    try row.done();
+}
+
+// Does:  Reapplies the current policy to complete scopes in index order. The cursor and deletions commit together.
+pub fn sweepMatches(self: *store.Store) Error!bool {
+    var first: [18]u8 = undefined;
+    var last: [18]u8 = undefined;
+    const low, const high = bounds: {
+        // Why: A scope holds at most 1,024 texts. Completing the final scope visits at most 2,047 rows in one pass.
+        var row = try self.statement(std.fmt.comptimePrint("SELECT min(scope),max(scope) FROM (" ++
+            "SELECT scope FROM cause_detail WHERE scope>(SELECT sweep_after FROM retention_policy WHERE id=1) " ++
+            "ORDER BY scope LIMIT {d}) HAVING (SELECT sweep_after IS NOT NULL FROM retention_policy WHERE id=1);", .{max_matches}));
+        defer row.deinit();
+        if (!try row.row()) return false;
+        const a = try row.boundedBytes(0, first.len);
+        const b = try row.boundedBytes(1, last.len);
+        @memcpy(first[0..a.len], a);
+        @memcpy(last[0..b.len], b);
+        break :bounds .{ first[0..a.len], last[0..b.len] };
+    };
+    if (high.len != 0) try trimRange(self, low, high);
+    var update = try self.statement("UPDATE retention_policy SET sweep_after=?1 WHERE id=1;");
+    defer update.deinit();
+    if (high.len != 0) try update.blob(1, high);
+    try update.done();
+    return high.len != 0;
+}
+
+// Does:  Keeps the newest permitted lines per jail, then the newest permitted lines per address among those.
+fn trimRange(self: *store.Store, low: []const u8, high: []const u8) Error!void {
+    var row = try self.statement(
+        \\WITH by_jail AS MATERIALIZED (
+        \\  SELECT d.scope,d.id,l.max_matches AS quota,row_number() OVER(PARTITION BY d.scope,d.placer ORDER BY d.id DESC) AS n
+        \\  FROM cause_detail d JOIN placer c ON c.id=d.placer LEFT JOIN history_jail_limits l ON l.jail=c.name
+        \\  WHERE d.scope BETWEEN ?1 AND ?2
+        \\), kept AS (
+        \\  SELECT id,row_number() OVER(PARTITION BY scope ORDER BY id DESC) AS n FROM by_jail WHERE quota IS NULL OR n<=quota
+        \\)
+        \\DELETE FROM cause_detail WHERE scope BETWEEN ?1 AND ?2 AND id NOT IN (
+        \\  SELECT id FROM kept WHERE n<=(SELECT max_matches FROM retention_policy WHERE id=1));
+    );
+    defer row.deinit();
+    try row.blob(1, low);
+    try row.blob(2, high);
+    try row.done();
+}
 
 pub fn Methods(comptime Store: type) type {
     return struct {
         pub const JailRetentionLimit = struct { jail: []const u8, max_matches: ?u16 };
         pub const RetentionUpdate = struct { global_max_matches: u16, jails: []const JailRetentionLimit };
-        pub const RetentionPolicy = struct { generation: i64, max_matches: i64, published: bool, sweep_cursor: i64, retry_cursor: ?i64 = null, subject_cursor: ?i64 = null };
-
-        pub fn readRetentionPolicy(self: *Store) Error!RetentionPolicy {
-            var row = try self.statement(if (self.schema_version >= 27)
-                "SELECT generation,max_matches,state,sweep_cursor,retry_evidence_sweep_cursor,history_subject_sweep_cursor FROM retention_policy WHERE id=1;"
-            else
-                "SELECT generation,max_matches,state,sweep_cursor,NULL,NULL FROM retention_policy WHERE id=1;");
-            defer row.deinit();
-            if (!try row.row()) return error.InvalidApplicationHistoryRow;
-            const state = try row.signed(2);
-            const result = RetentionPolicy{
-                .generation = try row.signed(0),
-                .max_matches = try row.signed(1),
-                .published = state == 2,
-                .sweep_cursor = try row.signed(3),
-                .retry_cursor = try row.optionalSigned(4),
-                .subject_cursor = try row.optionalSigned(5),
-            };
-            if (result.generation <= 0 or result.max_matches < 0 or result.max_matches > 1024 or result.sweep_cursor < 0 or (state != 1 and state != 2) or (result.retry_cursor orelse 0) < 0 or (result.subject_cursor orelse 0) < 0) return error.InvalidApplicationHistoryRow;
-            return result;
-        }
-
-        pub fn effectiveHistoryLimitTx(self: *Store, jail: []const u8) Error!u16 {
-            const name = detection.Name.init(jail) catch return error.InvalidApplicationHistoryQuery;
-            return historyLimitForJailTx(self, &name, try readRetentionPolicy(self));
-        }
-
-        pub fn historyLimitForJailTx(self: *Store, jail: *const detection.Name, policy: RetentionPolicy) Error!u16 {
-            if (self.schema_version < 27) return @intCast(policy.max_matches);
-            var row = try self.statement("SELECT max_matches FROM history_jail_limits WHERE jail=?1;");
-            defer row.deinit();
-            try row.text(1, jail.slice());
-            const override = if (try row.row()) try row.optionalSigned(0) else null;
-            if (override) |value| if (value < 0 or value > 1024) return error.InvalidApplicationHistoryRow;
-            return @intCast(@min(policy.max_matches, override orelse policy.max_matches));
-        }
 
         pub fn applyRetentionPolicyTx(self: *Store, update: RetentionUpdate) Error!bool {
-            if (self.api.get_autocommit(self.db) != 0 or self.schema_version < 27) return error.MaintenanceStorageRequired;
-            if (update.global_max_matches > 1024 or update.jails.len > 256) return error.InvalidApplicationHistoryQuery;
+            if (self.api.get_autocommit(self.db) != 0) return error.MaintenanceStorageRequired;
+            if (update.global_max_matches > max_matches or update.jails.len > 256) return error.InvalidApplicationHistoryQuery;
             for (update.jails, 0..) |item, i| {
                 _ = detection.Name.init(item.jail) catch return error.InvalidApplicationHistoryQuery;
-                if (item.max_matches) |value| if (value > 1024) return error.InvalidApplicationHistoryQuery;
+                if (item.max_matches) |value| if (value > max_matches) return error.InvalidApplicationHistoryQuery;
                 for (update.jails[0..i]) |previous| if (std.mem.eql(u8, item.jail, previous.jail)) return error.InvalidApplicationHistoryQuery;
             }
             var count: usize = 0;
@@ -67,7 +130,7 @@ pub fn Methods(comptime Store: type) type {
                     if (self.api.column_type(row.ptr, 0) != 3) return error.InvalidApplicationHistoryRow;
                     const name = detection.Name.init(try row.boundedBytes(0, 64)) catch return error.InvalidApplicationHistoryRow;
                     const value = try row.optionalSigned(1);
-                    if (value) |limit| if (limit < 0 or limit > 1024) return error.InvalidApplicationHistoryRow;
+                    if (value) |limit| if (limit < 0 or limit > max_matches) return error.InvalidApplicationHistoryRow;
                     var found = false;
                     for (update.jails) |item| if (std.mem.eql(u8, name.slice(), item.jail)) {
                         found = true;
@@ -78,8 +141,7 @@ pub fn Methods(comptime Store: type) type {
                     count += 1;
                 }
             }
-            const current = try readRetentionPolicy(self);
-            if (equal and count == update.jails.len and current.max_matches == update.global_max_matches) return false;
+            if (equal and count == update.jails.len and try self.integer("SELECT max_matches FROM retention_policy WHERE id=1;") == update.global_max_matches) return false;
             try self.exec("DELETE FROM history_jail_limits;");
             for (update.jails) |item| {
                 var row = try self.statement("INSERT INTO history_jail_limits(jail,max_matches) VALUES(?1,?2);");
@@ -88,7 +150,11 @@ pub fn Methods(comptime Store: type) type {
                 if (item.max_matches) |value| try row.int(2, value) else try self.check(self.api.bind_null(row.ptr, 2));
                 try row.done();
             }
-            try advanceRetentionGenerationTx(self, update.global_max_matches, current.generation);
+            var policy = try self.statement("UPDATE retention_policy SET max_matches=?1,sweep_after=X'' WHERE id=1;");
+            defer policy.deinit();
+            try policy.int(1, update.global_max_matches);
+            try policy.done();
+            if (self.api.changes(self.db) != 1) return error.InvalidApplicationHistoryRow;
             return true;
         }
 
@@ -98,17 +164,6 @@ pub fn Methods(comptime Store: type) type {
             const changed = try self.applyRetentionPolicyTx(update);
             try self.commitTransaction();
             return changed;
-        }
-        fn advanceRetentionGenerationTx(self: *Store, max_matches: i64, generation: i64) Error!void {
-            var row = try self.statement(if (self.schema_version >= 27)
-                "UPDATE retention_policy SET generation=generation+1,max_matches=?1,state=1,sweep_cursor=0,retry_evidence_sweep_cursor=0 WHERE id=1 AND generation=?2 AND generation<9223372036854775807;"
-            else
-                "UPDATE retention_policy SET generation=generation+1,max_matches=?1,state=1,sweep_cursor=0 WHERE id=1 AND generation=?2 AND generation<9223372036854775807;");
-            defer row.deinit();
-            try row.int(1, max_matches);
-            try row.int(2, generation);
-            try row.done();
-            if (self.api.changes(self.db) != 1) return error.StorageLimit;
         }
     };
 }
