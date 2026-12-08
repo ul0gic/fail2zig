@@ -14,6 +14,7 @@ pub const format = @import("format.zig");
 pub const completions = @import("completions.zig");
 pub const exclusive_file = @import("exclusive_file.zig");
 const export_records = @import("export.zig");
+const blocklist = @import("blocklist.zig");
 const guard = @import("guard.zig");
 const ignore_format = @import("format/ignore.zig");
 const list_order = @import("list_order.zig");
@@ -191,6 +192,7 @@ pub fn run(
             return doQuery(allocator, parsed.globals, stdout, stderr, color, .{ .kind = "lookup", .address = address }, format.formatLookup);
         },
         .standing => |request| return doStanding(allocator, parsed.globals, stdout, stderr, color, request),
+        .blocklist => |request| return blocklist.run(allocator, parsed.globals, stdout, stderr, color, request),
     }
 }
 
@@ -276,21 +278,11 @@ fn refuseProtectedBan(allocator: std.mem.Allocator, target_text: []const u8, std
     switch (guard.check(target, self, sys.getenv("SSH_CONNECTION"))) {
         .allowed => return null,
         .protected => |protected| {
-            const reason = switch (protected.reason) {
-                .loopback => "loopback address",
-                .host_address => "this host's address",
-                .ssh_peer => "your SSH peer address",
-            };
-            stderr.print("error: refusing to ban {s}: {s} {f}; use --force to override\n", .{ target_text, reason, protected.matched }) catch {};
+            stderr.print("error: refusing to ban {s}: {s} {f}; use --force to override\n", .{ target_text, guard.reasonText(protected.reason), protected.matched }) catch {};
             return .daemon_error;
         },
         .unverified => |unverified| {
-            const why = switch (unverified) {
-                .read_failed => "the kernel did not answer the address request",
-                .address_cap => std.fmt.comptimePrint("the host has more than {d} addresses and only the first {d} were read", .{ shared.self_addresses.max_self_addresses, shared.self_addresses.max_self_addresses }),
-                .dump_interrupted => "the host's addresses changed while they were being read",
-            };
-            stderr.print("error: refusing to ban {s}: host address discovery was incomplete ({s}), so the target may cover an address of this host; use --force to override\n", .{ target_text, why }) catch {};
+            stderr.print("error: refusing to ban {s}: host address discovery was incomplete ({s}), so the target may cover an address of this host; use --force to override\n", .{ target_text, guard.unverifiedText(unverified) }) catch {};
             return .daemon_error;
         },
     }
@@ -328,10 +320,10 @@ pub fn queryCommand(spec: QuerySpec) !shared.Command {
 
 pub const unsupported_command = "the running daemon does not support this command; upgrade and restart fail2zig";
 
-fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, spec: QuerySpec, comptime formatter: anytype) ExitCode {
+pub fn doQuery(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, spec: QuerySpec, comptime formatter: anytype) ExitCode {
     const command = queryCommand(spec) catch return .client_error;
     const stats = std.mem.eql(u8, spec.kind, "stats");
-    const added = std.mem.startsWith(u8, spec.kind, "activity") or std.mem.eql(u8, spec.kind, "lookup");
+    const added = std.mem.startsWith(u8, spec.kind, "activity") or std.mem.eql(u8, spec.kind, "lookup") or std.mem.startsWith(u8, spec.kind, "blocklist");
     return doRequestWithHint(
         allocator,
         globals,
@@ -775,41 +767,56 @@ pub const AdminSpec = struct {
     all: bool = false,
     unban: bool = false,
     run_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    entries: ?u64 = null,
+    sha256: ?[]const u8 = null,
+    allow_wide: ?bool = null,
+    load_id: ?u64 = null,
+    entries_sent: ?u64 = null,
     // Does:  The target named in the lines an unban, a history reset or a standing mutation prints; never sent.
     target: ?[]const u8 = null,
 };
 
 const StatusHead = struct { generation: []const u8 = "", mutation_revision: u64 = 0 };
 
-pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, spec: AdminSpec) ExitCode {
+pub const AdminSent = union(enum) {
+    response: shared.Response,
+    // Does:  Nothing reached the daemon's admin path; the reason is printed and this is the exit code.
+    exit: ExitCode,
+    // Does:  Contact was lost while the admin frame was sent, so its outcome is unknown; the caller's buffer holds why, unprinted.
+    lost,
+};
+
+// Does:  Reads the generation and mutation revision from status, then sends one admin_v1 request with its own fresh request id.
+pub fn sendAdmin(allocator: std.mem.Allocator, globals: args.Globals, stderr: *std.Io.Writer, spec: AdminSpec, lost: *socket.DiagBuf) AdminSent {
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
         stderr.print("error: {s}\n", .{diag.message()}) catch {};
-        return .connection_failed;
+        return .{ .exit = .connection_failed };
     };
     defer client.close();
     // Why: The daemon refuses an admin request whose expected mutation revision is stale, so the current one is read first.
     const status_resp = client.sendCommand(.{ .status = {} }) catch {
         stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
-        return .connection_failed;
+        return .{ .exit = .connection_failed };
     };
     defer status_resp.deinit(allocator);
     const head_json = switch (status_resp) {
         .ok => |o| o.payload,
         .err => |e| {
             format.formatError(stderr, e.code, e.message, globals.output, .{ .enabled = false }) catch {};
-            return .daemon_error;
+            return .{ .exit = .daemon_error };
         },
     };
     const head = std.json.parseFromSlice(StatusHead, allocator, head_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
         stderr.writeAll("error: daemon status did not carry a generation\n") catch {};
-        return .client_error;
+        return .{ .exit = .client_error };
     };
     defer head.deinit();
     client.close();
     client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
         stderr.print("error: {s}\n", .{diag.message()}) catch {};
-        return .connection_failed;
+        return .{ .exit = .connection_failed };
     };
     var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
     var stream: std.Io.Writer = .fixed(&body_bytes);
@@ -824,18 +831,37 @@ pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std
             .all = spec.all,
             .unban = @as(?bool, if (spec.unban) true else null),
             .run_id = spec.run_id,
+            .name = spec.name,
+            .entries = spec.entries,
+            .sha256 = spec.sha256,
+            .allow_wide = spec.allow_wide,
+            .load_id = spec.load_id,
+            .entries_sent = spec.entries_sent,
             .expected_generation = head.value.generation,
             .expected_mutation_revision = head.value.mutation_revision,
         },
         .{ .emit_null_optional_fields = false },
         &stream,
-    ) catch return .client_error;
-    const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
+    ) catch return .{ .exit = .client_error };
+    const body = shared.Command.Body.init(stream.buffered()) catch return .{ .exit = .client_error };
     var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
     shared.runtime.io().random(&request_id);
     const resp = client.sendCommand(.{ .admin_v1 = .{ .request_id = request_id, .body = body } }) catch {
-        stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
-        return .connection_failed;
+        lost.set("{s}", .{client.errorMessage()});
+        return .lost;
+    };
+    return .{ .response = resp };
+}
+
+pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, spec: AdminSpec) ExitCode {
+    var lost: socket.DiagBuf = .{};
+    const resp = switch (sendAdmin(allocator, globals, stderr, spec, &lost)) {
+        .response => |response| response,
+        .exit => |code| return code,
+        .lost => {
+            stderr.print("error: {s}\n", .{lost.message()}) catch {};
+            return .connection_failed;
+        },
     };
     defer resp.deinit(allocator);
     if (std.mem.startsWith(u8, spec.kind, "ignore_")) return finishIgnoreAdmin(allocator, globals, stdout, stderr, resp);

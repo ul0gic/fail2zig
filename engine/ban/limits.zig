@@ -22,7 +22,7 @@ pub const examine_rows = 16_384;
 pub const expiry_group = 64;
 
 pub const list_limit = 64;
-pub const list_name_bytes = 32;
+pub const list_name_bytes = shared.types.list_name_bytes;
 pub const chunk_entries = 512;
 pub const load_idle_s = 60;
 pub const list_min_prefix_v4 = 12;

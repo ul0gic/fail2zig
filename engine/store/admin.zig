@@ -207,6 +207,10 @@ pub fn Methods(comptime Store: type) type {
             ban_permanent = 15,
             promote = 16,
             release = 17,
+            blocklist_load_begin = 18,
+            blocklist_load_commit = 19,
+            blocklist_load_abort = 20,
+            blocklist_remove = 21,
         };
         pub const AdminOutcome = enum(u8) { applied = 1, rejected, absent, partial, uncertain };
         pub const admin_request_retention = 4096;

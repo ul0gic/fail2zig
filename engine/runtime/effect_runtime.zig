@@ -215,6 +215,8 @@ pub const Manager = struct {
     standing_scopes: []ban_scope.Scope,
     // Does:  The standing sets' confirmation, the work queued on them and the global ignore list.
     standing_state: @import("standing_check.zig").State = .{},
+    // Does:  The list editions' publish and retire in progress.
+    standing_lists: @import("list_steps.zig").Work = .{},
     owned_marks: std.StaticBitSet(firewall.max_inventory_entries) = undefined,
     // Does:  Marks the rows whose lapsed entry a storage outage already tried to remove, so each is tried once.
     outage_tried: std.StaticBitSet(max_rows) = .empty,

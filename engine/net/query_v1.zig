@@ -6,26 +6,31 @@
 const std = @import("std");
 const shared = @import("shared");
 const ban_scope = @import("../ban/scope.zig");
+const ban_limits = @import("../ban/limits.zig");
 const inspection = @import("../firewall/inspection.zig");
 const firewall_observation = @import("../runtime/firewall_observation.zig");
 const standing_check = @import("../runtime/standing_check.zig");
+const list_table = @import("../runtime/list_table.zig");
 
 pub const schema_version: u32 = 1;
 pub const max_response_bytes: usize = 1 << 20;
 pub const max_items_per_page: u32 = 256;
 pub const max_records_per_page: u32 = 1_024;
+// Why: A list entries page keeps only rows it read, so its limit is the rows one page may read.
+pub const max_entries_per_page: u32 = ban_limits.examine_rows;
 pub const default_limit: u32 = 64;
+const name_message = std.fmt.comptimePrint("name must be 1..{d} bytes of a-z, 0-9, '.', '_' or '-', starting with a letter or digit", .{ban_limits.list_name_bytes});
 pub const max_jail_bytes: usize = 64;
 pub const max_cursor_bytes: usize = 128;
 
-pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity, records, activity, activity_offenders, activity_candidates, lookup, standing };
+pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity, records, activity, activity_offenders, activity_candidates, lookup, standing, blocklists, blocklist_plan, blocklist_entries };
 // Does:  The origin words a standing query filters by; manual is an operator's ban.
 pub const StandingOrigin = enum { detection, manual, config, import, list };
 pub const PeerClass = enum { admin, monitor };
 
 pub fn requiresAdmin(kind: Kind) bool {
     return switch (kind) {
-        .scopes, .history, .firewall, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing => true,
+        .scopes, .history, .firewall, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing, .blocklists, .blocklist_plan, .blocklist_entries => true,
         else => false,
     };
 }
@@ -41,6 +46,11 @@ pub const Request = struct {
     limit: ?std.json.Value = null,
     details: ?bool = null,
     origin: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    hosts_v4: ?std.json.Value = null,
+    nets_v4: ?std.json.Value = null,
+    hosts_v6: ?std.json.Value = null,
+    nets_v6: ?std.json.Value = null,
 };
 
 pub const Failure = struct { code: u16, message: []const u8 };
@@ -262,6 +272,8 @@ pub const Sources = struct {
     health: ?Callback = null,
     scopes: ?ScopesView = null,
     records: ?RecordsView = null,
+    // Does:  Renders the list reads (blocklists, blocklist_plan, blocklist_entries) after the envelope, as records does.
+    lists: ?RecordsView = null,
     firewall: ?FirewallSource = null,
     // Does:  The standing view the worker last published, which the firewall reply writes as its standing_sets.
     standing: ?standing_check.View = null,
@@ -278,6 +290,9 @@ pub const Query = struct {
     // Does:  The host a history read keeps the records of or a lookup reads, checked to parse as one address.
     address: ?[]const u8 = null,
     origin: ?StandingOrigin = null,
+    // Does:  The list a blocklist_plan or blocklist_entries read names, checked against the list name rule.
+    name: ?[]const u8 = null,
+    plan: PlanCounts = .{},
     since_us: i64 = 0,
     until_us: ?i64 = null,
     cursor: ?[]const u8,
@@ -285,6 +300,9 @@ pub const Query = struct {
     details: bool,
     continuity_cursor: ?u64,
 };
+
+// Does:  The entry counts of a list file by kind, as a blocklist_plan names them; each is a count of lines, duplicates included.
+pub const PlanCounts = struct { hosts_v4: u64 = 0, nets_v4: u64 = 0, hosts_v6: u64 = 0, nets_v6: u64 = 0 };
 
 pub const Admission = union(enum) { query: Query, failure: Failure };
 
@@ -310,11 +328,33 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
         if (jail.len == 0 or jail.len > max_jail_bytes) return refuse(400, "jail must be 1..64 bytes");
     }
     var limit: u32 = default_limit;
-    const max_limit = if (kind == .records) max_records_per_page else max_items_per_page;
+    const max_limit: u32, const limit_message: []const u8 = switch (kind) {
+        .records => .{ max_records_per_page, "limit must be 1..1024" },
+        .blocklist_entries => .{ max_entries_per_page, std.fmt.comptimePrint("limit must be 1..{d}", .{max_entries_per_page}) },
+        else => .{ max_items_per_page, "limit must be 1..256" },
+    };
     if (parsed.limit) |value| {
-        if (value != .integer or value.integer < 1 or value.integer > max_limit) return refuse(400, if (kind == .records) "limit must be 1..1024" else "limit must be 1..256");
+        if (value != .integer or value.integer < 1 or value.integer > max_limit) return refuse(400, limit_message);
         limit = @intCast(value.integer);
     }
+    const named = kind == .blocklist_plan or kind == .blocklist_entries;
+    if (parsed.name) |name| {
+        if (!named) return refuse(400, "name is only accepted for blocklist_plan and blocklist_entries");
+        _ = list_table.Name.init(name) catch return refuse(400, name_message);
+    } else if (named) return refuse(400, "name is required");
+    var plan: PlanCounts = .{};
+    const counts = [_]?std.json.Value{ parsed.hosts_v4, parsed.nets_v4, parsed.hosts_v6, parsed.nets_v6 };
+    const fields = [_]*u64{ &plan.hosts_v4, &plan.nets_v4, &plan.hosts_v6, &plan.nets_v6 };
+    for (counts, fields) |given, slot| {
+        if (kind != .blocklist_plan) {
+            if (given != null) return refuse(400, "hosts_v4, nets_v4, hosts_v6 and nets_v6 are only accepted for blocklist_plan");
+            continue;
+        }
+        const value = given orelse return refuse(400, "hosts_v4, nets_v4, hosts_v6 and nets_v6 are required");
+        if (value != .integer or value.integer < 0) return refuse(400, "hosts_v4, nets_v4, hosts_v6 and nets_v6 must be integers of 0 or more");
+        slot.* = @intCast(value.integer);
+    }
+    if ((kind == .blocklists or kind == .blocklist_plan) and (parsed.limit != null or parsed.cursor != null)) return refuse(400, "this query does not accept limit or cursor");
     if (parsed.address) |address| {
         if (kind != .history and kind != .lookup) return refuse(400, "address is only accepted for history and lookup");
         _ = shared.IpAddress.parse(address) catch return refuse(400, "address must be one host address");
@@ -329,7 +369,8 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
     const since_us = microseconds(parsed.since_us) catch return refuse(400, "since_us and until_us must be integers of 0 or more");
     const until_us = microseconds(parsed.until_us) catch return refuse(400, "since_us and until_us must be integers of 0 or more");
     if (until_us) |until| if (until < since_us orelse 0) return refuse(400, "since_us must not be after until_us");
-    if (parsed.jail != null and (kind == .records or kind == .activity or kind == .activity_offenders or kind == .activity_candidates or kind == .standing))
+    if (parsed.jail != null and (kind == .records or kind == .activity or kind == .activity_offenders or kind == .activity_candidates or kind == .standing or
+        kind == .blocklists or named))
         return refuse(400, "this query does not accept a jail filter");
     if (kind == .activity and (parsed.limit != null or parsed.cursor != null)) return refuse(400, "activity query does not accept limit or cursor");
     if (parsed.cursor) |cursor| {
@@ -351,6 +392,8 @@ pub fn admit(arena: std.mem.Allocator, body: []const u8, peer_class: PeerClass) 
         .jail = parsed.jail,
         .address = parsed.address,
         .origin = origin,
+        .name = parsed.name,
+        .plan = plan,
         .since_us = since_us orelse 0,
         .until_us = until_us,
         .cursor = parsed.cursor,
@@ -388,6 +431,7 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
         .config => renderConfig(writer, sources.config, peer_class, &generation_hex),
         .scopes => renderScopes(writer, sources.scopes, query.jail, query.cursor, limit, query.details, &generation_hex),
         .history, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing => renderRecords(arena, writer, sources.records, query, &generation_hex),
+        .blocklists, .blocklist_plan, .blocklist_entries => renderRecords(arena, writer, sources.lists, query, &generation_hex),
         .firewall => renderFirewall(allocator, writer, sources.firewall, sources.standing, query.cursor, @intCast(limit), &generation_hex),
         .ignore => renderIgnore(arena, writer, sources.ignore, query.jail, peer_class, &generation_hex),
         .continuity => renderContinuity(arena, writer, sources.continuity, query.continuity_cursor, @intCast(limit), peer_class, &generation_hex),
@@ -421,10 +465,23 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
                 out.deinit();
                 return fail(500, "query source failed");
             },
+            error.NoList => {
+                out.deinit();
+                return fail(404, no_list_reply);
+            },
+            error.ListReplaced => {
+                out.deinit();
+                return fail(409, list_replaced_reply);
+            },
         }
     };
     return .{ .payload = try out.toOwnedSlice() };
 }
+
+// Does:  The absent and rejected replies of a list entries read, shaped as an admin refusal: outcome, refusal word and its sentence.
+const no_list_reply = "{\"schema_version\":1,\"kind\":\"blocklist_entries\",\"outcome\":\"absent\",\"refusal\":\"no_list\",\"reasons\":[\"no such list\"]}";
+const list_replaced_reply = "{\"schema_version\":1,\"kind\":\"blocklist_entries\",\"outcome\":\"rejected\",\"refusal\":\"list_replaced\"," ++
+    "\"reasons\":[\"list replaced during the read: read it again from the start\"]}";
 
 // Does:  Opaque scopes page position: base64url of `k:<jail index>:<key hex>`.
 pub const Cursor = union(enum) {
@@ -473,7 +530,7 @@ fn fail(code: u16, message: []const u8) Result {
     return .{ .failure = .{ .code = code, .message = message } };
 }
 
-const RenderError = error{ OutOfMemory, ResponseTooLarge, SourceUnavailable, UnknownJail, BadCursor, InvalidatedCursor, SourceFailed };
+const RenderError = error{ OutOfMemory, ResponseTooLarge, SourceUnavailable, UnknownJail, BadCursor, InvalidatedCursor, SourceFailed, NoList, ListReplaced };
 
 // Does:  Writer that refuses any byte past max_response_bytes.
 pub const BoundedSink = struct {
@@ -588,6 +645,8 @@ fn mapViewFailure(err: anyerror) RenderError {
         error.InvalidatedCursor => error.InvalidatedCursor,
         error.HistoryUnavailable => error.SourceUnavailable,
         error.BadCursor => error.BadCursor,
+        error.NoList => error.NoList,
+        error.ListReplaced => error.ListReplaced,
         else => error.SourceFailed,
     };
 }
@@ -605,7 +664,7 @@ fn mapWrite(err: anyerror) RenderError {
     };
 }
 
-const redacted = "<redacted>";
+pub const redacted = "<redacted>";
 
 fn renderConfig(writer: *std.Io.Writer, view: ?ConfigView, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
     const config = view orelse return error.SourceUnavailable;

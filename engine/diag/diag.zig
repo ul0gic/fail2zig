@@ -45,6 +45,7 @@ pub const Section = enum {
     diagnostics,
     standing_batch,
     ignore_rebuild,
+    load_chunk,
 };
 pub const Counter = enum {
     wakes,
@@ -96,6 +97,7 @@ pub const Counter = enum {
     record_shed_rows,
     standing_batch_elements,
     standing_echo_events,
+    load_chunks,
 };
 pub const Gauge = enum {
     readback_late_ms,

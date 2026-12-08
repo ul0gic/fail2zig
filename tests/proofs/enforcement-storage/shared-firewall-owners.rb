@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks network-scope readback, and that a detection ban and an operator's ban on one address share one entry until both end.
+# Does:  Checks network-scope readback, and that detection, operator and list claims on one address share one entry until all end.
 # Holds: All claims, addresses and firewall objects belong to private proof namespaces.
 
 require_relative "../proof"
@@ -94,6 +94,38 @@ Proof.run "CTL-119" do
          last.fetch("outcome") == "applied" && last.fetch("remaining_total", nil) == 0 && last.fetch("remaining", nil) == [] && list.call.empty? && firewall_peers(daemon).empty?,
        "one entry for two claims; kernel time left #{longest.inspect} s then #{shortened.inspect} s; first unban named the remaining claim=#{named}; " \
        "detection deadline kept=#{remains}; final entry removed"]
+    end
+
+    holds "refused: #{backend} ending an operator's standing ban, then a list, then a detection ban changes the protection the others give" do
+      address = "192.0.2.120"
+      other = "203.0.113.120"
+      hosts = -> { standing_kernel(daemon).fetch("hosts4", []) }
+      firewall_failures daemon.fetch(:short), [address]
+      detection = nil
+      wait_until(15, "the #{backend} detection ban") do
+        detection = list.call.find { |row| row.fetch("ip") == address }
+        detection && firewall_peers(daemon) == [address]
+      end
+      place_standing(daemon, address)
+      load_list(daemon, "shared", [address, other])
+      claims = standing_lookup(daemon, address)
+      origins = claims.fetch("placements").map { |row| row.fetch("origin") }.sort
+      once = hosts.call.count(address) == 1
+      release = client.call("release", address)
+      released = JSON.parse(release.output)
+      still = released.fetch("remaining", []).map { |row| row.fetch("origin") }.sort
+      held = hosts.call.count(address) == 1 && standing_lookup(daemon, address).fetch("state") == "standing"
+      kept = list.call.find { |row| row.fetch("ip") == address }&.fetch("expiry_us") == detection.fetch("expiry_us")
+      removal = client.call("blocklist", "remove", "shared")
+      wait_until(20, "the list's entries to leave the #{backend} standing set") { !hosts.call.include?(address) && !hosts.call.include?(other) }
+      after_list = standing_lookup(daemon, address)
+      active = firewall_peers(daemon) == [address] && after_list.fetch("state") == "active"
+      last = admin.call("unban", address, "--jail", "short")
+      wait_until(15, "the last claim's entry to leave the #{backend} kernel") { firewall_peers(daemon).empty? }
+      [origins == %w[detection list manual] && once && [0, 4].include?(release.status.exitstatus) && still == %w[detection list] && held && kept &&
+         removal.success? && active && last.fetch("outcome") == "applied" && standing_lookup(daemon, address).fetch("state") == "not_banned",
+       "claims #{origins.inspect} on one kernel entry=#{once}; release left #{still.inspect}, entry held by the list=#{held}, detection deadline kept=#{kept}; " \
+       "list removed, address still blocked by the detection ban=#{active}; last unban cleared it"]
     end
   end
 end

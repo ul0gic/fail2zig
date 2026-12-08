@@ -75,7 +75,8 @@ const ignore_builtin_workspace: usize = custom_ignore.max_entries * (3 * @sizeOf
 const ignore_custom_workspace: usize = custom_ignore.max_entries * (@sizeOf(ignore_set.Item) + @sizeOf([]const u8)) + custom_ignore.max_hostnames * @sizeOf([]const u8);
 pub const ignore_capture_bytes = ignore_string_bytes + max_jails * @as(usize, @max(ignore_builtin_workspace, ignore_custom_workspace)) +
     shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + max_jails * @sizeOf(IgnoreProjection) + capture_padding;
-const capture_bytes = @max(@max(status_capture_bytes, legacy_capture_bytes), @max(config_capture_bytes, @max(records_capture_bytes, @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
+const lists_capture_bytes = @import("query_lists.zig").capture_bytes + capture_padding;
+const capture_bytes = @max(@max(status_capture_bytes, legacy_capture_bytes), @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
 
 pub fn queryCaptureCost() resource.Cost {
     // Why: A rendered response and its final owned copy are live at once, so two response bounds are charged.
@@ -161,6 +162,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const continuityRender = Coordinator.continuityRender;
         const healthCallback = Coordinator.healthCallback;
         const recordsRender = Coordinator.recordsRender;
+        const listsRender = Coordinator.listsRender;
         const ignoreRender = Coordinator.ignoreRender;
         const monotonic = Coordinator.monotonic;
         const observationMs = Coordinator.observationMs;
@@ -528,6 +530,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .config = config_view,
                     .scopes = scopes_view,
                     .records = .{ .ctx = self, .render = recordsRender },
+                    .lists = .{ .ctx = self, .render = listsRender },
                     .firewall = firewall_source,
                     .standing = standing_view,
                     .ignore = .{ .ctx = self, .render = ignoreRender },

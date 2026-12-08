@@ -578,6 +578,12 @@ pub const Coordinator = struct {
     reload_request: ?*ReloadRequest = null,
     reload_active: ?*ReloadRequest = null,
     admin_request: ?*AdminRequest = null,
+    // Does:  Each list's last load or removal as blocklists shows it; changed only under mutex.
+    list_table: @import("../runtime/list_table.zig").Table = .{},
+    // Does:  The worker's list state: the open load's session and a retire with no standing set.
+    list_work: @import("admin_list.zig").Work = .{},
+    // Does:  The one load_v1 chunk between the event loop and the worker; changed only under mutex.
+    load_chunk: @import("admin_list.zig").ChunkSlot = .{},
     reply_loop: ?*loop_mod.EventLoop = null,
     reply_server: ?*ipc.IpcServer = null,
     admin_reply_timer: loop_mod.TimerHandle = .invalid,
@@ -711,7 +717,7 @@ pub const Coordinator = struct {
         strikes_cleared: ?bool = null,
         // Does:  How many live placements still cover an unban's target after it retired its own.
         remaining_total: u64 = 0,
-        // Does:  The record keys of an unban, release or permanent ban reply, rendered as JSON keys and owned by the request.
+        // Does:  The extra keys of an unban, release, permanent ban or list reply, rendered as JSON keys and owned by the request.
         unban_records: ?[]u8 = null,
         // Does:  What a standing request waits on before it settles: its placement published, or its scope's released singles closed.
         standing: ?StandingWait = null,
@@ -719,6 +725,8 @@ pub const Coordinator = struct {
         changed: ?bool = null,
         // Does:  The standing entries held when a standing request met the ceiling, and the ceiling it met.
         ceiling: ?struct { held: i64, ceiling: u64 } = null,
+        // Does:  A list kind's body and the load its audit line ends.
+        list: @import("admin_list.zig").ListRequest = .{},
         pub fn jailName(self: *const AdminRequest) []const u8 {
             return self.jail[0..self.jail_len];
         }
@@ -752,6 +760,16 @@ pub const Coordinator = struct {
     pub const onReloadDeadline = ReplyMethods.onReloadDeadline;
     pub const writeIgnoreEntries = AdminMethods.writeIgnoreEntries;
     pub const writeIgnoreFields = AdminMethods.writeIgnoreFields;
+    const AdminListMethods = @import("admin_list.zig").Methods(@This());
+    pub const executeListAdmin = AdminListMethods.executeListAdmin;
+    pub const auditList = AdminListMethods.auditList;
+    pub const loadSubmit = AdminListMethods.loadSubmit;
+    pub const deliverChunk = AdminListMethods.deliverChunk;
+    pub const listTurn = AdminListMethods.listTurn;
+    pub const startLists = AdminListMethods.startLists;
+    pub const isListKind = @import("admin_list.zig").isListKind;
+    pub const listPending = @import("admin_list.zig").listPending;
+    pub const parseListAdmin = @import("admin_list.zig").parseListAdmin;
     const AdminIgnoreMethods = @import("admin_ignore.zig").Methods(@This());
     pub const ignoreRefusal = AdminIgnoreMethods.ignoreRefusal;
     pub const ignoreUncertain = AdminIgnoreMethods.ignoreUncertain;
@@ -1514,6 +1532,8 @@ pub const Coordinator = struct {
     const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
     pub const continuityRender = QueryHistoryMethods.continuityRender;
     pub const recordsRender = QueryHistoryMethods.recordsRender;
+    const QueryListsMethods = @import("query_lists.zig").Methods(@This());
+    pub const listsRender = QueryListsMethods.listsRender;
     pub const quiet_interval_ms: u64 = 1000;
     pub const maintenance_idle_ms: u64 = 30 * quiet_interval_ms;
     pub const verify_interval_ns: u64 = 5 * std.time.ns_per_s;

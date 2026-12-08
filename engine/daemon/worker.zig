@@ -237,6 +237,8 @@ pub fn Methods(comptime Coordinator: type) type {
             if (self.effects) |manager| if (try manager.expireGroup()) {
                 self.effect_backlog = true;
             };
+            // Why: At most one list chunk a turn, after the active work and the expiry group and before the standing batch.
+            if (try self.listTurn()) self.effect_backlog = true;
             // Why: One standing batch a turn, after the active work and the expiry group, so a load delays a new ban by one batch at most.
             if (self.effects) |manager| if (try manager.standingStep()) {
                 self.effect_backlog = true;

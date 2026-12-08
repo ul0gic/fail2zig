@@ -30,7 +30,7 @@ pub const request_id_len: usize = 32;
 pub fn classifyTag(tag: u8) CommandClass {
     return switch (tag) {
         0, 3, 4, 6, 7 => .read_only,
-        1, 2, 5, 8, 9, 10 => .mutation,
+        1, 2, 5, 8, 9, 10, 11 => .mutation,
         else => .unknown,
     };
 }

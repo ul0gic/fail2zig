@@ -22,6 +22,7 @@ const standing_check = @import("../runtime/standing_check.zig");
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
 const query_mod = @import("query.zig");
+const query_lists = @import("query_lists.zig");
 const CaptureMemory = query_mod.CaptureMemory;
 const legacy_allowance = query_mod.legacy_allowance;
 const LossJson = query_mod.LossJson;
@@ -302,11 +303,12 @@ pub fn Methods(comptime Coordinator: type) type {
                 const pool = sample.occupancy;
                 writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit }) catch |raw| return sink.failure orelse raw;
             }
-            const retention_s, const now_us, const ceiling, const standing, const standing_view = retention: {
+            const retention_s, const now_us, const ceiling, const standing, const standing_view, const list_load = retention: {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
                 const cfg = self.live_cfg.global;
-                break :retention .{ cfg.history_retention, self.observationWall() orelse self.start_us, cfg.standing_ceiling, self.startup_standing, self.published_standing };
+                const shown: ?@import("../runtime/list_table.zig").Row = if (query_lists.statusRow(&self.list_table)) |row| row.* else null;
+                break :retention .{ cfg.history_retention, self.observationWall() orelse self.start_us, cfg.standing_ceiling, self.startup_standing, self.published_standing, shown };
             };
             const records_since_us: ?i64, const shed_through_us: ?i64, const waiting: ?i64 = if (self.history_reader) |*reader|
                 .{ try reader.recordsSince(), try reader.shedThroughUs(), try reader.promotionsWaiting() }
@@ -324,6 +326,7 @@ pub fn Methods(comptime Coordinator: type) type {
             writer.writeAll(",\"pending\":") catch |raw| return sink.failure orelse raw;
             std.json.Stringify.value(if (standing_view) |view| @as(?u64, view.pending) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
             renderStandingSets(writer, standing_view) catch |raw| return sink.failure orelse raw;
+            query_lists.writeStatusLoad(writer, list_load, redact) catch |raw| return sink.failure orelse raw;
             writer.writeByte('}') catch |raw| return sink.failure orelse raw;
             writer.print(",\"records\":{{\"retention_asked_s\":{d},\"retention_held_s\":{d},\"records_since_us\":", .{ retention_s, held_s }) catch |raw| return sink.failure orelse raw;
             std.json.Stringify.value(records_since_us, .{}, writer) catch |raw| return sink.failure orelse raw;

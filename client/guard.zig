@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Decides whether a manual ban target would cover a loopback address, an address of this host or the SSH client's address.
+// Does:  Decides whether a manual ban target or a list entry would cover a loopback address, an address of this host or the SSH peer.
 // Holds: A target covering a loopback, host or SSH peer address is protected; otherwise incomplete host discovery leaves it unverified.
 
 const std = @import("std");
@@ -46,6 +46,22 @@ pub fn check(target: IgnoreEntry, self: ?SelfAddresses, ssh_connection: ?[]const
         .address_cap => .address_cap,
         .dump_interrupted => .dump_interrupted,
     } };
+}
+
+pub fn reasonText(reason: GuardReason) []const u8 {
+    return switch (reason) {
+        .loopback => "loopback address",
+        .host_address => "this host's address",
+        .ssh_peer => "your SSH peer address",
+    };
+}
+
+pub fn unverifiedText(unverified: Unverified) []const u8 {
+    return switch (unverified) {
+        .read_failed => "the kernel did not answer the address request",
+        .address_cap => std.fmt.comptimePrint("the host has more than {d} addresses and only the first {d} were read", .{ shared.self_addresses.max_self_addresses, shared.self_addresses.max_self_addresses }),
+        .dump_interrupted => "the host's addresses changed while they were being read",
+    };
 }
 
 fn protect(matched: IpAddress, reason: GuardReason) GuardVerdict {

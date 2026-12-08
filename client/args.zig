@@ -62,6 +62,26 @@ pub const Command = union(enum) {
     release: TargetArgs,
     lookup: []const u8,
     standing: StandingArgs,
+    blocklist: BlocklistArgs,
+
+    pub const BlocklistLoadArgs = struct {
+        file: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        header: bool = false,
+        dry_run: bool = false,
+        force: bool = false,
+        allow_wide: bool = false,
+    };
+    pub const BlocklistExportArgs = struct {
+        name: []const u8,
+        out: []const u8,
+    };
+    pub const BlocklistArgs = union(enum) {
+        load: BlocklistLoadArgs,
+        remove: []const u8,
+        list: void,
+        @"export": BlocklistExportArgs,
+    };
 
     pub const ScopeKind = enum { host, net };
     pub const ScopeArgs = struct {
@@ -341,6 +361,9 @@ pub fn parse(argv: []const []const u8, diag: *ParseDiag) Error!Parsed {
     if (std.mem.eql(u8, cmd_str, "standing")) {
         return parseStanding(rest, &globals, diag);
     }
+    if (std.mem.eql(u8, cmd_str, "blocklist")) {
+        return parseBlocklist(rest, &globals, diag);
+    }
 
     const suggestion = closestCommand(cmd_str);
     if (suggestion) |s| {
@@ -547,6 +570,88 @@ fn parseStanding(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) 
         return error.TooManyArguments;
     }
     return Parsed{ .globals = globals.*, .command = .{ .standing = args } };
+}
+
+// Does:  Parses blocklist load, remove, list and export; the list name's rule is checked by the command, which prints its own refusal.
+fn parseBlocklist(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
+    var echo: [format.diagnostic_max_bytes]u8 = undefined;
+    const Action = enum { load, remove, list, @"export" };
+    const action = if (rest.len == 0) null else std.meta.stringToEnum(Action, rest[0]);
+    const verb = action orelse {
+        if (rest.len == 0) {
+            diag.set("command 'blocklist' requires load, remove, list or export", .{});
+            return error.MissingArgument;
+        }
+        diag.set("unknown blocklist action '{s}' (expected: load, remove, list, export)", .{format.escapeArgument(&echo, rest[0])});
+        return error.InvalidValue;
+    };
+    const name = @tagName(verb);
+    var load: Command.BlocklistLoadArgs = .{};
+    var positional: ?[]const u8 = null;
+    var out: ?[]const u8 = null;
+    var k: usize = 1;
+    while (k < rest.len) : (k += 1) {
+        const a = rest[k];
+        if (try takeTrailingGlobal(a, rest, &k, globals, diag)) continue;
+        if (verb == .load) {
+            if (std.mem.eql(u8, a, "--name")) {
+                k += 1;
+                if (k >= rest.len) {
+                    diag.set("flag --name requires a list name", .{});
+                    return error.MissingValue;
+                }
+                load.name = rest[k];
+                continue;
+            }
+            const flags = .{ .{ "--header", "header" }, .{ "--dry-run", "dry_run" }, .{ "--force", "force" }, .{ "--allow-wide", "allow_wide" } };
+            var matched = false;
+            inline for (flags) |flag| if (std.mem.eql(u8, a, flag[0])) {
+                @field(load, flag[1]) = true;
+                matched = true;
+            };
+            if (matched) continue;
+        }
+        if (verb == .@"export" and std.mem.eql(u8, a, "--out")) {
+            k += 1;
+            if (k >= rest.len or rest[k].len == 0) {
+                diag.set("flag --out requires a value (a file path, or - for standard output)", .{});
+                return error.MissingValue;
+            }
+            out = rest[k];
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--")) {
+            diag.set("unknown flag for 'blocklist {s}': {s}", .{ name, format.escapeArgument(&echo, a) });
+            return error.UnknownFlag;
+        }
+        if (verb == .list or positional != null) {
+            diag.set("command 'blocklist {s}' got an extra argument '{s}'", .{ name, format.escapeArgument(&echo, a) });
+            return error.TooManyArguments;
+        }
+        positional = a;
+    }
+    const command: Command.BlocklistArgs = switch (verb) {
+        .load => load: {
+            load.file = positional;
+            break :load .{ .load = load };
+        },
+        .list => .list,
+        .remove => .{ .remove = positional orelse {
+            diag.set("command 'blocklist remove' requires a list name (usage: blocklist remove <name>)", .{});
+            return error.MissingArgument;
+        } },
+        .@"export" => .{ .@"export" = .{
+            .name = positional orelse {
+                diag.set("command 'blocklist export' requires a list name (usage: blocklist export <name> --out <path|->)", .{});
+                return error.MissingArgument;
+            },
+            .out = out orelse {
+                diag.set("command 'blocklist export' requires --out <path> (or --out - for standard output)", .{});
+                return error.MissingArgument;
+            },
+        } },
+    };
+    return Parsed{ .globals = globals.*, .command = .{ .blocklist = command } };
 }
 
 fn parseUnban(rest: []const []const u8, globals: *Globals, diag: *ParseDiag) Error!Parsed {
@@ -1242,6 +1347,7 @@ pub const known_commands = [_][]const u8{
     "release",
     "lookup",
     "standing",
+    "blocklist",
 };
 
 pub fn closestCommand(input: []const u8) ?[]const u8 {
@@ -1307,6 +1413,7 @@ pub const help_top =
     \\    release <target>    End the standing entries that equal an address or network
     \\    lookup <address>    Show where an address is banned, since when, why and until when
     \\    standing            Page the standing entries (--origin, --limit, --cursor)
+    \\    blocklist <sub>     Load, remove, list and export block lists: load, remove, list, export
     \\    ignore <sub>        Manage per-jail exclusions: add, remove, list
     \\    history             Page through ended bans, newest first
     \\    history reset <ip>  Clear an address's strikes; its records are kept
@@ -1347,6 +1454,7 @@ pub const help_top =
     \\    fail2zig ban 192.0.2.10 --permanent
     \\    fail2zig lookup 192.0.2.10
     \\    fail2zig standing --origin detection
+    \\    fail2zig blocklist load /root/firehol_level1.netset --name firehol_level1
     \\    fail2zig activity
     \\    fail2zig export --out /root/bans.jsonl --since 2026-12-01
     \\    fail2zig ignore add 198.51.100.20 --jail sshd --for 2h
@@ -1590,6 +1698,50 @@ pub const help_standing =
     \\confirmed. A page can hold fewer rows than --limit and still name a next page.
     \\
 ;
+
+pub const help_blocklist = std.fmt.comptimePrint(
+    \\fail2zig blocklist — load, remove, list and export block lists
+    \\
+    \\USAGE:
+    \\    fail2zig blocklist load [<file>] [--name <name>] [--header] [--dry-run] [--force] [--allow-wide]
+    \\    fail2zig blocklist remove <name>
+    \\    fail2zig blocklist list
+    \\    fail2zig blocklist export <name> --out <path|->
+    \\
+    \\LOAD FLAGS:
+    \\    --name <name>       The list's name: 1 to {d} of a-z, 0-9, ".", "_", "-",
+    \\                        starting with a letter or digit
+    \\    --header            Skip line 1 of a file of lines (a CSV header)
+    \\    --dry-run           Read the file and show what the load would cost; load nothing
+    \\    --force             Skip the lockout guard: load entries that cover a loopback
+    \\                        address, an address of this host or your SSH peer address
+    \\    --allow-wide        Load entries wider than a list entry may be; the lockout
+    \\                        guard still runs
+    \\
+    \\A list file is a regular file of lines or a JSON array of strings. A line holds
+    \\one address or network, optionally in double quotes, then nothing, a comment
+    \\starting # or ;, or a comma and anything (CSV). Blank and comment lines are
+    \\skipped. A network must be written as the network itself: 192.0.2.77/24 is
+    \\refused; write 192.0.2.0/24. The first bad line refuses the load and is named.
+    \\The file is read twice, once to check and once to send, so a pipe or - is
+    \\refused, and a file that changes between the readings is not loaded. Only the
+    \\operator or the job that updates it may be able to change or replace the file.
+    \\
+    \\Without <file> and --name on a terminal, load asks for them and for a final
+    \\yes; with both it never asks. Nothing is in force until every entry has been
+    \\sent: the list's previous edition stays in force until the new one replaces it.
+    \\Ctrl-C before then loads nothing; after it, the load goes on without the client.
+    \\
+    \\remove ends a list and frees its entries; list shows each list, its entries,
+    \\when it was loaded, its SHA-256 and its state; export writes the list in force
+    \\as lines load reads back, to a new file created with mode 0600 or to - for
+    \\standard output, never replacing a file.
+    \\
+    \\Exit 0 when done, 1 when refused or cancelled, 2 on a usage error, 3 when the
+    \\daemon could not be reached or was lost before the load was committed, 5 when
+    \\contact was lost after the commit was sent: see fail2zig blocklist list.
+    \\
+, .{shared.types.list_name_bytes});
 
 pub const help_unban =
     \\fail2zig unban — end the active bans on an address or network and clear its strikes
@@ -1945,5 +2097,6 @@ pub fn helpFor(t: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, t, "release")) return help_release;
     if (std.mem.eql(u8, t, "lookup")) return help_lookup;
     if (std.mem.eql(u8, t, "standing")) return help_standing;
+    if (std.mem.eql(u8, t, "blocklist")) return help_blocklist;
     return null;
 }

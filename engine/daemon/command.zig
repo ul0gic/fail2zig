@@ -82,6 +82,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return switch (cmd) {
                 .admin_v1 => |request| self.adminSubmit(a, request, peer),
                 .reload_v1 => self.reloadSubmit(a, peer),
+                .load_v1 => |body| self.loadSubmit(a, body, peer),
                 else => .{ .now = try commandNow(self, cmd, peer, a) },
             };
         }
@@ -249,7 +250,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .list_jails => try writeJails(self, &output, a),
                 .ban, .unban => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy ban/unban are retired; use admin_v1") } },
                 .reload => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy reload is retired; use reload_v1") } },
-                .reload_v1, .admin_v1 => return error.MutationHandlerNotInstalled,
+                .reload_v1, .admin_v1, .load_v1 => return error.MutationHandlerNotInstalled,
                 .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
                 .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{
                     .code = 400,

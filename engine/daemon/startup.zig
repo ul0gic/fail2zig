@@ -18,6 +18,7 @@ const sd_notify = @import("../platform/sd_notify.zig");
 const native_banip = @import("../config/banip.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
 const StandingConfig = @import("../store/standing_config.zig").Methods(durable.Store);
+const ListLoad = @import("../store/list_load.zig").Methods(durable.Store);
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
 const max_sources_per_jail = daemon.max_sources_per_jail;
@@ -63,13 +64,15 @@ pub fn Methods(comptime Coordinator: type) type {
             });
             // Why: A standing entry with no set to hold it leaves its address open, so the start is refused before anything is written.
             if (self.startup_installation != null and !self.startup_standing) {
-                const held: u64 = std.math.cast(u64, self.store.currentBanCounts().standing) orelse 0;
+                // Why: A list load not yet committed is in the standing total but holds no address, so it needs no set.
+                const held: u64 = (std.math.cast(u64, self.store.currentBanCounts().standing) orelse 0) -| try ListLoad.loadingDeclared(&self.store);
                 const configured = native_banip.permanentCount(self.live_cfg);
                 if (held != 0 or configured != 0) {
                     std.log.err("refusing to start: {d} permanent bans need ipset on the iptables backend; install ipset and start again", .{held +| configured});
                     return error.StandingUnavailable;
                 }
             }
+            try self.startLists();
             try self.retireUnconfiguredJails();
             try self.retireUnusedSharedDns();
             try rekeySavedGenerations(self);

@@ -348,7 +348,7 @@ fn endWord(end: placement.EndReason) []const u8 {
 }
 
 // Does:  Writes a scope in canonical form: the address for a host, the network and its prefix length for a range.
-fn entryText(scope: reads.Scope, buffer: *[48]u8) ![]const u8 {
+pub fn entryText(scope: reads.Scope, buffer: *[48]u8) ![]const u8 {
     const address: shared.IpAddress = switch (scope.set) {
         .ipv4_host, .ipv4_range => .{ .ipv4 = std.mem.readInt(u32, scope.addr[0..4], .big) },
         .ipv6_host, .ipv6_range => .{ .ipv6 = std.mem.readInt(u128, &scope.addr, .big) },
@@ -360,7 +360,7 @@ fn entryText(scope: reads.Scope, buffer: *[48]u8) ![]const u8 {
 }
 
 // Does:  Encodes an opaque cursor: base64url of the tag and its numbers joined by colons.
-fn encodeCursor(buffer: *[query_v1.max_cursor_bytes]u8, tag: u8, numbers: []const i64) ![]const u8 {
+pub fn encodeCursor(buffer: *[query_v1.max_cursor_bytes]u8, tag: u8, numbers: []const i64) ![]const u8 {
     // Why: 96 raw bytes encode to exactly max_cursor_bytes of unpadded base64url.
     var raw: [96]u8 = undefined;
     var stream: std.Io.Writer = .fixed(&raw);
@@ -369,7 +369,7 @@ fn encodeCursor(buffer: *[query_v1.max_cursor_bytes]u8, tag: u8, numbers: []cons
     return std.base64.url_safe_no_pad.Encoder.encode(buffer, stream.buffered());
 }
 
-fn decodeCursor(text: []const u8, tag: u8, numbers: []i64) error{BadCursor}!void {
+pub fn decodeCursor(text: []const u8, tag: u8, numbers: []i64) error{BadCursor}!void {
     var raw: [query_v1.max_cursor_bytes]u8 = undefined;
     const len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(text) catch return error.BadCursor;
     if (len > raw.len) return error.BadCursor;

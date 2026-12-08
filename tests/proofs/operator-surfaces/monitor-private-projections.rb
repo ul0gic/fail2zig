@@ -21,7 +21,8 @@ Proof.run "CTL-048" do
     [paired.all?, "path redacted=#{paired.first}; address redacted=#{paired.last}"]
   end
   {
-    "list" => ["list"], "history" => ["history"], "firewall" => ["firewall", "show"], "lookup" => ["lookup", peer], "standing" => ["standing"]
+    "list" => ["list"], "history" => ["history"], "firewall" => ["firewall", "show"], "lookup" => ["lookup", peer], "standing" => ["standing"],
+    "activity" => ["activity"], "blocklists" => ["blocklist", "list"]
   }.each do |name, args|
     holds "refused: a monitor reads #{name}" do
       proof_json(query.call(*args), "administrator #{name}")
@@ -29,6 +30,42 @@ Proof.run "CTL-048" do
       error = JSON.parse(result.output).fetch("error")
       [result.status.exitstatus == 1 && error.fetch("code") == 403, "exit=#{result.status.exitstatus}; code=#{error.fetch('code')}"]
     end
+  end
+
+  # Why: The frame is the protocol's query frame (tag 7, little-endian body length, body); a 403 is read from the reply's status bytes.
+  raw_query = <<~'RUBY'
+    body = ARGV.fetch(1).b
+    frame = [7].pack("C") + [body.bytesize].pack("V") + body
+    UNIXSocket.open(ARGV.fetch(0)) do |connection|
+      connection.write([frame.bytesize].pack("V") + frame)
+      reply = connection.read(connection.read(4).unpack1("V"))
+      puts reply.getbyte(0).zero? ? 0 : reply.byteslice(1, 2).unpack1("v")
+    end
+  RUBY
+  {
+    "the plan of a list load" => { kind: "blocklist_plan", name: "probe-list", hosts_v4: 1, nets_v4: 0, hosts_v6: 0, nets_v6: 0 },
+    "the entries of a list" => { kind: "blocklist_entries", name: "probe-list" },
+    "the ban records of an export" => { kind: "records", since_us: 0, until_us: 4_102_444_800_000_000, limit: 16 },
+    "the offenders of the activity view" => { kind: "activity_offenders", limit: 16 },
+    "the candidates of the activity view" => { kind: "activity_candidates", limit: 16 }
+  }.each do |name, fields|
+    holds "refused: a monitor reads #{name}, and an administrator is answered" do
+      body = JSON.generate({ schema_version: 1 }.merge(fields))
+      admin = command "ruby", "-rsocket", "-e", raw_query, daemon.fetch(:socket), body
+      shared = command "ruby", "-rsocket", "-e", raw_query, daemon.fetch(:socket), body, **monitor
+      [%w[0 404].include?(admin.output.strip) && shared.output.strip == "403", "administrator protocol status #{admin.output.strip}; monitor #{shared.output.strip}"]
+    end
+  end
+
+  holds "refused: a monitor reads the name of the list a load is building, from status" do
+    name = "privatelist"
+    id = load_begin(daemon, name, 1).body.fetch("load_id")
+    admin = JSON.parse(query.call("status").output)
+    shared = JSON.parse(query.call("status", **monitor).output)
+    load_abort(daemon, id)
+    shown = admin.dig("standing", "load", "name")
+    redacted = shared.dig("standing", "load", "name")
+    [shown == name && redacted == "<redacted>" && !JSON.generate(shared).include?(name), "administrator sees #{shown.inspect}; monitor sees #{redacted.inspect}"]
   end
 
   holds "refused: monitor config discloses a private address or path" do

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks protected addresses before the client opens the control socket.
+# Does:  Checks protected addresses before the client opens the control socket for a ban, and before it begins a list load.
 # Holds: The interface, Unix listener and target addresses are private fixtures.
 
 require_relative "../proof"
@@ -41,5 +41,42 @@ Proof.run "CTL-054" do
     "network covering the SSH peer" => "198.51.100.0/24" }.each do |label, target|
     holds("refused: a permanent ban of #{label} reaches the daemon") { guarded.call("permanent #{label}", ["ban", target, "--permanent"]) }
     holds("refused: a promotion of #{label} reaches the daemon") { guarded.call("promote #{label}", ["promote", target]) }
+  end
+
+  list_dir = scratch_dir "guard-lists"
+  peer_env = ["SSH_CONNECTION=198.51.100.54 12345 192.0.2.154 22"]
+  write = lambda do |name, lines|
+    path = "#{list_dir}/#{name}.txt"
+    File.write path, "#{lines.join("\n")}\n"
+    path
+  end
+  load_list_file = ->(path, name, *flags) { list_cli(daemon, "blocklist", "load", path, "--name", name, *flags, env: peer_env, seconds: 60) }
+  holds "accepted: a list that covers no address of the host and not the SSH peer is loaded" do
+    result = load_list_file.call(write.call("clean", ["203.0.113.80", "203.0.113.96/28"]), "clean")
+    [result.status.exitstatus.zero? && list_row(daemon, "clean")&.fetch("entries") == 2, "exit #{result.status.exitstatus}: #{result.output.lines.last.to_s.strip}"]
+  end
+
+  {
+    "an entry covering loopback" => ["127.0.0.0/12", "guard-loopback"],
+    "an entry covering an interface address" => ["192.0.2.128/25", "guard-interface"],
+    "an entry covering the SSH peer" => ["198.51.100.0/24", "guard-peer"]
+  }.each do |label, (entry, name)|
+    holds "refused: a list load with #{label} is not begun, and --force loads it" do
+      path = write.call(name, ["203.0.113.81", entry])
+      refused = load_list_file.call(path, name)
+      absent = list_row(daemon, name).nil?
+      forced = load_list_file.call(path, name, "--force")
+      [refused.status.exitstatus == 1 && refused.output.include?("line 2: #{entry} covers") && refused.output.include?("Use --force to load them anyway.") && absent &&
+         forced.status.exitstatus.zero? && list_row(daemon, name)&.fetch("entries") == 2,
+       "exit #{refused.status.exitstatus}: #{refused.output.lines.first.to_s.strip[0, 100]}; list row absent=#{absent}; --force exit #{forced.status.exitstatus}"]
+    end
+  end
+
+  holds "refused: eleven entries covering the host are named up to eight, with the count of the rest" do
+    covering = (22..32).to_a.reverse.map { |prefix| "#{IPAddr.new("192.0.2.154/#{prefix}").to_s}/#{prefix}" }
+    result = load_list_file.call(write.call("guard-many", covering), "guard-many")
+    named = covering.first(8).each_with_index.all? { |entry, i| result.output.include?("line #{i + 1}: #{entry} covers") }
+    [result.status.exitstatus == 1 && named && !result.output.include?("line 9:") && result.output.include?("and 3 more entries") && list_row(daemon, "guard-many").nil?,
+     "exit #{result.status.exitstatus}; eight named=#{named}; '3 more'=#{result.output.include?('and 3 more entries')}"]
   end
 end

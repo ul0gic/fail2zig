@@ -487,11 +487,16 @@ fn takeStandingStatus(status: *Reply) ?StandingStatus {
     }
 }
 
-// Why: The section holds counts, set names and times only; no list row is read, so no list name or entry reaches the bundle.
+// Why: A list's name says what the operator blocks and its SHA-256 names a published list, so a list appears only under its label.
 fn standingSection(bundle: *Bundle, status: ?StandingStatus, standing_sets: ?Value) !Value {
     const arena = bundle.arena;
     var object: ObjectMap = .empty;
+    const rows = listRows(bundle);
     if (status) |moved| {
+        if (moved.standing) |standing| try labelLoad(arena, standing, switch (rows) {
+            .rows => |items| items,
+            .failed => &.{},
+        });
         try object.put(arena, "standing", moved.standing orelse try bundle.failed("standing.standing", "the daemon's status carries no standing object"));
         try object.put(arena, "records", moved.records orelse try bundle.failed("standing.records", "the daemon's status carries no records object"));
     } else {
@@ -499,7 +504,60 @@ fn standingSection(bundle: *Bundle, status: ?StandingStatus, standing_sets: ?Val
         try object.put(arena, "records", try bundle.failed("standing.records", "daemon status unavailable"));
     }
     try object.put(arena, "standing_sets", standing_sets orelse try bundle.failed("standing.standing_sets", "the firewall reply carries no standing sets"));
+    try object.put(arena, "lists", switch (rows) {
+        .rows => |items| try labelledLists(arena, items),
+        .failed => |message| try bundle.failed("standing.lists", message),
+    });
     return .{ .object = object };
+}
+
+const ListRow = struct { name: []const u8, object: ObjectMap };
+
+// Does:  The rows of the blocklists reply in the daemon's order with their names, or why they could not be read.
+fn listRows(bundle: *Bundle) union(enum) { rows: []const ListRow, failed: []const u8 } {
+    const command = queryCommand("blocklists", null) catch return .{ .failed = "could not encode the blocklists request" };
+    const reply = switch (request(bundle, command)) {
+        .value => |value| value,
+        .failed => |message| return .{ .failed = message },
+    };
+    const malformed = "malformed blocklists response from daemon";
+    if (reply != .object) return .{ .failed = malformed };
+    const items = switch (reply.object.get("items") orelse return .{ .failed = malformed }) {
+        .array => |array| array.items,
+        else => return .{ .failed = malformed },
+    };
+    const rows = bundle.arena.alloc(ListRow, items.len) catch return .{ .failed = "out of memory" };
+    for (items, rows) |item, *row| {
+        if (item != .object) return .{ .failed = malformed };
+        const name = item.object.get("name") orelse return .{ .failed = malformed };
+        if (name != .string) return .{ .failed = malformed };
+        row.* = .{ .name = name.string, .object = item.object };
+    }
+    return .{ .rows = rows };
+}
+
+// Holds: Each list is keyed list-1, list-2 in reply order and keeps only its state, entries and loaded_us: no name and no SHA-256.
+fn labelledLists(arena: std.mem.Allocator, rows: []const ListRow) !Value {
+    var lists: ObjectMap = .empty;
+    for (rows, 1..) |row, number| {
+        var kept: ObjectMap = .empty;
+        for ([_][]const u8{ "state", "entries", "loaded_us" }) |key| if (row.object.get(key)) |value| try kept.put(arena, key, value);
+        try lists.put(arena, try std.fmt.allocPrint(arena, "list-{d}", .{number}), .{ .object = kept });
+    }
+    return .{ .object = lists };
+}
+
+// Does:  Replaces the list name in status's running load with that list's label, and drops it when no listed row matches.
+fn labelLoad(arena: std.mem.Allocator, standing: Value, rows: []const ListRow) !void {
+    if (standing != .object) return;
+    const load = standing.object.getPtr("load") orelse return;
+    if (load.* != .object) return;
+    const name = load.object.get("name") orelse return;
+    for (rows, 1..) |row, number| if (name == .string and std.mem.eql(u8, row.name, name.string)) {
+        try load.object.put(arena, "name", .{ .string = try std.fmt.allocPrint(arena, "list-{d}", .{number}) });
+        return;
+    };
+    _ = load.object.orderedRemove("name");
 }
 
 fn readbackSection(bundle: *Bundle, stats: Reply, standing_sets: *?Value) !Value {

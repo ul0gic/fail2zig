@@ -444,6 +444,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     request.deadline_ms = monotonic(self) + 2000;
                     return base;
                 },
+                .blocklist_load_begin, .blocklist_load_commit, .blocklist_load_abort, .blocklist_remove => return self.executeListAdmin(request, base, now),
                 .migration_activate => return self.activateMigration(request, base, now),
                 .migration_rollback => return self.rollbackMigration(request, base, now),
                 .firewall_withdraw => unreachable,
@@ -832,6 +833,12 @@ pub fn Methods(comptime Coordinator: type) type {
             source: ?[]const u8 = null,
             token: ?[]const u8 = null,
             origin: ?[]const u8 = null,
+            name: ?[]const u8 = null,
+            entries: ?u64 = null,
+            sha256: ?[]const u8 = null,
+            allow_wide: ?bool = null,
+            load_id: ?i64 = null,
+            entries_sent: ?u64 = null,
             expected_generation: []const u8,
             expected_mutation_revision: u64,
         };
@@ -854,9 +861,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 .ban_permanent => "ban permanent",
                 .promote => "promote",
                 .release => "release",
+                .blocklist_load_begin => "blocklist load begin",
+                .blocklist_load_commit => "blocklist load commit",
+                .blocklist_load_abort => "blocklist load abort",
+                .blocklist_remove => "blocklist remove",
             };
         }
         pub fn auditAdmin(request: *const AdminRequest, outcome: []const u8) void {
+            if (Coordinator.isListKind(request.kind)) return Coordinator.auditList(request, outcome);
             var buffer: [96]u8 = undefined;
             const address = request.address_text[0..request.address_text_len];
             const target: []const u8 = switch (request.kind) {
@@ -906,6 +918,7 @@ pub fn Methods(comptime Coordinator: type) type {
             request.duration_s = body.duration_s;
             request.all = body.all;
             request.unban = body.unban orelse false;
+            if (Coordinator.parseListAdmin(kind, body, &request.list)) |message| return refuse(a, message);
             if (body.run_id) |text| {
                 if (text.len != 64) return refuse(a, "run_id must be 64 hex characters");
                 var run_id: [32]u8 = undefined;
@@ -930,7 +943,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (seconds > shared.types.max_active_term_s) return refuse(a, "duration over 7 days: an active ban lasts at most 7 days; use a permanent ban");
             };
             const needs_jail = switch (kind) {
-                .unban, .history_reset, .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw, .ban_permanent, .promote, .release => false,
+                .unban, .history_reset, .setting_batch, .migration_activate, .migration_rollback, .firewall_withdraw, .ban_permanent, .promote, .release, .blocklist_load_begin, .blocklist_load_commit, .blocklist_load_abort, .blocklist_remove => false,
                 else => true,
             };
             if (needs_jail and request.jail_len == 0) return refuse(a, "jail is required");
@@ -1005,7 +1018,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     "{{\"schema_version\":1,\"kind\":\"{s}\",\"outcome\":\"{s}\",\"request_id\":\"{s}\",\"generation\":\"{s}\",\"mutation_revision\":{d},\"enforced\":{},\"reasons\":[",
                     .{
                         @tagName(view.kind),
-                        if (final) @tagName(view.outcome) else "pending",
+                        if (final and !Coordinator.listPending(kind, view.outcome)) @tagName(view.outcome) else "pending",
                         &std.fmt.bytesToHex(request.request_id, .lower),
                         &std.fmt.bytesToHex(view.generation, .lower),
                         view.mutation_revision,
@@ -1034,6 +1047,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     try w.print(",{s},\"remaining_total\":{d}", .{ request.unban_records orelse "\"released\":[],\"remaining\":[]", request.remaining_total });
                 if (final and (kind == .ban_permanent or kind == .promote)) if (request.changed) |changed| try w.print(",\"changed\":{}", .{changed});
                 if (final and (kind == .ban_permanent or kind == .promote or (kind == .release and view.outcome == .absent))) if (request.unban_records) |keys| try w.print(",{s}", .{keys});
+                if (final and Coordinator.isListKind(kind)) if (request.unban_records) |keys| try w.print(",{s}", .{keys});
                 if (final) if (request.ceiling) |value|
                     try w.print(",\"standing_entries\":{d},\"ceiling\":{d},\"ceiling_setting\":\"standing_ceiling\"", .{ value.held, value.ceiling });
                 if (final and (kind == .ban or kind == .ban_permanent or kind == .promote) and request.warning.len != 0) {
@@ -1051,7 +1065,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 );
                 try w.writeAll("}");
             }
-            if (!final) return .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } };
+            if (!final or Coordinator.listPending(kind, view.outcome)) return .{ .err = .{ .code = 508, .message = try out.toOwnedSlice(a) } };
             return switch (view.outcome) {
                 .applied => .{ .ok = .{ .payload = try out.toOwnedSlice(a) } },
                 .rejected => .{ .err = .{ .code = 409, .message = try out.toOwnedSlice(a) } },

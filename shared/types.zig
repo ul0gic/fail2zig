@@ -10,6 +10,7 @@ pub const Timestamp = i64;
 pub const Duration = u64;
 // Does:  The longest an active ban lasts, in seconds: seven days, shared so the client refuses a longer one from the same number.
 pub const max_active_term_s = 604_800;
+pub const list_name_bytes = 32;
 
 pub const BanState = enum(u8) {
     monitoring = 0,

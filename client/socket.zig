@@ -10,6 +10,8 @@ const shared = @import("shared");
 const sys = shared.sys;
 
 pub const default_socket_path: []const u8 = "/run/fail2zig/fail2zig.sock";
+// Why: The largest frame is a length, a tag, a request id and a body length before a full request body (shared/protocol.zig).
+const frame_max_bytes = 4 + 1 + shared.protocol.request_id_bytes + 4 + shared.protocol.max_request_body;
 
 pub const ClientError = error{
     DaemonUnreachable,
@@ -53,7 +55,7 @@ pub const SocketClient = struct {
     }
 
     pub fn sendCommand(self: *SocketClient, cmd: shared.Command) ClientError!shared.Response {
-        var tx_buf: [4096]u8 = undefined;
+        var tx_buf: [frame_max_bytes]u8 = undefined;
         var stream: std.Io.Writer = .fixed(&tx_buf);
         shared.serializeCommand(cmd, &stream) catch {
             self.setErr("failed to serialize command (buffer too small?)", .{});

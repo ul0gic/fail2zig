@@ -3,12 +3,15 @@
 # Does:  Runs one control's proof cases, manages their fixtures and reports their observations and waits.
 # Holds: Everything a proof creates or starts is removed or stopped before the script exits, whatever its cases did.
 
+require "digest"
 require "etc"
 require "ipaddr"
 require "json"
 require "fileutils"
 require "open3"
+require "securerandom"
 require "socket"
+require "timeout"
 require "tmpdir"
 
 class Proof
@@ -590,6 +593,154 @@ class Proof
       standing_lookup(fixture, inside).fetch("placements").none? { |row| row.fetch("state") == "standing" && row.fetch("entry") == target }
     end
     result
+  end
+
+  Frame = Struct.new(:code, :body, :request) do
+    def refusal = body.is_a?(Hash) ? body["refusal"] : nil
+    def outcome = body.is_a?(Hash) ? body["outcome"] : nil
+    # Why: A commit or a removal is answered `pending` in an error frame of code 508, because the work goes on after the reply.
+    def pending? = code == 508 && outcome == "pending"
+    def text = body.is_a?(Hash) ? JSON.generate(body) : body.to_s
+  end
+
+  # Does:  Gives the control socket of a fixture daemon.
+  def fixture_socket(fixture) = fixture[:socket] || File.join(File.dirname(fixture.fetch(:config)), "fail2zig.sock")
+
+  # Does:  Sends one frame to a control socket and returns the protocol status with the reply body as an object, or as text when it is not JSON.
+  def socket_frame(socket, tag, body, id: nil, seconds: 10)
+    raw = body.is_a?(String) ? body.b : JSON.generate(body).b
+    # Why: The frame is the protocol's: tag, then for a request that carries one the 32-byte request id, then the little-endian body length and body.
+    frame = [tag].pack("C") + (id ? id.b : "".b) + [raw.bytesize].pack("V") + raw
+    UNIXSocket.open(socket) do |connection|
+      reply = Timeout.timeout(seconds) do
+        connection.write([frame.bytesize].pack("V") + frame)
+        header = connection.read(4)
+        raise "no reply frame" unless header&.bytesize == 4
+
+        length = header.unpack1("V")
+        raise "invalid reply frame length #{length}" unless length.between?(1, 1_048_576)
+
+        connection.read(length)
+      end
+      code = reply.getbyte(0).zero? ? 0 : reply.byteslice(1, 2).unpack1("v")
+      text = reply.byteslice((code.zero? ? 5 : 7)..).to_s
+      parsed = begin
+        JSON.parse(text)
+      rescue JSON::ParserError
+        text
+      end
+      Frame.new(code, parsed, id&.unpack1("H*"))
+    end
+  end
+
+  # Does:  Sends an administrative request with fresh expected revisions and a fresh request id, as an administrator would.
+  def admin_request(fixture, kind, **fields)
+    status = firewall_status(fixture)
+    body = { schema_version: 1, kind: kind.to_s, expected_generation: status.fetch("generation"),
+             expected_mutation_revision: status.fetch("mutation_revision") }.merge(fields)
+    socket_frame(fixture_socket(fixture), 8, body, id: SecureRandom.random_bytes(32))
+  end
+
+  def query_request(fixture, kind, **fields)
+    socket_frame(fixture_socket(fixture), 7, { schema_version: 1, kind: kind.to_s }.merge(fields))
+  end
+
+  # Does:  Sends one list chunk by the load frame; entries is the chunk's list of canonical entry texts.
+  def chunk_request(fixture, load_id, chunk, entries)
+    socket_frame(fixture_socket(fixture), 11, { schema_version: 1, load_id: load_id, chunk: chunk, entries: entries })
+  end
+
+  def list_rows(fixture)
+    query_request(fixture, "blocklists").body
+  end
+
+  def list_row(fixture, name)
+    list_rows(fixture).fetch("items").find { |row| row.fetch("name") == name }
+  end
+
+  # Does:  Starts a load and returns the reply; the SHA-256 label is the digest of the entries given, as a client would send.
+  def load_begin(fixture, name, count, entries: [], allow_wide: nil)
+    fields = { name: name, entries: count, sha256: Digest::SHA256.hexdigest(entries.join("\n")) }
+    fields[:allow_wide] = allow_wide unless allow_wide.nil?
+    admin_request(fixture, "blocklist_load_begin", **fields)
+  end
+
+  def load_commit(fixture, load_id, sent)
+    admin_request(fixture, "blocklist_load_commit", load_id: load_id, entries_sent: sent)
+  end
+
+  def load_abort(fixture, load_id)
+    admin_request(fixture, "blocklist_load_abort", load_id: load_id)
+  end
+
+  # Does:  Waits until the list's row shows the edition of one load published and its load object empty.
+  def wait_list(fixture, name, load_id, seconds = 60)
+    wait_until(seconds, "list #{name} to publish load #{load_id}") do
+      row = list_row(fixture, name)
+      row && row["state"] == "loaded" && row["load_id"] == load_id && row["load"].nil?
+    end
+  end
+
+  # Does:  Loads a whole list by raw frames in chunks of at most size entries and waits until it is published; returns the commit reply.
+  def load_list(fixture, name, entries, allow_wide: false, size: 512)
+    began = load_begin(fixture, name, entries.size, entries: entries, allow_wide: allow_wide ? true : nil)
+    raise "begin of #{name}: #{began.code} #{began.text}" unless began.code.zero?
+
+    id = began.body.fetch("load_id")
+    entries.each_slice(size).with_index do |slice, index|
+      sent = chunk_request(fixture, id, index, slice)
+      raise "chunk #{index} of #{name}: #{sent.code} #{sent.text}" unless sent.code.zero?
+    end
+    committed = load_commit(fixture, id, entries.size)
+    raise "commit of #{name}: #{committed.code} #{committed.text}" unless committed.pending?
+
+    wait_list(fixture, name, id)
+    committed
+  end
+
+  # Does:  Reads every page of one list's entries in the order the daemon returns them.
+  def list_entries(fixture, name)
+    items = []
+    cursor = nil
+    loop do
+      fields = { name: name, limit: 16_384 }
+      fields[:cursor] = cursor if cursor
+      page = query_request(fixture, "blocklist_entries", **fields)
+      raise "blocklist_entries #{name}: #{page.code} #{page.text}" unless page.code.zero?
+
+      items.concat(page.body.fetch("items").map { |item| item.is_a?(Hash) ? item.fetch("entry") : item })
+      cursor = page.body["next_cursor"]
+      return items unless cursor
+    end
+  end
+
+  # Does:  Orders canonical entries as the daemon lists them: IPv4 hosts, IPv6 hosts, IPv4 ranges, IPv6 ranges, each by address then prefix.
+  def list_order(entries)
+    entries.sort_by do |entry|
+      address = IPAddr.new(entry)
+      host = address.prefix == (address.ipv4? ? 32 : 128)
+      [(host ? 0 : 2) + (address.ipv4? ? 0 : 1), address.to_i, address.prefix]
+    end
+  end
+
+  # Does:  Writes a deterministic list file with tests/tools/list_fixture.rb into dir and returns its path and the tool's printed facts.
+  def list_fixture_file(dir, name, **counts)
+    path = File.join(dir, name)
+    tool = File.expand_path("../tools/list_fixture.rb", __dir__)
+    result = command("ruby", tool, path, *counts.map { |key, value| "#{key}=#{value}" }, seconds: 120)
+    facts = require_success(result, "write list file #{name}").split.filter_map { |pair| pair.split("=", 2) if pair.include?("=") }.to_h
+    [path, facts]
+  end
+
+  # Does:  Runs a host command inside a fixture's network namespace within a time limit.
+  def netns_command(fixture, *args, seconds: 10)
+    command("ip", "netns", "exec", fixture.fetch(:unit_prefix), *args, seconds: seconds)
+  end
+
+  # Does:  Runs the client in a fixture's namespace with table output, optionally with extra environment assignments.
+  def list_cli(fixture, *args, env: [], seconds: 30)
+    prefix = env.empty? ? [] : ["env", *env]
+    netns_command(fixture, *prefix, executable, "--socket", fixture_socket(fixture), *args, seconds: seconds)
   end
 
   # Does:  Links a peer namespace to the fixture's by a veth pair, listens on the fixture side and returns connect probes from both sides.

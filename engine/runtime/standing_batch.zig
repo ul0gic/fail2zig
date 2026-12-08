@@ -43,6 +43,7 @@ pub fn Methods(comptime Manager: type) type {
     return struct {
         const Check = standing_check.Methods(Manager);
         const Build = standing_build.Methods(Manager);
+        const ListSteps = @import("list_steps.zig").Methods(Manager);
 
         // Does:  Sends one standing batch, drains its echoes, then commits its token and work's durable step (null for none) together.
         // Holds: A refused batch changes no cursor: it returns false, leaves the set unconfirmed and stops standing work until a check.
@@ -71,7 +72,7 @@ pub fn Methods(comptime Manager: type) type {
         }
 
         // Does:  Runs the check when one is owed, else one standing batch from the first kind of work that has one; false with none.
-        // Holds: Ignore builds, single publishes, reloads, range builds and retires are taken in that order, one batch a turn.
+        // Holds: Ignore builds, single publishes, reloads, list publishes, range builds and retires run in that order, one batch a turn.
         pub fn standingStep(self: *Manager) !bool {
             if (!self.inspector.standing_available or !self.admitted or self.withdrawn or self.stopping) return false;
             if (self.readback_wait != 0 or self.store.reopen_required) return false;
@@ -94,10 +95,12 @@ pub fn Methods(comptime Manager: type) type {
                 if (!standing_check.isHost(tag) and work.reload == null) continue;
                 if (try Build.standingFamilyStep(self, index, now_us)) return true;
             };
+            if (try ListSteps.listPublishStep(self, now_us)) return true;
             for (families, 0..) |tag, index| if (tag == .ranges4 or tag == .ranges6) {
                 if (try Build.standingFamilyStep(self, index, now_us)) return true;
             };
-            return retireStep(self, now_us);
+            if (try retireStep(self, now_us)) return true;
+            return ListSteps.listRetireStep(self, now_us);
         }
 
         // Does:  Raises wanted_gen of the families a foreign event or the ignore list marked, then queues a build where a raise has none.

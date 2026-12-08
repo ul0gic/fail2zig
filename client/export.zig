@@ -13,10 +13,10 @@ const format = @import("format.zig");
 const exclusive_file = @import("exclusive_file.zig");
 const Forwarding = @import("format/shared.zig").Forwarding;
 
-// Why: The records query serves at most 1,024 rows a page, and the export asks for full pages.
-const page_rows: u32 = 1_024;
+// Why: The records query serves at most 1,024 rows a page; the records and list exports both ask for full pages of that size.
+pub const page_rows: u32 = 1_024;
 // Why: 128 bytes is the longest cursor the daemon issues or accepts.
-const cursor_max_bytes = 128;
+pub const cursor_max_bytes = 128;
 
 pub fn run(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, request: args.Command.ExportArgs) main.ExitCode {
     const started_us = shared.clock.microTimestamp();

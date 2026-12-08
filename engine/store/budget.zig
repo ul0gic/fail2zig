@@ -135,6 +135,10 @@ pub const record_pages: u64 = transaction_pages + record.pages();
 pub const ban_pages: u64 = transaction_pages + active_ban.pages();
 pub const ignore_pages: u64 = transaction_pages + ignore_entry.pages();
 pub const reload_pages: u64 = transaction_pages + reload.pages();
+// Does:  A list load's intake write: its placer and edition at the begin, or a chunk's rows, rows membership rows in all.
+pub fn listPages(rows: u64) u64 {
+    return transaction_pages +| placer.plus(placement_row).plus(membership.times(rows)).pages();
+}
 pub fn activationPages(owners: u64) u64 {
     return transaction_pages +| active_ban.times(owners).pages();
 }
