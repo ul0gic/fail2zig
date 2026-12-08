@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Plans one jail's log source from fail2ban-format options: backend selector, log paths, journal matches, ignore and processing.
-// Holds: An option that fails to resolve is kept as a diagnostic, never dropped, and bind refuses a plan with any plan-level diagnostic.
+// Holds: An option that fails to resolve is retained as a diagnostic in the prepared plan.
 
 const std = @import("std");
 const config = @import("fail2ban.zig");
-const policy = @import("../source/source_policy.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Parameter = struct { name: []const u8, value: []const u8 };
@@ -84,51 +83,6 @@ pub const Plan = struct {
     processing: Processing,
     diagnostics: []const []const u8,
     runtime_defaults: struct { logencoding: []const u8 = "auto", maxlines: usize = 1 } = .{},
-
-    pub const Availability = enum { available, dependency_unavailable, initialization_failed };
-    pub const Environment = struct {
-        matched_files: usize,
-        backend_availability: [3]Availability,
-        global_systemd_if_nologs: bool = true,
-        allow_no_files: bool = false,
-    };
-    pub const Binding = struct {
-        client: policy.Prepared,
-        selected: ?policy.Selection = null,
-        parameters: []const Parameter = &.{},
-        admission: []const u8 = "prepared-only",
-    };
-
-    pub fn bind(self: Plan, allocator: Allocator, environment: Environment) !Binding {
-        if (self.diagnostics.len != 0) return error.InvalidSourcePlan;
-        const backend = string(self.backend) orelse return error.InvalidSourcePlan;
-        var result = Binding{ .client = policy.prepare(.{
-            .raw_backend = backend,
-            .logpath_present = present(self.logpath),
-            .matched_files = environment.matched_files,
-            .journalmatch_present = present(self.journalmatch),
-            .skip_if_nologs = boolean(self.skip_if_nologs),
-            .systemd_if_nologs = boolean(self.systemd_if_nologs),
-            .global_systemd_if_nologs = environment.global_systemd_if_nologs,
-            .allow_no_files = environment.allow_no_files,
-        }) };
-        if (result.client.disposition != .admit) return result;
-        const selector = try config.parseSelector(allocator, result.client.backend);
-        result.parameters = try parameters(allocator, &selector.parameters);
-        const Factory = struct {
-            fn observed(backend_id: policy.Backend, context: ?*anyopaque) !void {
-                const state: *const [3]Availability = @ptrCast(@alignCast(context.?));
-                switch (state[@backingInt(backend_id)]) {
-                    .available => {},
-                    .dependency_unavailable => return error.DependencyUnavailable,
-                    .initialization_failed => return error.InitializationFailed,
-                }
-            }
-        };
-        var observed = environment.backend_availability;
-        result.selected = try policy.select(selector.name, &observed, Factory.observed);
-        return result;
-    }
 };
 
 fn parameters(allocator: Allocator, map: *const std.StringArrayHashMapUnmanaged([]const u8)) ![]const Parameter {
@@ -140,12 +94,6 @@ fn parameters(allocator: Allocator, map: *const std.StringArrayHashMapUnmanaged(
 pub fn string(option: Option) ?[]const u8 {
     const value = option.reader orelse return null;
     return if (value.value == .string) value.value.string else null;
-}
-fn present(option: Option) bool {
-    return option.derived_filter_asset != null or (if (option.reader) |reader| reader.presence != .absent else false);
-}
-fn boolean(option: Option) bool {
-    return if (option.reader) |reader| reader.value == .boolean and reader.value.boolean else false;
 }
 fn read(allocator: Allocator, ini: *const config.ParsedIni, section: []const u8, key: []const u8, kind: config.CanonicalType, fallback: config.CanonicalValue, defaults: FilterDefaults) !Option {
     const default_id = try std.fmt.allocPrint(allocator, "fail2ban-1.1.1/source-plan/{s}/{s}", .{ section, key });

@@ -16,7 +16,6 @@ pub const Error = db.Error || error{
     RowLimitExceeded,
     StagingUnavailable,
     StagingUnsafe,
-    InjectedFailure,
     PathTooLong,
 };
 
@@ -57,21 +56,6 @@ pub const Snapshot = struct {
     }
 };
 
-pub const IdentityHookStage = enum { before_open, after_open };
-
-pub const Options = struct {
-    pages_per_step: u32 = Limits.max_pages_per_step,
-    fail_after_steps: ?u32 = null,
-    between_steps: ?struct {
-        context: *anyopaque,
-        func: *const fn (*anyopaque, u32) void,
-    } = null,
-    identity_hook: ?struct {
-        context: *anyopaque,
-        func: *const fn (*anyopaque, IdentityHookStage) void,
-    } = null,
-};
-
 const SourceIdentity = struct { dev: u64, ino: u64, size: u64, mtime_us: i64 };
 
 pub const StagingDirError = error{ NotFound, AccessDenied, SymlinkRefused, NotDirectory, ForeignOwner, PermissiveMode, StorageIo };
@@ -88,9 +72,7 @@ pub fn verifyStagingDir(path: []const u8) StagingDirError!void {
     if (stat.mode & 0o077 != 0) return error.PermissiveMode;
 }
 
-pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_dir: []const u8, options: Options) Error!Snapshot {
-    const pages_per_step: c_int = @intCast(@min(@max(options.pages_per_step, 1), Limits.max_pages_per_step));
-
+pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_dir: []const u8) Error!Snapshot {
     verifyStagingDir(staging_dir) catch |err| return switch (err) {
         error.NotFound => error.StagingUnavailable,
         error.AccessDenied => error.AccessDenied,
@@ -114,10 +96,8 @@ pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_di
     const uri = try buildUri(allocator, absolute);
     defer allocator.free(uri);
 
-    if (options.identity_hook) |hook| hook.func(hook.context, .before_open);
     var source = try db.Connection.open(uri, db.open_flags.readonly | db.open_flags.uri);
     defer source.close();
-    if (options.identity_hook) |hook| hook.func(hook.context, .after_open);
     try source.busyTimeoutMs(Limits.busy_timeout_ms);
     // Why: The path is checked again after open and after the copy, so a file swapped in at either point is refused.
     const reopened = try statSource(source_path);
@@ -144,7 +124,7 @@ pub fn capture(allocator: std.mem.Allocator, source_path: []const u8, staging_di
     const destination_z = allocator.dupeSentinel(u8, destination_path, 0) catch return error.OutOfMemory;
     defer allocator.free(destination_z);
 
-    var progress = try runBackup(source, destination_z, pages_per_step, options);
+    var progress = try runBackup(source, destination_z);
     progress.captured_us = captured_us;
 
     const row_counts = try finalizeDestination(destination_z);
@@ -278,7 +258,7 @@ fn createDestination(allocator: std.mem.Allocator, staging: std.Io.Dir, staging_
 
 const Progress = struct { steps: u32 = 0, pages: u64 = 0, restarts: u32 = 0, captured_us: i64 = 0 };
 
-fn runBackup(source: db.Connection, destination_z: [*:0]const u8, pages_per_step: c_int, options: Options) Error!Progress {
+fn runBackup(source: db.Connection, destination_z: [*:0]const u8) Error!Progress {
     var destination = try db.Connection.open(destination_z, db.open_flags.readwrite);
     defer destination.close();
 
@@ -293,7 +273,7 @@ fn runBackup(source: db.Connection, destination_z: [*:0]const u8, pages_per_step
     var last_remaining: ?u64 = null;
     var busy_retries: u32 = 0;
     while (true) {
-        const code = db.api.backup_step(backup, pages_per_step);
+        const code = db.api.backup_step(backup, Limits.max_pages_per_step);
         switch (code & 0xff) {
             db.rc.ok, db.rc.done => {},
             db.rc.busy, db.rc.locked => {
@@ -308,7 +288,7 @@ fn runBackup(source: db.Connection, destination_z: [*:0]const u8, pages_per_step
         const remaining: u64 = @intCast(@max(db.api.backup_remaining(backup), 0));
         const pagecount: u64 = @intCast(@max(db.api.backup_pagecount(backup), 0));
         const before = last_remaining orelse pagecount;
-        const expected = before -| @as(u64, @intCast(pages_per_step));
+        const expected = before -| Limits.max_pages_per_step;
         // Why: A write to the source by another connection restarts the backup at the next step (sqlite3_backup_step in sqlite3.h).
         if (remaining > expected) {
             progress.restarts += 1;
@@ -320,10 +300,6 @@ fn runBackup(source: db.Connection, destination_z: [*:0]const u8, pages_per_step
         if (progress.pages > Limits.max_total_pages) return error.PageBudgetExceeded;
         last_remaining = remaining;
 
-        if (options.fail_after_steps) |limit| {
-            if (progress.steps >= limit) return error.InjectedFailure;
-        }
-        if (options.between_steps) |hook| hook.func(hook.context, progress.steps);
         if ((code & 0xff) == db.rc.done) break;
     }
     finished = true;

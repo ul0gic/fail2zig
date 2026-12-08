@@ -16,16 +16,6 @@ pub const Timestamp = struct {
     pub fn fromJournal(microseconds: u64) Error!Timestamp {
         return .{ .us = std.math.cast(i64, microseconds) orelse return error.TimeOutOfRange };
     }
-
-    pub fn encode(self: Timestamp) [8]u8 {
-        var bytes: [8]u8 = undefined;
-        std.mem.writeInt(i64, &bytes, self.us, .little);
-        return bytes;
-    }
-
-    pub fn decode(bytes: *const [8]u8) Timestamp {
-        return .{ .us = std.mem.readInt(i64, bytes, .little) };
-    }
 };
 
 pub const Format = enum { epoch_seconds, iso8601, syslog, common_log };

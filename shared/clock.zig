@@ -72,11 +72,6 @@ pub const Timer = struct {
         return current.since(self.started);
     }
 
-    pub fn reset(self: *Timer) void {
-        const current = self.sample();
-        self.started = current;
-    }
-
     // Holds: Readings never go backwards: a sample earlier than the previous one returns the previous one.
     fn sample(self: *Timer) Instant {
         const current = Instant.now() catch unreachable;

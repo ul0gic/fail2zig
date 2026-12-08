@@ -326,11 +326,6 @@ pub const Entry = struct {
     raw_hash: [32]u8,
 };
 
-pub fn verifyPending(entry: Entry, expected_cursor: []const u8, expected_hash: [32]u8) !void {
-    try bounded(expected_cursor, max_cursor_bytes);
-    if (!std.mem.eql(u8, entry.cursor, expected_cursor) or !std.mem.eql(u8, &entry.raw_hash, &expected_hash)) return error.PendingRecordMismatch;
-}
-
 fn unsigned(value: ?std.json.Value) !?u64 {
     const v = value orelse return null;
     if (v != .string or v.string.len == 0 or v.string.len > 20) return error.MalformedJournalRecord;

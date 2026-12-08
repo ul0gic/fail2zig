@@ -607,7 +607,6 @@ pub const Manager = struct {
     pub const stopFailure = EffectStopMethods.stopFailure;
     pub const stopStepInner = EffectStopMethods.stopStepInner;
     pub const withdrawnReadback = EffectStopMethods.withdrawnReadback;
-    pub const Residual = EffectStopMethods.Residual;
     pub const residualInstalled = EffectStopMethods.residualInstalled;
 
     const EffectEventsMethods = @import("effect_events.zig").Methods(@This());

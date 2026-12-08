@@ -13,7 +13,6 @@ const bridge = @import("../detect/consumer_coordinator.zig");
 const detection = @import("../detect/detection_record.zig");
 const consumer = @import("../detect/consumer.zig");
 
-pub const version: u16 = 3;
 pub const max_rule_bytes = 4096;
 pub const Prepared = struct {
     allocator: std.mem.Allocator,

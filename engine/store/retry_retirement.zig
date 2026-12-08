@@ -21,11 +21,6 @@ pub fn Methods(comptime Store: type) type {
             clock: effects.Clock,
         };
         pub const RetryRetirementCandidate = struct { subject: detection.Subject, last_processed_us: i64 };
-        pub fn retryRetirementCandidate(self: *Store, jail: []const u8, after: ?detection.Subject) Error!?RetryRetirementCandidate {
-            _ = try self.maintenanceRevision();
-            try Store.maintenanceKey(jail, "@retired");
-            return nextRetirementCandidate(self, jail, after);
-        }
         fn nextRetirementCandidate(self: *Store, jail: []const u8, after: ?detection.Subject) Error!?RetryRetirementCandidate {
             // Why: Eligibility is tested by the caller, not in WHERE, so each returned row costs one examination and the scan is bounded.
             var row = try self.statement(if (after == null)
@@ -45,20 +40,6 @@ pub fn Methods(comptime Store: type) type {
                 try self.maintenanceEffectRevision() != fence.effect_revision) return error.StaleMaintenance;
             if (try self.readRetryPolicy(fence.jail)) |policy| if (!std.mem.eql(u8, &policy.generation, &fence.generation)) return error.RetryGenerationMismatch;
             return self.cleanupClock(fence.clock);
-        }
-        pub fn retireRetrySubject(self: *Store, fence: CleanupFence, candidate: RetryRetirementCandidate) Error!bool {
-            try self.beginWrite();
-            errdefer self.rollback();
-            const now = try checkRetirementFence(self, fence);
-            const admission = try self.readRetryPolicy(fence.jail) orelse return error.RetryAdmissionRequired;
-            if (candidate.last_processed_us >= now -| admission.policy.window_us) {
-                try self.commitTransaction();
-                return false;
-            }
-            try retireOneTx(self, fence, candidate);
-            try finishRetirementTx(self, fence, now);
-            try self.commitTransaction();
-            return true;
         }
         pub const max_retirement_batch = Store.attribution_batch;
         const retirement_examinations_per_slot: usize = 4;

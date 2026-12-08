@@ -26,7 +26,6 @@ pub const Error = error{
     DuplicateKey,
     UnknownSection,
     UnknownKey,
-    MissingRequired,
     InvalidValue,
     TooManyJails,
     OutOfMemory,
@@ -273,11 +272,6 @@ pub const Config = struct {
         return loadFileDiag(arena, path, &scratch);
     }
 
-    pub fn parse(arena: std.mem.Allocator, source: []const u8) Error!Config {
-        var scratch: Diagnostic = .{};
-        return parseDiag(arena, source, &scratch);
-    }
-
     pub fn loadFileDiag(arena: std.mem.Allocator, path: []const u8, out: *Diagnostic) Error!Config {
         out.* = .{};
         return parseDiag(arena, try readFile(arena, path, out), out);
@@ -324,10 +318,6 @@ pub const Config = struct {
         if (source.len > max_config_bytes) return error.FileTooLarge;
         var p = Parser.init(arena, source);
         return p.parseConfig(out);
-    }
-
-    pub fn load(allocator: std.mem.Allocator, path: []const u8) Error!Config {
-        return loadFile(allocator, path);
     }
 };
 

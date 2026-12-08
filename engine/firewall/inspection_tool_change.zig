@@ -86,14 +86,13 @@ pub fn Methods(comptime Inspector: type) type {
             const result = try self.runTool(argv, input, timer, progress);
             defer result.deinit(self.allocator);
             if (result.stdout.len != 0) return error.UnknownState;
-            try self.afterMutation(1);
         }
         pub fn mutateExact(self: *Inspector, token: DispatchToken, existing: ?Entry, units: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             if (self.installation.transport == .nftables) {
                 try self.mutateNft(token, name, existing != null, units, timer, progress);
-                try self.afterMutation(1);
+
                 return;
             }
             if (token.legacy_full_prefix) return self.mutateFixedScoped(token, name, timer, progress);
@@ -168,7 +167,6 @@ pub fn Methods(comptime Inspector: type) type {
             defer result.deinit(self.allocator);
             if (result.stdout.len != 0) return error.UnknownState;
             count.* += 1;
-            try self.afterMutation(count.*);
         }
         pub fn createInstallation(self: *Inspector, standing_seen: u32, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
@@ -177,7 +175,7 @@ pub fn Methods(comptime Inspector: type) type {
             const marker = self.installation.marker(&marker_buf);
             if (self.installation.transport == .nftables) {
                 try self.createNft(name, marker, timer, progress);
-                try self.afterMutation(1);
+
                 return;
             }
             var mutations: usize = 0;
@@ -322,7 +320,6 @@ pub fn Methods(comptime Inspector: type) type {
             if (self.installation.transport != .nftables) return self.createStandingTools(seen, timer, progress);
             var name_buf: [28]u8 = undefined;
             try self.createStandingNft(self.installation.name(&name_buf), seen != 0, timer, progress);
-            try self.afterMutation(1);
         }
     };
 }

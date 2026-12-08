@@ -212,7 +212,6 @@ pub fn Methods(comptime Inspector: type) type {
             progress.requested = true;
             nl.sendKernel(&sock, bytes, send_timeout) catch |err| return netlinkError(err);
             nl.receiveAcknowledgments(&sock, related[count .. count + 1], related[0 .. count + 1], @min(try self.remainingMs(timer), 2000)) catch |err| return rejectedBatch(err, progress);
-            try self.afterMutation(1);
         }
         // Why: NLM_F_EXCL refuses an element already present, so one found in the baseline is deleted first in the same batch.
         pub fn installNft(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, baseline: *const Snapshot, elapsed: *shared.clock.Timer, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
@@ -272,7 +271,7 @@ pub fn Methods(comptime Inspector: type) type {
                 self.dropInstallSocket();
                 return rejectedBatch(err, progress);
             };
-            try self.afterMutation(1);
+
             return consumed;
         }
         pub fn mutateNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
@@ -473,7 +472,6 @@ pub fn Methods(comptime Inspector: type) type {
                 self.dropInstallSocket();
                 return rejectedBatch(err, progress);
             };
-            try self.afterMutation(1);
         }
         // Why: The largest batch is 4,096 IPv6 intervals, five element lists, plus the batch begin, two marker messages and the end.
         const standing_batch_messages = 16;

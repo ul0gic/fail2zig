@@ -15,16 +15,6 @@ const hashColumn = store.hashColumn;
 
 pub fn Methods(comptime Store: type) type {
     return struct {
-        pub fn receiptClock(self: *Store) Error!?native_time.Timestamp {
-            try self.beginRead();
-            errdefer self.rollback();
-            const schema = try self.integer("PRAGMA user_version;");
-            if (schema < 7 or schema > latest_schema) return error.UnsupportedSchema;
-            const value = try self.readReceiptClock();
-            try self.commitTransaction();
-            self.schema_version = schema;
-            return value;
-        }
         pub fn readRetryClock(self: *Store) Error!?i64 {
             var row = try self.statement("SELECT id,floor_us FROM retry_clock ORDER BY id;");
             defer row.deinit();
@@ -160,65 +150,6 @@ pub fn Methods(comptime Store: type) type {
             try row.text(1, jail);
             try row.blob(2, &generation);
             if (try row.row()) return error.ReceiptConflict;
-        }
-
-        pub fn visitPendingReceipts(self: *Store, callback: *const fn (ReceiptIdentity, native_time.Timestamp, ?*anyopaque) anyerror!void, context: ?*anyopaque) !void {
-            const maximum = self.receipt_limit orelse return error.ReceiptStorageRequired;
-            // Why: PRAGMA data_version changes when another connection commits, so a change during the walk means the rows read are stale.
-            const initial_version = try self.integer("PRAGMA data_version;");
-            if (try self.pendingReceiptCount() == 0) {
-                if (try self.integer("PRAGMA data_version;") != initial_version) return error.StaleCheckpoint;
-                return;
-            }
-            const buffer = try self.allocator.alloc(u8, 4096 + Limits.source_bytes + 16384 + Limits.cursor_bytes);
-            defer self.allocator.free(buffer);
-            const key = try self.allocator.alloc(u8, 4096 + Limits.source_bytes);
-            defer self.allocator.free(key);
-            var jail_len: usize = 0;
-            var source_len: usize = 0;
-            var count: usize = 0;
-            while (true) {
-                var identity: ReceiptIdentity = undefined;
-                var stamp: native_time.Timestamp = undefined;
-                const found = blk: {
-                    var row = try self.statement(if (count == 0)
-                        "SELECT jail,source,occurrence,cursor,raw_hash,generation,receipt_us FROM pending_receipts ORDER BY jail,source LIMIT 1;"
-                    else
-                        "SELECT jail,source,occurrence,cursor,raw_hash,generation,receipt_us FROM pending_receipts WHERE (jail,source)>(?1,?2) ORDER BY jail,source LIMIT 1;");
-                    defer row.deinit();
-                    if (count != 0) {
-                        try row.text(1, key[0..jail_len]);
-                        try row.text(2, key[jail_len..][0..source_len]);
-                    }
-                    if (!try row.row()) break :blk false;
-                    if (count >= maximum) return error.ReceiptLimit;
-                    inline for (0..6) |column| if (self.api.column_type(row.ptr, column) != (if (column < 3) @as(c_int, 3) else 4)) return error.DatabaseFailure;
-                    var used: usize = 0;
-                    var values: [4][]const u8 = undefined;
-                    inline for (.{ 4096, Limits.source_bytes, 16384, Limits.cursor_bytes }, 0..) |limit, column| {
-                        const bytes = try row.boundedBytes(column, limit);
-                        @memcpy(buffer[used..][0..bytes.len], bytes);
-                        values[column] = buffer[used..][0..bytes.len];
-                        used += bytes.len;
-                    }
-                    const hash = try row.boundedBytes(4, 32);
-                    const generation = try row.boundedBytes(5, 32);
-                    if (hash.len != 32 or generation.len != 32) return error.DatabaseFailure;
-                    identity = .{ .jail = values[0], .source = values[1], .occurrence = values[2], .cursor = values[3], .raw_hash = hash[0..32].*, .generation = generation[0..32].* };
-                    try Store.validateReceiptIdentity(identity);
-                    stamp = .{ .us = try row.signed(6) };
-                    break :blk true;
-                };
-                if (try self.integer("PRAGMA data_version;") != initial_version) return error.StaleCheckpoint;
-                if (!found) return;
-                try callback(identity, stamp, context);
-                if (try self.integer("PRAGMA data_version;") != initial_version) return error.StaleCheckpoint;
-                jail_len = identity.jail.len;
-                source_len = identity.source.len;
-                @memcpy(key[0..jail_len], identity.jail);
-                @memcpy(key[jail_len..][0..source_len], identity.source);
-                count += 1;
-            }
         }
 
         pub const ReceiptStep = struct { time: native_time.Timestamp, reserved: bool };

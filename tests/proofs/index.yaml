@@ -652,7 +652,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001", "BND-007"]
     threats: ["THR-007", "THR-022"]
-    needs: ["root", "ruby", "systemd", "journald", "ssh client and the host's sshd", "fail2zig service account"]
+    needs: ["root", "ruby", "sqlite3", "systemd", "journald", "ssh client and the host's sshd", "fail2zig service account"]
     cases:
       - "accepted: a 2,048-byte line including its newline is a record, not oversized"
       - "refused: a failure hidden in a 2,049-byte line being matched"

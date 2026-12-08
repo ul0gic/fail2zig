@@ -28,7 +28,6 @@ const AttrMap = @import("inspection_nft_read.zig").AttrMap;
 const netlinkError = @import("inspection_nft_read.zig").netlinkError;
 const dump = @import("inspection_nft_read.zig").dump;
 const readNft = @import("inspection_nft_read.zig").readNft;
-pub const decodeSetElement = @import("inspection_nft_read.zig").decodeSetElement;
 const scanSavedTables = @import("inspection_tool_read.zig").scanSavedTables;
 const readTools = @import("inspection_tool_read.zig").readTools;
 pub const setName = @import("inspection_tool_read.zig").setName;
@@ -231,10 +230,6 @@ pub const Snapshot = struct {
     pub fn claim(self: *const Snapshot, scope: Scope, effect_id: [32]u8) Error!Claim {
         return claimEntry(self.entries, scope, effect_id);
     }
-    pub fn page(self: *const Snapshot, offset: usize) Error![]const Entry {
-        if (offset > self.entries.len) return error.Incomplete;
-        return self.entries[offset..@min(self.entries.len, offset + @min(@as(usize, 64), self.entries.len - offset))];
-    }
     pub fn upsertHost(self: *Snapshot, entry: Entry) Error!bool {
         if (entry.scope != null) return error.UnsupportedScope;
         if (try entryIndex(self.entries, entryScope(entry))) |index| {
@@ -372,13 +367,6 @@ pub const InstallResult = union(enum) {
     verified: struct { snapshot: Snapshot, changed: bool, observed_start_wall_us: i64, observed_wall_us: i64 },
     acknowledged: struct { sent_wall_us: i64, acked_wall_us: i64 },
     uncertain: FailureContext,
-    pub fn deinit(self: *InstallResult) void {
-        switch (self.*) {
-            .verified => |*v| v.snapshot.deinit(),
-            .acknowledged, .uncertain => {},
-        }
-        self.* = undefined;
-    }
 };
 
 pub const Inspector = struct {
@@ -410,8 +398,6 @@ pub const Inspector = struct {
     own_ports: [64]u32 = @as([64]u32, @splat(0)),
     own_port_cursor: u8 = 0,
     clock_rate: if (build_options.diag) u32 else void = if (build_options.diag) 1 else {},
-    test_fault_after_mutations: if (@import("builtin").is_test) ?usize else void = if (@import("builtin").is_test) null else {},
-    test_between_reads: if (@import("builtin").is_test) ?*const fn (*Inspector) void else void = if (@import("builtin").is_test) null else {},
 
     pub fn open(allocator: mem.Allocator, installation: Installation, limits: Limits) Error!Inspector {
         try installation.validate();
@@ -758,12 +744,6 @@ pub const Inspector = struct {
         };
     }
 
-    pub fn afterMutation(self: *Inspector, count: usize) Error!void {
-        if (comptime @import("builtin").is_test) {
-            if (self.test_fault_after_mutations) |limit| if (count == limit) return error.Timeout;
-        }
-    }
-
     pub fn clockAt(self: *const Inspector, clock: ClockSample, timer: *shared.clock.Timer) Error!i64 {
         const elapsed = std.math.cast(i64, self.fromKernelUs(timer.read() / std.time.ns_per_us)) orelse return error.UnsupportedDeadline;
         return std.math.add(i64, clock.wall_us, elapsed) catch error.UnsupportedDeadline;
@@ -809,9 +789,6 @@ pub const Inspector = struct {
         var first = try self.readOnce(&timer);
         defer first.snapshot.deinit();
         self.retained_bytes = held + first.snapshot.entries.len * @sizeOf(Entry);
-        if (comptime @import("builtin").is_test) {
-            if (self.test_between_reads) |hook| hook(self);
-        }
         if (self.limits.max_entries == upgrade_inventory_entries) self.work_messages = 0;
         var second = try self.readOnce(&timer);
         errdefer second.snapshot.deinit();

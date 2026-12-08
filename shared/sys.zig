@@ -38,7 +38,6 @@ const clockid_t = posix.clockid_t;
 const winsize = posix.winsize;
 const S = posix.S;
 const SO = posix.SO;
-const SHUT = posix.SHUT;
 const F_OK = posix.F_OK;
 const R_OK = posix.R_OK;
 const W_OK = posix.W_OK;
@@ -402,150 +401,6 @@ pub fn getenv(key: []const u8) ?[:0]const u8 {
         return mem.sliceTo(ptr + line_i + 1, 0);
     }
     return null;
-}
-
-pub const LinkError = UnexpectedError || error{
-    AccessDenied,
-    DiskQuota,
-    PathAlreadyExists,
-    FileSystem,
-    SymLinkLoop,
-    LinkQuotaExceeded,
-    NameTooLong,
-    FileNotFound,
-    SystemResources,
-    NoSpaceLeft,
-    ReadOnlyFileSystem,
-    NotSameFileSystem,
-
-    InvalidUtf8,
-};
-
-pub fn linkZ(oldpath: [*:0]const u8, newpath: [*:0]const u8) LinkError!void {
-    if (native_os == .wasi and !builtin.link_libc) {
-        return link(mem.sliceTo(oldpath, 0), mem.sliceTo(newpath, 0));
-    }
-    switch (errno(system.link(oldpath, newpath))) {
-        .SUCCESS => return,
-        .ACCES => return error.AccessDenied,
-        .DQUOT => return error.DiskQuota,
-        .EXIST => return error.PathAlreadyExists,
-        .FAULT => unreachable,
-        .IO => return error.FileSystem,
-        .LOOP => return error.SymLinkLoop,
-        .MLINK => return error.LinkQuotaExceeded,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .PERM => return error.AccessDenied,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .XDEV => return error.NotSameFileSystem,
-        .INVAL => unreachable,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
-        else => |err| return unexpectedErrno(err),
-    }
-}
-
-pub fn link(oldpath: []const u8, newpath: []const u8) LinkError!void {
-    if (native_os == .wasi and !builtin.link_libc) {
-        return linkat(AT.FDCWD, oldpath, AT.FDCWD, newpath, 0) catch |err| switch (err) {
-            error.NotDir => unreachable,
-            else => |e| return e,
-        };
-    }
-    const old = try toPosixPath(oldpath);
-    const new = try toPosixPath(newpath);
-    return try linkZ(&old, &new);
-}
-
-pub const LinkatError = LinkError || error{NotDir};
-
-pub fn linkatZ(
-    olddir: fd_t,
-    oldpath: [*:0]const u8,
-    newdir: fd_t,
-    newpath: [*:0]const u8,
-    flags: i32,
-) LinkatError!void {
-    if (native_os == .wasi and !builtin.link_libc) {
-        return linkat(olddir, mem.sliceTo(oldpath, 0), newdir, mem.sliceTo(newpath, 0), flags);
-    }
-    switch (errno(system.linkat(olddir, oldpath, newdir, newpath, flags))) {
-        .SUCCESS => return,
-        .ACCES => return error.AccessDenied,
-        .DQUOT => return error.DiskQuota,
-        .EXIST => return error.PathAlreadyExists,
-        .FAULT => unreachable,
-        .IO => return error.FileSystem,
-        .LOOP => return error.SymLinkLoop,
-        .MLINK => return error.LinkQuotaExceeded,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .NOTDIR => return error.NotDir,
-        .PERM => return error.AccessDenied,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .XDEV => return error.NotSameFileSystem,
-        .INVAL => unreachable,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
-        else => |err| return unexpectedErrno(err),
-    }
-}
-
-pub fn linkat(
-    olddir: fd_t,
-    oldpath: []const u8,
-    newdir: fd_t,
-    newpath: []const u8,
-    flags: i32,
-) LinkatError!void {
-    if (native_os == .wasi and !builtin.link_libc) {
-        const old: RelativePathWasi = .{ .dir_fd = olddir, .relative_path = oldpath };
-        const new: RelativePathWasi = .{ .dir_fd = newdir, .relative_path = newpath };
-        const old_flags: wasi.lookupflags_t = .{
-            .SYMLINK_FOLLOW = (flags & AT.SYMLINK_FOLLOW) != 0,
-        };
-        switch (wasi.path_link(
-            old.dir_fd,
-            old_flags,
-            old.relative_path.ptr,
-            old.relative_path.len,
-            new.dir_fd,
-            new.relative_path.ptr,
-            new.relative_path.len,
-        )) {
-            .SUCCESS => return,
-            .ACCES => return error.AccessDenied,
-            .DQUOT => return error.DiskQuota,
-            .EXIST => return error.PathAlreadyExists,
-            .FAULT => unreachable,
-            .IO => return error.FileSystem,
-            .LOOP => return error.SymLinkLoop,
-            .MLINK => return error.LinkQuotaExceeded,
-            .NAMETOOLONG => return error.NameTooLong,
-            .NOENT => return error.FileNotFound,
-            .NOMEM => return error.SystemResources,
-            .NOSPC => return error.NoSpaceLeft,
-            .NOTDIR => return error.NotDir,
-            .PERM => return error.AccessDenied,
-            .ROFS => return error.ReadOnlyFileSystem,
-            .XDEV => return error.NotSameFileSystem,
-            .INVAL => unreachable,
-            .ILSEQ => return error.InvalidUtf8,
-            else => |err| return unexpectedErrno(err),
-        }
-    }
-    const old = try toPosixPath(oldpath);
-    const new = try toPosixPath(newpath);
-    return try linkatZ(olddir, &old, newdir, &new, flags);
 }
 
 pub const RenameError = error{
@@ -1007,56 +862,6 @@ pub fn socket(domain: u32, socket_type: u32, protocol: u32) SocketError!socket_t
         .PROTONOSUPPORT => return error.ProtocolNotSupported,
         .PROTOTYPE => return error.SocketTypeNotSupported,
         else => |err| return unexpectedErrno(err),
-    }
-}
-
-pub const ShutdownError = error{
-    ConnectionAborted,
-
-    ConnectionResetByPeer,
-    BlockingOperationInProgress,
-
-    NetworkSubsystemFailed,
-
-    SocketNotConnected,
-    SystemResources,
-} || UnexpectedError;
-
-pub const ShutdownHow = enum { recv, send, both };
-
-pub fn shutdown(sock: socket_t, how: ShutdownHow) ShutdownError!void {
-    if (native_os == .windows) {
-        const result = windows.ws2_32.shutdown(sock, switch (how) {
-            .recv => windows.ws2_32.SD_RECEIVE,
-            .send => windows.ws2_32.SD_SEND,
-            .both => windows.ws2_32.SD_BOTH,
-        });
-        if (0 != result) switch (windows.ws2_32.WSAGetLastError()) {
-            .WSAECONNABORTED => return error.ConnectionAborted,
-            .WSAECONNRESET => return error.ConnectionResetByPeer,
-            .WSAEINPROGRESS => return error.BlockingOperationInProgress,
-            .WSAEINVAL => unreachable,
-            .WSAENETDOWN => return error.NetworkSubsystemFailed,
-            .WSAENOTCONN => return error.SocketNotConnected,
-            .WSAENOTSOCK => unreachable,
-            .WSANOTINITIALISED => unreachable,
-            else => |err| return windows.unexpectedWSAError(err),
-        };
-    } else {
-        const rc = system.shutdown(sock, switch (how) {
-            .recv => SHUT.RD,
-            .send => SHUT.WR,
-            .both => SHUT.RDWR,
-        });
-        switch (errno(rc)) {
-            .SUCCESS => return,
-            .BADF => unreachable,
-            .INVAL => unreachable,
-            .NOTCONN => return error.SocketNotConnected,
-            .NOTSOCK => unreachable,
-            .NOBUFS => return error.SystemResources,
-            else => |err| return unexpectedErrno(err),
-        }
     }
 }
 
@@ -1598,18 +1403,6 @@ pub const Stat = struct {
     atim: timespec,
     mtim: timespec,
     ctim: timespec,
-
-    pub fn atime(self: Stat) timespec {
-        return self.atim;
-    }
-
-    pub fn mtime(self: Stat) timespec {
-        return self.mtim;
-    }
-
-    pub fn ctime(self: Stat) timespec {
-        return self.ctim;
-    }
 };
 
 // Why: AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW and STATX_BASIC_STATS from linux/fcntl.h and linux/stat.h; their std spellings changed.

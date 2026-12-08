@@ -106,21 +106,6 @@ pub const RecoverySnapshot = struct {
         const entry_bytes = @sizeOf(Retained) + 5 * durable.Limits.source_bytes + durable.Limits.cursor_bytes;
         return .{ .bytes = @sizeOf(RecoverySnapshot) + 64 + max_sources * entry_bytes, .allocations = 3 + 6 * max_sources, .descriptors = max_sources };
     }
-    pub fn reservedBytes(self: *const RecoverySnapshot) usize {
-        var bytes = @sizeOf(RecoverySnapshot) + self.jail.len + self.entries.capacity * @sizeOf(Retained);
-        for (self.entries.items) |entry| {
-            bytes += entry.source.len + entry.path.len;
-            if (entry.pending) |pending| bytes += pending.identity.jail.len + pending.identity.source.len + pending.identity.occurrence.len + pending.identity.cursor.len;
-        }
-        return bytes;
-    }
-    pub fn descriptorCount(self: *const RecoverySnapshot) usize {
-        var count: usize = 0;
-        for (self.entries.items) |entry| if (entry.descriptor != null) {
-            count += 1;
-        };
-        return count;
-    }
     pub fn destroy(self: *RecoverySnapshot) void {
         const a = self.allocator;
         for (self.entries.items) |entry| entry.deinit(a);
@@ -368,40 +353,6 @@ pub const Session = struct {
     fn retainedSource(self: *Session, source: []const u8) ?*Retained {
         for (self.retained.items) |*value| if (std.mem.eql(u8, value.source, source)) return value;
         return null;
-    }
-    pub fn verifyRecoverySources(self: *Session) !void {
-        if (self.pipe.gate) |gate| {
-            const status = gate.snapshot();
-            if (status.phase != .recovering or status.recovery_step != .sources) return error.RecoveryOutOfOrder;
-        }
-        if (!self.pipe.ready) return error.RestoreRequired;
-        var index: usize = 0;
-        while (index < self.sources.sources.items.len) {
-            const source = &self.sources.sources.items[index];
-            const held = index < self.repair_count and self.slots[index].repair.state.phase == .intervention and source.continuity_failure != null;
-            const failure = source.continuity_failure;
-            const reported = source.continuity_reported;
-            const detected = source.detected_s;
-            var dropped = false;
-            defer if (held and !dropped) {
-                source.continuity_failure = failure;
-                source.continuity_reported = reported;
-                source.detected_s = detected;
-            };
-            const continuous = source.verifyContinuity() catch |err| {
-                if (err == error.ResumeLost) if (self.sources.removedVerdict(index)) |verdict| if (!try self.hasPendingReceipt(source)) {
-                    try self.resolveRemoved(index, verdict);
-                    dropped = true;
-                    continue;
-                };
-                return err;
-            };
-            if (!continuous) return error.ResumeLost;
-            if (source.pending_loss != null) _ = try self.settleLoss(index, try self.hasPendingReceipt(source));
-            index += 1;
-        }
-        try self.pipe.store.visitPendingReceipts(restorePending, self);
-        if (try self.pipe.store.revision(self.pipe.jail) != self.pipe.revision) return error.StaleCheckpoint;
     }
     fn bindFile(source: *files.FileSource, context: ?*anyopaque) !void {
         const self: *Session = @ptrCast(@alignCast(context.?));
@@ -1126,18 +1077,6 @@ pub const Session = struct {
         return @intFromBool(delivered);
     }
 
-    fn restorePending(identity: durable.ReceiptIdentity, _: time.Timestamp, context: ?*anyopaque) !void {
-        const self: *Session = @ptrCast(@alignCast(context.?));
-        if (!std.mem.eql(u8, identity.jail, self.pipe.jail)) return;
-        if (!std.mem.eql(u8, &identity.generation, &self.processor.generation)) return error.SourceGenerationMismatch;
-        for (self.sources.sources.items, 0..) |*source, index| {
-            if (!std.mem.eql(u8, source.source_id, identity.source)) continue;
-            try source.verifyPending(identity);
-            self.next_source = index;
-            return;
-        }
-        return error.PendingSourceMissing;
-    }
     fn logNotices(self: *Session) void {
         const now = self.nowMs();
         if (self.processor.timeNotice(now)) |notice| std.log.scoped(.source_time).warn(

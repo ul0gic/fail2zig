@@ -32,20 +32,6 @@ pub const ExitCode = enum(u8) {
     uncertain_effect = 5,
 };
 
-pub fn main(init: std.process.Init) !void {
-    shared.runtime.set(init.io);
-    const allocator = init.gpa;
-
-    const raw_argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const argv: []const []const u8 = if (raw_argv.len > 0) raw_argv[1..] else raw_argv;
-
-    // Why: Both streams write straight to their descriptors so stdout and stderr lines keep their relative order.
-    var stdout_writer = std.Io.File.stdout().writerStreaming(shared.runtime.io(), &.{});
-    var stderr_writer = std.Io.File.stderr().writerStreaming(shared.runtime.io(), &.{});
-    const code = run(allocator, argv, null, &stdout_writer.interface, &stderr_writer.interface);
-    std.process.exit(@backingInt(code));
-}
-
 // Does:  Returns the stdout file's own write error behind a WriteFailed, so a closed pipe still reads as BrokenPipe.
 fn outputError(err: anyerror, stdout: *std.Io.Writer) anyerror {
     if (err != error.WriteFailed or stdout.vtable != std.Io.File.Writer.initInterface(&.{}).vtable) return err;

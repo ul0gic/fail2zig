@@ -30,7 +30,6 @@ pub const version = build_options.version;
 pub const CliError = error{
     MissingValue,
     UnknownFlag,
-    AllocFailure,
 };
 
 pub const CliAction = enum {
@@ -259,7 +258,6 @@ pub fn main(init: std.process.Init) !void {
         switch (err) {
             error.MissingValue => try stderr.print("error: missing value for flag\n", .{}),
             error.UnknownFlag => try stderr.print("error: unknown flag or command (use --help)\n", .{}),
-            error.AllocFailure => try stderr.print("error: allocation failure\n", .{}),
         }
         std.process.exit(shared.ExitClass.usage.code());
     };

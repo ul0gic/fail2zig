@@ -29,7 +29,6 @@ pub fn Methods(comptime Coordinator: type) type {
         const monotonic = Coordinator.monotonic;
         const internalGeneration = Coordinator.internalGeneration;
         const readiness_progress_ceiling_ns = Coordinator.readiness_progress_ceiling_ns;
-        const ConfigAdmission = Coordinator.ConfigAdmission;
         const retentionUpdate = Coordinator.retentionUpdate;
         const GenerationMode = Coordinator.GenerationMode;
 
@@ -112,9 +111,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.prepareStore();
             try self.validateAdmission();
             if (!self.generation_admitted) {
-                const admitted = try self.admitConfigGeneration();
-                self.published_generation = admitted.generation;
-                self.published_config_digest = admitted.digest;
+                self.published_generation = try self.admitConfigGeneration();
                 self.generation_admitted = true;
             }
             try self.readAdminState();
@@ -257,14 +254,14 @@ pub fn Methods(comptime Coordinator: type) type {
             if (!std.meta.eql(current, self.preflight_installation)) return error.InstallationMismatch;
         }
 
-        pub fn admitConfigGeneration(self: *Coordinator) !ConfigAdmission {
+        pub fn admitConfigGeneration(self: *Coordinator) ![32]u8 {
             const digest = try self.configDigest();
             var retention_rows: [config.max_configured_jails]durable.Store.JailRetentionLimit = undefined;
             const retention = try retentionUpdate(self.live_cfg, &retention_rows);
             if (try self.store.latestConfigGeneration()) |head| {
                 if (head.published and std.mem.eql(u8, &head.config_digest, &digest)) {
                     _ = try self.store.setRetentionPolicies(retention);
-                    return .{ .generation = head.generation, .digest = digest };
+                    return head.generation;
                 }
                 if (!head.published) return error.ConfigGenerationUnpublished;
             }
@@ -281,7 +278,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 jails[0..self.jails.len],
                 retention,
             );
-            return .{ .generation = generation, .digest = digest };
+            return generation;
         }
 
         pub fn validateAdmission(self: *Coordinator) !void {

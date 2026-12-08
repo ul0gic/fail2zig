@@ -68,13 +68,4 @@ pub const Lease = union(enum(u8)) {
             .permanent => true,
         };
     }
-
-    pub fn eql(a: Lease, b: Lease) bool {
-        return std.meta.eql(a, b);
-    }
-};
-
-pub const ClockSample = struct {
-    wall_us: i64,
-    monotonic_us: u64,
 };

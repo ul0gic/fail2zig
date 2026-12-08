@@ -21,7 +21,6 @@ const current_schema = @import("current_schema.zig");
 const schema = @import("schema.zig").Methods(Store);
 
 pub const Class = count.Class;
-pub const Counts = count.Counts;
 pub const classify = count.classify;
 
 // Why: The ceiling projects 1,150 measured callbacks to four times the retained rows, plus 25 percent headroom.

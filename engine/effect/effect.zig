@@ -90,20 +90,6 @@ pub const Scope = struct {
     }
 };
 pub const Lease = native_lease.Lease;
-pub const Status = enum(u8) { pending = 1, dispatched, applied, absent, superseded, expired };
-pub const Token = struct { installation: [16]u8, scope_key: Hash, intent_id: Hash, revision: u64 };
-pub const Entry = struct {
-    scope: Scope,
-    scope_key: Hash,
-    revision: u64,
-    desired: Lease,
-    intent_id: Hash,
-    status: Status,
-    intent_us: i64,
-    pub fn token(self: Entry, installation: [16]u8) Token {
-        return .{ .installation = installation, .scope_key = self.scope_key, .intent_id = self.intent_id, .revision = self.revision };
-    }
-};
 pub const Owner = struct {
     jail: detection.Name,
     generation: Hash,
@@ -112,15 +98,6 @@ pub const Owner = struct {
     lease: Lease,
     decided_us: i64,
     origin: Origin,
-};
-pub const Page = struct { revision: u64, count: usize, more: bool };
-pub const Observation = struct {
-    installation: [16]u8,
-    scope_key: Hash,
-    fingerprint: Hash,
-    observed_us: i64,
-    qualification: enum { complete_owned, incomplete, foreign, changed },
-    state: ?Lease,
 };
 pub const Clock = struct {
     prepared_us: i64,

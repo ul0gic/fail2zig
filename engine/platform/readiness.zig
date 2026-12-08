@@ -59,10 +59,6 @@ pub const Report = struct {
     components: [Component.count]State,
     ready: bool,
     cause: ?[]const u8,
-
-    pub fn state(self: Report, component: Component) State {
-        return self.components[@backingInt(component)];
-    }
 };
 
 pub fn derive(inputs: Inputs) Report {

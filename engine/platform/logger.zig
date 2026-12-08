@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Defines the log levels and the typed key-value fields a structured log line carries.
+// Does:  Defines the typed key-value fields a structured log line carries.
 // Holds: A field borrows its key and string value without copying, so it is valid only while the caller's storage is.
-
-pub const Level = enum(u2) {
-    debug = 0,
-    info = 1,
-    warn = 2,
-    err = 3,
-
-    pub fn tag(self: Level) []const u8 {
-        return switch (self) {
-            .debug => "debug",
-            .info => "info",
-            .warn => "warn",
-            .err => "err",
-        };
-    }
-};
 
 pub const Field = struct {
     key: []const u8,
@@ -43,9 +27,4 @@ pub const Field = struct {
     pub fn boolean(key: []const u8, value: bool) Field {
         return .{ .key = key, .value = .{ .boolean = value } };
     }
-    pub fn float(key: []const u8, value: f64) Field {
-        return .{ .key = key, .value = .{ .float = value } };
-    }
 };
-
-pub const max_line_bytes: usize = 4096;

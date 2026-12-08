@@ -84,9 +84,6 @@ pub const Classification = struct {
     fn live(self: *Classification) void {
         if (self.kind == .noop) self.kind = .live;
     }
-    pub fn reasonSlice(self: *const Classification) []const Reason {
-        return self.reasons[0..self.reason_count];
-    }
     pub fn ignoreSlice(self: *const Classification) []const []const u8 {
         return self.ignore_jails[0..self.ignore_count];
     }

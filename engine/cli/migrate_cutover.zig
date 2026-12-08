@@ -331,7 +331,7 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
         .capture_recovery_point => {
             const pending = try log.begin(step, ctx.options.staging_dir, now);
             faultAfterIntent(step);
-            var captured = snapshot.capture(ctx.allocator, ctx.loaded.doc.source_db.?, ctx.options.staging_dir, .{}) catch |err| {
+            var captured = snapshot.capture(ctx.allocator, ctx.loaded.doc.source_db.?, ctx.options.staging_dir) catch |err| {
                 try log.finish(pending, .operational_failure, @errorName(err), null, shared.clock.microTimestamp());
                 return err;
             };
@@ -1025,7 +1025,7 @@ fn releaseDestination(ctx: *Context, log: *journal.Journal, step: journal.Pendin
 }
 
 fn sourceFingerprint(ctx: *Context) ![32]u8 {
-    var captured = try snapshot.capture(ctx.allocator, ctx.loaded.doc.source_db.?, ctx.options.staging_dir, .{});
+    var captured = try snapshot.capture(ctx.allocator, ctx.loaded.doc.source_db.?, ctx.options.staging_dir);
     defer captured.deinit(ctx.allocator);
     std.Io.Dir.deleteFileAbsolute(shared.runtime.io(), captured.destination_path) catch {};
     return captured.destination_sha256;

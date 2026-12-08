@@ -131,14 +131,6 @@ pub const RecoverySnapshot = struct {
         if (max_sources != 1) return error.InvalidSourceLimit;
         return .{ .bytes = @sizeOf(RecoverySnapshot) + 128 + 3 * durable.Limits.source_bytes + durable.Limits.cursor_bytes, .allocations = 7, .descriptors = 0 };
     }
-    pub fn reservedBytes(self: *const RecoverySnapshot) usize {
-        var bytes = @sizeOf(RecoverySnapshot) + self.jail.len + self.source.len;
-        if (self.pending_proof) |pending| bytes += pending.identity.jail.len + pending.identity.source.len + pending.identity.occurrence.len + pending.identity.cursor.len;
-        return bytes;
-    }
-    pub fn descriptorCount(_: *const RecoverySnapshot) usize {
-        return 0;
-    }
     pub fn destroy(self: *RecoverySnapshot) void {
         const a = self.allocator;
         if (self.pending_proof) |pending| pending.deinit(a);
@@ -211,9 +203,6 @@ pub const Session = struct {
         return processor;
     }
 
-    pub fn create(a: std.mem.Allocator, store: *durable.Store, options: Options) !*Session {
-        return createInternal(a, store, options, false);
-    }
     pub fn createDeferred(a: std.mem.Allocator, store: *durable.Store, options: Options) !*Session {
         return createInternal(a, store, options, true);
     }
@@ -347,15 +336,6 @@ pub const Session = struct {
             self.pipe.receiptClockFailed(self.position.start_us);
             return error.ReceiptClockReversed;
         }
-    }
-    pub fn verifyRecoverySources(self: *Session) !void {
-        self.synchronous_query = true;
-        defer self.synchronous_query = false;
-        if (self.pipe.gate) |gate| {
-            const status = gate.snapshot();
-            if (status.phase != .recovering or status.recovery_step != .sources) return error.RecoveryOutOfOrder;
-        }
-        while (!try self.verifyRecoverySourcesTurn()) {}
     }
     fn nowMs(self: *Session) u64 {
         if (self.options.monotonic_clock) |clock| return clock.read(clock.context);

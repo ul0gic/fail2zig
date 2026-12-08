@@ -16,7 +16,6 @@ pub const Error = error{
     AccessDenied,
     ReadFailed,
     WriteFailed,
-    InvalidPath,
     OutOfMemory,
     FileTooLarge,
     UnterminatedSection,
@@ -28,14 +27,12 @@ pub const Error = error{
     InterpolationCycle,
     InterpolationOverflow,
     InterpolationUnterminated,
-    UnsupportedRegex,
     IncludeDepthExceeded,
     InterpolationMissingOption,
     InvalidParameter,
     DuplicateSection,
     DuplicateOption,
     InvalidEncoding,
-    NoJailsImported,
     InvalidGeneratedConfig,
 };
 

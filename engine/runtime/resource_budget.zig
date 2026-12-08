@@ -305,9 +305,6 @@ pub const Ledger = struct {
     used_fds: usize = 0,
     peak_bytes: usize = 0,
     peak_fds: usize = 0,
-    pub fn init(requirements: Requirements) Ledger {
-        return .{ .limit_bytes = requirements.zig_bytes, .limit_fds = requirements.cost.fds };
-    }
     pub fn reserve(self: *Ledger, category: Category, cost: Cost) Error!Token {
         self.mutex.lockUncancelable(shared.runtime.io());
         defer self.mutex.unlock(shared.runtime.io());

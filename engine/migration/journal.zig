@@ -24,7 +24,6 @@ pub const Error = durable.Error || error{
     RunMissing,
     StepOpen,
     StepMissing,
-    NoPendingStep,
     ClockReversed,
     DetailTooLarge,
     IncompatibleHost,

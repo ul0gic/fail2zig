@@ -175,7 +175,7 @@ fn runSnapshot(allocator: std.mem.Allocator, parsed: Parsed, stdout: *std.Io.Wri
         stderr.writeAll("error: migrate snapshot requires --staging-dir <dir>\n") catch {};
         return .usage;
     };
-    var captured = snapshot.capture(allocator, source_db, staging_dir, .{}) catch |err| {
+    var captured = snapshot.capture(allocator, source_db, staging_dir) catch |err| {
         stderr.print("migrate snapshot: {s}: {s}\n", .{ source_db, @errorName(err) }) catch {};
         return switch (err) {
             error.OpenFailed, error.AccessDenied, error.NotRegularFile, error.StagingUnavailable, error.PathTooLong, error.OutOfMemory => .usage,
@@ -254,7 +254,7 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
             stderr.writeAll("error: --source-db requires --staging-dir <dir>\n") catch {};
             return .usage;
         };
-        captured = snapshot.capture(allocator, source_db, staging_dir, .{}) catch |err| {
+        captured = snapshot.capture(allocator, source_db, staging_dir) catch |err| {
             stderr.print("migrate plan: snapshot {s}: {s}\n", .{ source_db, @errorName(err) }) catch {};
             return switch (err) {
                 error.OpenFailed, error.AccessDenied, error.NotRegularFile, error.StagingUnavailable, error.PathTooLong, error.OutOfMemory => .usage,

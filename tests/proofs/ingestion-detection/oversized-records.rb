@@ -4,6 +4,7 @@
 # Does:  Proves an oversized file or journal record is skipped and counted without matching, and its source keeps detecting.
 # Holds: Every daemon is a log-only transient unit with its own scratch state; the journal jail is log-only, so forged entries ban no one.
 
+require "digest"
 require "json"
 require "securerandom"
 require "socket"
@@ -42,7 +43,7 @@ Proof.run "CTL-115" do
       timestamp = "undated"
       logpath = ["#{other}"]
     TOML
-    d = { log: log, other: other, socket: "#{dir}/fail2zig.sock", unit: "f2z-proof-oversize-#{token}-#{name}", config: config }
+    d = { log: log, other: other, state: "#{dir}/state.sqlite", socket: "#{dir}/fail2zig.sock", unit: "f2z-proof-oversize-#{token}-#{name}", config: config }
     d[:start] = ->(n) { start_daemon "#{d[:unit]}-#{n}.service", config }
     d[:start].call(1)
     d
@@ -95,11 +96,39 @@ Proof.run "CTL-115" do
   end
 
   holds "refused: a restart reading the completed line a second time" do
-    command "systemctl", "stop", "#{attach[:unit]}-1.service"
-    attach[:start].call(2)
-    sleep 2
-    [jail_decisions.call(attach, "sshd") == 1 && status.call(attach)["committed_records"].to_i <= 1,
-     "decisions #{jail_decisions.call(attach, "sshd")}, committed #{status.call(attach)["committed_records"]}"]
+    state = attach.fetch(:state)
+    log = attach.fetch(:log)
+    checkpoint = lambda do
+      JSON.parse(fixture_sql(state, <<~SQL))
+        SELECT json_object('occurrence', r.occurrence, 'sha256', lower(hex(r.raw_hash)), 'receipt_us', r.receipt_us,
+                           'disposition', r.disposition, 'generation', hex(r.source_generation), 'sequence', r.source_sequence,
+                           'offset', json_extract(CAST(c.cursor AS TEXT), '$.offset'))
+        FROM source_cursors c JOIN records r USING (jail, source, occurrence) WHERE c.jail='sshd';
+      SQL
+    end
+    before = checkpoint.call
+    unless before.fetch("sha256") == Digest::SHA256.hexdigest(partial) && before.fetch("offset") == File.size(log)
+      raise "expected the completed line's receipt at byte #{File.size(log)}, found #{before.inspect}"
+    end
+
+    stopped_fixture(attach, "#{attach.fetch(:unit)}-1.service")
+    require_success(attach.fetch(:start).call(2), "restart the file daemon")
+    wait_until(10, "healthy file sources after restart") do
+      s = status.call(attach)
+      s["storage"] == "healthy" && s["unhealthy_sources"] == 0
+    end
+    resumed = checkpoint.call
+    raise "checkpoint changed on restart: #{before.inspect} to #{resumed.inspect}" unless resumed == before
+
+    fresh = failure.call("192.0.2.83")
+    File.write log, fresh, mode: "a"
+    wait_until(10, "the cursor to reach the appended line's end") { fixture_file_committed?(state, "sshd", log) }
+    final = checkpoint.call
+    # Why: Cleanup may reclaim the previous receipt after a commit, so new receipts are counted by the source's durable sequence.
+    ok = final.fetch("generation") == before.fetch("generation") && final.fetch("sequence") == before.fetch("sequence") + 1 &&
+         final.fetch("occurrence") != before.fetch("occurrence") && final.fetch("sha256") == Digest::SHA256.hexdigest(fresh) &&
+         final.fetch("offset") == before.fetch("offset") + fresh.bytesize
+    [ok, "original receipt preserved; sequence #{before.fetch('sequence')} to #{final.fetch('sequence')}, cursor #{before.fetch('offset')} to #{final.fetch('offset')}"]
   end
 
   # Why: The native journal protocol (sd_journal_sendv(3)) lets any local user set SYSLOG_IDENTIFIER, which the sshd jail selects on.

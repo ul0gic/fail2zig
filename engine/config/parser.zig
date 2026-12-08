@@ -404,20 +404,6 @@ pub const Parser = struct {
         return error.InvalidBool;
     }
 
-    fn parseInt(self: *Parser) Error!i64 {
-        const start = self.pos;
-        if (self.peek() == '-') self.advance();
-        const digit_start = self.pos;
-        while (!self.eof()) {
-            const c = self.peek();
-            if (c < '0' or c > '9') break;
-            self.advance();
-        }
-        if (self.pos == digit_start) return error.InvalidInteger;
-        const slice = self.src[start..self.pos];
-        return std.fmt.parseInt(i64, slice, 10) catch return error.InvalidInteger;
-    }
-
     fn parseNumber(self: *Parser) Error!Value {
         const start = self.pos;
         if (self.peek() == '-') self.advance();

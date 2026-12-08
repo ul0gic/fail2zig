@@ -160,24 +160,6 @@ pub fn Methods(comptime Store: type) type {
             if (saved_revision <= 0) return error.DatabaseFailure;
             return .{ .payload = allocator.dupe(u8, try stmt.boundedBytes(0, Limits.checkpoint_bytes)) catch return error.OutOfMemory, .revision = @intCast(saved_revision) };
         }
-        pub fn checkpoint(self: *Store, allocator: std.mem.Allocator, jail: []const u8) Error!?[]u8 {
-            var stmt = try self.statement("SELECT payload FROM checkpoints WHERE jail=?1;");
-            defer stmt.deinit();
-            try stmt.text(1, jail);
-            if (!try stmt.row()) return null;
-            try requireClass(&stmt, 0, 4);
-            return allocator.dupe(u8, try stmt.boundedBytes(0, Limits.checkpoint_bytes)) catch error.OutOfMemory;
-        }
-
-        pub fn visitSources(self: *Store, jail: []const u8, callback: *const fn ([]const u8, []const u8, []const u8, ?*anyopaque) anyerror!void, context: ?*anyopaque) !void {
-            var stmt = try self.statement("SELECT source,COALESCE(path,''),cursor FROM source_cursors WHERE jail=?1 ORDER BY source;");
-            defer stmt.deinit();
-            try stmt.text(1, jail);
-            while (try stmt.row()) {
-                inline for (.{ 3, 3, 4 }, 0..) |class, column| try requireClass(&stmt, column, class);
-                try callback(try stmt.boundedBytes(0, Limits.source_bytes), try stmt.boundedBytes(1, Limits.source_bytes), try stmt.boundedBytes(2, Limits.cursor_bytes), context);
-            }
-        }
 
         pub const SourcePosition = struct {
             source: []u8,

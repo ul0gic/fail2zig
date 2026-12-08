@@ -12,12 +12,6 @@ pub const Duration = u64;
 pub const max_active_term_s = 604_800;
 pub const list_name_bytes = 32;
 
-pub const BanState = enum(u8) {
-    monitoring = 0,
-    banned = 1,
-    expired = 2,
-};
-
 pub const IpAddress = union(enum) {
     ipv4: u32,
     ipv6: u128,
@@ -414,15 +408,6 @@ pub const JailId = struct {
 
     pub fn slice(self: *const JailId) []const u8 {
         return self.bytes[0..self.len];
-    }
-
-    pub fn eql(a: JailId, b: JailId) bool {
-        if (a.len != b.len) return false;
-        return std.mem.eql(u8, a.bytes[0..a.len], b.bytes[0..b.len]);
-    }
-
-    pub fn format(self: JailId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.writeAll(self.bytes[0..self.len]);
     }
 };
 

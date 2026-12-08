@@ -50,10 +50,6 @@ pub const SocketClient = struct {
         sys.close(self.fd);
     }
 
-    pub fn deinit(self: *SocketClient) void {
-        self.close();
-    }
-
     pub fn sendCommand(self: *SocketClient, cmd: shared.Command) ClientError!shared.Response {
         var tx_buf: [frame_max_bytes]u8 = undefined;
         var stream: std.Io.Writer = .fixed(&tx_buf);

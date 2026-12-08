@@ -389,7 +389,6 @@ pub fn Methods(comptime Coordinator: type) type {
             } else IgnoreMethods.publishHostExclusions(self);
             self.published_health = self.gate.snapshot();
             self.published_generation = generation;
-            self.published_config_digest = request.config_digest;
             self.mutex.unlock(shared.runtime.io());
             for (classification.decaySlice(), 0..) |name, i| if (self.findJail(name)) |jail| {
                 jail.decay = decays[i];

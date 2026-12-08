@@ -225,11 +225,6 @@ pub fn Methods(comptime Store: type) type {
             detail: []const u8,
             admission_revision: ?u64 = null,
         };
-        pub fn adminDecisionId(request_id: [32]u8, admission_revision: u64) [32]u8 {
-            var revision: [8]u8 = undefined;
-            std.mem.writeInt(u64, &revision, admission_revision, .little);
-            return effects.hashParts("fail2zig-admin-decision-v2", &.{ &request_id, &revision });
-        }
         pub const AdminReplay = struct { kind: AdminKind, outcome: AdminOutcome, mutation_revision: u64 };
         pub const AdminAdmission = union(enum) { fresh, replayed: AdminReplay };
         // Holds: Retention never prunes a partial or uncertain disable request that still pins a disabled jail in the bound generation.

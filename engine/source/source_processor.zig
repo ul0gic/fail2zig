@@ -187,10 +187,6 @@ pub const Processor = struct {
         return self.health.nextNotice(monotonic_ms);
     }
 
-    pub fn encodingReplaced(self: *const Processor) u64 {
-        return self.encoding_replaced;
-    }
-
     pub fn takeEncodingNotice(self: *Processor) u64 {
         const count = self.encoding_replaced -| self.reported_encoding_replaced;
         self.reported_encoding_replaced = self.encoding_replaced;
@@ -314,7 +310,6 @@ pub const Processor = struct {
     fn prepare(record: records.Record, context: ?*anyopaque) !pipeline.Prepared {
         const self: *Processor = @ptrCast(@alignCast(context.?));
         if (self.in_flight) return error.ProcessorBusy;
-        if (record.predecoded != null) return error.ForeignDecodedRecord;
         var counters = self.health.snapshot();
         var replaced_count = self.encoding_replaced;
         var outcome: ?policy.Result = null;

@@ -14,7 +14,6 @@ const ban_scope = @import("../ban/scope.zig");
 pub const NFT_MSG = struct {
     pub const NEWTABLE: u16 = 0;
     pub const GETTABLE: u16 = 1;
-    pub const DELTABLE: u16 = 2;
     pub const NEWCHAIN: u16 = 3;
     pub const GETCHAIN: u16 = 4;
     pub const NEWRULE: u16 = 6;
@@ -32,7 +31,6 @@ pub const NFT_MSG = struct {
 
 pub const NFTA_TABLE = struct {
     pub const NAME: u16 = 1;
-    pub const FLAGS: u16 = 2;
 };
 
 pub const NFTA_CHAIN = struct {
@@ -88,12 +86,6 @@ pub const NFT_SET_ELEM_INTERVAL_END: u32 = 1;
 pub const NFT_TYPE = struct {
     pub const IPV4_ADDR: u32 = 7;
     pub const IPV6_ADDR: u32 = 8;
-};
-
-// Why: Hook numbers from include/uapi/linux/netfilter.h.
-pub const NF_INET_HOOK = struct {
-    pub const LOCAL_IN: u32 = 1;
-    pub const FORWARD: u32 = 2;
 };
 
 pub const NFTA_RULE = struct {
@@ -172,10 +164,9 @@ pub const NFT_REG = struct {
     pub const REG_1: u32 = 1;
 };
 
-// Why: NF_DROP and NF_ACCEPT from include/uapi/linux/netfilter.h; NFT_JUMP and NFT_RETURN from enum nft_verdicts in nf_tables.h.
+// Why: NF_DROP from include/uapi/linux/netfilter.h; NFT_JUMP and NFT_RETURN from enum nft_verdicts in nf_tables.h.
 pub const NF_VERDICT = struct {
     pub const DROP: u32 = 0;
-    pub const ACCEPT: u32 = 1;
     pub const JUMP: u32 = @bitCast(@as(i32, -3));
     pub const RETURN: u32 = @bitCast(@as(i32, -5));
 };
@@ -407,14 +398,6 @@ fn intervalEnd(scope: ban_scope.Scope, end: *[16]u8) bool {
     if (after[1] != 0) return false;
     mem.writeInt(u128, end, after[0], .big);
     return true;
-}
-
-pub fn buildDeleteTablePayload(
-    buf: []u8,
-    family: u8,
-    table_name: []const u8,
-) netlink.Error![]const u8 {
-    return buildTablePayload(buf, family, table_name);
 }
 
 pub fn buildChainPayload(
