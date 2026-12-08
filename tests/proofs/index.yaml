@@ -716,6 +716,8 @@ proofs:
       - "refused: under a permanent range an address only one jail ignores connects"
       - "accepted: the live ignore slot holds the narrowest entry every jail covers and no entry only one jail holds"
       - "accepted: a reload that makes every jail ignore an address lets it connect within 60 s of the reply"
+      - "accepted: all custom jails publish their shared exclusion and allow it under the permanent range"
+      - "refused: a built-in-only exclusion is omitted from the mixed jail slot and the permanent range still blocks it"
     also_proven_by: null
 
   - id: "CTL-035"
@@ -771,6 +773,7 @@ proofs:
     cases:
       - "accepted: administrator reads the complete retained line with history"
       - "accepted: administrator reads the complete retained line with list"
+      - "accepted: global and jail text limits survive a numeric reduction"
       - "accepted: monitor can read status on the same socket"
       - "refused: monitor reads matched text with history"
       - "refused: monitor reads matched text with list"
@@ -882,8 +885,10 @@ proofs:
       - "accepted: nftables renews complete kernel evidence without a mutation"
       - "accepted: ipset renews complete kernel evidence without a mutation"
       - "refused: ipset treats retained readback as fresh across helper failure"
+      - "accepted: ipset retries a helper that exits nonzero once"
       - "accepted: iptables renews complete kernel evidence without a mutation"
       - "refused: iptables treats retained readback as fresh across helper failure"
+      - "accepted: iptables retries a helper that exits nonzero once"
     also_proven_by: null
 
   - id: "CTL-005"
@@ -1352,7 +1357,7 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-006"]
     threats: ["THR-356", "THR-357"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    needs: ["root", "ruby", "fail2zig executable", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
       - "accepted: a usable explicitly selected backend starts"
       - "refused: forced unusable ipset never falls back to usable nftables"
@@ -1681,6 +1686,7 @@ proofs:
       - "refused: offline staging installs effects without an authorized destination"
       - "accepted: resuming the staged run activates the fixture owners"
       - "refused: a running log-only destination activates staged owners"
+      - "refused: a disabled destination jail keeps the same run retryable while another jail enforces"
       - "accepted: an imported permanent owner activates as a confirmed standing placement"
       - "refused: a permanent import over the destination ceiling is rejected whole and the same staged run succeeds after room is made"
     also_proven_by: null
@@ -1866,7 +1872,7 @@ proofs:
       - "accepted: on nftables a restart over the daemon's own standing sets reloads nothing and confirms them"
       - "refused: on nftables an older copy restored after a flush within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
       - "refused: on nftables an older copy restored over the live sets within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
-      - "refused: on nftables an older copy restored at boot before the daemon starts is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
+      - "refused: on nftables a current text backup restored at boot refuses startup without changing state or kernel rules"
       - "accepted: on ipset a restart over the daemon's own standing sets reloads nothing and confirms them"
       - "refused: on ipset an older copy restored after a flush within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"
       - "refused: on ipset an older copy restored over the live sets within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"

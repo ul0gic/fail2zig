@@ -16,7 +16,7 @@ Proof.run "CTL-125" do
   members = -> { Integer(fixture_sql(state, "SELECT count(*) FROM membership;").strip) }
   kernel = -> { standing_kernel(daemon) }
   names = -> { list_rows(daemon).fetch("items").map { |row| row.fetch("name") }.sort }
-  hosts = ->(base, count) { Array.new(count) { |i| "#{base}.#{i / 256}.#{i % 256 + 1}" } }
+  hosts = ->(base, count) { Array.new(count) { |i| "#{base}.#{i / 254 + 1}.#{i % 254 + 1}" } }
   alpha = %w[203.0.113.5 203.0.113.6 203.0.113.7 203.0.113.8 2001:db8:a::1 2001:db8:a::2 198.51.100.0/28 198.51.100.64/26 2001:db8:b::/48 2001:db8:c::/64]
   ended = lambda do |name, word|
     row = list_row(daemon, name)
@@ -122,14 +122,20 @@ Proof.run "CTL-125" do
   end
 
   holds "refused: a chunk of 513 entries or past 16 KiB is a 400 and leaves the load open" do
+    before = members.call
     id = open_load.call("sized", 600)
+    staged = -> { Integer(fixture_sql(state, "SELECT count(*) FROM membership WHERE placement=#{Integer(id)};").strip) }
     many = chunk_request(daemon, id, 0, hosts.call("198.20", 513))
     heavy = chunk_request(daemon, id, 0, Array.new(400) { |i| format("2001:0db8:0000:0000:0000:0000:0000:%04x", i) })
     open_still = list_row(daemon, "sized")&.dig("load", "state") == "loading"
     exact = chunk_request(daemon, id, 0, hosts.call("198.20", 512))
-    load_abort(daemon, id)
-    [many.code == 400 && heavy.code == 400 && open_still && exact.code.zero? && exact.body["received"] == 512,
-     "513 entries #{many.code}; 400 long entries #{heavy.code}; load open=#{open_still}; 512 entries received #{exact.body['received'].inspect}"]
+    received = staged.call
+    aborted = load_abort(daemon, id)
+    # Why: Abort retires this edition. Its membership rows leave in worker turns after the reply.
+    wait_until(15, "aborted load #{id} to release its 512 staged members") { staged.call.zero? && members.call == before }
+    [many.code == 400 && heavy.code == 400 && open_still && exact.code.zero? && exact.body["received"] == 512 &&
+       received == 512 && aborted.code.zero? && aborted.body["changed"] == true,
+     "513 entries #{many.code}; 400 long entries #{heavy.code}; load open=#{open_still}; #{received} staged and reclaimed; membership back to #{before}"]
   end
 
   {

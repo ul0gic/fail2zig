@@ -20,12 +20,15 @@ Proof.run "CTL-131" do
     network = traffic_peer(daemon, hosts: ["#{host}/24"], peers: [kept, dropped, added].map { |address| "#{address}/24" })
     reach = ->(source) { network.fetch(:reach).call(source, host) }
     unit = daemon.fetch(:unit)
+    state = "#{File.dirname(daemon.fetch(:config))}/state.sqlite"
     require_success(daemon.fetch(:launch).call(unit), "start the #{backend} stale-copy fixture")
     starts = 0
-    restart = lambda do
+    restart = lambda do |required: true|
       starts += 1
       unit = "#{daemon.fetch(:unit_prefix)}-start-#{starts}.service"
-      require_success(daemon.fetch(:launch).call(unit), "start #{unit}")
+      result = daemon.fetch(:launch).call(unit)
+      require_success(result, "start #{unit}") if required
+      result
     end
     lines = lambda do
       command("journalctl", "-u", unit, "--no-pager", "-o", "json").output.lines.filter_map do |line|
@@ -37,6 +40,16 @@ Proof.run "CTL-131" do
     end
     sets = -> { firewall_status(daemon).fetch("standing").fetch("sets") }
     copies = scratch_dir "copies-#{backend}"
+    persisted_marker = lambda do
+      hex = fixture_sql(state, "SELECT hex(substr(probe,2)) FROM standing_evidence WHERE set_id=7 AND length(probe)=17;").strip
+      raise "stored standing marker is not one IPv6 token: #{hex.inspect}" unless hex.match?(/\A[0-9A-F]{32}\z/)
+
+      [hex].pack("H*")
+    end
+    kernel_marker = -> { standing_kernel(daemon).fetch("marker").map { |address| IPAddr.new(address).hton } }
+    valid_marker = lambda do |bytes|
+      bytes.bytesize == 16 && bytes.byteslice(0, 8).bytes.any?(&:positive?) && IPAddr.new_ntoh(bytes).ipv6?
+    end
 
     # Why: The first entry published becomes the set's probe, so both copies hold the element the presence check reads.
     [kept, dropped].each { |address| place_standing(daemon, address) }
@@ -67,16 +80,26 @@ Proof.run "CTL-131" do
     place_standing(daemon, added)
 
     holds "accepted: on #{backend} a restart over the daemon's own standing sets reloads nothing and confirms them" do
-      before = standing_kernel(daemon).fetch("marker")
+      before = kernel_marker.call
+      stored_before = persisted_marker.call
+      before_valid = before.one? && valid_marker.call(before.first) && before.first == stored_before
       require_success(command("systemctl", "stop", unit), "stop #{unit}")
       since = now_us.call
       restart.call
-      wait_until(15, "every standing set confirmed after the restart") { sets.call.all? { |row| row.fetch("confirmed") } }
+      wait_until(30, "idle-set flush to rotate and persist one marker after the restart") do
+        marker = kernel_marker.call
+        stored = persisted_marker.call
+        sets.call.all? { |row| row.fetch("confirmed") } && marker.one? && marker.first != before.first && marker.first == stored
+      end
       reloaded = lines.call.any? { |at, text| at >= since && text.include?("is not confirmed") }
       kernel = standing_kernel(daemon)
+      after = kernel.fetch("marker").map { |address| IPAddr.new(address).hton }
+      stored_after = persisted_marker.call
+      marker_valid = after.one? && valid_marker.call(after.first) && after.first == stored_after && after.first != before.first
       seen = [kept, dropped, added].map { |address| reach.call(address) }
-      [!reloaded && kernel.fetch("marker") == before && kernel.fetch("hosts4") == [kept, added].sort && seen == %w[blocked open blocked],
-       "reloaded=#{reloaded}; marker kept=#{kernel.fetch('marker') == before}; hosts4 #{kernel.fetch('hosts4').inspect}; A B C #{seen.join(' ')}"]
+      [before_valid && marker_valid && !reloaded && kernel.fetch("hosts4") == [kept, added].sort && seen == %w[blocked open blocked],
+       "reloaded=#{reloaded}; persisted marker valid=#{before_valid}; rotated and persisted=#{marker_valid}; " \
+       "hosts4 #{kernel.fetch('hosts4').inspect}; A B C #{seen.join(' ')}"]
     end
 
     {
@@ -102,28 +125,47 @@ Proof.run "CTL-131" do
           firewall_kernel daemon, "iptables-restore", "#{copies}/rules4"
           firewall_kernel daemon, "ip6tables-restore", "#{copies}/rules6"
         end
-        restart.call
+        restart.call unless nft
       end
     }.each do |way, restore|
-      holds "refused: on #{backend} an older copy restored #{way} is confirmed before #{added} drops and #{dropped} connects again" do
+      case_name = if nft && way == "at boot before the daemon starts"
+                    "refused: on nftables a current text backup restored at boot refuses startup without changing state or kernel rules"
+                  else
+                    "refused: on #{backend} an older copy restored #{way} is confirmed before #{added} drops and #{dropped} connects again"
+                  end
+      holds case_name do
         since = now_us.call
         restore.call
-        within_boot = way.include?("within one boot")
-        flagged = nil
-        wait_until(limits.fetch(backend) + 20, "hosts4 reported not confirmed") do
-          flagged = lines.call.find { |at, text| at >= since && text.include?("standing set hosts4 is not confirmed (stale)") }
+        if nft && way == "at boot before the daemon starts"
+          before_state = Digest::SHA256.file(state).hexdigest
+          before_rules = firewall_kernel(daemon, "nft", "list", "ruleset").output
+          started = restart.call(required: false)
+          diagnostic = (started.output + journal(unit)).include?("ForeignState")
+          after_rules = firewall_kernel(daemon, "nft", "list", "ruleset").output
+          after_state = Digest::SHA256.file(state).hexdigest
+          no_ready_socket = !File.exist?(fixture_socket(daemon))
+          checks = [started.status.exitstatus == 1, diagnostic, no_ready_socket,
+                    before_state == after_state, before_rules == after_rules]
+          [checks.all?, "exit=#{started.status.exitstatus}; ForeignState=#{diagnostic}; ready socket=#{!no_ready_socket}; " \
+           "state unchanged=#{before_state == after_state}; kernel rules and membership unchanged=#{before_rules == after_rules}"]
+        else
+          within_boot = way.include?("within one boot")
+          flagged = nil
+          wait_until(limits.fetch(backend) + 20, "hosts4 reported not confirmed") do
+            flagged = lines.call.find { |at, text| at >= since && text.include?("standing set hosts4 is not confirmed (stale)") }
+          end
+          wait_until(30, "hosts4 confirmed again") do
+            sets.call.find { |row| row.fetch("name") == "hosts4" }&.fetch("confirmed") &&
+              lines.call.any? { |at, text| at > flagged.first && text.match?(/standing set hosts4 confirmed: 2 entries in \d+ ms/) }
+          end
+          seen = [kept, dropped, added].map { |address| reach.call(address) }
+          kernel = standing_kernel(daemon)
+          delay = (flagged.first - since) / 1_000_000.0
+          checks = [seen == %w[blocked open blocked], kernel.fetch("hosts4") == [kept, added].sort, kernel.fetch("marker").size == 1,
+                    kernel.fetch("marker") != token, !within_boot || delay <= limits.fetch(backend)]
+          [checks.all?, format("not confirmed %.1f s after the restore; A B C %s; hosts4 %s; marker %s",
+                               delay, seen.join(" "), kernel.fetch("hosts4").inspect, kernel.fetch("marker").inspect)]
         end
-        wait_until(30, "hosts4 confirmed again") do
-          sets.call.find { |row| row.fetch("name") == "hosts4" }&.fetch("confirmed") &&
-            lines.call.any? { |at, text| at > flagged.first && text.match?(/standing set hosts4 confirmed: 2 entries in \d+ ms/) }
-        end
-        seen = [kept, dropped, added].map { |address| reach.call(address) }
-        kernel = standing_kernel(daemon)
-        delay = (flagged.first - since) / 1_000_000.0
-        checks = [seen == %w[blocked open blocked], kernel.fetch("hosts4") == [kept, added].sort, kernel.fetch("marker").size == 1,
-                  kernel.fetch("marker") != token, !within_boot || delay <= limits.fetch(backend)]
-        [checks.all?, format("not confirmed %.1f s after the restore; A B C %s; hosts4 %s; marker %s",
-                             delay, seen.join(" "), kernel.fetch("hosts4").inspect, kernel.fetch("marker").inspect)]
       end
     end
   end

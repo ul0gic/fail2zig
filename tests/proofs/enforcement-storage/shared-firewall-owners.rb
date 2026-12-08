@@ -29,6 +29,11 @@ Proof.run "CTL-119" do
         host = "198.51.100.23"
         cidr = "198.51.100.0/24"
         ruleset = -> { firewall_kernel(daemon, "nft", "-s", "list", "ruleset").lines.map(&:strip) }
+        # Why: Startup fills the ignore sets and advances the standing marker before the full ruleset is stable.
+        wait_until(15, "the six standing sets to confirm before taking the kernel baseline") do
+          sets = firewall_status(daemon).fetch("standing").fetch("sets")
+          sets.size == 6 && sets.all? { |set| set.fetch("confirmed") }
+        end
         baseline = ruleset.call
         observe = lambda do |verb, *options|
           mutation = client.call(verb, host, "--jail", "live", *options)

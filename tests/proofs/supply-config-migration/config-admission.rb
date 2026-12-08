@@ -18,7 +18,7 @@ Proof.run "CTL-095" do
   state = "#{run_dir}/state.sqlite"
   File.write "#{logs}/auth.log", ""
 
-  body = lambda do |level: "info", log_target: nil, extra_jail: nil|
+  body = lambda do |level: "info", maxretry: nil, log_target: nil, extra_jail: nil|
     text = <<~TOML
       [global]
       native_ingestion = true
@@ -28,9 +28,9 @@ Proof.run "CTL-095" do
       log_level = "#{level}"
     TOML
     text += %(log_target = "#{log_target}"\n) if log_target
+    text += "[defaults]\nenforce = false\n"
+    text += "maxretry = #{maxretry}\n" if maxretry
     text += <<~TOML
-      [defaults]
-      enforce = false
       [jails.sshd]
       filter = "sshd"
       source = "file"
@@ -97,13 +97,23 @@ Proof.run "CTL-095" do
 
   # Why: A committed reload rebuilds storage for a moment; a second reload in that window must wait for it, not be refused.
   holds "accepted: a second reload sent during the first one's storage rebuild applies" do
-    write_config.call body.call(level: "info")
-    first = Thread.new { reload.call }
-    sleep 0.1
-    write_config.call body.call(level: "debug")
+    maxretry = 4
+    write_config.call body.call(level: "info", maxretry: maxretry)
+    first = reload.call
+    during = status_json(socket).fetch("storage")
+    write_config.call body.call(level: "debug", maxretry: maxretry)
     second = reload.call
-    first_out = first.value
-    [first_out.include?("applied") && second.include?("applied"), "first: #{first_out.lines.first.to_s.strip}; second: #{second.lines.first.to_s.strip}"]
+    after = status_json(socket).fetch("storage")
+    shown = proof_json(fail2zig("--socket", socket, "--output", "json", "config"), "read the final configuration")
+    applied = first.include?("applied") && second.include?("applied")
+    log_level = shown.dig("global", "log_level")
+    sshd = shown.fetch("jails").find { |jail| jail.fetch("name") == "sshd" }
+    effective_maxretry = sshd&.fetch("maxretry")
+    config_matches = log_level == "debug" && effective_maxretry == maxretry
+    [applied && during == "recovering" && after == "healthy" && config_matches,
+     "first=#{first.lines.first.to_s.strip}; storage before second=#{during}; second=#{second.lines.first.to_s.strip}; " \
+     "storage after second=#{after}; observed log_level=#{log_level.inspect}; sshd.maxretry=#{effective_maxretry.inspect}; " \
+     "expected log_level=debug and sshd.maxretry=#{maxretry}: #{config_matches}"]
   end
 
   holds "refused: a reload that adds a watched path equal to the state file" do

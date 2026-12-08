@@ -11,6 +11,7 @@ def upgrade_fixture(name)
   @upgrade_fixture_sequence = (@upgrade_fixture_sequence || 0) + 1
   path = scratch_dir "upgrade-#{name}-#{@upgrade_fixture_sequence}"
   FileUtils.cp_r(File.join(source, "."), path, preserve: true)
+  File.chmod(0o750, path)
   state = File.join(path, "state.sqlite")
   config = File.join(path, "config.toml")
   raise "fixture needs state.sqlite and config.toml: #{source}" unless File.file?(state) && File.file?(config)
@@ -18,7 +19,6 @@ def upgrade_fixture(name)
   text = File.read(config)
   raise "fixture config needs {{STATE_FILE}} and {{SOCKET_PATH}} placeholders: #{config}" unless text.include?("{{STATE_FILE}}") && text.include?("{{SOCKET_PATH}}")
   text = text.gsub("{{STATE_FILE}}", state).gsub("{{SOCKET_PATH}}", File.join(path, "fail2zig.sock"))
-  text = text.gsub("{{FIXTURE_DIR}}", path) if text.include?("{{FIXTURE_DIR}}")
   File.write(config, text)
   FileUtils.chown_R("fail2zig", "fail2zig", path)
   { path: path, state: state, config: config, socket: File.join(path, "fail2zig.sock") }

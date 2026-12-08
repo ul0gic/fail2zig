@@ -5,7 +5,6 @@
 
 require "digest"
 require_relative "../proof"
-require_relative "upgrade-fixtures"
 
 Proof.run "CTL-116" do
   daemon = firewall_fixture("nftables")
@@ -201,18 +200,26 @@ Proof.run "CTL-116" do
   end
 
   holds "refused: a schema-29 state with permanent bans cannot upgrade on iptables without ipset" do
-    prepared = upgrade_fixture("permanent-overlap")
     blocked = firewall_fixture("iptables", name: "schema29-standing-unavailable")
-    state = File.join(File.dirname(blocked.fetch(:config)), "state.sqlite")
-    FileUtils.cp(prepared.fetch(:state), state, preserve: true)
-    FileUtils.chown("fail2zig", "fail2zig", state)
+    config = blocked.fetch(:config)
+    run_dir = File.dirname(config)
+    state = File.join(run_dir, "state.sqlite")
+    old = ENV.fetch("FAIL2ZIG_OLD_BIN")
+    unit = "#{blocked.fetch(:unit_prefix)}-old.service"
+    File.write(config, File.read(config).sub("[jails.live]\n", "[jails.live]\nbantime = \"permanent\"\n"))
+    require_success(blocked.fetch(:launch).call(unit, config, binary: old), "start 0.4.14 on iptables")
+    require_success(command(old, "--socket", File.join(run_dir, "fail2zig.sock"), "ban", "192.0.2.151", "--jail", "live", as: "fail2zig"),
+                    "place 0.4.14 permanent iptables ban")
+    wait_until(15, "0.4.14 to install the permanent ban") { firewall_peers(blocked).include?("192.0.2.151") }
+    stopped_fixture blocked, unit
     before = held.call(blocked)
     unit, result = without_ipset.call(blocked, "schema29")
     refused, code = fixture_refused_exit(unit, result)
     log = journal(unit)
     unchanged = held.call(blocked) == before
     backup_absent = !File.exist?("#{state}.pre30-backup")
-    [refused && code == 1 && log.match?(/standing.+ipset|ipset.+standing/i) && unchanged && backup_absent,
-     "exit=#{code}; refusal identifies standing/ipset; source and kernel unchanged=#{unchanged}; backup absent=#{backup_absent}"]
+    stated = log.match?(/refusing to start: [1-9]\d* permanent bans need ipset on the iptables backend; install ipset and start again/)
+    [refused && code == 1 && stated && unchanged && backup_absent,
+     "exit=#{code}; permanent-ban ipset refusal=#{stated}; source and kernel unchanged=#{unchanged}; backup absent=#{backup_absent}"]
   end
 end

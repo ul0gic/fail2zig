@@ -274,7 +274,7 @@ class Proof
     JSON.parse(require_success(result, operation))
   end
 
-  def isolated_file_daemon(jails, maxretry: 1, global: "", run_name: "run")
+  def isolated_file_daemon(jails, maxretry: 1, global: "", history_max_matches: 1, run_name: "run")
     dir = scratch_dir run_name, owner: "fail2zig", mode: 0o750
     FileUtils.chown "fail2zig", "fail2zig", dir
     socket = "#{dir}/fail2zig.sock"
@@ -289,7 +289,7 @@ class Proof
       socket_path = "#{socket}"
       metrics_enabled = false
       firewall = "nftables"
-      history_max_matches = 1
+      history_max_matches = #{history_max_matches}
       #{global}
       [defaults]
       maxretry = #{maxretry}
@@ -297,7 +297,7 @@ class Proof
       #{jails}
     TOML
     require_success(start_daemon(unit, config, capabilities: ["CAP_NET_ADMIN"]), "start #{unit}")
-    [socket, state, unit]
+    [socket, state, unit, config]
   end
 
   def isolated_nft_addresses(unit)
@@ -921,9 +921,15 @@ class Proof
       logpath = #{daemon.fetch(:live)}
       banaction = #{backend}-multiport
     INI
-    migrate = ->(*args) { fail2zig "migrate", *args, as: "fail2zig" }
+    # Why: This fixture has no source service; hide unrelated host fail2ban processes from cutover's source-writer guard.
+    run_migrate = lambda do |binary, *args|
+      command "unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL",
+              "setpriv", "--reuid=#{uid("fail2zig")}", "--regid=#{Etc.getgrnam("fail2zig").gid}", "--clear-groups",
+              binary, "migrate", *args, seconds: 60
+    end
+    migrate = ->(*args) { run_migrate.call(executable, *args) }
     old_binary = ENV.fetch("FAIL2ZIG_OLD_BIN") if legacy_stage
-    old_migrate = ->(*args) { command old_binary, "migrate", *args, as: "fail2zig" } if legacy_stage
+    old_migrate = ->(*args) { run_migrate.call(old_binary, *args) } if legacy_stage
     prepare_migration = legacy_stage ? old_migrate : migrate
     require_success(prepare_migration.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
                                  "--runtime-socket", runtime, "--out", plan, "--continuity", "reset-replay",

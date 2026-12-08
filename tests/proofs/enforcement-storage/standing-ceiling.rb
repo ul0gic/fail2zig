@@ -56,6 +56,11 @@ Proof.run "CTL-121" do
   bans = ->(address) { proof_json(client.call("list"), "read active bans").select { |row| row.fetch("ip") == address } }
   detect = lambda do |round, addresses|
     log = log_of.call(round)
+    raise "round #{round} fixture log is missing before detection" unless File.file?(log)
+    prior_size = File.size(log)
+    wait_until(15, "jail r#{round} to commit the existing source cursor at #{prior_size}") do
+      File.size(log) == prior_size && fixture_file_committed?(state, "r#{round}", log)
+    end
     firewall_failures log, addresses
     wait_until(15, "jail r#{round} to read #{addresses.join(', ')}") do
       fixture_file_committed?(state, "r#{round}", log)
@@ -78,7 +83,11 @@ Proof.run "CTL-121" do
 
   holds "accepted: an operator's permanent ban is a standing entry counted against the ceiling and its setting named" do
     place_standing(daemon, operator)
-    held_now = standing.call
+    held_now = nil
+    wait_until(15, "the operator entry to reach the published standing count") do
+      held_now = standing.call
+      held_now.fetch("entries") == 1
+    end
     [held_now.values_at("entries", "ceiling", "ceiling_setting") == [1, 2, "standing_ceiling"] && hosts.call.include?(operator),
      "standing #{held_now.values_at('entries', 'ceiling', 'ceiling_setting').inspect}; kernel hosts #{hosts.call.inspect}"]
   end
@@ -93,6 +102,9 @@ Proof.run "CTL-121" do
   holds "accepted: a fourth strike with room places one standing entry of strike 4 and no active ban" do
     detect.call(4, [fourth])
     wait_standing(daemon, fourth)
+    wait_until(15, "the published standing count after the fourth strike") do
+      standing.call.values_at("entries", "promotions_waiting") == [2, 0]
+    end
     found = standing_lookup(daemon, fourth)
     rows = found.fetch("placements").map { |row| row.values_at("state", "origin", "jail", "strike", "permanent") }
     [rows == [["standing", "detection", "r4", 4, true]] && bans.call(fourth).empty? && standing.call.fetch("entries") == 2,
@@ -108,11 +120,21 @@ Proof.run "CTL-121" do
       item&.fetch("confirmed")
     end
     due = Rational(item.fetch("expiry_us"), 1_000_000)
-    candidate = proof_json(client.call("activity", "candidates"), "read promotion candidates").fetch("items").find { |row| row.fetch("address") == held }
-    warned = journal(daemon.fetch(:unit)).include?("fourth strike for #{held} held as a 7-day ban: standing ceiling reached")
+    candidates = nil
+    wait_until(15, "the only held fourth-strike promotion candidate") do
+      candidates = proof_json(client.call("activity", "candidates"), "read promotion candidates").fetch("items")
+      candidates.one? && candidates.first.values_at("address", "strike", "cause") == [held, 4, "ceiling"]
+    end
+    candidate = candidates.first
+    warning = "fourth strike for #{held} held as a 7-day ban: standing ceiling reached"
+    wait_until(15, "the ceiling warning for the held fourth strike") { journal(daemon.fetch(:unit)).include?(warning) }
+    warned = journal(daemon.fetch(:unit)).include?(warning)
+    wait_until(15, "the exact standing entry and held count") do
+      standing.call.values_at("entries", "promotions_waiting") == [2, 1] && !hosts.call.include?(held)
+    end
     checks = [item.values_at("strike", "held") == [4, "ceiling"], due.between?(began + 604_800 - 1, Time.now.to_r + 604_800),
-              standing_lookup(daemon, held).fetch("state") == "active", candidate&.values_at("strike", "cause") == [4, "ceiling"],
-              standing.call.values_at("entries", "promotions_waiting") == [2, 1], warned]
+              standing_lookup(daemon, held).fetch("state") == "active", candidate.values_at("strike", "cause") == [4, "ceiling"],
+              standing.call.values_at("entries", "promotions_waiting") == [2, 1] && !hosts.call.include?(held), warned]
     [checks.all?, "list #{item.values_at('strike', 'held').inspect}, ends #{(due - began).to_f.round} s after the line; " \
                   "candidate #{candidate.inspect}; standing #{standing.call.values_at('entries', 'promotions_waiting')}; warned=#{warned}"]
   end
@@ -170,7 +192,12 @@ Proof.run "CTL-121" do
     write.call(3, 4)
     require_success(reload.call, "raise the ceiling to 3")
     place_standing(daemon, refused)
-    [standing.call.values_at("entries", "ceiling") == [3, 3] && hosts.call.include?(refused), "standing #{standing.call.values_at('entries', 'ceiling')}"]
+    counts = nil
+    wait_until(15, "the admitted entry to reach the raised ceiling") do
+      counts = standing.call.values_at("entries", "ceiling")
+      counts == [3, 3]
+    end
+    [counts == [3, 3] && hosts.call.include?(refused), "standing #{counts}"]
   end
 
   holds "accepted: the largest ceiling, 16,777,216, is applied by reload" do
@@ -182,10 +209,13 @@ Proof.run "CTL-121" do
   holds "refused: a ceiling one past the largest is applied by reload or passes the configuration test" do
     write.call(16_777_217, 4)
     result = reload.call
-    tested = fail2zig("--test-config", "--config", config)
+    reply = JSON.parse(result.output)
+    output, diagnostic, status = Open3.capture3("timeout", "10", executable, "--test-config", "--config", config)
     kept = standing.call.fetch("ceiling") == 16_777_216
     write.call(16_777_216, 4)
-    [!result.success? && result.output.include?(bound) && kept && !tested.success? && tested.output.include?(bound),
-     "reload exit #{result.status.exitstatus}; ceiling kept=#{kept}; --test-config exit #{tested.status.exitstatus}: #{tested.first_line}"]
+    reasons = reply.fetch("reasons")
+    [result.status.exitstatus == 1 && reply.fetch("outcome") == "rejected" && reasons.any? { |reason| reason.include?(bound) } &&
+       kept && status.exitstatus == 2 && output.empty? && diagnostic.include?(bound),
+     "reload exit #{result.status.exitstatus}; reasons #{reasons.inspect}; ceiling kept=#{kept}; --test-config exit #{status.exitstatus}: #{diagnostic.strip}"]
   end
 end
