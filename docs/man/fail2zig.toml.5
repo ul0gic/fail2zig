@@ -1,4 +1,4 @@
-.TH FAIL2ZIG.TOML 5 "2026-12-06" "fail2zig 0.4.14" "File Formats"
+.TH FAIL2ZIG.TOML 5 "2026-12-06" "fail2zig 0.5.0" "File Formats"
 .
 .SH NAME
 fail2zig.toml \- fail2zig daemon configuration file
@@ -181,7 +181,7 @@ retries after a delay that doubles up to 30 seconds and returns to healthy once
 recovery completes. The daemon runs no VACUUM, so the file does not shrink;
 rows removed by cleanup and retention (see
 .BR history_retention ,
-in seconds, default 86400) free pages for reuse inside it. Watch the used pages in
+in seconds, default 7776000) free pages for reuse inside it. Watch the used pages in
 .BR "fail2zig status" .
 Default:
 .IR /var/lib/fail2zig/state.bin .
@@ -207,8 +207,17 @@ Custom state directory under systemd
 .UE .
 .TP
 .B history_retention
-Integer (seconds, 0 or more). How long application history is kept. Older
-history is removed while storage is healthy. Default: 86400.
+Retention target for closed ban records in seconds.
+The default is 7776000 (90 days).
+Values outside 30 through 365 days use the nearest bound and warn.
+State-file pressure can shorten the retained window.
+.TP
+.B standing_ceiling
+Standing entry admission limit across all jails and lists.
+Default 1048576; valid values 0 through 16777216.
+Reload can change it. Lowering it keeps existing entries and refuses new ones
+until there is room.
+
 .TP
 .B history_max_matches
 Integer (0\(en1024). Total retained matches per address across all jails.
@@ -227,14 +236,8 @@ ceiling that startup enforces is
 Minimum: 16. Default: 64.
 .TP
 .B native_memory_ceiling_mb
-Integer. Memory ceiling, in MiB, that startup admits the native plan against: sources,
-retry state, the 65,536-ban live capacity, effect ownership and firewall readback.
-The plan for 65,536 live bans is charged about 337 MiB with two enforcing jails and
-about 438 MiB with sixteen, so a ceiling below the plan makes startup refuse with
-.BR NativeMemoryAdmission .
-The charge is a worst case: on x86_64, 65,536 bans over sixteen jails measured about
-215 MiB resident. Raise the ceiling for configurations of more than about twenty jails.
-Minimum: 1. Default: 512.
+Native admission budget in MiB (default 512).
+
 .TP
 .B native_fd_ceiling
 Integer. Most file descriptors the native plan may use. At start the daemon raises
@@ -382,9 +385,8 @@ All keys in this section apply to every jail unless overridden in the
 section.
 .TP
 .B bantime
-Integer seconds or a quoted duration. Ban duration for a first offense.
-Minimum finite value: 1. Default: 600. The string "permanent" selects an
-explicit permanent ban; no other duration key accepts it.
+Accepted and ignored. Detection ban lengths follow the strike system.
+
 .TP
 .B findtime
 Integer seconds or a quoted duration. Sliding window for counting failures.
@@ -394,30 +396,9 @@ Minimum: 1. Default: 600.
 Integer. Number of failures within
 .B findtime
 required to trigger a ban. Minimum: 1. Default: 5.
-The daemon holds at most 65,536 live bans across all enabled jails, in one shared pool,
-and tracks further subjects that have not reached
-.BR maxretry ,
-including subjects whose ban has expired and that retirement has not yet removed.
-A subject that is banned stops counting against tracking capacity. Together the two
-pools never exceed 131,072 stored subjects. The tracking limit of 65,536 is checked
-when a new subject is added; a ban that expires turns into a tracked subject without
-that check, so the tracked count can briefly exceed 65,536.
-.IP
-When 65,536 or more subjects are tracked, or 131,072 are stored, and a new subject must
-be tracked, the daemon considers the 16 idle tracked subjects with the oldest last
-activity in the same commit, evicts the first whose firewall rule is confirmed removed,
-and tracks the new one. An idle subject has no live ban; a subject whose ban has
-expired and that retirement has not yet removed counts as idle. A subject with a live ban
-is never evicted. Each eviction adds one to the jail's
-.B fail2zig_jail_pool_evictions_total
-counter, and the daemon logs at most one warning per jail every 60 seconds:
-.BI "native: jail=" name " tracking pool full: evicted " n " idle subjects in the last 60 s" .
-When none of those 16 can be evicted, or when 65,536 bans are live and a failure would ban
-another subject, the failure is refused as retryable backpressure
-.RB ( RetryCapacity )
-until a ban expires or a subject is retired.
-.B fail2zig status
-shows the occupancy of both pools against their limits.
+The daemon shares separate pools of 16,384 active bans and 16,384 tracked
+addresses across jails. Standing bans use their own ceiling.
+
 .TP
 .B banaction
 Deprecated compatibility input. Use
@@ -487,38 +468,17 @@ String array. Addresses and CIDR ranges the jail bans while they are listed. An 
 .I \(dqaddress-or-CIDR duration\(dq
 (timed, for example
 .IR "\(dq198.51.100.0/24 1d\(dq" ;
-the duration uses the syntax of
-.BR bantime ,
-is finite and at least 1s, and runs under the rule in TIMED ENTRIES). Host names are not
+the duration is finite and at least 1s. Timed bans run for at most seven days). Host names are not
 accepted. A jail list replaces the
 .B [defaults]
 list, as for
 .BR ignoreip .
 Default: empty.
 .IP
-At start and at every
-.B fail2zig reload
-each entry is a live ban with origin
-.B config
-in that jail, permanent for a permanent entry and ending at the stored deadline for a timed
-one. An entry takes over an existing ban of the same address in the jail, whatever its
-origin, and replaces its expiry with its own, even when the ban it replaces would have lasted
-longer. Removing an entry and reloading lifts its ban at once; a later detection bans the
-address normally. When a timed entry runs out, its ban is lifted, the entry stays in the
-file and does nothing, and
-.B fail2zig list
-shows it as
-.BR expired .
-While a config ban is live, a detection of the address is receipted and changes nothing,
-and
-.B fail2zig ban
-or
-.B fail2zig unban
-of it is refused with
-.BR "banned by config: edit banip" .
-A reload that changes only
-.B banip
-is applied live.
+Each entry has origin config. Entries without a duration are standing bans.
+Timed entries are active bans. Removing an entry and reloading ends the
+configured placement, and other placements can still block that target.
+To change a configured ban, edit the list and reload.
 .IP
 A jail holds at most 1,024 effective entries; more is refused with
 .BI "jails." name ".banip: more than 1024 entries" .
@@ -602,9 +562,9 @@ A change is applied live by
 .TP
 .B source
 String: auto, file, journald, or internal. Default: auto. Inherited by jails.
-Auto uses existing log files, then supported journald input; recidive can use
-internal confirmed-ban events. Explicit journald supports sshd; internal
-supports recidive. Journald and internal sources require no logpath.
+Auto uses existing log files, then supported journald input. Explicit journald
+supports sshd and requires no logpath. The daemon ignores jails selecting the
+former internal source.
 .TP
 .B journal_executables
 String array of absolute executable paths accepted as journal origins for an
@@ -636,92 +596,20 @@ Deprecated source alias for fail2ban compatibility (systemd means journald).
 Do not specify both source and backend in the same section. It does not select
 a firewall backend; use global.firewall.
 .TP
-.B bantime_increment_enabled
-Boolean. Enable escalating ban durations for repeat offenders. Default:
-.IR false .
-.TP
-.B bantime_increment_multiplier
-Positive integer or decimal. Base multiplier in the escalation formula. Default: 1.
-.TP
-.B bantime_increment_factor
-Nonnegative integer or decimal. Growth rate in the escalation formula. Default: 1.
-.TP
-.B bantime_increment_formula
-String.
-.B linear
-or
-.BR exponential .
-.I linear:
-.IR "bantime × multiplier × (1 + factor × n)" .
-.I exponential:
-.IR "bantime × multiplier × factor^n" .
-Default:
-.IR linear .
-.TP
-.B bantime_increment_scope
-String.
-.B per-jail
-counts a source's earlier confirmed bans in this jail only;
-.B overall
-counts them across every jail, so a source banned by one jail escalates faster
-in the others. Default:
-.IR per-jail .
-.TP
-.B bantime_increment_max_bantime
-Integer seconds or a quoted duration. Cap on escalated ban durations.
-Minimum: 1. Default: 604800 (7 days).
-.TP
-.B bantime_increment_jitter
-Integer seconds or a quoted duration. Maximum escalation jitter; zero disables
-jitter. Must not exceed bantime_increment_max_bantime. Default: 0.
-.TP
-.B bantime_increment_decay
-Integer seconds or a quoted duration. When a subject's last ban ended more than this long
-ago, its escalation count resets to zero and its next ban gets the base
-.BR bantime .
-The time is measured from the end of the ban, not its start, so a count never decays
-during a live ban, and a permanent ban never ends. The reset is complete, never a step
-down. 0 disables decay. A change is applied live by
-.B fail2zig reload
-and is not part of the detection generation. Default: 2592000 (30 days).
-.
+.B bantime_increment_enabled, bantime_increment_multiplier, bantime_increment_factor
+.TQ
+.B bantime_increment_formula, bantime_increment_scope, bantime_increment_max_bantime
+.TQ
+.B bantime_increment_jitter, bantime_increment_decay
+Accepted and ignored. The fixed strike system gives detection bans of one hour,
+one day and seven days, followed by a standing ban when standing has room.
+The daemon reports each ignored setting at start and during configuration checks.
 .SH DURATION SYNTAX
-.BR bantime ,
-.BR findtime ,
-.BR bantime_increment_max_bantime ,
-.BR bantime_increment_jitter ,
-.B bantime_increment_decay
-and
-.B ignoretime
-accept integer seconds or quoted duration strings, in defaults and jail overrides. The
-duration part of a
-.B banip
-or
-.B ignoreip
-entry uses the same terms inside the entry's string, written as one word such as
-.BR 1h30m ;
-a third word makes the entry invalid.
-Each term is a nonnegative decimal integer immediately followed by
-.BR s , m , mm , min , h , d , w , mo " or " y .
-The units m, mm and min all mean minutes; mo means 2,629,800 seconds and y means
-31,557,600 seconds. Months and years are fixed intervals, not calendar arithmetic.
-.PP
-Terms may be concatenated or separated by whitespace, for example "1h30m" or
-"1h 30m". Fractional terms, signs, arithmetic expressions, unknown units and
-overflow are rejected. A bare value such as 24h is not valid TOML.
-Converted values retain the existing field limits and zero rules; "0s" is
-valid for jitter but not finite bantime, findtime or the escalation cap.
-0 disables
-.B bantime_increment_decay
-and makes
-.B ignoretime
-permanent. An entry's duration must be finite, at least 1s and at most
-3162240000 seconds.
-Only bantime accepts "permanent". CLI duration and timeout arguments retain
-their existing integer syntax, except
-.B fail2zig ignore add \-\-for
-which takes this syntax.
-.
+Use seconds or quoted durations for findtime and ignoretime.
+Use s, m, h, d, w, mo and y for seconds, minutes, hours, days, weeks, months
+and years. Months are 30 days and years are 365 days.
+Use a positive findtime. Zero ignoretime makes exclusions permanent.
+Timed banip entries run for at most seven days.
 .SH TIMED ENTRIES
 A
 .B banip
@@ -875,9 +763,7 @@ Optional integer seconds or quoted duration. Overrides
 for this jail.
 .TP
 .B bantime
-Optional integer seconds, quoted duration or "permanent". Overrides
-.B defaults.bantime
-for this jail.
+Accepted and ignored in every jail.
 .TP
 .B banaction
 Deprecated optional compatibility string. Overrides
@@ -973,16 +859,12 @@ prints
 .BI on_truncation= value
 on the summary line of each file jail.
 .TP
-.B bantime_increment_enabled , bantime_increment_multiplier , bantime_increment_factor , bantime_increment_formula , bantime_increment_scope , bantime_increment_max_bantime , bantime_increment_jitter , bantime_increment_decay
-Per-jail values take precedence over
-.B [defaults]
-values; jails without an explicit setting inherit from defaults.
-.B bantime_increment_multiplier
-and
-.B bantime_increment_factor
-accept either integer or fractional values (e.g.
-.B factor = 1.5
-for a softer escalation curve).
+.B bantime_increment_enabled, bantime_increment_multiplier, bantime_increment_factor
+.TQ
+.B bantime_increment_formula, bantime_increment_scope, bantime_increment_max_bantime
+.TQ
+.B bantime_increment_jitter, bantime_increment_decay
+Accepted and ignored in every jail.
 .
 .SH EXAMPLES
 .SS Minimal configuration
@@ -991,7 +873,6 @@ for a softer escalation curve).
 memory_ceiling_mb = 64
 
 [defaults]
-bantime   = 600
 findtime  = 600
 maxretry  = 5
 enforce  = true
@@ -1004,29 +885,6 @@ source  = "journald"
 journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 .fi
 .PP
-.SS SSH with exponential escalation
-.nf
-[defaults]
-bantime                       = 600
-findtime                      = 600
-maxretry                      = 5
-enforce                        = true
-ignoreip                      = ["127.0.0.1/8", "::1"]
-bantime_increment_enabled     = true
-bantime_increment_formula     = "exponential"
-bantime_increment_multiplier  = 1
-bantime_increment_factor      = 2
-bantime_increment_max_bantime = 1209600
-
-[jails.sshd]
-enabled  = true
-filter   = "sshd"
-source   = "journald"
-journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
-maxretry = 3
-bantime  = 3600
-.fi
-.
 .SS Configuration bans and timed exclusions
 .nf
 [defaults]
@@ -1130,9 +988,8 @@ jail key was added in fail2zig 0.4.7.
 The
 .BR banip ,
 .BR ignoreself ,
-.B ignoretime
 and
-.B bantime_increment_decay
+.B ignoretime
 keys, timed
 .B banip
 and

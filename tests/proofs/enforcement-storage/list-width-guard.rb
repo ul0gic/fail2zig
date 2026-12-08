@@ -63,10 +63,13 @@ Proof.run "CTL-132" do
     path = write.call("eleven.txt", wide)
     table = load_file.call(path)
     named = wide.first(8).each_with_index.all? { |entry, i| table.output.include?("line #{i + 1}: #{entry}") }
-    json = list_cli(daemon, "--output", "json", "blocklist", "load", path, "--name", "wide", "--dry-run", seconds: 60)
-    document = JSON.parse(json.output)
+    json_stdout, _json_stderr, json_status = Open3.capture3(
+      "timeout", "60", "ip", "netns", "exec", daemon.fetch(:unit_prefix), executable,
+      "--socket", fixture_socket(daemon), "--output", "json", "blocklist", "load", path, "--name", "wide", "--dry-run"
+    )
+    document = JSON.parse(json_stdout)
     hits = document.dig("width", "hits") || []
-    [table.status.exitstatus == 1 && named && !table.output.include?(wide[8]) && table.output.include?("and 3 more entries") && json.status.exitstatus == 1 &&
+    [table.status.exitstatus == 1 && named && !table.output.include?(wide[8]) && table.output.include?("and 3 more entries") && json_status.exitstatus == 1 &&
        hits.size == 8 && hits.first.values_at("entry", "line") == [wide.first, 1] && document.dig("width", "total") == 11,
      "table exit #{table.status.exitstatus}, eight named=#{named}, '3 more'=#{table.output.include?('and 3 more entries')}; document hits #{hits.size} of #{document.dig('width', 'total').inspect}"]
   end
@@ -112,9 +115,12 @@ Proof.run "CTL-132" do
     chunk = chunk_request(daemon, id, 0, ["203.0.113.50", "10.0.0.0/8"])
     commit = load_commit(daemon, id, 2)
     row = list_row(daemon, "wide")
+    after = [members.call, snapshot.call, ranges.call]
+    matches = before.zip(after).map { |expected, observed| expected == observed }
     [stated.call(chunk, "too_wide") && chunk.text.include?("10.0.0.0/8") && chunk.text.include?("/12") && chunk.body.values_at("chunk", "index") == [0, 1] && commit.code == 404 && commit.refusal == "no_load" &&
-       row.dig("load", "state") == "failed" && row.dig("load", "refusal") == "too_wide" && [members.call, snapshot.call, ranges.call] == before,
-     "chunk #{chunk.code} #{chunk.refusal.inspect}: #{chunk.body.is_a?(Hash) ? Array(chunk.body['reasons']).first : chunk.body}; commit after it #{commit.code} #{commit.refusal.inspect}; edition kept"]
+       row.dig("load", "state") == "failed" && row.dig("load", "refusal") == "too_wide" && after == before,
+     "chunk #{chunk.code} #{chunk.refusal.inspect}, position=#{chunk.body.values_at('chunk', 'index').inspect}; commit #{commit.code} #{commit.refusal.inspect}; " \
+     "load=#{row.dig('load', 'state').inspect}/#{row.dig('load', 'refusal').inspect}; membership, edition and ranges unchanged=#{matches.inspect}"]
   end
 
   {

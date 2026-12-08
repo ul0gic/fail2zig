@@ -89,7 +89,7 @@ file**. Deleting it discards every ban, every read position and the history.
 | --- | --- | --- |
 | `RetryGenerationMismatch` | A jail's source, filter profile or policy differs from what the state was saved with. The daemon also logs `source/profile or policy differs from saved state`. | Restore the previous source configuration and SSH executable layout, then restart. |
 | `SourceGenerationMismatch` | A saved source belongs to a different jail or source definition than the configured one. | Restore the source configuration the state was written with. |
-| `UnsupportedSchema` | The state was written by a newer release than this executable. | Run the release that wrote it, or [roll back](upgrading.md#roll-back) with the backup the upgrade kept. |
+| `UnsupportedSchema` | This executable cannot open the database schema. | For schema below 29, reach 0.4.14 first. For newer state, run a compatible release or [roll back](upgrading.md#roll-back) with the matching backup. |
 | `NativeStateMigrationRequired` | The state file is in a retired binary format that no supported release writes. | There is no converter; start from a fresh state. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
 | `CorruptDatabase` | The file is not empty and is not an SQLite database. | Check `state_file` points at the right file. Restore from a backup. |
 | `ForeignDatabase` | The file is an SQLite database that fail2zig did not create. | Check `state_file` points at the right file. |

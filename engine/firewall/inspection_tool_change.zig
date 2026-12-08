@@ -38,9 +38,9 @@ fn tokenAddress(token: Token) shared.IpAddress {
 
 pub fn Methods(comptime Inspector: type) type {
     return struct {
-        const restore_line_bytes: usize = 128;
+        pub const restore_line_bytes: usize = 128;
         // Why: iptables-nft sends one netlink batch per COMMIT; on 1.8.11 a 768-rule COMMIT failed with "Message too long" and 512 passed.
-        const iptables_rules_per_commit: usize = 256;
+        pub const iptables_rules_per_commit: usize = 256;
         pub fn installIpset(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, elapsed: *shared.clock.Timer, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
@@ -96,6 +96,7 @@ pub fn Methods(comptime Inspector: type) type {
                 try self.afterMutation(1);
                 return;
             }
+            if (token.legacy_full_prefix) return self.mutateFixedScoped(token, name, timer, progress);
             const scoped_address = legacyAddress(token.scope) catch return self.mutateFixedScoped(token, name, timer, progress);
             var address_buf: [64]u8 = undefined;
             const address = std.fmt.bufPrint(&address_buf, "{f}", .{scoped_address}) catch return error.UnsupportedScope;
@@ -125,7 +126,7 @@ pub fn Methods(comptime Inspector: type) type {
             const v6 = !token.scope.ipv4();
             const binary = if (v6) self.ip6tables_path else self.iptables_path;
             const installed = try self.listFixedScoped(token, name, binary, v6, timer);
-            var metadata = ScopedRuleMetadata{ .effect_id = token.effect_id, .deadline_us = null, .scope = token.scope };
+            var metadata = ScopedRuleMetadata{ .effect_id = token.effect_id, .deadline_us = null, .scope = token.scope, .legacy_full_prefix = token.legacy_full_prefix };
             var mutations: usize = 0;
             if (token.operation == .ensure_present) {
                 metadata.deadline_us = leaseDeadline(token.operation.ensure_present);

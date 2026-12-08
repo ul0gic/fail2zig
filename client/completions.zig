@@ -28,7 +28,7 @@ const bash_script =
     \\    local cur prev words cword
     \\    _init_completion || return
     \\
-    \\    local subcommands="status stats ban unban promote release lookup standing blocklist list jails reload version config history activity export firewall jail ignore repair-source support-bundle rule-test migrate completions help"
+    \\    local subcommands="status stats ban unban promote release lookup standing blocklist list jails reload version config history activity export firewall jail ignore repair-source support-bundle upgrade-check rule-test migrate completions help"
     \\    local global_flags="--socket --output --no-color --timeout --help --version"
     \\
     \\    # Flag-value completion for the previous word.
@@ -210,6 +210,7 @@ const zsh_script =
     \\        'ignore:Manage per-jail exclusions (add, remove, list)'
     \\        'repair-source:Acknowledge a truncated or replaced file source (daemon stopped)'
     \\        'support-bundle:Write a redacted diagnostic bundle for a bug report'
+    \\        'upgrade-check:Preview the upgrade of the configured state file'
     \\        'rule-test:Evaluate a log, one line or the journal against a rule (offline)'
     \\        'migrate:Inspect, plan and carry out a fail2ban migration (offline)'
     \\        'completions:Generate shell completion script'
@@ -457,6 +458,7 @@ const fish_script =
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'ignore'       -d 'Manage per-jail exclusions (add, remove, list)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'repair-source' -d 'Acknowledge a truncated or replaced file source (daemon stopped)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'support-bundle' -d 'Write a redacted diagnostic bundle for a bug report'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'upgrade-check' -d 'Preview the upgrade of the configured state file'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'rule-test'    -d 'Evaluate a log, one line or the journal against a rule (offline)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'migrate'      -d 'Inspect, plan and carry out a fail2ban migration (offline)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'completions'  -d 'Generate completion script'

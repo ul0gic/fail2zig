@@ -25,8 +25,10 @@ Proof.run "CTL-009" do
   live = "192.0.2.9"
   young = "192.0.2.10"
   clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  clock_rate = 10
   started = clock.call
-  require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start on the past-retention records")
+  require_success(daemon.fetch(:launch).call(daemon.fetch(:unit), binary: diag_executable, environment: ["F2Z_DIAG_CLOCK_RATE=#{clock_rate}"]),
+                  "start on the past-retention records")
   orphans = "SELECT count(*) FROM cause_detail WHERE id NOT IN (SELECT id FROM record) AND id NOT IN (SELECT id FROM placement);"
   young_id = nil
 
@@ -50,8 +52,8 @@ Proof.run "CTL-009" do
   end
 
   holds "refused: a record inside the retention, its matched text or a live ban is reclaimed" do
-    # Why: The pass runs at start and every 60 s, so waiting past one interval lets a pass see the young record.
-    sleep 65
+    # Why: The 60 s retention interval must elapse after the young record closes.
+    sleep 65.0 / clock_rate
     kept = sql.call("SELECT count(*) FROM record WHERE id=#{young_id.to_i};")
     text = sql.call("SELECT count(*) FROM cause_detail WHERE id=#{young_id.to_i};")
     listed = firewall_owners_match?(daemon, [live])

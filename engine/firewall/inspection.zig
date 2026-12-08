@@ -113,6 +113,8 @@ pub const Installation = struct {
 };
 
 pub const max_inventory_entries: usize = 2 * ban_limits.active_cap;
+pub const upgrade_inventory_entries: usize = ban_limits.upgrade_source_cap;
+pub const upgrade_limits: Limits = .{ .max_entries = upgrade_inventory_entries, .max_messages = 2 * upgrade_inventory_entries };
 const max_inventory_bytes: usize = 64 * 1024 * 1024;
 const max_dump_attempts: usize = 3;
 pub const Limits = struct {
@@ -121,8 +123,8 @@ pub const Limits = struct {
     max_messages: usize = max_inventory_entries,
     timeout_ms: u64 = 5000,
     pub fn validate(self: Limits) Error!void {
-        if (self.max_entries == 0 or self.max_entries > max_inventory_entries or self.max_bytes == 0 or
-            self.max_bytes > max_inventory_bytes or self.max_messages == 0 or self.max_messages > max_inventory_entries or
+        if (self.max_entries == 0 or self.max_entries > upgrade_limits.max_entries or self.max_bytes == 0 or
+            self.max_bytes > max_inventory_bytes or self.max_messages == 0 or self.max_messages > upgrade_limits.max_messages or
             self.timeout_ms == 0 or self.timeout_ms > 5000) return error.LimitExceeded;
     }
 };
@@ -150,6 +152,7 @@ pub const ScopedRuleMetadata = struct {
     effect_id: [32]u8,
     deadline_us: ?i64,
     scope: Scope,
+    legacy_full_prefix: bool = false,
 
     pub fn encode(self: ScopedRuleMetadata) Error![scoped_rule_metadata_bytes]u8 {
         if (!self.scope.valid() or mem.allEqual(u8, &self.effect_id, 0)) return error.UnsupportedScope;
@@ -163,17 +166,19 @@ pub const ScopedRuleMetadata = struct {
         bytes[7] = 1;
         @memcpy(bytes[8..40], &self.effect_id);
         if (self.deadline_us) |deadline| mem.writeInt(i64, bytes[40..48], deadline, .little);
-        @memcpy(bytes[48..140], &rule_scope.encode(self.scope));
+        @memcpy(bytes[48..140], &if (self.legacy_full_prefix) rule_scope.legacyFullPrefix(self.scope) else rule_scope.encode(self.scope));
         return bytes;
     }
 
     pub fn decode(bytes: []const u8) Error!ScopedRuleMetadata {
         if (bytes.len != scoped_rule_metadata_bytes or !mem.eql(u8, bytes[0..4], "F2ZS") or bytes[4] != 1 or bytes[5] > 1)
             return error.UnknownState;
+        const scope = rule_scope.decode(bytes[48..140]) catch return error.UnknownState;
         const value = ScopedRuleMetadata{
             .effect_id = bytes[8..40].*,
             .deadline_us = if (bytes[5] == 1) mem.readInt(i64, bytes[40..48], .little) else null,
-            .scope = rule_scope.decode(bytes[48..140]) catch return error.UnknownState,
+            .scope = scope,
+            .legacy_full_prefix = !scope.range() and mem.eql(u8, bytes[48..140], &rule_scope.legacyFullPrefix(scope)),
         };
         const canonical_bytes = value.encode() catch return error.UnknownState;
         // Why: The scope bytes were checked by their own decoder, which reads a full-prefix network as the host it covers.
@@ -349,6 +354,7 @@ pub const DispatchToken = struct {
     aggregate_revision: u64,
     scope: Scope,
     operation: EffectOperation,
+    legacy_full_prefix: bool = false,
 };
 pub const EffectResult = union(enum) {
     verified: struct { snapshot: Snapshot, changed: bool, observed_start_wall_us: i64, observed_wall_us: i64 },
@@ -661,6 +667,7 @@ pub const Inspector = struct {
             try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
             try validateRealizedScope(token.scope);
             if (token.operation != .ensure_absent) return error.UnsupportedScope;
+            if (token.legacy_full_prefix and token.scope.range()) return error.UnsupportedScope;
             _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), clock.wall_us);
         }
         if (!mem.eql(u8, &baseline.installation.id, &self.installation.id) or baseline.installation.transport != transport or baseline.state != .owned) return error.InvalidInstallation;
@@ -804,6 +811,7 @@ pub const Inspector = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_between_reads) |hook| hook(self);
         }
+        if (self.limits.max_entries == upgrade_inventory_entries) self.work_messages = 0;
         var second = try self.readOnce(&timer);
         errdefer second.snapshot.deinit();
         if (!mem.eql(u8, &first.structure, &second.structure)) return error.Changed;

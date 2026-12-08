@@ -6,6 +6,22 @@
 require_relative "../proof"
 
 Proof.run "CTL-121" do
+  holds "accepted: ipset standing sets use the fixed maximum with a ceiling of one" do
+    fixture = firewall_fixture("ipset", name: "ceiling-ipset")
+    config = fixture.fetch(:config)
+    File.write(config, File.read(config).sub("[global]\n", "[global]\nstanding_ceiling = 1\n"))
+    require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start the ipset ceiling fixture")
+    names = standing_names(fixture).values
+    headers = firewall_kernel(fixture, "ipset", "save").lines.map(&:split).select do |verb, name|
+      verb == "create" && names.include?(name)
+    end
+    limits = headers.to_h { |fields| [fields[1], fields.drop(3).each_slice(2).to_h.fetch("maxelem", nil)] }
+    ceiling = firewall_status(fixture).fetch("standing").fetch("ceiling")
+    stopped_fixture fixture
+    [ceiling == 1 && headers.size == names.size && limits == names.to_h { |name| [name, "16777216"] },
+     "ceiling=#{ceiling}; standing set maxelem=#{limits.inspect}"]
+  end
+
   daemon = firewall_fixture("nftables", name: "ceiling")
   config = daemon.fetch(:config)
   dir = File.dirname(config)
@@ -42,7 +58,7 @@ Proof.run "CTL-121" do
     log = log_of.call(round)
     firewall_failures log, addresses
     wait_until(15, "jail r#{round} to read #{addresses.join(', ')}") do
-      firewall_status(daemon).fetch("sources").any? { |row| row.fetch("jail") == "r#{round}" && row.fetch("committed_offset") == File.size(log) }
+      fixture_file_committed?(state, "r#{round}", log)
     end
   end
   strike = lambda do |round, addresses|

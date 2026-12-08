@@ -46,7 +46,7 @@ Proof.run "CTL-099" do
     CREATE TABLE bans(jail TEXT NOT NULL, ip TEXT, timeofban INTEGER NOT NULL, bantime INTEGER NOT NULL, bancount INTEGER NOT NULL default 1, data JSON);
     CREATE TABLE bips(ip TEXT NOT NULL, jail TEXT NOT NULL, timeofban INTEGER NOT NULL, bantime INTEGER NOT NULL, bancount INTEGER NOT NULL default 1, data JSON, PRIMARY KEY(ip, jail));
     INSERT INTO bans VALUES('sshd', '#{attacker}', strftime('%s','now') - 60, 3600, 1, '{"failures": 5}');
-    INSERT INTO bans VALUES('sshd', '#{ignored}', strftime('%s','now') - 60, 3600, 1, '{"failures": 5}');
+    INSERT INTO bans VALUES('sshd', '#{ignored}', strftime('%s','now') - 60, -1, 1, '{"failures": 5}');
     INSERT INTO bans VALUES('sshd', '#{host_address}', strftime('%s','now') - 60, 3600, 1, '{"failures": 5}');
     INSERT INTO bips SELECT ip, jail, timeofban, bantime, bancount, data FROM bans;
   SQL

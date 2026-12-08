@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const consumers = @import("../detect/consumer.zig");
+const retry = @import("../detect/retry.zig");
 const store = @import("store.zig");
 const Error = @import("store.zig").Error;
 const Stmt = @import("store.zig").Stmt;
@@ -492,9 +493,10 @@ pub fn Methods(comptime Store: type) type {
             return stream.buffered();
         }
 
-        pub fn rekeySavedGenerations(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, cursors: CursorRekey) Error!RekeyReport {
+        pub fn rekeySavedGenerations(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, cursors: CursorRekey, replacement: ?retry.Policy) Error!RekeyReport {
             var report = RekeyReport{ .retry_rows = 0, .pending_receipts = 0, .manifests = 0, .cursors = 0 };
-            if (std.mem.eql(u8, &legacy, &planned)) return report;
+            const same_generation = std.mem.eql(u8, &legacy, &planned);
+            if (same_generation and replacement == null) return report;
             if (jail.len == 0 or jail.len > 64 or std.mem.indexOfScalar(u8, jail, 0) != null) return error.InvalidRecord;
             try self.beginAdmissionWrite();
             errdefer self.rollback();
@@ -541,13 +543,27 @@ pub fn Methods(comptime Store: type) type {
                 }
             };
             if (!bound) {
+                if (replacement != null) return error.RetryGenerationMismatch;
                 try self.commitTransaction();
                 return report;
             }
             try self.exec("PRAGMA defer_foreign_keys=ON;");
-            for ([_][:0]const u8{
-                "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-            }) |sql| report.retry_rows = std.math.add(u32, report.retry_rows, try rekeyRows(self, sql, jail, legacy, planned)) catch return error.StorageLimit;
+            if (replacement) |policy| {
+                const encoded = try policy.encode();
+                var row = try self.statement("UPDATE retry_policies SET generation=?3,policy=?4 WHERE jail=?1 AND generation=?2;");
+                defer row.deinit();
+                try row.text(1, jail);
+                try row.blob(2, &legacy);
+                try row.blob(3, &planned);
+                try row.blob(4, &encoded);
+                try row.done();
+                if (self.api.changes(self.db) != 1) return error.RetryGenerationMismatch;
+                report.retry_rows = 1;
+            } else report.retry_rows = try rekeyRows(self, "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;", jail, legacy, planned);
+            if (same_generation) {
+                try self.commitEffectTransaction(false);
+                return report;
+            }
             try self.rekeyGenerationTablesTx(jail, legacy, planned, &report);
             switch (cursors) {
                 .none => {},

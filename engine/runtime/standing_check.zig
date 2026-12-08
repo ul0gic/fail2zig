@@ -248,9 +248,11 @@ pub fn Methods(comptime Manager: type) type {
         }
 
         // Does:  Records a finished fill or build: the set confirmed now with the entries it emitted, and the journal line.
-        pub fn finishWork(self: *Manager, index: usize, now_us: i64) void {
+        pub fn finishWork(self: *Manager, index: usize, now_us: i64) !void {
             const family = &self.standing_state.families[index];
             const work = family.work orelse return;
+            // Why: SQLite's shrink_memory pragma releases pages warmed by a multi-batch scan after its last commit.
+            if (work.emitted > self.standing_scopes.len) try self.store.exec("PRAGMA shrink_memory;");
             family.confirmed = true;
             family.confirmed_us = now_us;
             family.loaded_us = now_us;

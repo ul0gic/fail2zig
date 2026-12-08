@@ -602,8 +602,11 @@ fn decodeRecord(row: *store.Stmt) Error!Record {
     if (placed_us < 0) return error.InvalidEffect;
     const end = try decodeEnum(placement.EndReason, try row.signed(16));
     const raw_strike = try row.signed(4);
-    // Why: A log-only record keeps no strike, so its stored 0 is valid only beside that end.
-    const strike: u8 = if (end == .log_only) (if (raw_strike == 0) 0 else return error.InvalidEffect) else try decodeStrike(raw_strike, origin);
+    // Why: Log-only decisions and historical records from before the upgrade contribute no strike.
+    const strike: u8 = if (end == .before_upgrade and raw_strike == 0) 0 else if (end == .log_only)
+        (if (raw_strike == 0) 0 else return error.InvalidEffect)
+    else
+        try decodeStrike(raw_strike, origin);
     const kind, const name = try decodePlacer(row, record_placer);
     return .{
         .id = try row.signed(1),

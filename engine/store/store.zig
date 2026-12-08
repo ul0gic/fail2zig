@@ -83,6 +83,7 @@ pub const Error = retry.Error || consumers.Error || effects.Error || action_cont
     UnsafePermissions,
     ForeignDatabase,
     UnsupportedSchema,
+    UnsupportedSource,
     DatabaseFailure,
     Busy,
     StorageFull,
@@ -886,12 +887,13 @@ pub const Store = struct {
     pub const finishCustomRebind = CustomRebindMethods.finishCustomRebind;
 
     const OpenMethods = @import("open.zig").Methods(@This());
-    pub const open = OpenMethods.open;
     pub const openExisting = OpenMethods.openExisting;
+    pub const openExistingDetailed = OpenMethods.openExistingDetailed;
     pub const openRuntime = OpenMethods.openRuntime;
     pub const openRuntimeDetailed = OpenMethods.openRuntimeDetailed;
     pub const openReadOnly = OpenMethods.openReadOnly;
     pub const openReadOnlyDetailed = OpenMethods.openReadOnlyDetailed;
+    pub const countUpgradeClasses = @import("upgrade30_count.zig").countUpgradeClasses;
     pub const InstallationSnapshot = OpenMethods.InstallationSnapshot;
     pub const installationSnapshotDetailed = OpenMethods.installationSnapshotDetailed;
 

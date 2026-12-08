@@ -182,6 +182,7 @@ pub const Manager = struct {
     wake_interval_ns: u64 = 100 * std.time.ns_per_ms,
     status: Health = .{},
     admitted: bool = false,
+    upgrade_carry: bool = false,
     repair_epoch: u64 = 1,
     stop_cursor: usize = 0,
     stop_retries: u8 = 0,

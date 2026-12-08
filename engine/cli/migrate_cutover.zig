@@ -79,7 +79,12 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: *std.I
         stderr.print("migrate cutover: staging dir {s}: {s}\n", .{ options.staging_dir, @errorName(err) }) catch {};
         return .usage;
     };
-    var store = durable.Store.open(allocator, options.state_file) catch |err| {
+    var open_diagnostic: durable.OpenDiagnostic = .{};
+    var store = durable.Store.openExistingDetailed(allocator, options.state_file, &open_diagnostic) catch |err| {
+        if (open_diagnostic.stage == .file_stat and open_diagnostic.posix_cause == .file_not_found) {
+            stderr.writeAll("migrate cutover: the destination state has not been initialised by the daemon; start fail2zig once, stop it, then rerun\n") catch {};
+            return .rejected;
+        }
         stderr.print("migrate cutover: state {s}: {s}\n", .{ options.state_file, @errorName(err) }) catch {};
         return .usage;
     };
@@ -611,7 +616,7 @@ pub fn runRollback(allocator: std.mem.Allocator, options: Options, stdout: *std.
         stderr.print("migrate rollback: staging dir {s}: {s}\n", .{ options.staging_dir, @errorName(err) }) catch {};
         return .usage;
     };
-    var store = durable.Store.open(allocator, options.state_file) catch |err| {
+    var store = durable.Store.openExisting(allocator, options.state_file) catch |err| {
         stderr.print("migrate rollback: state {s}: {s}\n", .{ options.state_file, @errorName(err) }) catch {};
         return .usage;
     };

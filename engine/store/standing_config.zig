@@ -124,10 +124,10 @@ pub fn Methods(comptime Store: type) type {
         }
 
         // Does:  Retires up to max_rows of a removed or disabled jail's config standing placements with the given end; returns how many.
-        // Holds: Runs inside the caller's write transaction; fewer than max_rows retired means the jail holds no config standing placement.
+        // Holds: Runs in the caller's transaction and leaves config standing claims of an already retired placer.
         pub fn retireJailConfigStandingTx(self: *Store, jail: []const u8, reason: placement.EndReason, max_rows: u8, now_us: i64) Error!u32 {
             const placer = placer: {
-                var row = try self.statement("SELECT id FROM placer WHERE kind=1 AND name=?1;");
+                var row = try self.statement("SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_us IS NULL;");
                 defer row.deinit();
                 try row.text(1, jail);
                 if (!try row.row()) return 0;

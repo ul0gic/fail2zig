@@ -9,7 +9,7 @@ last_verified: 2026-11-15
 
 ## Two supported matching paths
 
-The 16 built-in filters, including internal recidive, compile to specialized matchers in the executable.
+Built-in filters compile to specialized matchers in the executable.
 Custom jails can load bounded native JSON rules through `rule_files`. Neither path
 runs arbitrary fail2ban regexes, Python extensions or shell action strings.
 

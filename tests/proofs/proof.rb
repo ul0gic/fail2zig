@@ -814,6 +814,17 @@ class Proof
     require_success(command("sqlite3", "-batch", "-bail", *flags, state, statement), "read or prepare scratch SQLite state")
   end
 
+  def fixture_file_committed?(state, jail, path)
+    name = jail.gsub("'", "''")
+    file = path.gsub("'", "''")
+    # Why: The status source view reports continuity and rejection evidence, so ordinary input is observed in its committed cursor.
+    offset = fixture_sql(state, <<~SQL).strip
+      SELECT json_extract(CAST(cursor AS TEXT), '$.offset')
+      FROM source_cursors WHERE jail='#{name}' AND path='#{file}';
+    SQL
+    offset == File.size(path).to_s
+  end
+
   # Does:  Changes a stopped daemon's scratch state as the service account, so any file SQLite creates beside it stays the daemon's.
   def fixture_write(state, statement)
     require_success(command("sqlite3", "-batch", "-bail", state, statement, as: "fail2zig"), "change stopped scratch SQLite state")
@@ -879,7 +890,7 @@ class Proof
     SQL
   end
 
-  def migration_run_fixture(backend: "nftables", name: backend, log_only: false)
+  def migration_run_fixture(backend: "nftables", name: backend, log_only: false, permanent: false, permanent_count: nil, legacy_stage: false)
     daemon = firewall_fixture(backend, name: name)
     directory = name == "nftables" ? "migration" : "migration-#{name}"
     paths = scratch_dir directory, owner: "fail2zig", mode: 0o700
@@ -892,11 +903,14 @@ class Proof
     protected_peer = "192.0.2.180"
     migration_source_database(source, "live")
     now = Time.now.to_i
+    permanent_count = permanent_count || (permanent ? 1 : 0)
+    peer_term = permanent_count >= 1 ? -1 : 600
+    protected_term = permanent_count >= 2 ? -1 : 600
     fixture_sql(source, <<~SQL, readonly: false)
-      INSERT INTO bans VALUES('live','#{peer}',#{now},600,1,'{}');
-      INSERT INTO bans VALUES('live','#{protected_peer}',#{now},600,1,'{}');
-      INSERT INTO bips VALUES('#{peer}','live',#{now},600,1,'{}');
-      INSERT INTO bips VALUES('#{protected_peer}','live',#{now},600,1,'{}');
+      INSERT INTO bans VALUES('live','#{peer}',#{now},#{peer_term},1,'{}');
+      INSERT INTO bans VALUES('live','#{protected_peer}',#{now},#{protected_term},1,'{}');
+      INSERT INTO bips VALUES('#{peer}','live',#{now},#{peer_term},1,'{}');
+      INSERT INTO bips VALUES('#{protected_peer}','live',#{now},#{protected_term},1,'{}');
     SQL
     FileUtils.chown "fail2zig", "fail2zig", source
     File.write "#{paths}/jail.conf", <<~INI
@@ -908,7 +922,10 @@ class Proof
       banaction = #{backend}-multiport
     INI
     migrate = ->(*args) { fail2zig "migrate", *args, as: "fail2zig" }
-    require_success(migrate.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
+    old_binary = ENV.fetch("FAIL2ZIG_OLD_BIN") if legacy_stage
+    old_migrate = ->(*args) { command old_binary, "migrate", *args, as: "fail2zig" } if legacy_stage
+    prepare_migration = legacy_stage ? old_migrate : migrate
+    require_success(prepare_migration.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
                                  "--runtime-socket", runtime, "--out", plan, "--continuity", "reset-replay",
                                  "--replay-window", "60"), "plan fixture cutover")
     invoke = lambda do |verb, *args|
@@ -920,19 +937,34 @@ class Proof
       File.write config, File.read(config).sub("[defaults]\n", "[defaults]\nenforce = false\n")
     end
     initialized = "#{daemon.fetch(:unit_prefix)}-init.service"
-    require_success(daemon.fetch(:launch).call(initialized), "initialize destination native state")
+    if legacy_stage
+      require_success(daemon.fetch(:launch).call(initialized, daemon.fetch(:config), binary: old_binary), "initialize schema-29 destination with 0.4.14")
+    else
+      require_success(daemon.fetch(:launch).call(initialized), "initialize destination native state")
+    end
     stopped_fixture daemon, initialized
+    staged_run_id = nil
+    if legacy_stage
+      staged = old_migrate.call("cutover", "--plan", plan, "--state-file", destination, "--staging-dir", paths,
+                                "--backend", backend, "--socket", socket)
+      line = staged.output.lines.find { |entry| entry.start_with?("{") }
+      raise "0.4.14 cutover did not stage fixture run: exit=#{staged.status.exitstatus}; #{staged.output.lines.first(3).join}" unless staged.status.exitstatus == 3 && line
+      report = JSON.parse(line)
+      raise "0.4.14 cutover report was not staged: #{report.inspect}" unless report.fetch("state") == "staged"
+      staged_run_id = report.fetch("run_id")
+    end
     { daemon: daemon, invoke: invoke, peer: peer, protected_peer: protected_peer, socket: socket, runtime: runtime, source: source,
-      paths: paths, plan: plan, destination: destination, migrate: migrate }
+      paths: paths, plan: plan, destination: destination, migrate: migrate, staged_run_id: staged_run_id }
   end
 
-  def local_installer_dry_run(configs, target)
+  def local_installer(configs, target, dry_run: true)
     install = File.expand_path("../../scripts/install.sh", __dir__)
     payload = scratch_dir "installer-binary"
     FileUtils.cp executable, "#{payload}/fail2zig", preserve: true
+    mode = dry_run ? ["--dry-run"] : []
     lambda do
       command "env", "FAIL2ZIG_PREFIX=#{target}/prefix", "FAIL2ZIG_SYSTEMD_DIR=#{target}/units",
-              "FAIL2ZIG_CONFIG_DIR=#{configs}", "bash", install, "--dry-run", "--local-bin", payload, seconds: 30
+              "FAIL2ZIG_CONFIG_DIR=#{configs}", "bash", install, *mode, "--local-bin", payload, seconds: 30
     end
   end
 

@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(9 * 1024 * 1024 + 1));
     const parsed = try std.json.parseFromSlice(Request, a, bytes, .{});
     const request = parsed.value;
-    var store = try durable.Store.open(a, args[1]);
+    var store = try durable.Store.openExisting(a, args[1]);
     defer store.close();
     var proposal = Proposal{ .request = request };
     var owner = pipeline.Pipeline{ .store = &store, .jail = request.jail, .processor = .{ .context = &proposal, .prepare = Proposal.prepare, .prepare_restore = Proposal.restore } };

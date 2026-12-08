@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Creates an empty state file at the current schema or admits one already at it, then reads its ban counts.
-// Holds: A state at an earlier schema is refused before any write; a new one gets tables, seeds and version in one transaction.
+// Does:  Creates or admits a state file at the current schema, then initializes its ban counts.
+// Holds: A new state gets tables, seeds and version in one transaction, and unfinished upgrades defer runtime ban counts.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -21,19 +21,17 @@ pub fn Methods(comptime Store: type) type {
             if (options.maximum_pending == 0 or options.maximum_pending > Limits.pending_receipts) return error.ReceiptLimit;
             if (options.migration.state_path.len == 0 or options.migration.history_max_matches > 1024) return error.InvalidRecord;
             const schema = try self.integer("PRAGMA user_version;");
-            if (schema < 0 or schema > latest_schema) return error.UnsupportedSchema;
-            if (schema == 0) try createCurrentSchema(self, options.migration.history_max_matches);
-            // Why: This build has no upgrade from an earlier schema, so an earlier state is refused before any write.
-            if (schema != 0 and schema != latest_schema) {
-                std.log.err("native storage: refusing a schema {d} state: this development build cannot upgrade it", .{schema});
-                return error.UnsupportedSchema;
+            switch (schema) {
+                0 => try createCurrentSchema(self, options.migration.history_max_matches),
+                latest_schema => {},
+                else => return error.UnsupportedSchema,
             }
             try self.requireCurrentSchemaReady();
             if (try self.integer("SELECT count(*) FROM pending_receipts;") > options.maximum_pending) return error.ReceiptLimit;
             _ = try self.readReceiptClock();
             self.schema_version = latest_schema;
             self.receipt_limit = options.maximum_pending;
-            try self.readBanCounts();
+            if (try self.integer("SELECT EXISTS(SELECT 1 FROM upgrade_state WHERE phase=6);") == 0) try self.readBanCounts();
         }
 
         pub fn requireCurrentSchemaReady(self: *Store) Error!void {
@@ -66,7 +64,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         // Does:  Writes the seven standing_evidence rows, the marker row holding a fresh token: a non-zero random epoch at generation 0.
-        fn seedStandingEvidence(self: *Store) Error!void {
+        pub fn seedStandingEvidence(self: *Store) Error!void {
             var token: marker.Token = @splat(0);
             while (std.mem.allEqual(u8, token[0..8], 0)) shared.runtime.io().random(token[0..8]);
             var encoded: [18]u8 = undefined;

@@ -49,6 +49,7 @@ pub const Classification = struct {
     kind: Kind = .noop,
     log_level: ?config.LogLevel = null,
     retention_changed: bool = false,
+    standing_ceiling_changed: bool = false,
     policies: [64]PolicyChange = undefined,
     policy_count: u8 = 0,
     ignore_jails: [max_jails][]const u8 = undefined,
@@ -128,7 +129,10 @@ fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, ou
         out.live();
     }
     // Why: The ceiling is read where a standing entry is admitted, so a new value needs no work beyond the swap of the configuration.
-    if (a.standing_ceiling != b.standing_ceiling) out.live();
+    if (a.standing_ceiling != b.standing_ceiling) {
+        out.standing_ceiling_changed = true;
+        out.live();
+    }
 }
 
 fn valuesEqual(comptime T: type, a: T, b: T) bool {

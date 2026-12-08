@@ -27,6 +27,12 @@ pub fn encode(scope: ban_scope.Scope) [encoded_bytes]u8 {
     return bytes;
 }
 
+pub fn legacyFullPrefix(scope: ban_scope.Scope) [encoded_bytes]u8 {
+    var bytes = encode(scope);
+    bytes[2] = network_kind;
+    return bytes;
+}
+
 pub fn decode(bytes: []const u8) error{InvalidEncoding}!ban_scope.Scope {
     if (bytes.len != encoded_bytes) return error.InvalidEncoding;
     const v4 = switch (bytes[1]) {

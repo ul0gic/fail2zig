@@ -47,7 +47,7 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         // Does:  Reads one page of a set's key range after the cursor, keeping in-force scopes the last kept one does not cover.
         // Holds: The statement filters nothing, so every row it reads counts toward examine_rows whichever placement it belongs to.
-        pub fn standingWalkPage(self: *Store, set: SetKind, after: Key, last: ?Scope, out: []Scope) Error!Walk {
+        pub fn standingWalkPage(self: *Store, set: SetKind, after: Key, last: ?Scope, out: []Scope, include_pending: bool) Error!Walk {
             if (out.len == 0) return error.InvalidEffect;
             var walk = Walk{ .next = after };
             const end = [_]u8{@backingInt(set) + 1};
@@ -68,7 +68,7 @@ pub fn Methods(comptime Store: type) type {
                 @memcpy(walk.next.bytes[0..raw.len], raw);
                 walk.next.placement = try row.signed(1);
                 const state = try ban_records.decodeEnum(placement.State, try row.optionalSigned(2) orelse return error.InvalidEffect);
-                if (state != .standing_pending and state != .standing) continue;
+                if (state != .standing and !(include_pending and state == .standing_pending)) continue;
                 const scope = Scope.decode(raw) catch return error.InvalidEffect;
                 if (scope.set != set) return error.InvalidEffect;
                 if (held) |prior| if (covers(prior, scope)) continue;

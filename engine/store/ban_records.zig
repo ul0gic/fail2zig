@@ -288,7 +288,7 @@ pub fn Methods(comptime Store: type) type {
             self.noteScope(scope);
         }
 
-        fn writeMatch(self: *Store, id: i64, text: []const u8) Error!void {
+        pub fn writeMatch(self: *Store, id: i64, text: []const u8) Error!void {
             if (text.len == 0 or text.len > max_match_bytes) return error.InvalidEffect;
             var row = try self.statement("INSERT INTO cause_detail(id,match) VALUES(?1,?2);");
             defer row.deinit();
@@ -322,7 +322,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         // Why: SQLite gives an AUTOINCREMENT row an id above the sqlite_sequence entry, so an id drawn here is never reused (autoinc.html).
-        fn nextPlacementId(self: *Store) Error!i64 {
+        pub fn nextPlacementId(self: *Store) Error!i64 {
             {
                 var seed = try self.statement("INSERT INTO sqlite_sequence(name,seq) SELECT 'placement',0 WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='placement');");
                 defer seed.deinit();
@@ -661,7 +661,7 @@ pub fn Methods(comptime Store: type) type {
                 "FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND ";
             var row = try self.statement(switch (close) {
                 .due => columns ++ "p.state=1 AND p.deadline_us<=?2 ORDER BY p.id LIMIT 1;",
-                .retired => columns ++ "p.state=5 AND p.promoted_us IS NULL AND p.deadline_us IS NOT NULL ORDER BY p.id LIMIT 1;",
+                .retired => columns ++ "p.state=5 AND p.promoted_us IS NULL AND (p.deadline_us IS NOT NULL OR p.end_reason=12) ORDER BY p.id LIMIT 1;",
             });
             defer row.deinit();
             try row.blob(1, key);
@@ -673,7 +673,7 @@ pub fn Methods(comptime Store: type) type {
             const strike = try decodeStrike(try row.signed(3), origin);
             const flags = try decodeFlags(try row.signed(4), false);
             const placed_us = try row.signed(5);
-            const deadline_us = try row.signed(6);
+            const deadline_us = try row.optionalSigned(6);
             const cut_from_us = try row.optionalSigned(7);
             const confirmed_us = try row.optionalSigned(8);
             const uid = try row.optionalSigned(9);
@@ -681,14 +681,15 @@ pub fn Methods(comptime Store: type) type {
             const reason = try row.optionalSigned(11);
             try row.done();
             const end_us, const end_reason = switch (close) {
-                .due => .{ deadline_us, placement.EndReason.expired },
+                .due => .{ deadline_us orelse return error.InvalidEffect, placement.EndReason.expired },
                 .retired => .{
                     ended_us orelse return error.InvalidEffect,
                     try decodeEnum(placement.EndReason, reason orelse return error.InvalidEffect),
                 },
             };
-            if (placed_us < 0 or deadline_us <= placed_us or end_us < placed_us) return error.InvalidEffect;
-            if (cut_from_us) |cut| if (cut <= deadline_us) return error.InvalidEffect;
+            if (placed_us < 0 or end_us < placed_us) return error.InvalidEffect;
+            if (deadline_us) |deadline| if (deadline <= placed_us) return error.InvalidEffect;
+            if (cut_from_us) |cut| if (cut <= (deadline_us orelse return error.InvalidEffect)) return error.InvalidEffect;
             if (confirmed_us) |at| if (at < placed_us) return error.InvalidEffect;
             if (gone_us) |at| if (at < placed_us) return error.InvalidEffect;
             const seq = seq: {
@@ -704,7 +705,7 @@ pub fn Methods(comptime Store: type) type {
                 if (uid) |value| try record.int(7, value);
                 try record.int(8, placed_us);
                 if (confirmed_us) |at| try record.int(9, @divFloor(at - placed_us, 1_000));
-                try record.int(10, @divFloor(deadline_us - placed_us, us_per_s));
+                if (deadline_us) |deadline| try record.int(10, @divFloor(deadline - placed_us, us_per_s));
                 if (cut_from_us) |cut| try record.int(11, @divFloor(cut - placed_us, us_per_s));
                 try record.int(12, @divFloor(end_us - placed_us, us_per_s));
                 if (gone_us) |at| try record.int(13, @divFloor(at - placed_us, us_per_s));

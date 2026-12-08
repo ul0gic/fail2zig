@@ -30,8 +30,11 @@ pub const Policy = struct {
     escalation: Escalation = .{},
 
     pub fn validate(self: Policy) Error!void {
+        try self.validateWithSubjectLimit(max_pool_subjects);
+    }
+    fn validateWithSubjectLimit(self: Policy, maximum: u32) Error!void {
         if (self.maxretry == 0 or self.maxretry > max_attempts or self.window_us <= 0 or
-            self.max_subjects == 0 or self.max_subjects > max_pool_subjects)
+            self.max_subjects == 0 or self.max_subjects > maximum)
             return error.InvalidRetryPolicy;
         self.duration.validate() catch return error.InvalidRetryPolicy;
         self.escalation.validate() catch return error.InvalidRetryPolicy;
@@ -69,6 +72,9 @@ pub const Policy = struct {
         };
     }
     pub fn decode(bytes: []const u8) Error!Policy {
+        return decodeWithSubjectLimit(bytes, max_pool_subjects);
+    }
+    pub fn decodeWithSubjectLimit(bytes: []const u8, maximum: u32) Error!Policy {
         if (bytes.len != policy_bytes or !std.mem.eql(u8, bytes[0..4], "F2RP") or
             (bytes[4] != 1 and bytes[4] != 2) or bytes[5] > 1) return error.InvalidRetryPolicy;
         const raw_duration = std.mem.readInt(i64, bytes[16..24], .little);
@@ -88,7 +94,7 @@ pub const Policy = struct {
             .duration = duration,
             .max_subjects = std.mem.readInt(u32, bytes[24..28], .little),
         };
-        try result.validate();
+        try result.validateWithSubjectLimit(maximum);
         return result;
     }
     pub fn escalationBytes(self: Policy) Error![escalation_policy.encoded_bytes]u8 {

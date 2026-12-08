@@ -6,7 +6,6 @@
 const std = @import("std");
 const store_mod = @import("store.zig");
 const Error = store_mod.Error;
-pub const runtime_schema: i64 = 25;
 
 pub const Phase = enum(u8) {
     live_counter = 1,

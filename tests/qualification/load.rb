@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Runs 10 minutes of steady offenders, a recurring offender and a permanent ban on nftables, then a 5-minute drain, and judges it.
+# Does:  Measures steady offenders, a recurring offender and a permanent ban on nftables through a load and drain.
 # Holds: Every verdict comes from the kernel ruleset, the client's status, list, standing and lookup, and the daemon's memory and state.
 
 require_relative "../proofs/proof"
 
-LOAD_SECONDS = 600
-DRAIN_SECONDS = 300
+abort("usage: ruby load.rb [--feature]") unless ARGV.empty? || ARGV == ["--feature"]
+FEATURE = ARGV == ["--feature"]
+# Why: The short run spans three first-strike terms and drains for more than one while the second strike stays live.
+CLOCK_RATE, LOAD_SECONDS, DRAIN_SECONDS = FEATURE ? [240, 45, 25] : [30, 600, 300]
 RATE = 3
 HOT_EVERY = 2
 SAMPLE_EVERY = 2
-# Why: At 30 times the clock a first strike's hour lasts 120 s and a second strike's day outlasts the run, so HOT ends held at strike 2.
-CLOCK_RATE = 30
 # Why: These are the qualification budgets the load run has carried since it was written: 5 s p95, 150 MiB RSS and 272 MiB state.
 LATENCY_P95 = 5.0
 RSS_KIB = 150 * 1024
@@ -19,7 +19,7 @@ STATE_BYTES = 272 * 1024 * 1024
 HOT = "198.18.250.1"
 PERMANENT = "198.19.9.9"
 
-Proof.run "load qualification" do
+Proof.run(FEATURE ? "feature load" : "load qualification") do
   fixture = firewall_fixture("nftables", name: "load")
   config = fixture.fetch(:config)
   require_success(fixture.fetch(:launch).call(fixture.fetch(:unit), binary: diag_executable, environment: ["F2Z_DIAG_CLOCK_RATE=#{CLOCK_RATE}"]),
@@ -63,7 +63,7 @@ Proof.run "load qualification" do
     sample.call
     sleep SAMPLE_EVERY
   end
-  writer.join
+  writer.value
 
   holds "refused: an offender in the steady stream never reaches the kernel, or p95 from log line to kernel exceeds #{LATENCY_P95} s" do
     latencies = appended.map { |peer, at| seen[peer] && seen[peer] - at }

@@ -7,9 +7,15 @@ pub const jail_limits_ddl =
     \\CREATE TABLE history_jail_limits(jail TEXT PRIMARY KEY NOT NULL,max_matches INTEGER) WITHOUT ROWID;
 ;
 
+pub const admin_receipts_ddl =
+    \\CREATE TABLE admin_requests(request_id BLOB NOT NULL PRIMARY KEY CHECK(typeof(request_id)='blob' AND length(request_id)=32),kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 21),subject BLOB NOT NULL CHECK(typeof(subject)='blob' AND length(subject)<=4096),outcome INTEGER NOT NULL CHECK(outcome BETWEEN 1 AND 5),generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=32),mutation_revision INTEGER NOT NULL CHECK(typeof(mutation_revision)='integer' AND mutation_revision>=0),committed_us INTEGER NOT NULL CHECK(typeof(committed_us)='integer' AND committed_us>=0),detail BLOB NOT NULL CHECK(typeof(detail)='blob' AND length(detail)<=4096),admission_revision INTEGER) WITHOUT ROWID;
+    \\CREATE INDEX admin_requests_by_revision ON admin_requests(mutation_revision);
+    \\CREATE TRIGGER admin_request_revision_insert BEFORE INSERT ON admin_requests WHEN NOT (NEW.admission_revision IS NULL OR (typeof(NEW.admission_revision)='integer' AND NEW.admission_revision>=0)) BEGIN SELECT RAISE(ABORT,'invalid admission revision'); END;
+    \\CREATE TRIGGER admin_request_revision_update BEFORE UPDATE OF admission_revision ON admin_requests BEGIN SELECT RAISE(ABORT,'admission revision immutable'); END;
+;
+
 pub const ddl =
     \\CREATE TABLE action_intents(jail TEXT NOT NULL,source TEXT NOT NULL,occurrence TEXT NOT NULL,payload BLOB NOT NULL,status TEXT NOT NULL DEFAULT 'pending',PRIMARY KEY(jail,source,occurrence),FOREIGN KEY(jail,source,occurrence) REFERENCES records(jail,source,occurrence));
-    \\CREATE TABLE admin_requests(request_id BLOB NOT NULL PRIMARY KEY CHECK(typeof(request_id)='blob' AND length(request_id)=32),kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 21),subject BLOB NOT NULL CHECK(typeof(subject)='blob' AND length(subject)<=4096),outcome INTEGER NOT NULL CHECK(outcome BETWEEN 1 AND 5),generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=32),mutation_revision INTEGER NOT NULL CHECK(typeof(mutation_revision)='integer' AND mutation_revision>=0),committed_us INTEGER NOT NULL CHECK(typeof(committed_us)='integer' AND committed_us>=0),detail BLOB NOT NULL CHECK(typeof(detail)='blob' AND length(detail)<=4096),admission_revision INTEGER) WITHOUT ROWID;
     \\CREATE TABLE admin_revision(id INTEGER NOT NULL PRIMARY KEY CHECK(id=1),mutation_revision INTEGER NOT NULL CHECK(typeof(mutation_revision)='integer' AND mutation_revision>=0));
     \\CREATE TABLE checkpoints(jail TEXT PRIMARY KEY NOT NULL,payload BLOB NOT NULL,revision INTEGER NOT NULL CHECK(revision>0));
     \\CREATE TABLE config_generation_jails(generation BLOB NOT NULL REFERENCES config_generations(generation) ON DELETE CASCADE,jail TEXT NOT NULL CHECK(typeof(jail)='text' AND length(jail) BETWEEN 1 AND 64),digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=32),allowlist_snapshot BLOB NOT NULL CHECK(typeof(allowlist_snapshot)='blob' AND length(allowlist_snapshot)<=65536),PRIMARY KEY(generation,jail)) WITHOUT ROWID;
@@ -56,20 +62,17 @@ pub const ddl =
     \\CREATE TABLE ignore_entries(jail TEXT NOT NULL CHECK(typeof(jail)='text' AND length(jail) BETWEEN 1 AND 64),family INTEGER NOT NULL CHECK(family IN (4,6)),address BLOB NOT NULL CHECK(typeof(address)='blob' AND length(address)=16),prefix INTEGER NOT NULL CHECK(prefix BETWEEN 0 AND 128),added_us INTEGER NOT NULL CHECK(typeof(added_us)='integer'),expires_us INTEGER,PRIMARY KEY(jail,family,address,prefix)) WITHOUT ROWID;
     \\CREATE TABLE continuity_loss_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,jail TEXT NOT NULL CHECK(length(jail) BETWEEN 1 AND 64),path TEXT NOT NULL CHECK(length(path) BETWEEN 1 AND 4096),source TEXT NOT NULL CHECK(length(source) BETWEEN 1 AND 4096),wall_us INTEGER NOT NULL,reason INTEGER NOT NULL CHECK(reason IN (1,2,3)),inode INTEGER NOT NULL,committed_offset INTEGER NOT NULL CHECK(committed_offset>=0),observed_size INTEGER CHECK(observed_size IS NULL OR observed_size>=0));
     \\CREATE TABLE config_timed_entries(list INTEGER NOT NULL CHECK(list IN (1,2)),jail TEXT NOT NULL CHECK(typeof(jail)='text' AND length(jail) BETWEEN 1 AND 64),address TEXT NOT NULL CHECK(typeof(address)='text' AND length(address) BETWEEN 1 AND 64),duration_s INTEGER NOT NULL CHECK(duration_s BETWEEN 1 AND 3162240000),first_applied_us INTEGER NOT NULL CHECK(first_applied_us>0),expires_us INTEGER NOT NULL CHECK(expires_us>first_applied_us),PRIMARY KEY(list,jail,address,duration_s)) WITHOUT ROWID;
-    \\CREATE INDEX admin_requests_by_revision ON admin_requests(mutation_revision);
     \\CREATE INDEX consumer_requirement_identity ON consumer_requirements(kind,jail,source,rule,generation,format);
     \\CREATE UNIQUE INDEX records_source_order ON records(jail,source,source_generation,source_sequence) WHERE source_sequence IS NOT NULL;
     \\CREATE INDEX retained_subject_candidates ON retained_subject_summaries(candidate_sequence) WHERE candidate_sequence IS NOT NULL;
     \\CREATE INDEX source_repairs_committed ON source_repairs(committed_us,token);
     \\CREATE INDEX continuity_loss_events_source ON continuity_loss_events(jail,path,sequence);
-    \\CREATE TRIGGER admin_request_revision_insert BEFORE INSERT ON admin_requests WHEN NOT (NEW.admission_revision IS NULL OR (typeof(NEW.admission_revision)='integer' AND NEW.admission_revision>=0)) BEGIN SELECT RAISE(ABORT,'invalid admission revision'); END;
-    \\CREATE TRIGGER admin_request_revision_update BEFORE UPDATE OF admission_revision ON admin_requests BEGIN SELECT RAISE(ABORT,'admission revision immutable'); END;
     \\CREATE TRIGGER maintenance_source_insert AFTER INSERT ON source_maintenance BEGIN UPDATE maintenance_clock SET revision=revision+1 WHERE id=1; END;
     \\CREATE TRIGGER maintenance_source_update AFTER UPDATE ON source_maintenance BEGIN UPDATE maintenance_clock SET revision=revision+1 WHERE id=1; END;
     \\CREATE TRIGGER records_source_order_insert BEFORE INSERT ON records WHEN NOT ((NEW.source_generation IS NULL AND NEW.source_sequence IS NULL) OR (typeof(NEW.source_generation)='blob' AND length(NEW.source_generation)=32 AND typeof(NEW.source_sequence)='integer' AND NEW.source_sequence>0)) BEGIN SELECT RAISE(ABORT,'invalid source order'); END;
     \\CREATE TRIGGER records_source_order_update BEFORE UPDATE OF source_generation,source_sequence ON records WHEN NOT ((NEW.source_generation IS NULL AND NEW.source_sequence IS NULL) OR (typeof(NEW.source_generation)='blob' AND length(NEW.source_generation)=32 AND typeof(NEW.source_sequence)='integer' AND NEW.source_sequence>0)) BEGIN SELECT RAISE(ABORT,'invalid source order'); END;
     \\CREATE TRIGGER zone_provenance_update BEFORE UPDATE OF zone_digest,zone_offset_seconds,zone_ambiguity,zone_fold ON records WHEN NOT ((NEW.zone_digest IS NULL AND NEW.zone_offset_seconds IS NULL AND NEW.zone_ambiguity IS NULL AND NEW.zone_fold IS NULL) OR (NEW.zone_digest IS NOT NULL AND NEW.zone_offset_seconds IS NOT NULL AND NEW.zone_ambiguity IS NOT NULL AND NEW.zone_fold IS NOT NULL)) BEGIN SELECT RAISE(ABORT,'incomplete zone provenance'); END;
-++ jail_limits_ddl ++ jail_retirements_ddl ++ ban_records_ddl;
+++ jail_limits_ddl ++ jail_retirements_ddl ++ ban_records_ddl ++ admin_receipts_ddl;
 
 pub const ban_records_ddl =
     \\CREATE TABLE placer(id INTEGER PRIMARY KEY AUTOINCREMENT,kind INTEGER NOT NULL,name TEXT NOT NULL,retired_us INTEGER,UNIQUE(kind,name)) STRICT;

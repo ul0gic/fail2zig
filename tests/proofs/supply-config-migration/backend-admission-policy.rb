@@ -5,6 +5,7 @@
 
 require "digest"
 require_relative "../proof"
+require_relative "upgrade-fixtures"
 
 Proof.run "CTL-116" do
   daemon = firewall_fixture("nftables")
@@ -197,5 +198,21 @@ Proof.run "CTL-116" do
     stated = journal(unit).include?("refusing to start: 1 permanent bans need ipset on the iptables backend; install ipset and start again")
     unchanged = held.call(kept) == before
     [refused && stated && unchanged, "exit=#{code}; refusal line=#{stated}; state and kernel unchanged=#{unchanged}"]
+  end
+
+  holds "refused: a schema-29 state with permanent bans cannot upgrade on iptables without ipset" do
+    prepared = upgrade_fixture("permanent-overlap")
+    blocked = firewall_fixture("iptables", name: "schema29-standing-unavailable")
+    state = File.join(File.dirname(blocked.fetch(:config)), "state.sqlite")
+    FileUtils.cp(prepared.fetch(:state), state, preserve: true)
+    FileUtils.chown("fail2zig", "fail2zig", state)
+    before = held.call(blocked)
+    unit, result = without_ipset.call(blocked, "schema29")
+    refused, code = fixture_refused_exit(unit, result)
+    log = journal(unit)
+    unchanged = held.call(blocked) == before
+    backup_absent = !File.exist?("#{state}.pre30-backup")
+    [refused && code == 1 && log.match?(/standing.+ipset|ipset.+standing/i) && unchanged && backup_absent,
+     "exit=#{code}; refusal identifies standing/ipset; source and kernel unchanged=#{unchanged}; backup absent=#{backup_absent}"]
   end
 end

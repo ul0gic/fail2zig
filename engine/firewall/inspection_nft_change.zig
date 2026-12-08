@@ -138,7 +138,7 @@ pub fn Methods(comptime Inspector: type) type {
             var host_count: usize = 0;
             var scoped_count: usize = 0;
             for (present) |token| {
-                if (hostScope(token.scope)) host_count += 1 else scoped_count += 1;
+                if (hostScope(token.scope) and !token.legacy_full_prefix) host_count += 1 else scoped_count += 1;
             }
             var handles: [max_withdraw_messages]u64 = undefined;
             var handle_count: usize = 0;
@@ -154,9 +154,9 @@ pub fn Methods(comptime Inspector: type) type {
                     if (!mem.eql(u8, try attributes.text(1), name) or !mem.eql(u8, try attributes.text(2), "input") or attributes.values[7] == null) continue;
                     const metadata = try ScopedRuleMetadata.decode(try attributes.get(7));
                     const owner = for (present, 0..) |token, index| {
-                        if (mem.eql(u8, &metadata.effect_id, &token.effect_id) and !hostScope(token.scope)) break index;
+                        if (mem.eql(u8, &metadata.effect_id, &token.effect_id) and (token.legacy_full_prefix or !hostScope(token.scope))) break index;
                     } else continue;
-                    if (!std.meta.eql(metadata.scope, present[owner].scope)) return error.ForeignState;
+                    if (!std.meta.eql(metadata.scope, present[owner].scope) or metadata.legacy_full_prefix != present[owner].legacy_full_prefix) return error.ForeignState;
                     try validateScopedDropRule(name, attributes, metadata);
                     const handle = try attributes.number(u64, 3);
                     if (handle == 0) return error.UnknownState;
@@ -178,6 +178,7 @@ pub fn Methods(comptime Inspector: type) type {
             batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
             var count: usize = 1;
             for (present) |token| {
+                if (token.legacy_full_prefix) continue;
                 const address = legacyAddress(token.scope) catch continue;
                 var key_buf: [16]u8 = undefined;
                 const payload = nft.buildSetElemDelPayload(

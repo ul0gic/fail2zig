@@ -147,6 +147,15 @@ pub fn Methods(comptime Coordinator: type) type {
             try constructEffects(self, installation.?);
         }
 
+        pub fn carryUpgrade(self: *Coordinator) !void {
+            const upgrade = @import("../runtime/upgrade30.zig");
+            const phase = try upgrade.progress(&self.store) orelse return;
+            try ensureEffects(self);
+            const manager = self.effects orelse return error.NoFirewallBackend;
+            try upgrade.run(manager, phase, if (self.startup_progress) |progress| progress.migrationHook() else null);
+            try self.store.readBanCounts();
+        }
+
         fn constructEffects(self: *Coordinator, installation: effect.Installation) !void {
             const manager = try effect_runtime.Manager.create(self.allocator, &self.store, installation);
             errdefer manager.destroy();
@@ -200,7 +209,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (enforcing) return ensureEffects(self);
             const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
             if (!std.meta.eql(@as(?effect.Installation, saved), self.preflight_installation)) return error.InstallationMismatch;
-            switch (preflightBackend(self.allocator, self.live_cfg, true, saved)) {
+            switch (preflightBackend(self.allocator, self.live_cfg, true, saved, .{})) {
                 .selected => |selected| {
                     if (!std.meta.eql(selected.installation, saved)) return error.InstallationMismatch;
                     // Why: A start whose jails were all log-only detected no backend, so this is the start's one standing decision.

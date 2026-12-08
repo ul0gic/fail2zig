@@ -23,6 +23,8 @@ const firewall_backend = @import("../firewall/backend.zig");
 const inspection = @import("../firewall/inspection.zig");
 const path_guard = @import("../config/paths.zig");
 const durable = @import("../store/store.zig");
+const upgrade_count = @import("../store/upgrade30_count.zig");
+const native_banip = @import("../config/banip.zig");
 const sessions = @import("../source/file_session.zig");
 const journal_projection = @import("../config/journal_detection.zig");
 const journal_profile = @import("../config/journal_profile.zig");
@@ -396,7 +398,7 @@ pub fn lockFirewallNamespace(cfg: *const config.Config) !std.Io.File {
     return file;
 }
 // Holds: Only reads the kernel; a saved installation whose selector or backend differs from the configuration is refused as a mismatch.
-pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforcing: bool, persisted: ?effect.Installation) BackendAdmission {
+pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforcing: bool, persisted: ?effect.Installation, limits: inspection.Limits) BackendAdmission {
     if (!enforcing) {
         std.log.info("firewall: every enabled jail is log-only; backend detection skipped", .{});
         return .not_needed;
@@ -412,7 +414,7 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
     var id: [16]u8 = undefined;
     shared.runtime.io().random(&id);
     const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected.tag()), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
-    var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), .{}) catch |cause| {
+    var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), limits) catch |cause| {
         std.log.warn("firewall {s}: admission probe open failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
         return .{ .unavailable = cause };
     };
@@ -1122,7 +1124,22 @@ pub const Coordinator = struct {
             }
         else
             .{ .schema_version = 0, .installation = null };
-        const backend_admission = preflightBackend(a, cfg, requested_enforcing, snapshot.installation);
+        if (snapshot.schema_version != 0 and snapshot.schema_version < upgrade_count.source_schema) {
+            std.log.err("refusing to start: this state is older than 0.4.14 (schema {d}); upgrade to 0.4.14 first, then to 0.5.0", .{snapshot.schema_version});
+            return error.UnsupportedSchema;
+        }
+        const upgrade_counts: upgrade_count.Counts = if (snapshot.schema_version == upgrade_count.source_schema) blk: {
+            var state = try durable.Store.openReadOnly(a, cfg.global.state_file);
+            defer state.close();
+            break :blk try state.countUpgradeClasses(shared.clock.microTimestamp());
+        } else .{};
+        const temporary = upgrade_counts.temporary();
+        if (temporary > ban_limits.active_cap) {
+            std.log.err("refusing to start: this 0.4.14 state holds {d} temporary bans and 0.5.0 holds at most {d}; start 0.4.14 again, unban {d} of them or let them expire, then upgrade", .{ temporary, ban_limits.active_cap, temporary - ban_limits.active_cap });
+            return error.EffectCapacity;
+        }
+        const inspection_limits = if (snapshot.schema_version == upgrade_count.source_schema or snapshot.upgrade_pending) inspection.upgrade_limits else inspection.Limits{};
+        const backend_admission = preflightBackend(a, cfg, requested_enforcing, snapshot.installation, inspection_limits);
         if (backend_admission == .unavailable) {
             const failure = backend_admission.unavailable;
             const forced = cfg.global.firewall != .auto;
@@ -1148,6 +1165,19 @@ pub const Coordinator = struct {
                 .@"log-only" => false,
             },
         };
+        if (backend_admission != .selected or !backend_admission.selected.standing) {
+            const stored: u64 = if (snapshot.schema_version == durable.latest_schema) blk: {
+                var state = try durable.Store.openReadOnly(a, cfg.global.state_file);
+                defer state.close();
+                const held = try state.integer("SELECT coalesce(sum(entries),0) FROM placement WHERE state IN(2,3);");
+                break :blk std.math.cast(u64, held) orelse return error.InvalidEffect;
+            } else upgrade_counts.standing;
+            const permanent = stored + native_banip.permanentCount(cfg);
+            if (permanent != 0) {
+                std.log.err("refusing to start: {d} permanent bans need ipset on the iptables backend; install ipset and start again", .{permanent});
+                return error.StandingUnavailable;
+            }
+        }
         if (!runtime_enforcing and namespace_lock != null) {
             namespace_lock.?.close(shared.runtime.io());
             namespace_lock = null;
@@ -1639,6 +1669,7 @@ pub const Coordinator = struct {
     const RecoveryMethods = @import("recovery.zig").Methods(@This());
     pub const driver = RecoveryMethods.driver;
     pub const verifyStateIdentity = RecoveryMethods.verifyStateIdentity;
+    pub const carryUpgrade = RecoveryMethods.carryUpgrade;
     pub const destroyEffects = RecoveryMethods.destroyEffects;
     pub const ensureRetirementEffects = RecoveryMethods.ensureRetirementEffects;
     pub const dropRuntimeJail = RecoveryMethods.dropRuntimeJail;

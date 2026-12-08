@@ -1341,6 +1341,7 @@ pub const known_commands = [_][]const u8{
     "rule-test",
     "repair-source",
     "support-bundle",
+    "upgrade-check",
     "activity",
     "export",
     "promote",
@@ -1433,6 +1434,7 @@ pub const help_top =
     \\    migrate <sub>       Inspect, plan and carry out a fail2ban migration
     \\    repair-source       Acknowledge a truncated or replaced file source
     \\    support-bundle      Write a redacted diagnostic bundle for a bug report
+    \\    upgrade-check       Preview the upgrade of the configured state file
     \\
     \\GLOBAL FLAGS:
     \\    --socket <path>     Unix socket path (default: socket_path in
@@ -2039,6 +2041,14 @@ pub const help_completions =
     \\
 ;
 
+pub const help_upgrade_check =
+    \\Usage: fail2zig upgrade-check [--config path] [--output table|json|plain]
+    \\
+    \\Read the configured state file and show whether it can be upgraded.
+    \\Exit 0 to proceed, 1 for a refusal or unreadable state, 2 for invalid configuration or arguments.
+    \\
+;
+
 pub const help_support_bundle =
     \\fail2zig support-bundle — write a redacted diagnostic bundle for a bug report
     \\
@@ -2091,6 +2101,7 @@ pub fn helpFor(t: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, t, "ignore")) return help_ignore;
     if (std.mem.eql(u8, t, "repair-source")) return help_repair_source;
     if (std.mem.eql(u8, t, "support-bundle")) return help_support_bundle;
+    if (std.mem.eql(u8, t, "upgrade-check")) return help_upgrade_check;
     if (std.mem.eql(u8, t, "activity")) return help_activity;
     if (std.mem.eql(u8, t, "export")) return help_export;
     if (std.mem.eql(u8, t, "promote")) return help_promote;

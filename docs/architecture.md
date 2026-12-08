@@ -38,9 +38,17 @@ company. A refused record is rolled back to its own savepoint, alone; the record
 it commit, and its cause is shown. Journal sources keep one commit per record. Every
 commit uses `synchronous=FULL`, and one storage worker writes them all.
 
-SQLite stores source checkpoints, retry state, policy state, active ownership, enforcement intent
-and confirmed history. One daemon owns the state lock. Incompatible state, corrupt state, missing
-required consumers or unsafe semantic generations cause startup refusal rather than a silent reset.
+SQLite stores source checkpoints and receipts beside the four forms of ban state:
+
+| State | What it establishes |
+| --- | --- |
+| Placement | A durable claim to block an address or CIDR, with its origin, term and current state. When the claim ends, its closed record carries the episode into history. |
+| Membership | The entries of an edition of a blocklist, attached to its placement. |
+| Firewall evidence | The wanted and confirmed kernel state for an active scope or a standing set. |
+| Detection evidence | The pending failures for an address and jail that can reach a new detection decision. |
+
+One daemon owns the state lock. The storage worker commits receipt progress,
+detection decisions and placement changes before publishing them.
 
 SQLite does not enforce column types, so the daemon checks each source checkpoint field's
 storage class when it reads it: a cursor or checkpoint payload that is not a BLOB, or a
@@ -85,32 +93,12 @@ extended checkpoints.
 
 ### Schema upgrades
 
-Current state uses SQLite schema 29. The first start of this release upgrades older
-state one step at a time:
-
-| State last written by | Steps                          |
-| --------------------- | ------------------------------ |
-| v0.4.9 (schema 28)    | One step, to 29                |
-| v0.4.8 (schema 26)    | To 28, then 29                 |
-| v0.4.7 (schema 25)    | To 26, then 28, then 29        |
-
-Each step writes and verifies its backup (`.pre26-backup`, `.pre27-backup`,
-`.pre29-backup`) and then commits in its own transaction, so an interruption leaves the
-state at the last schema committed. The schema 29 step renames its backup into place
-before its commit. v0.4.7 is the oldest release that upgrades; a state last written by
-an earlier release cannot be upgraded.
-
-The schema commit is not the end of startup. The store's remaining checks, the receipt
-limit and the receipt clock, run after it, and so does the rest of daemon start. A start
-refused after that commit leaves a valid schema 29 file that the previous binary refuses
-with `UnsupportedSchema`. Fix the cause and start this release again, or follow
-[Roll back](guides/upgrading.md#roll-back) in the upgrade guide: restore the matching
-backup and reinstall the binary that wrote it. Reverting the binary alone is not a
-supported rollback.
-
-A start killed between the schema 29 backup's rename and its commit refuses later
-starts with `SchemaBackupExists`; the upgrade guide gives the
-[recovery steps](guides/upgrading.md#if-the-start-was-killed-between-the-rename-and-the-commit).
+A new state starts at schema 30. Existing schema 29 state converts behind
+a verified backup before source admission. The daemon commits pages of the
+conversion with their resume cursor and records the deadline adjustment
+instant once. An older schema needs an intermediate start with 0.4.14.
+See the [upgrade guide](guides/upgrading.md) for the preflight check, refusal
+conditions and rollback.
 
 ### Journal sources
 
@@ -183,40 +171,37 @@ expired runtime entries once a second; an expired configured entry stays listed 
 
 ### Durations
 
-Native duration strings normalize to seconds before policy construction. The four supported
-fields are `bantime`, `findtime`, `bantime_increment_max_bantime` and
-`bantime_increment_jitter`; integers remain seconds. Fixed month/year constants and checked
-arithmetic preserve the existing field bounds and default/jail inheritance. This changes no
-persisted schema or CLI duration syntax.
+Configuration durations normalize to seconds at parsing. Active ban terms
+are limited to seven days. The strike ladder and the configuration
+compatibility warnings are described in the
+[configuration reference](reference/config.md#ban-lengths-and-ignored-settings).
 
 ## Enforcement
 
-A policy decision is not reported as installed protection. fail2zig persists typed effect intent,
-dispatches it outside the record transaction and confirms it from the backend. On nftables the
-confirmation is the kernel's acknowledgement of the atomic batch; on ipset and iptables it is an
-exact owned-kernel readback. Uncertain outcomes remain visible and are reconciled without
-claiming success.
-
-Multiple jails can own the same protected subject. Removing or expiring one owner does not release
-another owner's protection. Scope includes the subject and address family plus protocol, ports,
-interface and enforcement target where the backend supports them.
+The daemon commits effect intent before it acts and reports confirmation only
+from the backend. Acknowledgement or exact readback establishes active kernel
+evidence. Independent placements can share one active scope. The surviving
+placement keeps the scope blocked when another ends.
 
 ### Ban origins
 
-Within one jail, every live ban has exactly one origin: `detection`, `manual` or `config`.
-It is stored on the ban's owner row, every owner revision and every confirmed history
-event.
+Detection, operator, configured, imported and list placements keep their own
+origins. A single host or canonical network prefix is the scope, across all
+ports and protocols. Active placements carry a deadline. Standing placements
+last until released or withdrawn by their configuration or list.
 
-- A `banip` entry takes over any existing ban of its address in its jail as a `config`
-  ban, permanent or ending at the entry's stored deadline.
-- `ban` takes over a detection ban as `manual`, extended to the requested duration.
-- A detection on a `manual` or `config` ban is receipted and counted and changes no owner.
-- `ban` and `unban` of a `config` ban are refused.
+### Standing sets
 
-With one origin per ban, an unban is never hidden behind a second, longer ban of another
-origin. Each takeover is one owner revision and one history event. The origin is state,
-not firewall structure: the kernel holds one set per address family, shared by every
-jail. States upgraded from v0.4.7 give every existing ban origin `detection`.
+A standing chain runs after the active path. There are separate host, range
+and exception sets for IPv4 and IPv6. Range and exception sets each use two
+slots per family. The daemon builds a maximal cover in one slot before
+retiring the old contents of the other. An ignore entry shared by the enabled
+jails takes precedence in the standing chain.
+
+Standing memberships contain no kernel timeout. The daemon checks the
+standing sets and a marker that identifies the expected edition. It reloads
+sets judged absent, emptied or stale. The check reports assurance for the set
+as a whole. Each element is outside periodic active readback.
 
 ### Keeping the view of the kernel current
 
@@ -397,7 +382,7 @@ Idle cost was measured on `f2z-target` with the nftables backend:
   installed bans: over a 5 minute window of 301 one-second intervals the daemon used a
   mean of 2.61 % CPU, a median of 2.0 % and a maximum of 6.0 %, and its journal child
   processes a further 1.36 % mean.
-- On the same VM resized to 8 vCPU and 16 GiB, with 65,536 installed bans: a cold restart
+- On the same VM resized to 8 vCPU and 16 GiB, the 0.4.8 campaign with 65,536 installed bans: a cold restart
   (every element reinstalled) reached readiness in 373 s and idled at 12 % of one core
   over 3 minutes, against 371 s and 21 % before installs were confirmed by
   acknowledgement and drift by events. With 20,000 bans the daemon spent 3.5 % of one
@@ -573,8 +558,9 @@ The default configuration admits:
 
 - at most 64 enabled jails;
 - eight file incarnations per jail;
-- one shared pool of 65,536 tracked retry subjects and up to 65,536 live bans across all
-  enabled jails; a banned subject does not consume tracking capacity.
+- separate pools of 16,384 active bans and 16,384 tracked addresses across all
+  enabled jails;
+- 1,048,576 standing entries, before a `standing_ceiling` override.
 
 Native reservation checks cover configured memory and descriptor budgets. SQLite uses a
 separate bounded heap (64 MiB, counted in the admission figure) with a 32 MiB page cache
@@ -582,21 +568,11 @@ inside it and a page limit; required history and recovery anchors remain pinned.
 
 ### Cleaning up spent records
 
-Spent enforcement records are removed in bounded background steps. A banned scope
-qualifies once its owners no longer hold a lease, the kernel entry is confirmed absent
-and no firewall work or action outcome is unsettled.
-
-- Confirmed history keeps its own copy of the scope and ban decision, so it stays
-  readable after the scope is removed and ages out on its own retention.
-- Obsolete owner revisions, intents and observations of a still-active scope are
-  reclaimed the same way; each intent keeps at most four observations.
-- Settled firewall targets left by a pruned or replaced decision are reclaimed by the
-  obsolete-row pass, which gets a turn after each pruning or partial scanning step.
-- Active and permanent bans are kept.
-
-If an owner expires before its action outcomes settle, verified effect reconciliation
-marks those unresolved outcomes superseded. This also repairs existing absent effects;
-it preserves confirmed history and does not record an expired decision as a confirmed ban.
+The last removal closes a placement after the required kernel observation.
+Its compact record carries the cause and times into history. Closed records
+age out in bounded transactions. The default retention target is 90 days.
+State pressure can remove older closed records early, and the retained window
+is reported in status.
 
 ### Admission and backpressure
 
@@ -612,54 +588,20 @@ backpressure:
 
 ### The tracking pool
 
-The tracking pool is the shared `retry_states` table, one row per jail and address. Its
-admission checks three numbers, and only when a failure adds a new row or bans an address
-that has no live ban:
-
-- **Live bans: 65,536.** A failure that would ban another address while 65,536 rows
-  hold a live ban is refused with `RetryCapacity`. Nothing is evicted for it.
-- **Tracked rows: 65,536.** Rows without a live ban are tracked, and that includes a
-  ban whose lease has lapsed and that retirement has not yet removed. A new row while
-  65,536 or more rows are tracked must first evict one.
-- **Total rows: 131,072.** A new row while the table holds 131,072 rows must also
-  first evict one.
-
-The tracked count is not a strict maximum. Admission checks it only when it adds a row,
-and a live ban whose lease lapses becomes a tracked row without passing admission, so
-the tracked count can rise above 65,536 when bans lapse; the total stays at or below
-131,072, because a new row past it is always preceded by an eviction or refused.
-Rows leave through retirement or eviction. Retry subjects whose lease and retry window
-have both lapsed are retired one per maintenance turn regardless of load.
-
-To evict, the commit that admits the new row takes the 16 rows with the oldest last
-activity whose lease is not live, across all jails (a lapsed ban awaiting retirement
-counts), and evicts the first of them whose firewall entry is settled absent, moving its
-decision rows to the retired tables as retirement does.
-
-- A candidate whose rule is still installed or not yet confirmed removed is skipped.
-- If all 16 are skipped, nothing is evicted and the failure is refused with
-  `RetryCapacity`, even when an evictable row exists further down; it is admitted on a
-  later attempt, once those removals have settled.
-- A subject with a live ban is never evicted.
-
-Evictions are counted per jail since start and logged at most once per jail per 60 s.
+A failure with no live ban can occupy a detection evidence row. The
+tracking pool has 16,384 slots across all jails. At the limit, admission
+looks for an idle candidate to evict among the 16 oldest. Active placements
+are outside the tracking pool. If there is no eligible candidate, intake
+reports `RetryCapacity` and preserves the failure's receipt.
 
 ### Escalation and history
 
-Escalation decay is a runtime parameter of the retry admission, never part of the
-stored policy or any generation. When a subject's last ban ended more than
-`bantime_increment_decay` ago (default 30 days, `0` disables), reading its escalation
-history deletes the summary and starts its count at zero. A permanent or live ban never
-ends, so a count never decays during a ban. After `unban`, the subject's failure window
-and ban-decision state are cleared so new failures count from zero; its escalation
-summary is kept.
-
-At 235,929 confirmed events, consumed history older than every consumer's checkpoint may
-be pruned before its retention age, with a warning; history still pinned by a consumer
-or unsettled work is never removed. Retry decision details are reclaimed separately once
-no current owner, retained confirmed event or unsettled action needs them. Cleanup is
-bounded by rows and stored bytes; the 262,144-row admission limit still applies to
-retained details.
+The most recent unforgiven detection placement or closed record for an
+address supplies its strike. The strike window remains open for 30 days
+after the ban ends. Successive detection bans run for one hour, one day
+and seven days. The fourth becomes standing when possible, or another
+seven-day active ban with a reason. Clearing strikes marks them forgiven
+and keeps the history.
 
 ### State file pages
 
@@ -678,14 +620,13 @@ report the file's bytes, its allocated pages and its used pages.
 
 Every write is admitted by its class:
 
-- New work, called intake: a record frame, the start of a recidive history event, a
-  manual ban, a `banip` addition, a new reload, `ignore add` and migration activation.
+- New work, called intake: a record frame, a manual ban, a `banip` addition, a new reload, `ignore add` and migration activation.
   Intake is admitted only while used pages, plus the pages already owed to work admitted
   earlier, plus a fixed bound for the operation fit in the capacity. Owed pages are
   counted for live bans, bans not yet confirmed in the kernel and unsettled actions,
   from counters the state file keeps.
 - Work already promised (settlement, expiry, unban, the outcome of an admin command, an
-  accepted reload, the history checkpoint, startup) and work that frees space (deletes,
+  accepted reload, startup) and work that frees space (deletes,
   eviction, shedding) are not refused at the capacity; they are bounded by SQLite's
   limit.
 
@@ -697,19 +638,10 @@ applies its removals and keeps its additions pending. The daemon stays ready: ru
 already in the kernel stay enforced, expiry and unban are recorded, and cleanup keeps
 running.
 
-While used plus owed pages exceed the capacity, the daemon gives up consumed material in
-this order:
-
-1. spent bookkeeping;
-2. the detail rows of retry decisions and confirmed events;
-3. consumed history events;
-4. per-address escalation memory.
-
-It never gives up live bans, counted attempts, pending work, checkpoints, confirmed
-events a consumer has not read, or recidive records above the history checkpoint. Rows
-given up are counted by kind and logged. Intake reopens by itself once used plus owed
-pages fall 1,024 pages below the capacity. A daemon started on a file at the capacity
-starts with intake waiting.
+The daemon sheds the oldest eligible closed records when space is needed.
+Live bans, pending work and source checkpoints remain. Status reports the
+retention that remains against the configured target. Intake reopens after
+used plus owed pages fall below the reopening mark.
 
 ### When the filesystem is full
 
@@ -724,46 +656,18 @@ filesystem refuses.
 
 ### What the state file keeps
 
-A record stays in the state file only while something needs it:
-
-- it is the latest record of its source;
-- it triggered a decision whose ban is live or not yet settled;
-- an action intent names it;
-- it is a recidive record the history consumer has not yet checkpointed.
-
-The transaction that admits a source's next frame deletes the rest of that source's
-previous frame, and a periodic pass of at most 256 record groups per turn deletes what
-time releases. A settled ban is kept small: once an intent is applied or expired only
-its latest observation is kept, and the bounded maintenance walk clears the evidence
-text of retry decisions and confirmed events whose ban ended more than
-`history_retention` ago (seconds, default 86400).
-
-### Per-address memory
-
-Per-address memory has an eviction threshold, separate from the tracking pool. The
-retired retry rows (`retry_retired`) and the escalation summaries
-(`confirmed_policy_summaries`) are each trimmed back toward 65,536 rows. A write that
-leaves a table above 65,536 rows, and a maintenance turn that finds no earlier
-maintenance work to do, examines the 32 rows of that table at the oldest end of its
-insertion order:
-
-- A row whose address has no retry decision and no firewall entry still present or
-  unsettled is deleted, up to the number of rows over the threshold.
-- A row whose address still has one is held: it is moved to the newest end, not deleted.
-- When all 32 examined rows are held, that pass deletes nothing and the table stays
-  above 65,536 rows until a later pass finds idle rows, so 65,536 is not a strict
-  maximum.
-
-Admission never waits for a memory row. Evictions are counted and logged at most once a
-minute per table. An evicted address that returns is treated as a first offender, also
-with `bantime_increment_decay = 0`, which disables forgetting by time only.
+Source receipts and checkpoints persist until their durable consumers no
+longer need them. The active and standing placements and their firewall
+evidence persist while claims or kernel work remain. Closed ban records and
+their retained match text are governed by history retention and page
+pressure.
 
 ### Known limits
 
 - Intake waits before the file is physically full, by the owed pages plus the
   operation's bound, and reopens only 1,024 pages below the capacity.
-- Under page pressure, history, evidence and escalation memory can be given up
-  earlier than `history_retention` and the memory caps would otherwise keep them.
+- Under page pressure, closed records can be shed before `history_retention`.
+  This can shorten the strike memory as well as the displayed history.
 - A full filesystem, the WAL and SQLite's temporary files are outside the page
   budget.
 - The daemon keeps no table of lines already read; the committed source checkpoint

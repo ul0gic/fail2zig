@@ -609,7 +609,7 @@ pub fn Methods(comptime Store: type) type {
                 output[count] = delta;
                 count += 1;
             }
-            var unstaged = try self.statement("SELECT 1 FROM migration_staged_owners WHERE run_id=?1 AND jail=?2 AND scope=?3;");
+            var unstaged = try self.statement("SELECT 1 FROM migration_staged_owners WHERE run_id=?1 AND jail=?2 AND scope IN(?3,?4);");
             defer unstaged.deinit();
             for (jails) |jail| {
                 // Why: The jail's live bans are found among the active placements, at most active_cap rows, which is examine_rows.
@@ -625,9 +625,11 @@ pub fn Methods(comptime Store: type) type {
                     last = ban;
                     // Why: A staged row holds the 92-byte form, so a live ban is compared with the staged table in that form.
                     const scope_bytes = rule_scope.encode(ban);
+                    const legacy_bytes = rule_scope.legacyFullPrefix(ban);
                     try unstaged.blob(1, &run_id);
                     try unstaged.text(2, jail);
                     try unstaged.blob(3, &scope_bytes);
+                    try unstaged.blob(4, &legacy_bytes);
                     const is_staged = try unstaged.row();
                     try unstaged.reset();
                     if (is_staged) continue;

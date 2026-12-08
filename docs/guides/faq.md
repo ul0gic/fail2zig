@@ -13,19 +13,16 @@ Each answer links to the page that holds the detail.
 
 ### How many bans can fail2zig hold?
 
-65,536 live bans across the whole daemon. Every ban is tracked individually: a
-durable record, the jail that owns it, and confirmation that the kernel holds it.
-The default memory budget, `native_memory_ceiling_mb = 512`, covers that ceiling;
-the plan for 65,536 bans is about 337 MiB. See the
+The daemon holds 16,384 active bans and tracks failures for up to
+16,384 addresses. Standing entries have a separate `standing_ceiling`,
+1,048,576 by default. See the
 [configuration reference](../reference/config.md#global).
 
 ### Can I load a blocklist of hundreds of thousands or millions of addresses?
 
-Not today. Bans are for addresses fail2zig decided on or you entered, and the
-ceiling above applies. `banip` in a jail holds addresses and networks you
-maintain by hand, up to 1,024 entries per list, and a network counts as one
-entry. A separate loader for large curated lists is being designed in the open;
-follow [discussion 120](https://github.com/ul0gic/fail2zig/discussions/120).
+Use `fail2zig blocklist load` to load a file of addresses and networks into
+standing. Use `--dry-run` to check whether it fits. One CIDR counts as one
+entry. See the [blocklist command reference](../reference/cli-fail2zig-client.md#blocklists).
 
 ### What happens when the state file is full?
 
@@ -37,9 +34,9 @@ pages against the fixed capacity of 262,144 pages (1 GiB). See [troubleshooting]
 
 ### How do I ban an address permanently?
 
-Set `bantime = "permanent"` for a jail, or list the address in `banip`. A manual
-ban takes `--duration`. Only `bantime` accepts `"permanent"`. See the
-[configuration reference](../reference/config.md#defaults).
+Use `sudo fail2zig ban 203.0.113.7 --permanent` or list the address in a
+jail's `banip` without a duration. Use `release` for a manual standing ban and
+edit the configuration for a configured one.
 
 ### Do bans survive a restart of the daemon?
 
@@ -63,9 +60,11 @@ out by accident. `--force` overrides it.
 
 ### How do I make sure an address is never banned?
 
-Add it to `ignoreip`, or at runtime with `fail2zig ignore add`. `ignoreself`
-covers the host's own addresses. See
-[runtime exclusions](../reference/cli-fail2zig-client.md#runtime-exclusions).
+To except one address from a loaded list, put the address in `ignoreip` for
+each enabled jail and reload. The daemon keeps the list membership
+and exempts the address in the standing chain. A runtime exclusion applies
+to detections by its own jail. See the
+[configuration reference](../reference/config.md#configured-bans-and-exclusions).
 
 ### How do I lift every ban at once?
 
@@ -139,7 +138,8 @@ status and health pages for monitoring. See the
 
 ### How long is history kept?
 
-`history_retention` seconds, one day by default. `fail2zig history` pages through
+The default target is 90 days. `history_retention` accepts 30–365 days.
+State-file pressure can shorten the window. `fail2zig history` pages through
 what is retained.
 
 ### Can I move from fail2ban without losing my bans?

@@ -57,39 +57,11 @@ owner and mode on upgrade; check them when changing the service group.
 
 ## Duration strings
 
-`bantime`, `findtime`, `bantime_increment_max_bantime`,
-`bantime_increment_jitter`, `bantime_increment_decay` and `ignoretime` accept
-integer seconds or quoted durations in both defaults and jail overrides.
-`history_retention` is integer seconds only.
-
-```toml
-[defaults]
-bantime = "1h30m"
-findtime = "10m"
-bantime_increment_max_bantime = "1w"
-bantime_increment_jitter = "30s"
-bantime_increment_decay = "30d"
-```
-
-| Unit             | Seconds    |
-| ---------------- | ---------- |
-| `s`              | 1          |
-| `m`, `mm`, `min` | 60         |
-| `h`              | 3,600      |
-| `d`              | 86,400     |
-| `w`              | 604,800    |
-| `mo`             | 2,629,800  |
-| `y`              | 31,557,600 |
-
-Months and years are fixed intervals, not calendar arithmetic. Each term is a
-nonnegative integer followed by a unit; terms can touch or have intervening
-whitespace (`"1h 30m"`). Fractions, signed terms, arithmetic, unknown units and
-overflow are rejected. Bare `24h` is not valid TOML.
-
-Finite bantime, findtime and the escalation cap must be positive. Jitter permits
-zero and must not exceed the cap. `0` disables `bantime_increment_decay` and makes
-`ignoretime` permanent; `ignoretime` is at most 100 × 366 days. Only bantime
-accepts `"permanent"`.
+`findtime` and `ignoretime` accept seconds or a quoted duration such as `"1h30m"`.
+Use `s`, `m`, `h`, `d`, `w`, `mo` and `y` for seconds, minutes, hours, days,
+weeks, months and years. A month is 30 days and a year is 365 days. `findtime`
+must be positive. Unset or zero `ignoretime` makes exclusions permanent. Its
+maximum is 100 × 366 days.
 
 ### Durations inside entries and on the command line
 
@@ -132,9 +104,10 @@ no extra flag. Under the shipped systemd unit a custom `socket_path` or
 | ------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | <span id="state_file"></span>`state_file`               | Absolute path, `"/var/lib/fail2zig/state.bin"` | Native SQLite store for receipts, checkpoints, policy, retries, owners, effect intent, origins and confirmed history.          |
 | <span id="memory_ceiling_mb"></span>`memory_ceiling_mb` | Integer, `64`, minimum `16`                    | Accepted and range-checked; nothing at startup or runtime reads it. `native_memory_ceiling_mb` is the budget the daemon enforces. |
-| `native_memory_ceiling_mb`                              | Positive integer, `512`                        | Native admission budget in MiB. The plan for 65,536 live bans is about 337 MiB with two enforcing jails, 438 MiB with sixteen. |
+| `native_memory_ceiling_mb` | Positive integer, `512` | Native admission budget in MiB. |
 | `native_fd_ceiling`                                     | Positive integer, `8192`                       | Most file descriptors the native plan may use; the default is enough for 64 file jails.                                        |
-| `history_retention`                                     | Nonnegative integer seconds, `86400`           | Age policy for confirmed-history cleanup; required recovery anchors stay pinned.                                               |
+| `history_retention` | Seconds, `7776000` (90 days) | Closed ban records are eligible for removal after this time. Values outside 30–365 days use the nearest bound and emit a warning. State-file pressure can shorten the retained window. |
+| `standing_ceiling` | Integer, `1048576` | Standing entries admitted across all jails and lists. Range 0–16,777,216. Lowering it keeps existing entries and refuses new ones until there is room. |
 | <span id="history_max_matches"></span>`history_max_matches` | Integer `0–1024`, `10`                    | Matched log lines kept per address across all jails. A jail can lower its own share.                                           |
 
 The database and its parent must belong to the daemon UID. The historical
@@ -162,10 +135,9 @@ The state file's size is bounded, and there is no setting for its capacity (see 
 - The file never shrinks; rows removed by cleanup and retention free pages for reuse
   inside it, and `status` shows allocated and used pages.
 
-A configuration that sets `native_memory_ceiling_mb = 256` explicitly must raise
-it or the daemon refuses with `NativeMemoryAdmission`. Above about twenty jails
-the default of 512 refuses startup the same way; raise it for larger
-configurations.
+A configuration whose resource plan exceeds its memory budget fails with
+`NativeMemoryAdmission`. Check `status --details` for the plan of a running
+configuration.
 
 Storage failure pauses affected ingestion and reports degraded health while
 retaining protection. Preserve the database and WAL/SHM coherently; do not delete
@@ -345,7 +317,6 @@ chosen input contract requires an explicit deployment setting.
 
 | Key                                       | Type / default                            | Meaning                                                                                                        |
 | ----------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| <span id="bantime"></span>`bantime`       | Seconds/duration, `600`, or `"permanent"` | Initial ban duration.                                                                                          |
 | <span id="findtime"></span>`findtime`     | Positive seconds/duration, `600`          | Window for repeated failures.                                                                                  |
 | <span id="maxretry"></span>`maxretry`     | Integer `1–128`, `5`                      | Failures required within findtime.                                                                             |
 | <span id="source"></span>`source`         | String, `"auto"`                          | `auto`, `file`, `journald` or `internal`.                                                                      |
@@ -363,13 +334,10 @@ enables arbitrary shell actions.
 
 ### Configured bans and exclusions
 
-A `banip` entry is a live ban with origin `config` in that jail, permanent for a
-permanent entry and ending at the stored deadline for a timed one. It takes over an
-existing ban of the same address in the jail and replaces its expiry with its own.
-Removing an entry and reloading lifts its ban at once. While a config ban is live,
-`fail2zig ban` or `unban` of the address is refused with
-`banned by config: edit banip`. A jail holds at most 1,024 effective `banip`
-entries. Host names are not accepted.
+A `banip` entry has origin `config`. Entries without a duration are standing
+bans. Timed entries are active bans with a maximum duration of seven days.
+Edit the list and reload to change or remove a configured ban. A jail holds at
+most 1,024 effective `banip` entries. Host names are rejected.
 
 An address in both the effective `ignoreip` and the effective `banip` of one jail,
 as equal entries or one containing the other, is a configuration error: the daemon
@@ -433,37 +401,39 @@ takes `ignoretime`, is timed. The period starts when the daemon first applies th
 entry, at start or at a reload, and runs once: a reload or a restart does not
 restart it. Changing the entry's duration, or the `ignoretime` it takes, starts a
 fresh period, as does removing the entry, reloading and adding it back. When the
-period runs out the entry stays in the file and does nothing; `list` or
-`ignore list` shows it as `expired` until it is removed from the file. A timed
+period runs out the entry stays in the file and does nothing. A timed `banip`
+entry longer than seven days runs for seven days and emits a warning. A timed
+exclusion is shown by `ignore list`. A timed
 `ignoreip` entry is refused on a jail with `rule_files`.
 
+<span id="bantime"></span>
 <span id="bantime-increment-settings"></span>
 
-### Escalation
+### Ban lengths and ignored settings
 
-| Key                                                                             | Default      | Meaning                                                                               |
-| ------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------- |
-| <span id="bantime_increment_enabled"></span>`bantime_increment_enabled`         | `false`      | Enable escalating durations.                                                          |
-| <span id="bantime_increment_multiplier"></span>`bantime_increment_multiplier`   | `1.0`        | Positive base multiplier.                                                             |
-| <span id="bantime_increment_factor"></span>`bantime_increment_factor`           | `1.0`        | Nonnegative growth factor; integer or decimal.                                        |
-| <span id="bantime_increment_formula"></span>`bantime_increment_formula`         | `"linear"`   | `linear` or `exponential`, not an arbitrary expression.                               |
-| `bantime_increment_scope`                                                       | `"per-jail"` | `per-jail` or `overall` recurrence scope.                                             |
-| <span id="bantime_increment_max_bantime"></span>`bantime_increment_max_bantime` | `604800`     | Positive seconds/duration cap.                                                        |
-| `bantime_increment_jitter`                                                      | `0`          | Seconds/duration jitter bound, at most the cap.                                       |
-| <span id="bantime_increment_decay"></span>`bantime_increment_decay`             | `2592000`    | Escalation resets to the base `bantime` when the last ban ended longer ago than this. |
+A confirmed detection ban counts as a strike for the address across jails. The
+first three strikes run for 1 hour, 1 day and 7 days. A fourth strike becomes a
+standing ban when standing has room and is available. Otherwise the daemon
+places a 7-day active ban and reports the promotion waiting. The strike window
+is 30 days from the preceding detection ban's end. Operator bans add no strike.
+Use `unban` or `history reset` to clear strikes. `release` clears strikes when it removes a standing entry placed by detection.
 
-Linear uses `bantime × multiplier × (1 + factor × n)`; exponential uses
-`bantime × multiplier × factor^n`, where `n` is the prior ban count used by the
-policy. For doubling with no jitter, set multiplier `1`, factor `2` and formula
-`"exponential"`. A multiplier of `2` alone does not select doubling growth.
+The loader accepts and ignores `bantime` in defaults and jails, including the
+value `"permanent"`. It also ignores these former escalation keys:
 
-Decay is measured from the end of the last ban, not its start, so nothing decays
-during a live ban and a permanent ban never decays. The reset is complete, never a
-step down; `0` disables it. After a manual `unban`, failures count from zero again
-while the escalation count is kept.
+| Ignored setting | Scope |
+| --- | --- |
+| <span id="bantime_increment_enabled"></span>`bantime_increment_enabled` | Defaults and jails |
+| <span id="bantime_increment_multiplier"></span>`bantime_increment_multiplier` | Defaults and jails |
+| <span id="bantime_increment_factor"></span>`bantime_increment_factor` | Defaults and jails |
+| <span id="bantime_increment_formula"></span>`bantime_increment_formula` | Defaults and jails |
+| `bantime_increment_scope` | Defaults and jails |
+| <span id="bantime_increment_max_bantime"></span>`bantime_increment_max_bantime` | Defaults and jails |
+| `bantime_increment_jitter` | Defaults and jails |
+| <span id="bantime_increment_decay"></span>`bantime_increment_decay` | Defaults and jails |
 
-**Escalation settings inherit field by field.** A jail overrides only the keys it
-explicitly sets; omitted keys retain `[defaults]` values.
+Startup, `--test-config` and `upgrade-check` report the ignored settings.
+The loader also ignores jails using the former internal repeat-offender feed.
 
 ## `[jails.<name>]`
 
@@ -484,11 +454,10 @@ protection; unknown built-in filters without native rule files fail validation.
 | <span id="filter"></span>`filter`               | Built-in service name, or the service name for a custom rule-file jail. Built-ins accept hyphen/underscore forms.             |
 | <span id="logpath"></span>`logpath`             | Array of up to 8 file paths or glob patterns, default empty. Write absolute paths that the service can read: unlike `rule_files`, `journal_executables` and `ignore_file`, entries are not checked for being absolute. A pattern may use `*`, `?` and `[...]` in any path component; a name that starts with `.` matches only a pattern that starts with `.`. A jail reads at most 8 files across all its entries ([glob limits](#glob-limits)). A symbolic link, or a file or directory any user can write, is refused when the source opens it ([refused paths](../guides/log-lifecycle.md#refused-paths)). |
 | `source`                                        | Inherits defaults. Prefer explicit source selection for reviewed configurations.                                              |
-| `maxretry`, `findtime`, `bantime`, `enforce`    | Override the corresponding default. `banaction` remains a deprecated compatibility input.                                     |
+| `maxretry`, `findtime`, `enforce`    | Override the corresponding default. `banaction` remains a deprecated compatibility input.                                     |
 | `ignoreip`, `banip`                             | Each replaces, rather than appends to, the defaults list. Repeat loopback entries when overriding `ignoreip`.                 |
 | `ignoreself`, `ignoretime`                      | Override the `[defaults]` values for this jail.                                                                               |
 | <span id="on_truncation"></span>`on_truncation` | `"refuse"` (default) or `"restart"`; file sources only, rejected in `[defaults]`. See [log file lifecycle](../guides/log-lifecycle.md). |
-| `bantime_increment_*`                           | Field-by-field overrides as described above.                                                                                  |
 | `history_max_matches`                           | Optional integer `0–1024`; omitted inherits the global value. Jail-only: `[defaults]` does not define it. Applies on reload.  |
 
 `on_truncation` applies to every `logpath` of the jail and covers a file truncated
@@ -618,8 +587,7 @@ The `source` values:
 - `auto` resolves the configured source at startup.
 - `file` reads declared paths.
 - `journald` requires journalctl and admitted origins.
-- `internal` is the confirmed-ban feed for recidive. Internal recidive does not use
-  log paths or custom rule files.
+- `internal` is accepted for compatibility. The loader ignores jails using it.
 
 A built-in SSH jail with no `journal_executables` setting discovers available
 root-owned executables from a bounded catalog of standard SSH paths. Discovery
@@ -678,11 +646,11 @@ resolved when the daemon starts. Inspect the actual source and readiness through
 
 `fail2zig reload` applies these changes without a restart:
 
-- `[global]`: `log_level` and `history_max_matches`. Every other global key is
-  restart-required. A reload that changes only `log_level` returns `applied`,
+- `[global]`: `log_level`, `history_max_matches`, `history_retention` and
+  `standing_ceiling`. Every other global key is restart-required. A reload that changes only `log_level` returns `applied`,
   and the new level takes effect at once; `fail2zig config` shows it as
   `global.log_level`.
-- Per jail: `maxretry`, `bantime`, every `bantime_increment_*` key, `ignoreip`,
+- Per jail: `maxretry`, `ignoreip`,
   `ignoreself`, `ignoretime`, `banip` and `history_max_matches`.
 - Adding a jail section and removing one.
 - The contents of a custom jail's `ignore_file`.

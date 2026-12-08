@@ -79,7 +79,6 @@ remain accessible under that service identity.
 firewall = "auto"
 
 [defaults]
-bantime = "10m"
 findtime = "10m"
 maxretry = 5
 
@@ -97,8 +96,12 @@ duration after the address; its period starts when the entry is first applied, i
 stored in the state file, and runs out once, across reloads and restarts. `ignoretime`
 gives undated exclusions a default life. `ignoreself` (on by default) excludes the
 host's own addresses, re-read at start and at every reload.
-`bantime_increment_decay` (default 30 days) resets a returning offender's escalation
-after a long quiet, and `log_format = "json"` writes one JSON object per log line.
+
+Detection bans follow one strike ladder across jails: 1 hour, 1 day, 7 days,
+then a standing ban. Use `sudo fail2zig ban 203.0.113.7 --permanent` to add one
+manually and `sudo fail2zig release 203.0.113.7` to end it. Use
+[`fail2zig lookup`](docs/reference/cli-fail2zig-client.md#standing-bans) to see
+the active and standing placements covering an address.
 
 `firewall = "auto"` selects a usable backend on first installation and retains
 the recorded backend thereafter. Changing the backend or its network namespace
@@ -171,8 +174,8 @@ fail2zig legacy binary state file.
 
 ## Filters and integrations
 
-The 16 built-in filters cover SSH, nginx, Apache, mail, DNS, FTP, MySQL,
-PortSentry and repeat offenders (`recidive`). See the
+The built-in filters cover SSH, nginx, Apache, mail, DNS, FTP, MySQL,
+PortSentry. See the
 [filter reference](https://fail2zig.com/docs/reference/filters/) for exact names
 and matching behavior. Native custom rules are bounded; arbitrary runtime regexes
 and shell-script ban actions are not supported.

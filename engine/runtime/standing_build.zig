@@ -55,7 +55,7 @@ pub fn Methods(comptime Manager: type) type {
                     work.phase = .fill_host;
                 },
                 .fill_host => {
-                    const page = try WalkMethods.standingWalkPage(self.store, standing_check.setKind(tag).?, work.after, work.last, self.standing_scopes);
+                    const page = try WalkMethods.standingWalkPage(self.store, standing_check.setKind(tag).?, work.after, work.last, self.standing_scopes, !self.upgrade_carry);
                     if (page.kept != 0) {
                         const scopes = self.standing_scopes[0..page.kept];
                         const change = standing.Change{ .set = standing.setIndex(tag, 0), .op = .add, .elements = scopes };
@@ -69,7 +69,7 @@ pub fn Methods(comptime Manager: type) type {
                     errdefer self.store.rollback();
                     try EvidenceMethods.standingLoaded(self.store, tag, now_us);
                     try self.store.commitTransaction();
-                    Check.finishWork(self, index, now_us);
+                    try Check.finishWork(self, index, now_us);
                     state.families[index].work = null;
                 },
                 .flush_idle => {
@@ -88,7 +88,7 @@ pub fn Methods(comptime Manager: type) type {
                     work.phase = .fill;
                 },
                 .fill => if (standing_check.setKind(tag)) |kind| {
-                    const page = try WalkMethods.standingWalkPage(self.store, kind, work.after, work.last, self.standing_scopes);
+                    const page = try WalkMethods.standingWalkPage(self.store, kind, work.after, work.last, self.standing_scopes, true);
                     if (!try fillPage(self, index, page.kept)) return true;
                     work.after = page.next;
                     if (page.done) try finishBuild(self, index, now_us);
@@ -141,16 +141,16 @@ pub fn Methods(comptime Manager: type) type {
             errdefer self.store.rollback();
             try EvidenceMethods.standingBuilt(self.store, tag, work.gen, work.slot, work.first, now_us);
             var promoted = false;
-            if (standing_check.setKind(tag)) |kind| {
+            if (!self.upgrade_carry) if (standing_check.setKind(tag)) |kind| {
                 try WalkMethods.publishBuiltRanges(self.store, kind, work.through, now_us);
                 promoted = try self.store.publishPromotedRanges(kind, work.through, now_us);
-            }
+            };
             try self.store.commitEffectTransaction(promoted);
             if (comptime build_options.diag) if (promoted) diag_mod.stopPoint(.promote_settled);
             // Why: The slot live until now is the one the next step flushes, so its last known size is that flush's element count.
             if (comptime build_options.diag) if (standing_check.setKind(tag) != null) if (self.standing_state.families[index].slot_elements) |held|
                 diag_mod.gauge(.standing_flush_elements, held);
-            Check.finishWork(self, index, now_us);
+            try Check.finishWork(self, index, now_us);
             work.reload = null;
             work.phase = .flush_other;
         }

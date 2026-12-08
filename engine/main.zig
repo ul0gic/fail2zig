@@ -50,7 +50,7 @@ pub const CliOptions = struct {
     foreground: bool = true,
 };
 
-pub const EntryMode = enum { daemon, operator, migrate, rule_test, repair_source, support_bundle };
+pub const EntryMode = enum { daemon, operator, migrate, rule_test, repair_source, support_bundle, upgrade_check };
 
 const operator_words = [_][]const u8{ "status", "jails", "list", "ban", "unban", "reload", "version", "help", "completions", "config", "history", "jail", "firewall", "stats", "ignore", "diag" };
 const operator_globals = [_][]const u8{ "--socket", "--output", "--no-color", "--timeout" };
@@ -62,6 +62,7 @@ pub fn classifyEntry(args: []const []const u8) EntryMode {
     if (std.mem.eql(u8, first, "rule-test")) return .rule_test;
     if (std.mem.eql(u8, first, "repair-source")) return .repair_source;
     if (std.mem.eql(u8, first, "support-bundle")) return .support_bundle;
+    if (std.mem.eql(u8, first, "upgrade-check")) return .upgrade_check;
     for (operator_words) |w| if (std.mem.eql(u8, first, w)) return .operator;
     if (first.len > 0 and first[0] != '-' and !std.mem.eql(u8, first, "daemon")) return .operator;
     for (operator_globals) |g| {
@@ -176,6 +177,7 @@ fn printHelp(w: *std.Io.Writer) !void {
         \\  migrate <sub>             Inspect, plan and carry out a fail2ban migration
         \\  repair-source             Acknowledge a truncated or replaced file source
         \\  support-bundle            Write a redacted diagnostic bundle for a bug report
+        \\  upgrade-check             Preview the upgrade of the configured state file
         \\
         \\GLOBALS (administration): --socket <path> --output table|json|plain --no-color --timeout <ms>
         \\
@@ -249,6 +251,7 @@ pub fn main(init: std.process.Init) !void {
         .rule_test => std.process.exit(@import("cli/rule_test.zig").run(heap, rest[1..], stdout, stderr).code()),
         .repair_source => std.process.exit(@import("cli/repair_source.zig").run(heap, rest[1..], stdout, stderr).code()),
         .support_bundle => std.process.exit(@import("cli/support_bundle.zig").run(heap, rest[1..], version, stdout, stderr).code()),
+        .upgrade_check => std.process.exit((try @import("cli/upgrade_check.zig").run(heap, rest[1..], stdout, stderr)).code()),
         .daemon => {},
     }
 
@@ -292,7 +295,12 @@ pub fn main(init: std.process.Init) !void {
         const section = shared.types.fmtEscapes(setting.section);
         const key = shared.types.fmtEscapes(setting.key);
         if (setting.entry) |entry| {
-            std.log.warn("config: {f}.{f}: '{f}' {s}", .{ section, key, shared.types.fmtEscapes(entry), setting.note orelse "" });
+            const value = shared.types.fmtEscapes(entry);
+            const note = setting.note orelse "";
+            if (std.mem.eql(u8, setting.key, "history_retention"))
+                std.log.warn("config: {f}.{f}={f} {s}", .{ section, key, value, note })
+            else
+                std.log.warn("config: {f}.{f}: '{f}' {s}", .{ section, key, value, note });
         } else if (setting.note) |note| std.log.warn("config: {f}.{f} is ignored: {s}", .{ section, key, note }) else std.log.warn("config: {f}.{f} is ignored", .{ section, key });
     }
 
@@ -322,7 +330,7 @@ pub fn main(init: std.process.Init) !void {
     try runDaemon(heap, &cfg, opts.config_path);
 }
 
-fn printConfigLoadError(
+pub fn printConfigLoadError(
     w: *std.Io.Writer,
     path: []const u8,
     err: config_mod.Error,

@@ -44,4 +44,47 @@ Proof.run "CTL-079" do
     [result.status.exitstatus == 1 && firewall_peers(target).empty? && firewall_owners(target).empty?,
      "activation exit=#{result.status.exitstatus}; log-only destination has no listed owner or installed rule"]
   end
+
+  holds "accepted: an imported permanent owner activates as a confirmed standing placement" do
+    permanent = migration_run_fixture(name: "permanent-import", permanent: true)
+    target = permanent.fetch(:daemon)
+    migrate = permanent.fetch(:invoke)
+    staged = migrate.call("cutover")
+    report_line = staged.output.lines.find { |line| line.start_with?("{") }
+    raise "permanent import did not stage: #{staged.first_line}" unless staged.status.exitstatus == 3 && report_line
+    run_id = JSON.parse(report_line).fetch("run_id")
+    require_success(target.fetch(:launch).call(target.fetch(:unit)), "start destination for permanent import")
+    require_success(migrate.call("cutover", "--run-id", run_id), "activate permanent import")
+    wait_standing(target, permanent.fetch(:peer), 30)
+    rows = standing_lookup(target, permanent.fetch(:peer)).fetch("placements")
+    imported = rows.select { |row| row.values_at("origin", "state") == ["import", "standing"] }
+    [imported.size == 1 && imported.first.dig("set", "confirmed") &&
+       standing_kernel(target).values.flatten.include?(permanent.fetch(:peer)) && firewall_peers(target).include?(permanent.fetch(:protected_peer)),
+     "imported permanent rows=#{imported.size}; standing confirmed=#{imported.first&.dig('set', 'confirmed')}; finite peer still active=#{firewall_peers(target).include?(permanent.fetch(:protected_peer))}"]
+  end
+
+  holds "refused: a permanent import over the destination ceiling is rejected whole and the same staged run succeeds after room is made" do
+    full = migration_run_fixture(name: "ceiling-import", permanent_count: 2)
+    target = full.fetch(:daemon)
+    config = target.fetch(:config)
+    File.write(config, File.read(config).sub("[global]\n", "[global]\nstanding_ceiling = 1\n"))
+    staged = full.fetch(:invoke).call("cutover")
+    run_id = JSON.parse(staged.output.lines.find { |line| line.start_with?("{") }).fetch("run_id")
+    require_success(target.fetch(:launch).call(target.fetch(:unit)), "start ceiling-limited migration destination")
+    refused = full.fetch(:invoke).call("cutover", "--run-id", run_id)
+    imports = fixture_sql(full.fetch(:destination), "SELECT count(*) FROM placement WHERE origin=5;").strip
+    activations = fixture_sql(full.fetch(:destination), "SELECT count(*) FROM migration_activations WHERE run_id=x'#{run_id}';").strip
+    unchanged = refused.status.exitstatus == 1 && imports == "0" && activations == "0" && firewall_peers(target).empty? &&
+                standing_kernel(target).values.flatten.empty?
+
+    File.write(config, File.read(config).sub("standing_ceiling = 1", "standing_ceiling = 2"))
+    reloaded = target.fetch(:client).call("reload")
+    resumed = full.fetch(:invoke).call("cutover", "--run-id", run_id)
+    wait_standing(target, full.fetch(:peer), 30)
+    wait_standing(target, full.fetch(:protected_peer), 30)
+    [unchanged && reloaded.success? && resumed.success? &&
+       standing_kernel(target).values.flatten.sort == [full.fetch(:peer), full.fetch(:protected_peer)].sort,
+     "first activation exit=#{refused.status.exitstatus}, imported placements=#{imports}, activation rows=#{activations}; " \
+     "reload exit=#{reloaded.status.exitstatus}, same run exit=#{resumed.status.exitstatus}, both standing owners confirmed"]
+  end
 end

@@ -138,19 +138,18 @@ degraded status is not confirmation of current kernel protection.
 
 ### Effective configuration
 
-`config --output json` returns an object with `jails` and `global`. Each `jails`
-entry is the jail's effective policy after defaults and overrides: `name`,
-`enabled`, `filter`, `source`, `logpath`, `maxretry`, `findtime` and `bantime`,
-`bantime_permanent`, `banaction`, `ignoreip`, `history_max_matches` and
-`history_max_matches_inherited`.
-
-- `findtime` and `bantime` are whole seconds, so `bantime = "1h30m"` reads `5400`.
-- A permanent ban time reads `bantime` `0` with `bantime_permanent` `true`.
-- `banaction` is the enforcing backend or `log-only`.
+`config --output json` returns `jails` and `global`. Each jail reports its
+effective policy after defaults and overrides. `findtime` is in whole seconds,
+and `banaction` reports the enforcing backend or `log-only`.
 
 ### What `status` shows
 
-Table output adds three capacity lines:
+Table output gives active protection and standing entries separately.
+`Standing sets` summarizes confirmation and flags reloading sets.
+`--details` reports each set with its count and last confirmation.
+Pending standing changes and waiting promotions are reported when present.
+`Records` shows retained history against the configured target.
+The other capacity lines include:
 
 - `State file: <bytes> (<pages> pages of <max_pages>)`, where `<max_pages>` is SQLite's
   limit of 278,528 pages.
@@ -158,7 +157,7 @@ Table output adds three capacity lines:
   pages the file keeps for reuse. New work waits when these, plus the pages owed to
   admitted work, reach 262,144.
 - `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned`, against
-  the shared pool of 65,536 tracked addresses and 65,536 live bans.
+  separate shared pools of 16,384 tracked addresses and 16,384 active bans.
 
 A source that needs attention gets its own row:
 
@@ -287,27 +286,17 @@ rates or lifetime totals.
 
 ### JSON items
 
-`list --output json` prints one array with an object per ban:
+`list --output json` returns active bans. Items identify the ban by `id`, its
+address or range by `ip`, and its owner by `jail` and `origin`. `strike` gives
+the detection strike and `held` gives the reason a fourth strike stayed active
+(`ceiling` or `unavailable`). `permanent` is always false. An expired timed configuration entry still in the
+configuration has `expired: true` and no placement ID. `expiry_us` and
+`ban_expiry` give the deadline in microseconds and seconds since the epoch.
+`confirmed` and `enforced` describe kernel enforcement.
 
-| Field | Meaning |
-| ----- | ------- |
-| `ip` | The banned address, or `address/prefix` for a network ban. |
-| `jail` | The jail that owns the ban. |
-| `origin` | `detection`, `manual` or `config`. |
-| `permanent` | `true` for a ban with no expiry. |
-| `expiry_us`, `ban_expiry` | The expiry in microseconds and in seconds since the epoch; `null` when permanent. |
-| `expired` | `true` for a `config` ban whose configured expiry has passed. |
-| `ban_count` | How many times the address was banned, when known. |
-| `confirmed`, `enforced` | `true` once the kernel rule is confirmed installed. |
-
-`--details` adds `matches`, which holds the matched line when one is retained.
-
-`history --output json` prints a page: `schema_version`, `generation`, `items`
-and `next_cursor` ([pagination](api.md#pagination)). Each item carries
-`sequence`, `jail`, `confirmed_us` (when the ban was confirmed), `origin` and a
-`scope` object whose `address` is the banned address, with `prefix` (32 or 128
-for one host), `family` (`v4` or `v6`) and `subject_kind` (`host` or
-`network`). `--details` adds `matches`.
+`history --output json` returns a page with `schema_version`, `generation`,
+`items` and `next_cursor`. `lookup`, `standing`, `history` and `export` share
+the [ban record format](api.md#ban-records).
 
 ### Matched lines
 
@@ -318,11 +307,11 @@ sudo fail2zig history --jail sshd --details --output json
 ```
 
 `history --details` shows the stored log line that triggered each confirmed
-event; `list --details` shows the line behind each live ban's current decision.
+record; `list --details` shows the line behind each live ban's current decision.
 Table output escapes control characters and wraps the complete line onto
 continuation rows at the terminal width. Plain output truncates the line to 96
-bytes and marks the cut with an ellipsis. JSON adds a `matches` array holding the
-complete line, or an empty array when there is none.
+bytes and marks the cut with an ellipsis. The `list` JSON uses a `matches` array.
+The `history` record uses `match`.
 
 There is no line for a `banip` entry, a log-only decision, text that retention
 has pruned, or a jail whose `history_max_matches` is `0`. The confirmation itself
@@ -334,13 +323,10 @@ code 413; lower `--limit` and page with `--cursor`.
 
 ### Ban origins
 
-Every ban carries one origin: `detection` (a filter matched), `manual` (`ban`) or
-`config` (`banip`). `list`, `history` and `firewall show` show it in an ORIGIN
-column and as JSON `origin`. `list --origin` keeps only bans of that origin;
-`--origin config` also lists timed `banip` entries whose period has run out, with
-`expired` set to true. History events written before 0.4.8 show `detection`.
-`list --sort` is optional in table, plain and JSON output; it sorts addresses
-numerically, IPv4 before IPv6. Without the flag, listing order is unchanged.
+Origins are `detection`, `manual`, `config`, `import` and `list`. Active bans
+are listed by `list`. Standing bans and list editions are listed by `standing`.
+`list --origin detection|manual|config` filters the active view. `list --sort`
+sorts numerically by address, IPv4 before IPv6.
 
 ## Firewall observation
 
@@ -401,23 +387,16 @@ sudo fail2zig ban 203.0.113.7 --jail sshd --force
 sudo fail2zig unban 203.0.113.7 --jail sshd
 ```
 
-Both commands require exactly one jail. Without `--duration` a manual ban runs
-for the jail's `bantime`; a duration must be more than 0 and at most 100 × 366
-days. `ban` and `unban` both take `--scope`: `--scope host` is the default, and
-`--scope net <cidr>` requires nftables or ipset and refuses a prefix length of 0. Unsupported scope is rejected. A manual ban on a
-log-only jail is rejected rather than recorded as installed. Removing one jail's
-owner does not remove protection still owned by another jail.
-Once that owner's release and coherent kernel state are confirmed, `unban`
-returns `applied` (exit 0), including when another jail keeps the scope banned;
-the response names that remaining protection. Releasing the final owner requires
-confirmation that the scope is absent from the kernel.
+A temporary `ban` needs `--jail`. Its default duration is 1 hour. It accepts
+a positive duration through 7 days and reports a longer duration as a usage
+error (exit 2). An operator ban adds no strike. Use `--scope host` or pass a
+network as the target or with `--scope net <cidr>`. Write the network address
+with host bits cleared. Configured bans must be changed in `banip`.
 
-A manual ban has origin `manual`. `ban` on an address that holds a detection ban
-extends it to the requested duration and marks it `manual`. `ban` or `unban` on
-a config ban is refused with exit 1 and `banned by config: edit banip`; edit the
-configuration and reload instead. After an `unban`, the address's failure count
-starts from zero, so `maxretry` new failures inside `findtime` ban it again; its
-escalation count is kept.
+`unban <address|cidr> [--jail <name>] [--scope host|net <cidr>]` ends matching
+active bans and clears the address's strikes. `--jail` limits which active bans
+end. Strike clearing is per address. The result names other placements that
+still block the target. Use `release` for a standing ban.
 
 Before it opens the socket, `ban` refuses a target that is a loopback address, an
 address of this host, or the client address of the SSH session it runs in, or a
@@ -452,6 +431,98 @@ the same `request_id`. Neither exit is success; see the
 [outcome table](api.md#mutation-and-reload-outcomes).
 There is no `unban --all` command. Review `list --output json` and unban specific
 address/jail owners deliberately.
+
+## Standing bans
+
+```text
+fail2zig ban <address|cidr> --permanent [--force]
+fail2zig promote <address|cidr> [--force]
+fail2zig release <address|cidr>
+fail2zig lookup <address>
+fail2zig standing [--origin detection|manual|config|import|list] [--limit <n>] [--cursor <token>]
+```
+
+- `ban --permanent` adds a standing placement. Pass the target directly.
+  `--jail`, `--duration` and `--scope` are usage errors. The lockout guard
+  and `--force` work as for a temporary ban.
+- `promote` moves the active ban that equals the target to standing without
+  changing its strike. A configured ban must be changed in `banip`. A target
+  without an active ban is refused (exit 1).
+- `release` ends detection, manual and imported standing placements that equal
+  the target and clears its strikes. It reports any covering placements still
+  in effect. Configured entries require a configuration edit and list entries
+  require a list change. A target with no releasable exact match exits 1.
+- `lookup` takes a host address and prints `STANDING`, `ACTIVE` or
+  `NOT BANNED`, its current strikes, and up to 64 covering placements. The
+  assurance for a standing placement reports whether its set was confirmed.
+  Confirmation applies to the set as a whole.
+- `standing` gives placements in placement order, with entry, origin, jail,
+  strike, placement time and set assurance. Use the prior page's cursor to
+  continue, even when it returned fewer rows than requested. Pages hold 1–256
+  rows (default 64). `--origin list` shows one row per list edition.
+
+Mutations can return exit 4 when the placement is saved and the kernel update
+is pending. Check `lookup` for the current assurance. On iptables, standing
+requires usable ipset.
+
+## Blocklists
+
+```text
+fail2zig blocklist load [<file>] [--name <name>] [--header] [--dry-run] [--force] [--allow-wide]
+fail2zig blocklist remove <name>
+fail2zig blocklist list
+fail2zig blocklist export <name> --out <path|->
+```
+
+Use a regular file of lines or a JSON array of strings. A line holds a host
+address or network, optionally in double quotes, followed by a comment starting
+with `#` or `;` or by a comma and other CSV fields. Blank and comment lines
+are skipped. `--header` skips the first line of a line-based file. List names
+hold 1–32 lowercase letters, digits, periods, underscores or hyphens and start
+with a letter or digit. With file and name supplied, the loader runs without
+prompting. If either is omitted, an interactive terminal is required.
+
+`--dry-run` shows the entry count, coverage and capacity result without loading
+the list. Networks wider than IPv4 /12 or IPv6 /29 need `--allow-wide`.
+`--force` separately overrides the lockout guard. The loader reads the file twice
+and refuses it if it changes. Keep write access to the file and its directory
+with the operator or the job that updates it.
+
+A loaded edition replaces the previous edition of that name. Shared entries
+stay in force through replacement. Ctrl-C before commit cancels the load.
+After commit, follow its state with `blocklist list`. The list view reports
+each name, state, entry count, load time and SHA-256. Export writes the edition
+in force as a list file accepted by `load`. `--out -` writes to stdout.
+A named file is created with mode 0600 and an existing file is refused.
+
+The loader exits 0 on completion, 1 on refusal, cancellation or a superseded
+edition, 2 on usage error, 3 on loss of the daemon before commit, 4 when the
+edition published and its set is unconfirmed, and 5 on loss of contact after
+the commit was sent.
+
+## Ban activity and export
+
+```text
+fail2zig activity
+fail2zig activity offenders [--limit <n>] [--cursor <token>]
+fail2zig activity candidates [--limit <n>] [--cursor <token>]
+fail2zig export --out <path|-> [--since <time>] [--until <time>]
+```
+
+`activity` reports bans placed in the last hour, day, 7 days and 30 days. It
+shows the available history when a window reaches past retention, plus the
+first page of offenders and candidates. Offenders have two or more strikes
+and an open strike window. Candidates are at strike three or held at strike
+four as a 7-day active ban.
+
+`export` writes JSON Lines to a new mode-0600 file, or to stdout with
+`--out -`. Supply UTC dates (`YYYY-MM-DD`) or UTC timestamps
+(`YYYY-MM-DDTHH:MM:SSZ`). The defaults are the oldest available record and
+the time the command starts. See the [export format](api.md#ban-records)
+for the meaning of the range, the closing line and duplicate IDs. A file
+with no closing line is incomplete. Exit 1 covers refusal or records shed
+during the export, exit 2 covers usage errors, and exit 3 covers losing the
+daemon before completion. A failed export leaves no destination file.
 
 ## Runtime exclusions
 
@@ -490,6 +561,13 @@ unbans anything by itself.
 
 ## Jail controls and history
 
+`history [--address <ip>] [--jail <name>] [--limit <n>] [--cursor <token>] [--details]`
+pages closed records newest first. The columns show address, placer, strike,
+term, placement time, confirmation time, end reason and end time. A carried
+historical record with no recorded end shows `not recorded`. Use
+`--details` for retained matched text. The limits are 1–256 rows per page,
+with a default of 64.
+
 ```bash
 sudo fail2zig jail pause sshd
 sudo fail2zig jail resume sshd
@@ -513,8 +591,9 @@ command. Watch `jails` and `status` instead; `jails` JSON carries
 already released stay released. A scope shared with another jail stays installed
 while that jail owns it. A disabled jail creates no bans from detection or
 `banip`, and a manual `ban` needs the jail enabled first; `unban` still works.
- `history reset <ip> --all` resets that address's history across jails.
-History reset is separate from removing active protection.
+`history reset <ip> [--jail <name> | --all]` clears strikes across jails.
+Existing records and enforcement stay in place. `--jail` is a compatibility
+option and prints a note that the reset is per address.
 
 ## Repair a paused source
 
@@ -604,7 +683,7 @@ failure or needs intervention, the reload is rejected at once, without waiting.
 
 | Live changes                                                                                                                                                                                                                           | Require restart                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-jail maxretry, bantime/permanent policy, escalation and decay; literal `ignoreip` and `banip` entries and their durations; `ignoreself` and `ignoretime`; `history_max_matches`; adding or removing a jail; global log level; a custom jail's ignore file | Jail `enabled`, findtime, `enforce`/`banaction`, source/filter/log paths, `on_truncation`, timestamp/timezone settings, journal executable list, rule files, and every `[global]` key except `log_level` and `history_max_matches` |
+| Per-jail maxretry; literal `ignoreip` and `banip` entries and their durations; `ignoreself` and `ignoretime`; `history_max_matches`; adding or removing a jail; global log level, retention and standing ceiling; a custom jail's ignore file | Jail `enabled`, findtime, `enforce`/`banaction`, source/filter/log paths, `on_truncation`, timestamp/timezone settings, journal executable list, rule files, and other `[global]` keys besides live settings listed in the configuration reference |
 
 The [configuration reference](config.md#what-a-reload-applies) lists every key.
 An `ignoreip` edit applies from the next event and never alters an existing ban;

@@ -106,7 +106,7 @@ pub fn Methods(comptime Store: type) type {
             return state;
         }
 
-        fn writeEvidence(self: *Store, jail: []const u8, subject: detection.Subject, state: retry.State) Error!void {
+        pub fn writeEvidence(self: *Store, jail: []const u8, subject: detection.Subject, state: retry.State) Error!void {
             var bytes: [retry.max_attempts * retry.attempt_bytes]u8 = undefined;
             var row = try self.statement("INSERT INTO detection_evidence VALUES(?1,?2,?3,?4,?5) " ++
                 "ON CONFLICT(jail,family,subject) DO UPDATE SET last_processed_us=excluded.last_processed_us,attempts=excluded.attempts;");
@@ -120,7 +120,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Makes room for one new evidence row: below the pool bound it counts the row, at the bound it evicts the stalest row.
         // Holds: The pool never holds more than retry.max_pool_subjects rows that this path admitted.
-        fn admitEvidence(self: *Store, jail: []const u8, now_us: i64) Error!void {
+        pub fn admitEvidence(self: *Store, jail: []const u8, now_us: i64) Error!void {
             const tracked = self.currentBanCounts().tracked;
             if (comptime build_options.diag) diag.limit(.retry_rows, std.math.lossyCast(u64, tracked), retry.max_pool_subjects);
             if (tracked < retry.max_pool_subjects) {

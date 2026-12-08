@@ -321,6 +321,7 @@ proofs:
       - "accepted: the resumed cutover activates the imported bans on the running daemon"
       - "accepted: the ordinary imported ban is live in the kernel"
       - "refused: an imported ban on an ignoreip address reaching the kernel"
+      - "refused: an imported permanent ban on an ignoreip address reaching the kernel"
       - "refused: an imported ban on the host's own address reaching the kernel"
       - "accepted: migrate status lists both skips with their reasons"
       - "accepted: migration activation writes an audit line"
@@ -596,17 +597,18 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-112"
-    control: "A finite ban keeps its owner's original deadline across stop and restart on every backend: a stop leaves the kernel rule in place, a restart reconciles it without resetting the listed deadline or the kernel timeout, and the rule leaves the kernel at that deadline."
+    control: "A finite ban keeps its owner's original deadline across stop and restart on every backend: a stop leaves the kernel rule in place, a restart reconciles it without resetting the listed deadline or the kernel timeout, and the rule leaves the kernel at that deadline. On the schema-29 upgrade, a deadline over 7 days is cut once to 7 days after the recorded instant; a deadline at or below 7 days is unchanged."
     script: "enforcement-storage/ban-deadline-restart.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
     threats: ["THR-354"]
-    needs: ["root", "ruby", "iproute2", "nft", "ipset", "iptables", "systemd", "fail2zig service account"]
+    needs: ["root", "ruby", "iproute2", "nft", "ipset", "iptables", "systemd", "fail2zig service account", "schema-29 fixture (FAIL2ZIG_UPGRADE_FIXTURES/small-0414)"]
     cases:
       - "accepted: <backend>: a ban is installed in the kernel and listed with its deadline (nftables, ipset, iptables)"
       - "accepted: <backend>: a stop leaves the ban in the kernel"
       - "refused: <backend>: a restart resetting the ban's deadline or kernel timeout"
       - "accepted: <backend>: the ban leaves the kernel at its original deadline"
+      - "accepted: the upgrade cuts only deadlines over seven days from its recorded instant, once"
     also_proven_by: "enforcement-storage/receipt-checkpoint-restart.rb (confirmed deadline across SIGKILL)"
 
   - id: "CTL-033"
@@ -1249,7 +1251,7 @@ proofs:
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-215"]
-    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account", "sqlite3", "candidate f2z-load-fixture"]
+    needs: ["root", "ruby", "nft", "iproute2", "systemd", "fail2zig service account", "sqlite3", "candidate f2z-load-fixture", "fail2zig diagnostic executable (FAIL2ZIG_DIAG_BIN)"]
     cases:
       - "accepted: every record past the retention is reclaimed with its matched text while new bans are placed"
       - "refused: a record inside the retention, its matched text or a live ban is reclaimed"
@@ -1361,6 +1363,138 @@ proofs:
       - "refused: a permanent ban while standing is unavailable"
       - "refused: a permanent banip entry on iptables without ipset starts"
       - "refused: a stored standing entry on iptables starts once ipset is gone"
+      - "refused: a schema-29 state with permanent bans cannot upgrade on iptables without ipset"
+    also_proven_by: null
+
+  - id: "CTL-125"
+    control: "A list reaches the daemon only as one load session over the admin socket: begin declares the name and count, chunks of at most 512 canonical entries are staged one a worker turn in their own transactions, and the edition takes effect only at a commit whose counts match. One load runs at a time, at most 64 lists are held, a name is 1 to 32 safe characters, a load idle for 60 s is abandoned, and an unfinished load is never resumed or enforced."
+    script: "enforcement-storage/list-load-session.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-002", "BND-015"]
+    threats: ["THR-368", "THR-369"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: a complete load of three chunks is in force nowhere until its commit and then every entry is"
+      - "refused: a second load or a removal while one load is open, though the first loader's connection closed"
+      - "refused: a chunk out of order leaves the load open, and the one before it is answered again and not applied twice"
+      - "refused: a chunk of 513 entries or past 16 KiB is a 400 and leaves the load open"
+      - "refused: a chunk, a commit or an abort of a load that is not open"
+      - "accepted: a load idle for 60 s is abandoned, and until then it holds the one slot"
+      - "refused: a 65th list is begun, and a replacement of a held name is not a new list"
+    also_proven_by: null
+
+  - id: "CTL-126"
+    control: "The loader reads the list file in the client, never in the daemon, as two streaming passes over one open regular file: the first validates every entry under one strict grammar, applies the lockout guard, counts and hashes with nothing sent; the second sends, and the commit goes only when it hashed to the same SHA-256 and count. A line over 4,096 bytes, a file over the size limit, an entry with host bits set or one bad line refuses the whole file."
+    script: "enforcement-storage/list-file-checks.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-010", "BND-015"]
+    threats: ["THR-364", "THR-366", "THR-367"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: a link to a regular file is followed, and --dry-run reads the file and sends nothing"
+      - "refused: a file read from standard input, and a list name outside the rule"
+      - "accepted: a file of exactly 64 MiB passes the size check, read to its end"
+      - "refused: a file one byte over 64 MiB, before its entries are read"
+      - "refused: a file that changes between the two passes, and the list's previous edition stays"
+    also_proven_by: null
+
+  - id: "CTL-128"
+    control: "The storage worker takes its work in a fixed order each turn: active work first, then one group of at most 64 expiries, one list chunk, and one standing batch of at most 4,096 elements. No transaction is held between chunks or batches."
+    script: "enforcement-storage/list-worker-order.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-002", "BND-015"]
+    threats: ["THR-382"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: while a load waits for its next chunk no write transaction is open, and an operator's ban commits and reaches the kernel"
+      - "accepted: five operator bans spread through a 100,000-entry load are each applied inside the 2 s the daemon waits for the kernel"
+    also_proven_by: null
+
+  - id: "CTL-132"
+    control: "A list entry wider than its family's minimum prefix width is refused by the client and the daemon unless the load explicitly allows wide entries. The lockout guard stays active when wide entries are allowed, and an override that reaches the host or SSH peer needs --force too."
+    script: "enforcement-storage/list-width-guard.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-010", "BND-015"]
+    threats: ["THR-365"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: the daemon reports the limits of 12 and 29 and the client reads them from it"
+      - "accepted: an IPv4 /12, the widest entry its family allows"
+      - "accepted: an IPv6 /29, the widest entry its family allows"
+      - "refused: the loader reads an IPv4 /11, one past the limit and sends nothing"
+      - "refused: the loader reads an IPv4 /8 on line 12 and sends nothing"
+      - "refused: the loader reads an IPv4 /0 and sends nothing"
+      - "refused: the loader reads an IPv6 /28, one past the limit and sends nothing"
+      - "refused: the loader reads an IPv6 /0 and sends nothing"
+      - "refused: eleven wide entries are named up to eight, with the count of the rest, in the table and in the dry-run document"
+      - "refused: --force alone loads a wide entry"
+      - "refused: --allow-wide alone loads a wide entry that covers the host's own address, and with --force it is loaded"
+      - "refused: --allow-wide alone loads a wide entry that covers the SSH peer of the session, and with --force it is loaded"
+      - "accepted: --allow-wide loads an entry wider than the limit that covers nothing of the host, and it blocks"
+      - "refused: the daemon takes a wide entry from a caller that is not the loader, and the previous edition stays"
+      - "accepted: the daemon takes an IPv4 /12 in a load begun without --allow-wide"
+      - "refused: the daemon takes an IPv4 /11 in a load begun without --allow-wide"
+      - "accepted: the daemon takes an IPv6 /29 in a load begun without --allow-wide"
+      - "refused: the daemon takes an IPv6 /28 in a load begun without --allow-wide"
+      - "accepted: the daemon takes an IPv4 /32 host in a load begun without --allow-wide"
+      - "refused: the daemon takes an IPv4 /0 in a load begun without --allow-wide"
+      - "refused: the daemon takes an IPv6 /0 in a load begun without --allow-wide"
+      - "refused: allow_wide false and an absent allow_wide both keep the guard, and allow_wide true switches off that check alone"
+    also_proven_by: null
+
+  - id: "CTL-129"
+    control: "The upgrade from schema 29 runs at start before source admission behind a verified backup. Owner, tracking, history and admin receipt pages commit their cursor with their rows. The upgrade keeps one cut instant and retires the obsolete history consumer with its old tables."
+    script: "supply-config-migration/schema29-upgrade.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-005", "BND-006"]
+    threats: ["THR-372"]
+    needs: ["root", "ruby", "fail2zig executable", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: a complete schema-29 upgrade carries every owner once and writes one cut instant"
+      - "accepted: kill after upgrade_page occurrence 1 resumes with every owner once"
+      - "accepted: kill after upgrade_page occurrence 2 resumes with every owner once"
+      - "accepted: kill after upgrade_page occurrence 3 resumes with every owner once"
+      - "accepted: kill after upgrade_page occurrence 4 resumes with every owner once"
+      - "accepted: kill after upgrade_page occurrence 5 resumes with every owner once"
+      - "accepted: kill after upgrade_page occurrence 6 resumes with every owner once"
+      - "accepted: kill after upgrade_page occurrence 7 resumes with every owner once"
+      - "accepted: kill after owner page at cursor 256 resumes with every owner once"
+      - "accepted: kill after owner page at cursor 512 resumes with every owner once"
+      - "accepted: a second start leaves the completed upgrade and cut instant unchanged"
+      - "accepted: restart after the first receipt page preserves all 4,096 receipts and retires the legacy history consumer"
+      - "accepted: an ended owner whose removal was owed becomes retiring and is removed on the resumed start"
+      - "accepted: a carried permanent ban and another jail's finite claim for the same address both remain in force"
+      - "accepted: a carried permanent CIDR is present in the standing kernel set after upgrade"
+      - "accepted: a full-prefix rule installed by 0.4.14 is inspected after upgrade and released"
+      - "refused: a state below schema 29 is not changed or backed up"
+    also_proven_by: "CTL-117 (admin receipt replay under the current schema)"
+
+  - id: "CTL-130"
+    control: "The upgrade check is an offline command of the new executable that opens the configuration with the new loader and the state file read-only, opens no socket and changes nothing; a state it cannot read is reported as do not upgrade, never as a pass, and the installer runs it before it asks for the service to be stopped."
+    script: "supply-config-migration/upgrade-check.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-004", "BND-005", "BND-012"]
+    threats: ["THR-375"]
+    needs: ["root", "ruby", "fail2zig executable", "scripts/install.sh from the same checkout"]
+    cases:
+      - "accepted: JSON preview reports the schema-29 classification and proceed verdict"
+      - "refused: unreadable state returns unknown and does not report proceed"
+      - "accepted: running the offline check creates no backup and opens no admin socket"
+      - "refused: installer check failure stops before checking or changing the running service"
+    also_proven_by: null
+
+  - id: "CTL-133"
+    control: "A schema-29 state with more than 16,384 temporary bans is refused before conversion; exactly 16,384 is accepted. Permanent bans do not count, while an ended ban whose removal is owed does count. The refusal changes neither the state file nor kernel sets and creates no backup."
+    script: "supply-config-migration/active-cap-refusal.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-005", "BND-006"]
+    threats: ["THR-389"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: exactly 16,384 temporary bans proceed and permanent bans are excluded"
+      - "refused: 16385 temporary bans are refused by check and start without changing the state"
+      - "refused: 57344 temporary bans are refused by check and start without changing the state"
+      - "refused: an ended ban whose removal is owed counts toward the cap"
     also_proven_by: null
 
   - id: "CTL-117"
@@ -1547,6 +1681,8 @@ proofs:
       - "refused: offline staging installs effects without an authorized destination"
       - "accepted: resuming the staged run activates the fixture owners"
       - "refused: a running log-only destination activates staged owners"
+      - "accepted: an imported permanent owner activates as a confirmed standing placement"
+      - "refused: a permanent import over the destination ceiling is rejected whole and the same staged run succeeds after room is made"
     also_proven_by: null
 
   - id: "CTL-080"
@@ -1555,12 +1691,14 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-011"]
     threats: ["THR-348"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "ip", "nft", "iptables", "sqlite3", "setpriv"]
+    needs: ["root", "ruby", "fail2zig executable", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "ip", "nft", "iptables", "sqlite3", "setpriv"]
     cases:
       - "accepted: offline source restoration leaves destination effects installed"
       - "refused: release proceeds without verified live source protection"
       - "accepted: verified iptables rollback preserves a superseding manual owner"
       - "accepted: iptables ban, reload, unban and disable retain their confirmed kernel meaning"
+      - "accepted: rolling back an imported permanent ban retires its standing placement"
+      - "accepted: a 0.4.14-staged import activates and rolls back after the destination upgrade"
     also_proven_by: null
 
   - id: "CTL-120"
@@ -1628,8 +1766,11 @@ proofs:
     area: "enforcement-storage"
     boundaries: ["BND-001"]
     threats: ["THR-383"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    needs: ["root", "ruby", "fail2zig executable", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
+      - "accepted: successful unban clears strikes address-wide and the next jail's detection is strike 1"
+      - "accepted: releasing a detection-owned standing ban clears strikes before another jail's next detection"
+      - "accepted: history reset clears strikes across jails without ending the active ban or deleting records"
       - "accepted: a first detection bans for 3,600 s at strike 1"
       - "refused: a detection by another jail during a live ban places a ban or adds a strike"
       - "refused: a log-only decision adds a strike"
@@ -1642,7 +1783,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-123"
-    control: "No active ban runs past 7 days: the client and the daemon refuse an operator's ban over 7 days, and a configured entry over 7 days is held at 7 days with its asked deadline kept and reported."
+    control: "The client and the daemon refuse an operator's ban over 7 days. A longer configured entry is held at 7 days with its asked deadline kept and reported. The upgrade cuts a stored finite ban with more than 7 days left to 7 days from the persisted upgrade instant."
     script: "enforcement-storage/active-term-limit.rb"
     area: "enforcement-storage"
     boundaries: ["BND-001"]
@@ -1655,7 +1796,7 @@ proofs:
       - "refused: the client sends an operator's ban of 604,801 s"
       - "refused: the daemon places a ban of 604,801 s asked without the client"
       - "refused: a configured entry of 30 days runs past 7 days, or loses its asked deadline, or goes unreported"
-    also_proven_by: null
+    also_proven_by: "CTL-129 (exact carried deadlines from the persisted upgrade instant, including across restart)"
 
   - id: "CTL-121"
     control: "One ceiling counts every standing entry (promoted, operator, configured, imported and list entries together): default 1,048,576, settable from 0 to 16,777,216. A request that would pass it is refused whole before anything is written, a fourth strike at the ceiling is held as a 7-day ban, and ipset sets are created at the fixed maximum."
@@ -1663,8 +1804,9 @@ proofs:
     area: "enforcement-storage"
     boundaries: ["BND-006", "BND-015"]
     threats: ["THR-367", "THR-381"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "journalctl"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "journalctl"]
     cases:
+      - "accepted: ipset standing sets use the fixed maximum with a ceiling of one"
       - "accepted: an operator's permanent ban is a standing entry counted against the ceiling and its setting named"
       - "accepted: a fourth strike with room places one standing entry of strike 4 and no active ban"
       - "refused: a fourth strike past the ceiling becomes a standing entry instead of a 7-day ban held for room"
@@ -1676,7 +1818,7 @@ proofs:
       - "accepted: a ceiling raised by reload admits an entry exactly at it"
       - "accepted: the largest ceiling, 16,777,216, is applied by reload"
       - "refused: a ceiling one past the largest is applied by reload or passes the configuration test"
-    also_proven_by: null
+    also_proven_by: "CTL-079 (an over-ceiling permanent import is refused whole and the same staged run succeeds after room is made)"
 
   - id: "CTL-124"
     control: "A move from active to standing runs in a fixed order: the standing claim is made durable, the kernel is confirmed to hold the standing entry, and only then is the active ban retired; a replay after a kill converges on one standing placement with the strike count unchanged."

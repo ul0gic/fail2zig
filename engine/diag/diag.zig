@@ -44,10 +44,13 @@ pub const Section = enum {
     capacity_count,
     diagnostics,
     standing_batch,
+    upgrade_standing,
     ignore_rebuild,
     load_chunk,
 };
 pub const Counter = enum {
+    upgrade_store_pages,
+    upgrade_standing_pages,
     wakes,
     spawns,
     dump_messages,

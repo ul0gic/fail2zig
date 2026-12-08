@@ -12,7 +12,7 @@ Proof.run "CTL-018" do
   socket = "#{runtime}/control"
   [state, socket].each { |dir| Dir.mkdir(dir, 0o700) }
   target = scratch_dir "destination"
-  run = local_installer_dry_run(configs, target)
+  run = local_installer(configs, target)
   File.write "#{configs}/config.toml", <<~TOML
     [global]
     native_ingestion = true

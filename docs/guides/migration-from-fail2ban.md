@@ -47,8 +47,8 @@ daemon at the foreign live database.
   disposition; it cannot claim lossless log-position continuity.
 - fail2ban's socket protocol and runtime mutation API are not supported. Use
   [native administration](../reference/cli-fail2zig-client.md).
-- Arbitrary bantime formulas are not evaluated. Review native linear/exponential
-  multiplier, factor, cap, scope and jitter semantics rather than assuming equivalence.
+- Ban-length settings are ignored. Review the fixed strike ladder and the
+  deadline adjustments reported by the migration plan.
 
 ## Inspect and project configuration
 

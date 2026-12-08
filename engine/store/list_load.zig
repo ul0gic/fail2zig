@@ -214,11 +214,6 @@ pub fn Methods(comptime Store: type) type {
             if (edition.state == .standing_pending) self.ban_delta.pending -= 1;
         }
 
-        // Does:  Sums the entries declared by list loads not yet committed, which the standing total counts and no set holds.
-        pub fn loadingDeclared(self: *Store) Error!u64 {
-            return entriesOf(try self.integer("SELECT coalesce(sum(entries),0) FROM placement INDEXED BY placement_list WHERE origin=4 AND state=4;"));
-        }
-
         // Does:  Reads the loading editions a start finds, at most out.len of them, with their list names.
         pub fn loadingEditions(self: *Store, out: []Loading) Error!usize {
             var row = try self.statement("SELECT p.id,p.placer,p.entries,p.placed_us,p.uid,p.digest,c.name FROM placement p INDEXED BY placement_list " ++

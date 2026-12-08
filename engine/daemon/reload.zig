@@ -301,7 +301,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
             }
             const changes = count + refreshed + ignore_changes + classification.banipSlice().len + classification.decaySlice().len + classification.jails.added_count + removed.len +
-                @intFromBool(classification.retention_changed) + @intFromBool(classification.log_level != null);
+                @intFromBool(classification.retention_changed) + @intFromBool(classification.standing_ceiling_changed) + @intFromBool(classification.log_level != null);
             if (changes == 0) {
                 outcome.kind = .noop;
                 outcome.generation = self.published_generation;
