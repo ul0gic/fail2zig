@@ -179,7 +179,7 @@ fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
         if (details) try writeMatchedLine(writer, e.matches, columns);
     }
 
-    try writer.print("Total: {d} active bans\n", .{entries.len});
+    try writeListTotal(writer, entries.len);
 }
 
 fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
@@ -207,7 +207,11 @@ fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
         try writer.writeAll("\n");
         if (details) try writeMatchedLine(writer, e.matches, columns);
     }
-    try writer.print("Total: {d} active bans\n", .{entries.len});
+    try writeListTotal(writer, entries.len);
+}
+
+fn writeListTotal(writer: *std.Io.Writer, count: usize) !void {
+    try writer.print("Total: {d} active {s}\n", .{ count, if (count == 1) "ban" else "bans" });
 }
 
 fn banExpiryText(entry: BanEntry, now: i64) []const u8 {

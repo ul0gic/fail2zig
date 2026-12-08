@@ -35,6 +35,10 @@ error: Daemon did not respond within 5000ms. Check daemon health.
 ```
 
 `table` is for people, `json` for scripts and `plain` is tab-separated.
+Colour is off when standard output is not a terminal, with `--no-color`, and
+when the `NO_COLOR` environment variable is set and not empty; an empty
+`NO_COLOR` is ignored.
+
 `ban --duration` and `ignore add --for` accept seconds or the configuration's
 duration syntax (`2m`, `1h30m`); `--timeout` remains an integer.
 

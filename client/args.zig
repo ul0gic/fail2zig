@@ -1440,7 +1440,8 @@ pub const help_top =
     \\    --socket <path>     Unix socket path (default: socket_path in
     \\                        /etc/fail2zig/config.toml, else /run/fail2zig/fail2zig.sock)
     \\    --output <fmt>      Output format: table (default), json, plain
-    \\    --no-color          Disable ANSI color output
+    \\    --no-color          Disable ANSI color output (also off when NO_COLOR is set
+    \\                        and not empty)
     \\    --timeout <ms>      Command timeout (default: 5000)
     \\    --help, -h          Show this message
     \\    --version, -V       Print client version and exit

@@ -30,6 +30,8 @@ pub const Color = struct {
 
 pub fn shouldColor(allow_color: bool) bool {
     if (!allow_color) return false;
+    // Why: The NO_COLOR convention (no-color.org) disables colour when the variable is present and not empty.
+    if (sys.getenv("NO_COLOR")) |value| if (value.len != 0) return false;
     const fd = std.Io.File.stdout().handle;
     return sys.isatty(fd);
 }
