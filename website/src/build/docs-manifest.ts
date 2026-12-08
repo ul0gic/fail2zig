@@ -1,5 +1,7 @@
-// Does:  Lists the Markdown pages the site publishes: the docs under their sidebar topics, the Security tabs, the changelog and legal pages.
-// Holds: Only listed files become pages; a repository file outside this list is linked on GitHub, never published here.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 fail2zig maintainers
+// Does:  Lists the published documentation by topic along with the security, changelog and legal pages.
+// Holds: Only listed files become pages, and links to other repository files point to GitHub.
 
 import type { DocDefinition, DocTopic } from '../pages/docs/model.ts';
 import { supportedReleases } from './changelog.ts';
