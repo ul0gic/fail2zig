@@ -273,7 +273,8 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
             if (!mem.eql(u8, try attrs.text(1), name)) continue;
             if (found) return error.UnknownState;
             found = true;
-            if (!mem.eql(u8, try attrs.get(6), marker) or try attrs.number(u32, 2) != 0) return error.ForeignState;
+            const owner = attrs.values[6] orelse return error.ForeignState;
+            if (!mem.eql(u8, owner, marker) or try attrs.number(u32, 2) != 0) return error.ForeignState;
             builder.topology.update(try attrs.get(4));
         }
     }

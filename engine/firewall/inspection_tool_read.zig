@@ -475,7 +475,9 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
             }
         }
     }
-    builder.standing = try standing.classify(standing_seen, tool_standing_objects, standing.jumpBit(false) | standing.jumpBit(true));
+    // Why: Without ipset the standing sets are never listed, so the read judges only the chains, rules and jumps it saw.
+    const objects = if (self.standing_available) tool_standing_objects else tool_standing_objects & ~standing.set_bits;
+    builder.standing = try standing.classify(standing_seen, objects, standing.jumpBit(false) | standing.jumpBit(true));
     builder.standing_seen = standing_seen;
     builder.present = presence[0];
 }

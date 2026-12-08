@@ -54,6 +54,7 @@ pub const Error = error{
     InvalidInstallation,
     InstallationLost,
     ToolUnavailable,
+    ToolFailed,
     PermissionDenied,
     Timeout,
     OutOfMemory,
@@ -896,7 +897,7 @@ pub const Inspector = struct {
             if (std.ascii.findIgnoreCase(result.stderr, "permission denied") != null or
                 std.ascii.findIgnoreCase(result.stderr, "operation not permitted") != null) return error.PermissionDenied;
             self.tool_failed_line = failedLine(result.stderr);
-            return error.UnknownState;
+            return error.ToolFailed;
         }
         return result;
     }

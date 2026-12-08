@@ -36,7 +36,7 @@ pub fn propagateFirewall(comptime T: type, cause: firewall.Error) firewall.Error
     return cause;
 }
 pub fn transientReadback(cause: anyerror) bool {
-    return cause == error.Changed or cause == error.DumpInterrupted or cause == error.Timeout or cause == error.Incomplete;
+    return cause == error.Changed or cause == error.DumpInterrupted or cause == error.Timeout or cause == error.Incomplete or cause == error.ToolFailed;
 }
 // Why: The runtime re-installs a lost table by itself, so status and publication treat it as recovering, like a transient readback.
 pub fn transientCause(cause: anyerror) bool {

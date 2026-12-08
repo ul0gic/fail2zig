@@ -418,10 +418,13 @@ sudo systemctl start fail2zig
 
 Find the table name with `sudo nft list tables | grep ' f2z_'`.
 
-Exclude fail2zig's standing sets from saved firewall state you restore at boot.
-Fail2zig rebuilds those sets from its database. The daemon can detect an old
-copy restored as a whole. A restore of one standing set that leaves the other
-sets intact can go undetected.
+Exclude fail2zig's table from nftables text backups restored at boot.
+Fail2zig rebuilds its standing sets from its database. A text restore can
+preserve every address and the standing marker while losing the table's
+ownership data. In that case startup reports `ForeignState` and leaves the
+rules and database intact. For owned sets the daemon can detect an old
+copy restored as a whole. A restore of one standing set that leaves the
+others intact can go undetected.
 
 ## Upgrading existing state
 

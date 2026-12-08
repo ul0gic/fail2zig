@@ -277,7 +277,7 @@ pub fn Methods(comptime Inspector: type) type {
             stream.print("add {s} {f}\n", .{ marker_name, tokenAddress(next) }) catch return error.LimitExceeded;
             self.restore(&.{ self.ipset_path, "restore" }, stream.buffered(), timer, progress) catch |err| {
                 // Why: Line 1 is the token's strict delete, so a stop there changed nothing; a later stop left the marker set without it.
-                if (err == error.UnknownState) if (self.tool_failed_line) |line| return if (line == 1) error.ForeignState else error.Incomplete;
+                if (err == error.ToolFailed) if (self.tool_failed_line) |line| return if (line == 1) error.ForeignState else error.Incomplete;
                 return err;
             };
         }
@@ -305,7 +305,7 @@ pub fn Methods(comptime Inspector: type) type {
             if (result.code == 0) return true;
             // Why: ipset test fails for a missing entry and for an error; only a missing one prints "is NOT in set" (ipset lib/session.c).
             if (mem.indexOf(u8, result.stderr, " is NOT in set ") != null) return false;
-            return error.UnknownState;
+            return error.ToolFailed;
         }
         // Does:  Saves the marker set alone, never every set, and says what it holds.
         pub fn standingMarkerTools(self: *Inspector, timer: *shared.clock.Timer) Error!standing.Marker {
