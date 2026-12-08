@@ -485,7 +485,7 @@ pub const Inspector = struct {
         if (!self.standing_available) return if (found == .absent) true else error.ForeignState;
         return switch (found) {
             .complete => true,
-            .absent => false,
+            .absent, .marker_missing => false,
             // Why: nftables adds every standing object in one batch that fails whole, so some of them alone were left by another process.
             .partial => if (self.installation.transport == .nftables) error.ForeignState else false,
         };

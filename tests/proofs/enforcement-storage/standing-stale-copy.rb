@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks that an older copy of the standing sets, restored three ways on each backend, is found and replaced before it is confirmed.
+# Does:  Checks stale-set recovery before confirmation and startup refusal when a text restore lacks nftables ownership.
 # Holds: Copies are saved and restored only inside the proof's private namespaces, and every verdict on traffic is a real connect.
 
 require_relative "../proof"
 
 Proof.run "CTL-131" do
+  diag = diag_executable
   host = "192.0.2.1"
   kept = "192.0.2.180"
   dropped = "192.0.2.181"
@@ -23,10 +24,12 @@ Proof.run "CTL-131" do
     state = "#{File.dirname(daemon.fetch(:config))}/state.sqlite"
     require_success(daemon.fetch(:launch).call(unit), "start the #{backend} stale-copy fixture")
     starts = 0
-    restart = lambda do |required: true|
+    restart = lambda do |required: true, examine_reload: false|
       starts += 1
       unit = "#{daemon.fetch(:unit_prefix)}-start-#{starts}.service"
-      result = daemon.fetch(:launch).call(unit)
+      binary = examine_reload ? diag : executable
+      environment = examine_reload ? ["F2Z_DIAG_STOP_AT=standing_reload_applied"] : []
+      result = daemon.fetch(:launch).call(unit, binary: binary, environment: environment)
       require_success(result, "start #{unit}") if required
       result
     end
@@ -39,6 +42,7 @@ Proof.run "CTL-131" do
       end
     end
     sets = -> { firewall_status(daemon).fetch("standing").fetch("sets") }
+    host_confirmed = ->(after) { lines.call.any? { |at, text| at > after && text.match?(/standing set hosts4 confirmed: 2 entries in \d+ ms/) } }
     copies = scratch_dir "copies-#{backend}"
     persisted_marker = lambda do
       hex = fixture_sql(state, "SELECT hex(substr(probe,2)) FROM standing_evidence WHERE set_id=7 AND length(probe)=17;").strip
@@ -59,7 +63,6 @@ Proof.run "CTL-131" do
 
     if nft
       table = nft_table(daemon)
-      File.write "#{copies}/ruleset.nft", firewall_kernel(daemon, "nft", "list", "ruleset")
       add = "add element inet #{table} #{names.fetch('hosts4')} { #{kept}, #{dropped} }\n" \
             "add element inet #{table} #{names.fetch('marker')} { #{token.first} }\n"
       File.write "#{copies}/live", add
@@ -86,19 +89,17 @@ Proof.run "CTL-131" do
       require_success(command("systemctl", "stop", unit), "stop #{unit}")
       since = now_us.call
       restart.call
+      kernel = nil
       wait_until(30, "idle-set flush to rotate and persist one marker after the restart") do
-        marker = kernel_marker.call
-        stored = persisted_marker.call
-        sets.call.all? { |row| row.fetch("confirmed") } && marker.one? && marker.first != before.first && marker.first == stored
+        kernel = standing_kernel(daemon)
+        marker = kernel.fetch("marker").map { |address| IPAddr.new(address).hton }
+        marker.one? && valid_marker.call(marker.first) && marker.first != before.first && marker.first == persisted_marker.call &&
+          sets.call.all? { |row| row.fetch("confirmed") }
       end
       reloaded = lines.call.any? { |at, text| at >= since && text.include?("is not confirmed") }
-      kernel = standing_kernel(daemon)
-      after = kernel.fetch("marker").map { |address| IPAddr.new(address).hton }
-      stored_after = persisted_marker.call
-      marker_valid = after.one? && valid_marker.call(after.first) && after.first == stored_after && after.first != before.first
       seen = [kept, dropped, added].map { |address| reach.call(address) }
-      [before_valid && marker_valid && !reloaded && kernel.fetch("hosts4") == [kept, added].sort && seen == %w[blocked open blocked],
-       "reloaded=#{reloaded}; persisted marker valid=#{before_valid}; rotated and persisted=#{marker_valid}; " \
+      [before_valid && !reloaded && kernel.fetch("hosts4") == [kept, added].sort && seen == %w[blocked open blocked],
+       "reloaded=#{reloaded}; old marker valid=#{before_valid}; new marker rotated and persisted; " \
        "hosts4 #{kernel.fetch('hosts4').inspect}; A B C #{seen.join(' ')}"]
     end
 
@@ -106,6 +107,7 @@ Proof.run "CTL-131" do
       "after a flush within one boot" => -> { load_copy.call("flush") },
       "over the live sets within one boot" => -> { load_copy.call("live") },
       "at boot before the daemon starts" => lambda do
+        File.write "#{copies}/ruleset.nft", firewall_kernel(daemon, "nft", "list", "ruleset") if nft
         require_success(command("systemctl", "stop", unit), "stop #{unit}")
         if nft
           firewall_kernel daemon, "nft", "flush", "ruleset"
@@ -125,7 +127,7 @@ Proof.run "CTL-131" do
           firewall_kernel daemon, "iptables-restore", "#{copies}/rules4"
           firewall_kernel daemon, "ip6tables-restore", "#{copies}/rules6"
         end
-        restart.call unless nft
+        restart.call(examine_reload: true) unless nft
       end
     }.each do |way, restore|
       case_name = if nft && way == "at boot before the daemon starts"
@@ -134,14 +136,20 @@ Proof.run "CTL-131" do
                     "refused: on #{backend} an older copy restored #{way} is confirmed before #{added} drops and #{dropped} connects again"
                   end
       holds case_name do
+        within_boot = way.include?("within one boot")
+        if within_boot
+          require_success(command("systemctl", "stop", unit), "stop #{unit}")
+          restart.call(examine_reload: true)
+          wait_until(30, "all standing sets confirmed before the restore") { sets.call.all? { |row| row.fetch("confirmed") } }
+        end
         since = now_us.call
         restore.call
         if nft && way == "at boot before the daemon starts"
           before_state = Digest::SHA256.file(state).hexdigest
-          before_rules = firewall_kernel(daemon, "nft", "list", "ruleset").output
+          before_rules = firewall_kernel(daemon, "nft", "list", "ruleset")
           started = restart.call(required: false)
           diagnostic = (started.output + journal(unit)).include?("ForeignState")
-          after_rules = firewall_kernel(daemon, "nft", "list", "ruleset").output
+          after_rules = firewall_kernel(daemon, "nft", "list", "ruleset")
           after_state = Digest::SHA256.file(state).hexdigest
           no_ready_socket = !File.exist?(fixture_socket(daemon))
           checks = [started.status.exitstatus == 1, diagnostic, no_ready_socket,
@@ -149,22 +157,30 @@ Proof.run "CTL-131" do
           [checks.all?, "exit=#{started.status.exitstatus}; ForeignState=#{diagnostic}; ready socket=#{!no_ready_socket}; " \
            "state unchanged=#{before_state == after_state}; kernel rules and membership unchanged=#{before_rules == after_rules}"]
         else
-          within_boot = way.include?("within one boot")
           flagged = nil
           wait_until(limits.fetch(backend) + 20, "hosts4 reported not confirmed") do
             flagged = lines.call.find { |at, text| at >= since && text.include?("standing set hosts4 is not confirmed (stale)") }
           end
-          wait_until(30, "hosts4 confirmed again") do
-            sets.call.find { |row| row.fetch("name") == "hosts4" }&.fetch("confirmed") &&
-              lines.call.any? { |at, text| at > flagged.first && text.match?(/standing set hosts4 confirmed: 2 entries in \d+ ms/) }
+          pid = Integer(require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read the daemon PID"))
+          wait_until(30, "the daemon to stop before recording hosts4 confirmation") do
+            pid.positive? && File.read("/proc/#{pid}/stat").rpartition(")").last.split.first == "T"
           end
-          seen = [kept, dropped, added].map { |address| reach.call(address) }
+          begin
+            seen = [kept, dropped, added].map { |address| reach.call(address) }
+            reported_early = host_confirmed.call(flagged.first)
+            unconfirmed = fixture_sql(state, "SELECT confirmed_us IS NULL FROM standing_evidence WHERE set_id=1;").strip == "1"
+          ensure
+            require_success(command("systemctl", "kill", "--signal=SIGCONT", unit), "resume #{unit}")
+          end
+          wait_until(30, "all standing sets confirmed after the reload") do
+            sets.call.all? { |row| row.fetch("confirmed") } && host_confirmed.call(flagged.first)
+          end
           kernel = standing_kernel(daemon)
           delay = (flagged.first - since) / 1_000_000.0
-          checks = [seen == %w[blocked open blocked], kernel.fetch("hosts4") == [kept, added].sort, kernel.fetch("marker").size == 1,
+          checks = [unconfirmed && !reported_early && seen == %w[blocked open blocked], kernel.fetch("hosts4") == [kept, added].sort, kernel.fetch("marker").size == 1,
                     kernel.fetch("marker") != token, !within_boot || delay <= limits.fetch(backend)]
-          [checks.all?, format("not confirmed %.1f s after the restore; A B C %s; hosts4 %s; marker %s",
-                               delay, seen.join(" "), kernel.fetch("hosts4").inspect, kernel.fetch("marker").inspect)]
+          [checks.all?, format("not confirmed %.1f s after restore; A B C %s; unconfirmed in state=%s; early report=%s; hosts4 %s; marker %s",
+                               delay, seen.join(" "), unconfirmed, reported_early, kernel.fetch("hosts4").inspect, kernel.fetch("marker").inspect)]
         end
       end
     end

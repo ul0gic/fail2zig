@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks that one load session stages entries in force nowhere until its commit and refuses each way a load can break its rules.
-# Holds: Every list, entry and request is sent by raw frame to a daemon in the proof's private namespace, scratch state and configuration.
+# Does:  Checks list staging, refusals and uninterrupted traffic protection during an edition replacement.
+# Holds: Every administrative request and traffic probe reaches only the proof's private daemon and network.
 
 require_relative "../proof"
 
@@ -51,6 +51,28 @@ Proof.run "CTL-125" do
        row.values_at("state", "entries") == ["loaded", 10] && in_kernel && entries == list_order(alpha) && members.call == before + 10,
      "chunks answered #{echoed.inspect}; kernel held none before the commit=#{staged}; commit #{committed.outcome}; row #{row.values_at('state', 'entries').inspect}; " \
      "entries in the daemon's order=#{entries == list_order(alpha)}; in kernel=#{in_kernel}; membership rows #{before} -> #{members.call}"]
+  end
+
+  holds "accepted: replacing a list keeps its shared address blocked and switches the other addresses" do
+    host = "192.0.2.1"
+    shared, old_only, new_only = %w[192.0.2.91 192.0.2.92 192.0.2.93]
+    network = traffic_peer(daemon, hosts: ["#{host}/24"], peers: [shared, old_only, new_only].map { |address| "#{address}/24" })
+    traffic = -> { [shared, old_only, new_only].map { |address| network.fetch(:reach).call(address, host) } }
+    before = members.call
+    load_list(daemon, "replacing", [shared, old_only])
+    prior = traffic.call
+    samples = probe_series(network, shared, host)
+    load_list(daemon, "replacing", [shared, new_only])
+    wait_until(15, "the old-only entry to leave the kernel") { !kernel.call.fetch("hosts4").include?(old_only) }
+    outcomes = samples.call
+    current = traffic.call
+    removal = admin_request(daemon, "blocklist_remove", name: "replacing")
+    wait_until(15, "the fixture list to leave the kernel and store") do
+      (kernel.call.fetch("hosts4") & [shared, new_only]).empty? && members.call == before
+    end
+    [prior == %w[blocked blocked open] && outcomes.all? { |outcome| outcome == "blocked" } &&
+       current == %w[blocked open blocked] && removal.pending? && traffic.call == %w[open open open],
+     "shared address blocked in #{outcomes.count('blocked')} of #{outcomes.size} samples; before #{prior.join(' ')}; after #{current.join(' ')}"]
   end
 
   holds "refused: a second load or a removal while one load is open, though the first loader's connection closed" do

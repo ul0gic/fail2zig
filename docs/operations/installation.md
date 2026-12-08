@@ -405,10 +405,11 @@ database. Until the first audit of the new table, `fail2zig status` reports prot
 `unknown` with cause `InstallationLost`; then the cause clears and the confirmed counts
 rise as the replay proceeds. Bans are not enforced between the deletion and their replay.
 
-A table that is still present but damaged is not repaired. If its chain, rules or a set
-were removed, for example by `nft flush table inet f2z_<hash>`, the audit refuses it as
-`ForeignState` and enforcement stops. Stop the daemon, delete the table and start it
-again; the start installs the table and replays every live ban:
+If only the standing marker set is missing from an otherwise intact, owned
+table, fail2zig recreates it and reloads the standing sets from its database.
+For other partial damage to the installed table, such as a flushed chain, the
+audit reports `ForeignState` and enforcement stops. Stop the daemon, delete
+the table and start it again to reinstall the table and replay every live ban.
 
 ```bash
 sudo systemctl stop fail2zig

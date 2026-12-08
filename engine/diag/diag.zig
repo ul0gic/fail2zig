@@ -152,6 +152,7 @@ pub const StopPoint = enum {
     promote_settled,
     load_staging,
     load_committed,
+    standing_reload_applied,
     upgrade_page,
 };
 pub const EventDetail = struct {

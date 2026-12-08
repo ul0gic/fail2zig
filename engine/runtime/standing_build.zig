@@ -65,6 +65,9 @@ pub fn Methods(comptime Manager: type) type {
                     }
                     work.after = page.next;
                     if (!page.done) return true;
+                    if (comptime build_options.diag) {
+                        if (tag == .hosts4 and work.reload == .stale) diag_mod.stopPoint(.standing_reload_applied);
+                    }
                     try self.store.beginWrite();
                     errdefer self.store.rollback();
                     try EvidenceMethods.standingLoaded(self.store, tag, now_us);

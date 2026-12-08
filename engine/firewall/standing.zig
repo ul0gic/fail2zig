@@ -90,11 +90,12 @@ pub fn accepts(set: Set, scope: Scope) bool {
     };
 }
 
-// Does:  What a readback found of the standing objects: none, some with no jump to them, or every object and the jump.
-pub const Structure = enum(u8) { absent = 0, partial = 1, complete = 2 };
+// Does:  What a readback found of the standing scaffold, including a complete nftables scaffold missing only its unreferenced marker.
+pub const Structure = enum(u8) { absent = 0, partial = 1, complete = 2, marker_missing = 3 };
 
 // Does:  Bit positions in a readback's mask of what it saw: each set, each rule, one chain per family, one jump per family.
 pub const set_bits: u32 = (1 << sets.len) - 1;
+pub const marker_bit: u32 = 1 << marker_set;
 pub fn ruleBit(index: usize) u32 {
     return @as(u32, 1) << @intCast(sets.len + index);
 }

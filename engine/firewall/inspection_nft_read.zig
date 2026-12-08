@@ -394,7 +394,12 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
         if (!seen[0] or !seen[1]) return error.ForeignState;
         try finishScopedGroups(builder, scoped.items);
     }
-    builder.standing = try standing.classify(standing_seen, nft_standing_objects, standing.jumpBit(false));
+    const standing_jump = standing.jumpBit(false);
+    const without_marker = (nft_standing_objects | standing_jump) & ~standing.marker_bit;
+    builder.standing = if (self.standing_available and standing_seen == without_marker)
+        .marker_missing
+    else
+        try standing.classify(standing_seen, nft_standing_objects, standing_jump);
     builder.standing_seen = standing_seen;
     for (0..2) |index| {
         var element_request_buf: [256]u8 = undefined;

@@ -131,6 +131,14 @@ pub fn Methods(comptime Manager: type) type {
                     return self.unownedElementSeen(&snapshot, failure);
                 };
             }
+            if (snapshot.standing == .marker_missing) {
+                snapshot.deinit();
+                // Why: Readback proved table ownership, but losing the marker invalidates every standing confirmation.
+                self.standing_state.restart(self.inspector.standing_admissions);
+                self.admitted = false;
+                self.status.ready = false;
+                return .progress;
+            }
             self.keepInventory(snapshot, sampled.prepared_us, (try self.clock()).prepared_us, start_ns);
             const evaluated = evaluated_blk: {
                 const diag_compare = if (comptime build_options.diag) diag_mod.enterContinued(.compare) else {};

@@ -317,11 +317,11 @@ pub fn Methods(comptime Inspector: type) type {
             defer result.deinit(self.allocator);
             return parseMarkerSave(result.stdout, marker_name);
         }
-        // Does:  Adds the standing objects the readback did not see; on nftables that is all of them in one batch.
+        // Does:  Adds the standing objects missing from an admitted installation.
         pub fn createStanding(self: *Inspector, seen: u32, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             if (self.installation.transport != .nftables) return self.createStandingTools(seen, timer, progress);
             var name_buf: [28]u8 = undefined;
-            try self.createStandingNft(self.installation.name(&name_buf), timer, progress);
+            try self.createStandingNft(self.installation.name(&name_buf), seen != 0, timer, progress);
             try self.afterMutation(1);
         }
     };

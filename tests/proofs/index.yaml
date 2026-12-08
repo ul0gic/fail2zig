@@ -1393,6 +1393,7 @@ proofs:
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
       - "accepted: a complete load of three chunks is in force nowhere until its commit and then every entry is"
+      - "accepted: replacing a list keeps its shared address blocked and switches the other addresses"
       - "refused: a second load or a removal while one load is open, though the first loader's connection closed"
       - "refused: a chunk out of order leaves the load open, and the one before it is answered again and not applied twice"
       - "refused: a chunk of 513 entries or past 16 KiB is a 400 and leaves the load open"
@@ -1880,7 +1881,7 @@ proofs:
     area: "enforcement-storage"
     boundaries: ["BND-006"]
     threats: ["THR-378"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "ip6tables", "journalctl"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "ip6tables", "journalctl", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)"]
     cases:
       - "accepted: on nftables a restart over the daemon's own standing sets reloads nothing and confirms them"
       - "refused: on nftables an older copy restored after a flush within one boot is confirmed before 192.0.2.182 drops and 192.0.2.181 connects again"

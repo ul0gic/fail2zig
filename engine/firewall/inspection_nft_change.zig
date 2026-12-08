@@ -409,8 +409,8 @@ pub fn Methods(comptime Inspector: type) type {
             if (self.standing_available) try addStanding(&batch, &sock, name, &related, &count);
             try sendChange(self, &sock, &batch, related[0 .. count + 1], timer, progress);
         }
-        // Does:  Adds the standing objects to an installed table whose readback showed none of them, in one batch that fails whole.
-        pub fn createStandingNft(self: *Inspector, name: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
+        // Does:  Adds the full standing scaffold or restores the missing marker of an otherwise complete scaffold.
+        pub fn createStandingNft(self: *Inspector, name: []const u8, marker_only: bool, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var sock = try changeSocket(self);
             defer sock.close();
             var batch_bytes: [16384]u8 align(4) = undefined;
@@ -419,7 +419,9 @@ pub fn Methods(comptime Inspector: type) type {
             related[0] = sock.nextSeq();
             batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
             var count: usize = 1;
-            try addStanding(&batch, &sock, name, &related, &count);
+            if (marker_only) {
+                try addStandingSet(&batch, &sock, name, standing.marker_set, &related, &count);
+            } else try addStanding(&batch, &sock, name, &related, &count);
             try sendChange(self, &sock, &batch, related[0 .. count + 1], timer, progress);
         }
         // Does:  Sends one standing batch as one netlink batch: the strict delete of the current token, the change, the next token.
@@ -547,15 +549,18 @@ pub fn Methods(comptime Inspector: type) type {
             return found;
         }
         const standing_messages = standing.sets.len + 1 + standing.rules.len + 1;
+        fn addStandingSet(batch: *nl.Batch, sock: *nl.NetlinkSocket, name: []const u8, index: usize, related: []u32, count: *usize) Error!void {
+            var payload: [256]u8 align(4) = undefined;
+            const set = standing.sets[index];
+            const key_type = if (set.v6) nft.NFT_TYPE.IPV6_ADDR else nft.NFT_TYPE.IPV4_ADDR;
+            // Why: Set ids name a set inside one batch; the active sets of a new table take 1 and 2.
+            const data = nft.buildStandingSetPayload(&payload, name, set.nft, @intCast(3 + index), key_type, if (set.v6) 16 else 4, set.kind == .range) catch |err| return netlinkError(err);
+            try addChange(batch, sock, nft.NFT_MSG.NEWSET, 0, data, related, count);
+        }
         // Does:  Adds the eleven sets, the chain, its ten rules in their order and the jump after the active drop rules of input.
         fn addStanding(batch: *nl.Batch, sock: *nl.NetlinkSocket, name: []const u8, related: []u32, count: *usize) Error!void {
             var payload: [1024]u8 align(4) = undefined;
-            for (standing.sets, 0..) |set, index| {
-                const key_type = if (set.v6) nft.NFT_TYPE.IPV6_ADDR else nft.NFT_TYPE.IPV4_ADDR;
-                // Why: Set ids name a set inside one batch; the active sets of a new table take 1 and 2.
-                const data = nft.buildStandingSetPayload(&payload, name, set.nft, @intCast(3 + index), key_type, if (set.v6) 16 else 4, set.kind == .range) catch |err| return netlinkError(err);
-                try addChange(batch, sock, nft.NFT_MSG.NEWSET, 0, data, related, count);
-            }
+            for (0..standing.sets.len) |index| try addStandingSet(batch, sock, name, index, related, count);
             try addChange(batch, sock, nft.NFT_MSG.NEWCHAIN, 0, nft.buildRegularChainPayload(&payload, name, standing.nft_chain) catch |err| return netlinkError(err), related, count);
             for (standing.rules) |rule| {
                 const set = standing.sets[rule.set];

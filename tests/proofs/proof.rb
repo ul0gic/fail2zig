@@ -775,7 +775,10 @@ class Proof
     stop = "#{dir}/stop"
     File.write out, ""
     pid = background("ip", "netns", "exec", network.fetch(:peer), "ruby", "-rsocket", "-e", SERIES, source, target, PROBE_PORT.to_s, out, stop)
+    wait_until(5, "the peer to complete a traffic sample") { !File.zero?(out) }
     lambda do
+      bytes = File.size(out)
+      wait_until(5, "the peer to complete a final traffic sample") { File.size(out) > bytes }
       File.write stop, ""
       Process.wait(pid)
       File.readlines(out, chomp: true)

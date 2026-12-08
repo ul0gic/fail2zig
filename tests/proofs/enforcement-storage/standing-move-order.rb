@@ -19,7 +19,7 @@ Proof.run "CTL-124" do
     launches += 1
     current = "#{daemon.fetch(:unit_prefix)}-move-#{launches}.service"
     environment = stop ? ["F2Z_DIAG_STOP_AT=#{stop}"] : []
-    require_success(daemon.fetch(:launch).call(current, binary: diag, environment: environment), "start #{current}")
+    require_success(daemon.fetch(:launch).call(current, binary: stop ? diag : executable, environment: environment), "start #{current}")
   end
   stopped = lambda do
     pid = Integer(require_success(command("systemctl", "show", current, "--property=MainPID", "--value"), "read the daemon PID"))
@@ -34,17 +34,20 @@ Proof.run "CTL-124" do
     end
   end
   # Why: The move is settled only once the active entry has left the kernel, the last of its four steps.
-  settled = lambda do |address, outcomes|
+  settled = lambda do |address, series|
     wait_standing(daemon, address, 30)
-    wait_until(15, "the active entry of #{address} to leave the kernel") { !firewall_peers(daemon).include?(address) }
+    wait_until(15, "the active entry of #{address} to leave the kernel and active list") do
+      !firewall_peers(daemon).include?(address) && active.call(address).empty?
+    end
+    outcomes = series.call
     found = standing_lookup(daemon, address)
     rows = found.fetch("placements").map { |row| row.values_at("state", "origin", "strike") }
     listed = proof_json(client.call("standing", "--origin", "detection"), "read standing entries").fetch("items").count { |row| row.fetch("entry") == address }
-    opened = outcomes.count("open")
-    checks = [rows == [["standing", "detection", 1]], found.dig("strike", "count") == 1, active.call(address).empty?, listed == 1,
-              outcomes.any? && opened.zero?]
+    blocked = outcomes.count("blocked")
+    checks = [rows == [["standing", "detection", 1]], found.dig("strike", "count") == 1, listed == 1,
+              outcomes.any? && blocked == outcomes.size]
     [checks.all?, "placements #{rows.inspect}; strike #{found.dig('strike', 'count')}; standing rows #{listed}; " \
-                  "#{opened} of #{outcomes.size} probes at 100 ms accepted"]
+                  "#{blocked} of #{outcomes.size} probes at 100 ms blocked"]
   end
 
   launch.call
@@ -55,7 +58,7 @@ Proof.run "CTL-124" do
     result = client.call("promote", address, "--force")
     raise "promote #{address}: exit #{result.status.exitstatus}: #{result.first_line}" unless [0, 4].include?(result.status.exitstatus)
 
-    settled.call(address, series.call)
+    settled.call(address, series)
   end
 
   holds "refused: a repeated promotion records the address a second time" do
@@ -78,7 +81,7 @@ Proof.run "CTL-124" do
       require_success(command("systemctl", "kill", "--signal=SIGKILL", current), "kill the daemon stopped at #{point}")
       wait_until(10, "#{current} to end") { !command("systemctl", "is-active", "--quiet", current).success? }
       launch.call
-      settled.call(address, series.call)
+      settled.call(address, series)
     end
   end
 end
