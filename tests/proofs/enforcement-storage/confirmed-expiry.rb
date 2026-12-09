@@ -45,6 +45,11 @@ Proof.run "CTL-006" do
             "iptables" => firewall_kernel(fixture, "iptables-save").lines.reject { |line| line.start_with?("#") }.map(&:strip) }
         end
       end
+      # Why: Startup places the standing marker and the host's own addresses in the kernel after launch, so the baseline waits for the sets.
+      wait_until(15, "the six standing sets to confirm before taking the kernel baseline") do
+        sets = firewall_status(fixture).fetch("standing").fetch("sets")
+        sets.size == 6 && sets.all? { |set| set.fetch("confirmed") }
+      end
       baseline = snapshot.call
       scope = "198.51.100.0/24"
       peer = "198.51.100.17"
@@ -66,6 +71,11 @@ Proof.run "CTL-006" do
         end
       ensure
         puts "#{backend} expiry: kernel restored=#{final == baseline}; list=#{settled.inspect}"
+        final&.each do |name, lines|
+          next if lines == baseline.fetch(name)
+
+          puts "#{backend} #{name} gained=#{(lines - baseline.fetch(name)).inspect}; lost=#{(baseline.fetch(name) - lines).inspect}"
+        end
       end
       checks = [reply.success?, outcome == "applied", listed == [scope], present]
       [checks.all?, "listed scope=#{listed.inspect}; CIDR in installed rule group=#{present}; kernel returned to baseline=#{final == baseline}"]
