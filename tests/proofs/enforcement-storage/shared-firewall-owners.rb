@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks network-scope readback, and that detection, operator and list claims on one address share one entry until all end.
+# Does:  Checks network-scope readback, and that claims on one address or network share one entry until all end, a second one included.
 # Holds: All claims, addresses and firewall objects belong to private proof namespaces.
 
 require_relative "../proof"
@@ -131,6 +131,51 @@ Proof.run "CTL-119" do
          removal.success? && active && last.fetch("outcome") == "applied" && standing_lookup(daemon, address).fetch("state") == "not_banned",
        "claims #{origins.inspect} on one kernel entry=#{once}; release left #{still.inspect}, entry held by the list=#{held}, detection deadline kept=#{kept}; " \
        "list removed, address still blocked by the detection ban=#{active}; last unban cleared it"]
+    end
+
+    # Why: The operator's network ban is refused on the iptables backend, so the case has no claim to place there.
+    next if backend == "iptables"
+
+    holds "refused: #{backend} a second claim on an installed network scope changes its kernel entry or stays unconfirmed" do
+      host = "198.51.100.119"
+      cidr = "198.51.100.0/24"
+      rows = -> { list.call.select { |row| row.fetch("ip") == cidr } }
+      jails = ->(found) { found.map { |row| row.fetch("jail") }.sort }
+      # Why: A network scope is a rule on every backend, so the rule text read without counters is its kernel entry.
+      entry = lambda do
+        case backend
+        when "nftables" then firewall_kernel(daemon, "nft", "-a", "-s", "list", "ruleset").lines.map(&:strip)
+        when "ipset" then firewall_kernel(daemon, "ipset", "save").lines.map(&:strip) + firewall_kernel(daemon, "iptables", "-S").lines.map(&:strip)
+        end
+      end
+      first = admin.call("ban", host, "--jail", "live", "--scope", "net", cidr, "--duration", "30m", "--force")
+      held = nil
+      wait_until(15, "the first #{backend} network claim to confirm") do
+        held = rows.call
+        jails.call(held) == %w[live] && held.all? { |row| row.fetch("confirmed") }
+      end
+      before = entry.call
+      # Why: The reply may leave before the confirmation lands; the listing below decides, so a late reply is not a failure here.
+      second = client.call("ban", host, "--jail", "short", "--scope", "net", cidr, "--duration", "10m", "--force")
+      reply = (JSON.parse(second.output) rescue {})
+      both = nil
+      wait_until(20, "both #{backend} network claims to confirm") do
+        both = rows.call
+        jails.call(both) == %w[live short] && both.all? { |row| row.fetch("confirmed") }
+      end
+      after = entry.call
+      ends = both.to_h { |row| [row.fetch("jail"), row.fetch("expiry_us")] }
+      # Why: The wanted entry carries the longest deadline of its claims, so a shorter second claim asks the kernel for nothing new.
+      shorter = ends.fetch("short") < ends.fetch("live") && ends.fetch("live") == held.first.fetch("expiry_us")
+      lines = ->(snapshot) { snapshot.select { |line| line.include?(cidr) } }
+      puts "#{backend} network claims: first outcome=#{first['outcome'].inspect}; second exit=#{second.status.exitstatus}; second outcome=#{reply['outcome'].inspect}; deadlines=#{ends.inspect}"
+      puts "#{backend} network entry before=#{lines.call(before).inspect}; after=#{lines.call(after).inspect}"
+      unchanged = after == before
+      single = lines.call(after).size == 1
+      %w[short live].each { |jail| admin.call("unban", host, "--jail", jail, "--scope", "net", cidr) }
+      wait_until(15, "the #{backend} network claims to end") { rows.call.empty? && lines.call(entry.call).empty? }
+      [shorter && unchanged && single && first.fetch("outcome") == "applied",
+       "two claims listed confirmed with the second ending sooner=#{shorter}; kernel entry unchanged=#{unchanged}; one entry for the scope=#{single}; claims ended and entry removed"]
     end
   end
 end

@@ -105,14 +105,9 @@ pub fn Methods(comptime Manager: type) type {
             const clock_sample = firewall.ClockSample{ .wall_us = sampled.prepared_us };
             const from_held = self.inspector.installation.transport == .nftables and self.inventory != null;
             const prior = markMutation(self, sampled.prepared_us);
-            var result = (if (from_held)
-                self.inspector.applyFromBaseline(target, clock_sample, &self.inventory.?.snapshot)
-            else
-                self.inspector.applyExact(target, clock_sample)) catch |failure| return notSent(self, failure, prior, "range change");
-            switch (result) {
+            if (from_held) switch (self.inspector.applyFromBaseline(target, clock_sample, &self.inventory.?.snapshot) catch |failure| return notSent(self, failure, prior, "range change")) {
                 .uncertain => |failure| return sendFailed(self, failure, prior, "range change"),
-                .verified => |verified| if (from_held and !verified.changed) {
-                    result.deinit();
+                .unchanged => {
                     restoreMutation(self, prior);
                     // Why: A held inventory read before this revision cannot confirm it, so the kernel set is read again first.
                     if (self.inventory.?.start_us < row.read_us) {
@@ -120,7 +115,11 @@ pub fn Methods(comptime Manager: type) type {
                         return .progress;
                     }
                     self.rows[index].matched = try self.compareRow(row);
-                } else if (!try keepVerified(self, verified.snapshot, verified.observed_start_wall_us, verified.observed_wall_us)) return self.deferReadback(),
+                },
+                .verified => |verified| if (!try keepVerified(self, verified.snapshot, verified.observed_start_wall_us, verified.observed_wall_us)) return self.deferReadback(),
+            } else switch (self.inspector.applyExact(target, clock_sample) catch |failure| return notSent(self, failure, prior, "range change")) {
+                .uncertain => |failure| return sendFailed(self, failure, prior, "range change"),
+                .verified => |verified| if (!try keepVerified(self, verified.snapshot, verified.observed_start_wall_us, verified.observed_wall_us)) return self.deferReadback(),
             }
             if (!self.rows[index].matched) return .progress;
             if (comptime build_options.diag) if (row.evidence.wanted == .present) diag_mod.stopPoint(.ban_applied);

@@ -352,8 +352,9 @@ pub const DispatchToken = struct {
     operation: EffectOperation,
     legacy_full_prefix: bool = false,
 };
+pub const Verified = struct { snapshot: Snapshot, observed_start_wall_us: i64, observed_wall_us: i64 };
 pub const EffectResult = union(enum) {
-    verified: struct { snapshot: Snapshot, changed: bool, observed_start_wall_us: i64, observed_wall_us: i64 },
+    verified: Verified,
     uncertain: FailureContext,
     pub fn deinit(self: *EffectResult) void {
         switch (self.*) {
@@ -363,8 +364,14 @@ pub const EffectResult = union(enum) {
         self.* = undefined;
     }
 };
+pub const BaselineResult = union(enum) {
+    // Does:  The baseline already shows the wanted state: nothing was sent and no snapshot is returned.
+    unchanged: struct { observed_wall_us: i64 },
+    verified: Verified,
+    uncertain: FailureContext,
+};
 pub const InstallResult = union(enum) {
-    verified: struct { snapshot: Snapshot, changed: bool, observed_start_wall_us: i64, observed_wall_us: i64 },
+    verified: Verified,
     acknowledged: struct { sent_wall_us: i64, acked_wall_us: i64 },
     uncertain: FailureContext,
 };
@@ -592,17 +599,23 @@ pub const Inspector = struct {
         _ = try self.kernelUnits(token.operation, timingTransport(self.installation.transport, token.scope), clock.wall_us);
         var elapsed = shared.clock.Timer.start() catch return error.SystemError;
         var baseline = try self.inspect();
-        defer baseline.deinit();
+        var transferred = false;
+        defer if (!transferred) baseline.deinit();
         if (baseline.state != .owned) return error.InstallationLost;
         const held = self.retained_bytes;
         self.retained_bytes = held + baseline.entries.len * @sizeOf(Entry);
         defer self.retained_bytes = held;
-        var result = try self.applyFromBaseline(token, .{ .wall_us = try self.clockAt(clock, &elapsed) }, &baseline);
-        if (result == .verified and !result.verified.changed) result.verified.observed_start_wall_us = clock.wall_us;
-        return result;
+        switch (try self.applyFromBaseline(token, .{ .wall_us = try self.clockAt(clock, &elapsed) }, &baseline)) {
+            .unchanged => |unchanged| {
+                transferred = true;
+                return .{ .verified = .{ .snapshot = baseline, .observed_start_wall_us = clock.wall_us, .observed_wall_us = unchanged.observed_wall_us } };
+            },
+            .verified => |verified| return .{ .verified = verified },
+            .uncertain => |uncertain| return .{ .uncertain = uncertain },
+        }
     }
 
-    pub fn applyFromBaseline(self: *Inspector, token: DispatchToken, clock: ClockSample, baseline: *const Snapshot) Error!EffectResult {
+    pub fn applyFromBaseline(self: *Inspector, token: DispatchToken, clock: ClockSample, baseline: *const Snapshot) Error!BaselineResult {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         const transport = self.installation.transport;
         try validateRealizedScope(token.scope);
@@ -623,7 +636,7 @@ pub const Inspector = struct {
         if (noop) {
             const end = try self.clockAt(clock, &elapsed);
             _ = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), end);
-            return .{ .verified = .{ .snapshot = try copySnapshot(self.allocator, baseline), .changed = false, .observed_start_wall_us = clock.wall_us, .observed_wall_us = end } };
+            return .{ .unchanged = .{ .observed_wall_us = end } };
         }
         const units = try self.kernelUnits(token.operation, timingTransport(transport, token.scope), try self.clockAt(clock, &elapsed));
         var phase = shared.clock.Timer.start() catch return error.SystemError;
@@ -645,7 +658,7 @@ pub const Inspector = struct {
             after.deinit();
             return .{ .uncertain = self.failure(.effect_verify, error.Changed, progress) };
         }
-        return .{ .verified = .{ .snapshot = after, .changed = true, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } };
+        return .{ .verified = .{ .snapshot = after, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } };
     }
     pub fn withdrawBatch(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, baseline: *const Snapshot) Error!EffectResult {
         const transport = self.installation.transport;
@@ -674,7 +687,7 @@ pub const Inspector = struct {
             after.deinit();
             return .{ .uncertain = self.failure(.effect_verify, error.Changed, progress) };
         }
-        return .{ .verified = .{ .snapshot = after, .changed = progress.requested, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } };
+        return .{ .verified = .{ .snapshot = after, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } };
     }
     fn withdrawEntries(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
         var present: [max_withdraw_messages]DispatchToken = undefined;
@@ -733,7 +746,7 @@ pub const Inspector = struct {
             };
         }
         transferred = true;
-        return .{ .result = .{ .verified = .{ .snapshot = after, .changed = true, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } }, .consumed = consumed };
+        return .{ .result = .{ .verified = .{ .snapshot = after, .observed_start_wall_us = observation_start, .observed_wall_us = observation_end } }, .consumed = consumed };
     }
     fn failure(self: *const Inspector, stage: OperationStage, cause: Error, progress: MutationProgress) FailureContext {
         return .{
@@ -922,12 +935,4 @@ pub const Inspector = struct {
 
 pub fn reservedName(name: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(name, "f2z_") or std.ascii.startsWithIgnoreCase(name, "fail2zig");
-}
-
-fn copySnapshot(allocator: mem.Allocator, source: *const Snapshot) Error!Snapshot {
-    var copy = source.*;
-    copy.allocator = allocator;
-    copy.entries = try allocator.dupe(Entry, source.entries);
-    copy.capacity = copy.entries.len;
-    return copy;
 }

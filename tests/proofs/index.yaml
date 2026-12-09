@@ -1558,6 +1558,8 @@ proofs:
       - "refused: nftables ending the operator's ban changes the remaining detection ban's protection"
       - "refused: ipset ending the operator's ban changes the remaining detection ban's protection"
       - "refused: iptables ending the operator's ban changes the remaining detection ban's protection"
+      - "refused: nftables a second claim on an installed network scope changes its kernel entry or stays unconfirmed"
+      - "refused: ipset a second claim on an installed network scope changes its kernel entry or stays unconfirmed"
   - id: "CTL-036"
     control: "A polled source yields so another jail can reach a decision while one input stays busy."
     script: "ingestion-detection/jail-flood-isolation.rb"
