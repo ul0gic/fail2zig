@@ -65,6 +65,7 @@ pub const max_jails = 64;
 pub const max_sources_per_jail = 8;
 pub const max_source_status_per_jail = 2 * max_sources_per_jail + 1;
 pub const recovery_validation_budget_ns = 100 * std.time.ns_per_ms;
+// Why: The wait is the longest an idle worker leaves a written line unread, traded against ten wakes a second when nothing arrives.
 pub const tick_wait_ns = 100 * std.time.ns_per_ms;
 
 const Plan = union(enum) {
