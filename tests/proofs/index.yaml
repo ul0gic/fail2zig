@@ -144,6 +144,7 @@ proofs:
       - "refused: plain output carries no raw escape byte or embedded newline"
       - "accepted: an ordinary configured path prints unchanged"
       - "accepted: JSON output parses and returns the exact configured bytes"
+      - "refused: a status reply carrying terminal control bytes reaches the terminal in boxed, narrow, summary or plain form"
     also_proven_by: null
 
   - id: "CTL-090"

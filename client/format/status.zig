@@ -8,7 +8,6 @@ const OutputFormat = @import("shared.zig").OutputFormat;
 const Color = @import("shared.zig").Color;
 const terminalColumns = @import("shared.zig").terminalColumns;
 const writeStatusNarrowRow = @import("shared.zig").writeStatusNarrowRow;
-const rowUsed = @import("shared.zig").rowUsed;
 const label_col = @import("shared.zig").label_col;
 const boolValue = @import("shared.zig").boolValue;
 const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
@@ -191,55 +190,14 @@ fn writeStatusTable(writer: *std.Io.Writer, s: StatusPayload, color: Color, colu
     try writer.writeAll(" |\n");
     try drawMidLine(writer, width);
 
-    try rowLabel(writer, "Uptime:", formatUptime(s.uptime_seconds), width);
-    try rowLabel(writer, "Memory:", formatMemory(s.memory_bytes_used, s.memory_bytes_limit), width);
-    if (s.memory_admission_bytes != null) try rowLabel(writer, "Memory plan:", formatMemory(s.memory_admission_bytes, null), width);
-    try rowLabel(writer, "Parse rate:", formatRate(s.parse_rate), width);
-    try rowLabel(writer, "Active bans:", formatOptU32(s.active_bans), width);
-    try standingRows(s, true, BoxedRow{ .writer = writer, .width = width });
-    try rowLabel(writer, "History:", formatHistoryCount(s.total_bans), width);
-    var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
-    try rowLabel(writer, "Knowledge:", formatKnowledge(&knowledge_buffer, s), width);
-    var pending_buffer: [96]u8 = undefined;
-    try rowLabel(writer, "Pending:", formatPending(&pending_buffer, s), width);
-    var protection_buffer: [diagnostic_max_bytes + 16]u8 = undefined;
-    try rowLabel(writer, "Protection:", formatProtection(&protection_buffer, s), width);
-    var backend_buffer: [diagnostic_max_bytes]u8 = undefined;
-    try rowLabel(writer, "Backend:", if (s.backend) |backend| renderDiagnostic(&backend_buffer, backend) else "-", width);
-    try rowLabel(writer, "Jails:", formatOptU32(s.jails_active), width);
-    var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
-    if (s.generation) |g| try rowLabel(writer, "Generation:", renderDiagnostic(&diagnostic_buffer, g), width);
-
-    if (s.storage) |storage| try rowLabel(writer, "Storage:", renderDiagnostic(&diagnostic_buffer, storage), width);
-    if (statusCause(s)) |cause| try rowLabel(writer, "Cause:", renderDiagnostic(&diagnostic_buffer, cause), width);
-    if (s.sqlite_code) |code| {
-        var code_buffer: [32]u8 = undefined;
-        try rowLabel(writer, "SQLite code:", std.fmt.bufPrint(&code_buffer, "{d}", .{code}) catch "-", width);
-    }
-    if (s.next_retry_ms) |deadline| {
-        var retry_buffer: [64]u8 = undefined;
-        try rowLabel(writer, "Retry at:", std.fmt.bufPrint(&retry_buffer, "{d} ms monotonic", .{deadline}) catch "-", width);
-    }
-    if (s.unhealthy_sources) |count| if (count > 0) {
-        var source_buffer: [96]u8 = undefined;
-        try rowLabel(writer, "Sources:", std.fmt.bufPrint(&source_buffer, "{d} unhealthy; inspect fail2zig jails", .{count}) catch "unhealthy; inspect fail2zig jails", width);
-    };
+    const rows = BoxedRow{ .writer = writer, .width = width };
+    try machineRows(s, rows);
+    try banRows(s, rows);
+    try protectionRows(s, rows);
+    try jailRows(s, rows);
+    try storageRows(s, boxed_layout, rows);
     try writeSourcesBoxed(writer, s, color, width);
-    var summary_buffer: [160]u8 = undefined;
-    if (formatEffects(&summary_buffer, s)) |value| try rowLabel(writer, "Effects:", value, width);
-    if (s.effect_backend) |backend| try rowLabel(writer, "Effect:", renderDiagnostic(&diagnostic_buffer, backend), width);
-    if (s.effect_stage) |stage| try rowLabel(writer, "  Stage:", renderDiagnostic(&diagnostic_buffer, stage), width);
-    if (s.effect_cause) |cause| try rowLabel(writer, "  Cause:", renderDiagnostic(&diagnostic_buffer, cause), width);
-    if (s.effect_mutation) |mutation| try rowLabel(writer, "  Attempt:", renderDiagnostic(&diagnostic_buffer, mutation), width);
-    if (formatWorker(&summary_buffer, s)) |value| try rowLabel(writer, "Worker:", value, width);
-    if (s.clock_uncertain == true) try rowLabel(writer, "Clock:", "uncertain", width);
-    if (formatExpiry(&summary_buffer, s)) |value| try rowLabel(writer, "Expiry:", value, width);
-    if (formatStateFile(&summary_buffer, s)) |value| try rowLabel(writer, "State file:", value, width);
-    if (formatUsedPages(&summary_buffer, s)) |value| try rowLabel(writer, "Used pages:", value, width);
-    if (formatCapacity(&summary_buffer, s)) |value| try rowLabel(writer, "Capacity:", value, width);
-    if (formatIntake(&summary_buffer, s)) |value| try rowLabel(writer, "Intake:", value, width);
-    if (formatHostAddresses(&summary_buffer, s)) |value| try rowLabel(writer, host_addresses_label, value, width);
-    if (formatTrackingPool(&summary_buffer, s)) |value| try rowLabel(writer, tracking_pool_label, value, width);
+    try runtimeRows(s, boxed_layout, rows);
 
     try drawBotLine(writer, width);
 }
@@ -313,112 +271,107 @@ fn writeStatusNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color, col
     try writer.writeAll(" status\n");
     try color.off(writer);
 
-    var protection_buffer: [diagnostic_max_bytes + 16]u8 = undefined;
-    var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
-    var backend_buffer: [diagnostic_max_bytes]u8 = undefined;
-    try writeStatusNarrowRow(writer, "Protection: ", formatProtection(&protection_buffer, s), columns);
-    try writeStatusNarrowRow(writer, "Backend: ", if (s.backend) |backend| renderDiagnostic(&backend_buffer, backend) else "-", columns);
-    try writeStatusNarrowRow(writer, "Active bans: ", formatOptU32(s.active_bans), columns);
-    try standingRows(s, true, NarrowRow{ .writer = writer, .columns = columns });
-    try writeStatusNarrowRow(writer, "History: ", formatHistoryCount(s.total_bans), columns);
-    var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
-    try writeStatusNarrowRow(writer, "Knowledge: ", formatKnowledge(&knowledge_buffer, s), columns);
-    var pending_buffer: [96]u8 = undefined;
-    try writeStatusNarrowRow(writer, "Pending: ", formatPending(&pending_buffer, s), columns);
-    try writeStatusNarrowRow(writer, "Jails: ", formatOptU32(s.jails_active), columns);
-    if (s.generation) |generation| try writeStatusNarrowRow(writer, "Generation: ", renderDiagnostic(&diagnostic_buffer, generation), columns);
-    try writeStatusNarrowRow(writer, "Uptime: ", formatUptime(s.uptime_seconds), columns);
-    try writeStatusNarrowRow(writer, "Memory: ", formatMemory(s.memory_bytes_used, s.memory_bytes_limit), columns);
-    if (s.memory_admission_bytes != null) try writeStatusNarrowRow(writer, "Memory plan: ", formatMemory(s.memory_admission_bytes, null), columns);
-    try writeStatusNarrowRow(writer, "Parse rate: ", formatRate(s.parse_rate), columns);
-    if (s.storage) |storage| try writeStatusNarrowRow(writer, "Storage: ", renderDiagnostic(&diagnostic_buffer, storage), columns);
-    if (statusCause(s)) |cause| try writeStatusNarrowRow(writer, "Cause: ", renderDiagnostic(&diagnostic_buffer, cause), columns);
-    if (s.sqlite_code) |code| {
-        var code_buffer: [32]u8 = undefined;
-        try writeStatusNarrowRow(writer, "SQLite code: ", std.fmt.bufPrint(&code_buffer, "{d}", .{code}) catch "-", columns);
-    }
-    if (s.next_retry_ms) |deadline| {
-        var retry_buffer: [64]u8 = undefined;
-        try writeStatusNarrowRow(writer, "Retry at: ", std.fmt.bufPrint(&retry_buffer, "{d} ms monotonic", .{deadline}) catch "-", columns);
-    }
-    if (s.unhealthy_sources) |count| if (count > 0) {
-        var source_buffer: [96]u8 = undefined;
-        try writeStatusNarrowRow(writer, "Sources: ", std.fmt.bufPrint(&source_buffer, "{d} unhealthy", .{count}) catch "unhealthy", columns);
-    };
+    const rows = NarrowRow{ .writer = writer, .columns = columns };
+    try protectionRows(s, rows);
+    try banRows(s, rows);
+    try jailRows(s, rows);
+    try machineRows(s, rows);
+    try storageRows(s, narrow_layout, rows);
     try writeSourcesNarrow(writer, s, color, columns);
-    var summary_buffer: [160]u8 = undefined;
-    if (formatEffects(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Effects: ", value, columns);
-    if (s.effect_backend) |backend| try writeStatusNarrowRow(writer, "Effect: ", renderDiagnostic(&diagnostic_buffer, backend), columns);
-    if (s.effect_stage) |stage| try writeStatusNarrowRow(writer, "Stage: ", renderDiagnostic(&diagnostic_buffer, stage), columns);
-    if (s.effect_cause) |cause| try writeStatusNarrowRow(writer, "Effect cause: ", renderDiagnostic(&diagnostic_buffer, cause), columns);
-    if (s.effect_mutation) |mutation| try writeStatusNarrowRow(writer, "Attempt: ", renderDiagnostic(&diagnostic_buffer, mutation), columns);
-    if (formatWorker(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Worker: ", value, columns);
-    if (s.clock_uncertain == true) try writeStatusNarrowRow(writer, "Clock: ", "uncertain", columns);
-    if (formatExpiry(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Expiry: ", value, columns);
-    if (formatStateFile(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "State file: ", value, columns);
-    if (formatUsedPages(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Used pages: ", value, columns);
-    if (formatCapacity(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Capacity: ", value, columns);
-    if (formatIntake(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, "Intake: ", value, columns);
-    if (formatHostAddresses(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, host_addresses_label, value, columns);
-    if (formatTrackingPool(&summary_buffer, s)) |value| try writeStatusNarrowRow(writer, tracking_pool_label, value, columns);
+    try runtimeRows(s, narrow_layout, rows);
 }
 
 fn statusWidth(s: StatusPayload) usize {
-    var used: usize = statusHeadingLen(s.version);
-    used = @max(used, rowUsed(formatUptime(s.uptime_seconds)));
-    used = @max(used, rowUsed(formatMemory(s.memory_bytes_used, s.memory_bytes_limit)));
-    used = @max(used, rowUsed(formatMemory(s.memory_admission_bytes, null)));
-    used = @max(used, rowUsed(formatRate(s.parse_rate)));
-    used = @max(used, rowUsed(formatOptU32(s.active_bans)));
-    used = @max(used, rowUsed(formatHistoryCount(s.total_bans)));
-    var protection_buffer: [diagnostic_max_bytes + 16]u8 = undefined;
-    used = @max(used, rowUsed(formatProtection(&protection_buffer, s)));
-    var backend_buffer: [diagnostic_max_bytes]u8 = undefined;
-    used = @max(used, rowUsed(if (s.backend) |backend| renderDiagnostic(&backend_buffer, backend) else "-"));
-    used = @max(used, rowUsed(formatOptU32(s.jails_active)));
-    var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
-    used = @max(used, rowUsed(formatKnowledge(&knowledge_buffer, s)));
-    var pending_buffer: [96]u8 = undefined;
-    used = @max(used, rowUsed(formatPending(&pending_buffer, s)));
-    var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
-    if (s.generation) |g| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, g)));
-    if (s.storage) |storage| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, storage)));
-    if (statusCause(s)) |cause| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, cause)));
-    if (s.sqlite_code) |code| {
-        var code_buffer: [32]u8 = undefined;
-        used = @max(used, rowUsed(std.fmt.bufPrint(&code_buffer, "{d}", .{code}) catch "-"));
-    }
-    if (s.next_retry_ms) |deadline| {
-        var retry_buffer: [64]u8 = undefined;
-        used = @max(used, rowUsed(std.fmt.bufPrint(&retry_buffer, "{d} ms monotonic", .{deadline}) catch "-"));
-    }
-    if (s.unhealthy_sources) |count| if (count > 0) {
-        var source_buffer: [96]u8 = undefined;
-        used = @max(used, rowUsed(std.fmt.bufPrint(&source_buffer, "{d} unhealthy; inspect fail2zig jails", .{count}) catch "unhealthy; inspect fail2zig jails"));
-    };
-    var summary_buffer: [160]u8 = undefined;
-    if (formatEffects(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (s.effect_backend) |backend| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, backend)));
-    if (s.effect_stage) |stage| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, stage)));
-    if (s.effect_cause) |cause| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, cause)));
-    if (s.effect_mutation) |mutation| used = @max(used, rowUsed(renderDiagnostic(&diagnostic_buffer, mutation)));
-    if (formatWorker(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (s.clock_uncertain == true) used = @max(used, rowUsed("uncertain"));
-    if (formatExpiry(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (formatStateFile(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (formatUsedPages(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (formatCapacity(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (formatIntake(&summary_buffer, s)) |value| used = @max(used, rowUsed(value));
-    if (formatHostAddresses(&summary_buffer, s)) |value| used = @max(used, rowUsed(value) + host_addresses_label.len - label_col);
-    if (formatTrackingPool(&summary_buffer, s)) |value| used = @max(used, rowUsed(value) + tracking_pool_label.len - label_col);
-    used = @max(used, sourcesWidth(s));
-    var standing_width = RowWidth{};
-    standingRows(s, true, &standing_width) catch |err| switch (err) {};
-    used = @max(used, standing_width.used);
+    var rows = RowWidth{};
+    machineRows(s, &rows) catch |err| switch (err) {};
+    banRows(s, &rows) catch |err| switch (err) {};
+    protectionRows(s, &rows) catch |err| switch (err) {};
+    jailRows(s, &rows) catch |err| switch (err) {};
+    storageRows(s, boxed_layout, &rows) catch |err| switch (err) {};
+    runtimeRows(s, boxed_layout, &rows) catch |err| switch (err) {};
+    const used = @max(statusHeadingLen(s.version), rows.used, sourcesWidth(s));
     return @max(44, used + 2);
 }
 
-// Does:  Draws a standing row inside the boxed table.
+// Does:  The detailed-row texts the boxed table and the narrow lines word differently.
+const Layout = struct {
+    stage: []const u8,
+    effect_cause: []const u8,
+    attempt: []const u8,
+    sources_hint: []const u8,
+};
+
+const boxed_layout = Layout{ .stage = "  Stage:", .effect_cause = "  Cause:", .attempt = "  Attempt:", .sources_hint = "; inspect fail2zig jails" };
+const narrow_layout = Layout{ .stage = "Stage: ", .effect_cause = "Effect cause: ", .attempt = "Attempt: ", .sources_hint = "" };
+
+fn machineRows(s: StatusPayload, sink: anytype) !void {
+    try sink.row("Uptime: ", formatUptime(s.uptime_seconds));
+    try sink.row("Memory: ", formatMemory(s.memory_bytes_used, s.memory_bytes_limit));
+    if (s.memory_admission_bytes != null) try sink.row("Memory plan: ", formatMemory(s.memory_admission_bytes, null));
+    try sink.row("Parse rate: ", formatRate(s.parse_rate));
+}
+
+fn banRows(s: StatusPayload, sink: anytype) !void {
+    try sink.row("Active bans: ", formatOptU32(s.active_bans));
+    try standingRows(s, true, sink);
+    try sink.row("History: ", formatHistoryCount(s.total_bans));
+    var knowledge_buffer: [diagnostic_max_bytes + 32]u8 = undefined;
+    try sink.row("Knowledge: ", formatKnowledge(&knowledge_buffer, s));
+    var pending_buffer: [96]u8 = undefined;
+    try sink.row("Pending: ", formatPending(&pending_buffer, s));
+}
+
+fn protectionRows(s: StatusPayload, sink: anytype) !void {
+    var protection_buffer: [diagnostic_max_bytes + 16]u8 = undefined;
+    try sink.row("Protection: ", formatProtection(&protection_buffer, s));
+    var backend_buffer: [diagnostic_max_bytes]u8 = undefined;
+    try sink.row("Backend: ", if (s.backend) |backend| renderDiagnostic(&backend_buffer, backend) else "-");
+}
+
+fn jailRows(s: StatusPayload, sink: anytype) !void {
+    try sink.row("Jails: ", formatOptU32(s.jails_active));
+    var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
+    if (s.generation) |generation| try sink.row("Generation: ", renderDiagnostic(&diagnostic_buffer, generation));
+}
+
+fn storageRows(s: StatusPayload, comptime layout: Layout, sink: anytype) !void {
+    var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
+    if (s.storage) |storage| try sink.row("Storage: ", renderDiagnostic(&diagnostic_buffer, storage));
+    if (statusCause(s)) |cause| try sink.row("Cause: ", renderDiagnostic(&diagnostic_buffer, cause));
+    if (s.sqlite_code) |code| {
+        var code_buffer: [32]u8 = undefined;
+        try sink.row("SQLite code: ", std.fmt.bufPrint(&code_buffer, "{d}", .{code}) catch "-");
+    }
+    if (s.next_retry_ms) |deadline| {
+        var retry_buffer: [64]u8 = undefined;
+        try sink.row("Retry at: ", std.fmt.bufPrint(&retry_buffer, "{d} ms monotonic", .{deadline}) catch "-");
+    }
+    if (s.unhealthy_sources) |count| if (count > 0) {
+        var source_buffer: [96]u8 = undefined;
+        try sink.row("Sources: ", std.fmt.bufPrint(&source_buffer, "{d} unhealthy{s}", .{ count, layout.sources_hint }) catch ("unhealthy" ++ layout.sources_hint));
+    };
+}
+
+fn runtimeRows(s: StatusPayload, comptime layout: Layout, sink: anytype) !void {
+    var diagnostic_buffer: [diagnostic_max_bytes]u8 = undefined;
+    var summary_buffer: [160]u8 = undefined;
+    if (formatEffects(&summary_buffer, s)) |value| try sink.row("Effects: ", value);
+    if (s.effect_backend) |backend| try sink.row("Effect: ", renderDiagnostic(&diagnostic_buffer, backend));
+    if (s.effect_stage) |stage| try sink.row(layout.stage, renderDiagnostic(&diagnostic_buffer, stage));
+    if (s.effect_cause) |cause| try sink.row(layout.effect_cause, renderDiagnostic(&diagnostic_buffer, cause));
+    if (s.effect_mutation) |mutation| try sink.row(layout.attempt, renderDiagnostic(&diagnostic_buffer, mutation));
+    if (formatWorker(&summary_buffer, s)) |value| try sink.row("Worker: ", value);
+    if (s.clock_uncertain == true) try sink.row("Clock: ", "uncertain");
+    if (formatExpiry(&summary_buffer, s)) |value| try sink.row("Expiry: ", value);
+    if (formatStateFile(&summary_buffer, s)) |value| try sink.row("State file: ", value);
+    if (formatUsedPages(&summary_buffer, s)) |value| try sink.row("Used pages: ", value);
+    if (formatCapacity(&summary_buffer, s)) |value| try sink.row("Capacity: ", value);
+    if (formatIntake(&summary_buffer, s)) |value| try sink.row("Intake: ", value);
+    if (formatHostAddresses(&summary_buffer, s)) |value| try sink.row(host_addresses_label, value);
+    if (formatTrackingPool(&summary_buffer, s)) |value| try sink.row(tracking_pool_label, value);
+}
+
+// Does:  Draws a detailed row inside the boxed table.
 const BoxedRow = struct {
     writer: *std.Io.Writer,
     width: usize,
@@ -428,7 +381,7 @@ const BoxedRow = struct {
     }
 };
 
-// Does:  Draws a standing row as a summary or narrow line clipped to the terminal.
+// Does:  Draws a row as a summary or narrow line clipped to the terminal.
 const NarrowRow = struct {
     writer: *std.Io.Writer,
     columns: usize,
@@ -438,7 +391,7 @@ const NarrowRow = struct {
     }
 };
 
-// Does:  Measures the widest standing row, so the boxed table is sized before any row is drawn.
+// Does:  Measures the widest detailed row, so the boxed table is sized before any row is drawn.
 const RowWidth = struct {
     used: usize = 0,
 
