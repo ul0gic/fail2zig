@@ -1,3 +1,100 @@
+# fail2zig v0.5.0
+
+Version 0.5.0 changes how bans are held. A temporary ban is an active ban with
+a deadline of at most seven days. A permanent ban is a standing ban, held in
+kernel sets outside the pool that temporary bans use. Detection bans follow one
+fixed ladder, and the release adds blocklists, `lookup`, ban analytics and a
+check to run before upgrading. The state format changes to schema 30. Every
+change is described in the [changelog](CHANGELOG.md).
+
+## Changes
+
+- Place detection bans by a fixed strike ladder: 1 hour, 1 day, 7 days, then a
+  standing ban. Strikes are counted for an address across jails and lapse 30
+  days after the previous detection ban ends.
+- Hold permanent bans as standing bans in kernel sets, with their own limit of
+  1,048,576 entries by default (`standing_ceiling`). `ban --permanent`,
+  `promote`, `release` and `standing` manage them.
+- Limit a temporary ban to seven days and the active pool to 16,384 bans.
+- Load a file of addresses and networks as a named standing list with
+  `blocklist load`, and replace it with a new edition without a gap for the
+  entries both editions hold.
+- Show every ban covering one address with `lookup <address>`.
+- Show bans placed over four windows, by jail, with the change against the span
+  before and the time from decision to kernel, with `activity`. Show matched
+  failures per jail in `jails`.
+- Write closed ban records as JSON Lines with `export`, and keep them for 90
+  days by default instead of one.
+- State what may change in JSON output between releases: keys are added
+  without a new `schema_version`, and removed or changed only with one.
+
+## Upgrade and compatibility
+
+This release converts the state from schema 29 to schema 30 at its first
+start. Follow the [upgrade guide](docs/guides/upgrading.md); in short:
+
+- Upgrade from v0.4.14. For an older state, install and start v0.4.14 first.
+- Run `sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml` with
+  the new executable before you install it. The installer runs it too.
+- A state with more than 16,384 temporary bans is refused before anything is
+  changed. Unban the number reported, or let them expire, and check again.
+- On the iptables backend, permanent bans need ipset installed.
+- The first start writes `<state_file>.pre30-backup` and needs free disk space
+  of twice the database size plus 32 MiB.
+
+What changes for a running configuration:
+
+- `bantime` and the `bantime_increment_*` settings are ignored. Every detection
+  ban follows the ladder. Start, `--test-config` and `upgrade-check` name each
+  ignored setting.
+- A jail that read the internal repeat-offender feed is ignored. If it was the
+  only enabled jail, enable a file or journal jail before upgrading.
+- Permanent bans become standing bans. A deadline more than seven days away is
+  reduced to seven days from the upgrade. Each carried detection ban counts as
+  strike one, and earlier escalation counts are discarded.
+- `list` shows active bans only. A script that read permanent bans from `list`
+  reads them from `standing`. In `list --output json`, `strike` replaces
+  `ban_count`.
+
+To return to v0.4.14, stop the daemon, restore the `.pre30-backup` or your own
+offline backup together with the v0.4.14 executable and configuration, and
+start it. v0.4.14 cannot open a schema 30 state.
+
+## Known limitations
+
+- On the iptables backend, an upgrade that carries permanent bans refills the
+  active rule chain after it publishes the standing bans. Temporary rules are
+  absent during the refill.
+- When standing protection is full or unavailable at a fourth strike, the
+  address gets another seven-day active ban, and `list --output json` gives
+  the reason as `held`.
+- `activity` counts by the clock hour, does not time standing bans, and names
+  at most 128 jails. Failures in `jails` start at zero when the daemon starts;
+  no failure history is kept.
+- The limitations listed for v0.4.13 still apply.
+
+## Verification scope
+
+The contract tests for the command line, configuration, daemon lifecycle and
+operations run in CI against the x86_64 executable, and the release workflow
+runs them against the bytes it publishes before it creates the release.
+
+The startup and memory figures in the changelog were measured on a Debian 13
+x86_64 lab host on 2026-12-08, with builds of this release made during its
+development: three starts on a state with 16,384 active bans, and the idle
+daemon with and without 1,048,576 standing entries.
+
+The AArch64 executable is cross-built and statically checked. It is not run.
+
+The upgrade from v0.4.14 ran on the Debian 13 x86_64 lab host on 2026-12-10
+with an x86_64 build of this release, once with the default paths and once with
+paths set through a systemd override. In both runs every kind of record (active
+and standing bans with their deadlines, configured bans, history with matched
+lines, ignore entries, jail states, source positions and kernel scopes) was
+carried across the upgrade and a restart, pending failures carried over, and a
+new ban and unban reached the kernel. A v0.4.14 state with 49,152 permanent and
+16,368 temporary bans upgraded on the same host and was ready in 96 seconds.
+
 # fail2zig v0.4.14
 
 Version 0.4.14 lowers the daemon's memory and CPU use, fixes a recidive jail

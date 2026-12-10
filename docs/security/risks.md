@@ -225,7 +225,7 @@ This page lists what the [threat model](threat-model.md) leaves open on purpose.
 | Field | Detail |
 |---|---|
 | In short | Replaying a full pool of bans takes minutes |
-| What can happen | Restoring a full pool of bans into an empty kernel, after a cold start or a lost table, installs them in batches, so addresses in later batches are not blocked for minutes. Measured 2026-12-02 on an 8-vCPU, 16 GiB host at 65,536 bans over 16 jails: every ban was installed 218.2 s after a cold start and 271.1 s after a table loss, against a budget of 300 s. |
+| What can happen | Restoring active bans into an empty kernel takes time. Addresses in later batches are reachable until their batches finish. At the previous release's 65,536-ban cap, the measured times on an 8-vCPU, 16 GiB host were 218.2 s at cold start and 271.1 s after table loss. Recovery at the new 16,384 cap has not been measured. |
 | Threats | [THR-242](threats.md#thr-242) |
 | Why it is accepted | Faster replay would need larger kernel batches or deferred settlement, which trades away the integrity of the settlement record. |
 | What you can do | Keep the pool well below capacity on hosts that reboot often. Status shows the replay as confirmed counts rising. |
@@ -237,12 +237,168 @@ This page lists what the [threat model](threat-model.md) leaves open on purpose.
 | Field | Detail |
 |---|---|
 | In short | The memory ceiling refuses large jail counts |
-| What can happen | Start-up charges each jail its worst case at the 65,536-ban capacity, about twice the measured resident memory, so the default 512 MiB ceiling refuses configurations of more than about twenty jails that would fit. The refusal is `NativeMemoryAdmission` and happens before anything changes. |
+| What can happen | Start-up uses a conservative per-jail memory charge. It can refuse a configuration that would fit with `NativeMemoryAdmission`. |
 | Threats | [THR-270](threats.md#thr-270) |
-| Why it is accepted | Measured 2026-12-02: 214.6 MiB resident at 65,536 bans over 16 jails against a 438 MiB charge. Charging less would risk under-charging a small host, which is the failure the ceiling exists to prevent. |
-| What you can do | Raise `native_memory_ceiling_mb` for configurations with more than about twenty jails. |
+| Why it is accepted | The previous release measured 214.6 MiB resident against a 438 MiB charge with 65,536 bans over 16 jails. The figure describes that earlier capacity. A conservative charge leaves headroom for the admitted workload. |
+| What you can do | Review the reported admission cause and size `native_memory_ceiling_mb` for the host. |
 | Reopens when | Users report the refusal, or the per-jail charge is measured again across jail counts. |
 | Accepted | 2026-12-02 |
+
+### RSK-021
+
+| Field | Detail |
+|---|---|
+| In short | An active ban can expire before its pending promotion reaches the standing set. |
+| What can happen | An active ban can expire before its pending promotion reaches the standing set. |
+| Threats | [THR-371](threats.md#thr-371) |
+| Why it is accepted | The durable placement comes first so the daemon can resume its publication. |
+| What you can do | Check pending promotions in lookup and status. |
+| Reopens when | A promotion remains pending past the active deadline. |
+| Accepted | 2026-12-06 |
+
+### RSK-022
+
+| Field | Detail |
+|---|---|
+| In short | Standing assurance applies to the set as a whole. Other firewall tools can change individual members between checks. |
+| What can happen | Standing assurance applies to the set as a whole. Other firewall tools can change individual members between checks. |
+| Threats | [THR-377](threats.md#thr-377) |
+| Why it is accepted | Reading every member on every check would scan the full set. |
+| What you can do | Keep other firewall tools out of fail2zig's standing sets. |
+| Reopens when | A standing member is unexpectedly absent. |
+| Accepted | 2026-12-04 |
+
+### RSK-023
+
+| Field | Detail |
+|---|---|
+| In short | The state file can shed old records under pressure, shortening both history and strike memory. |
+| What can happen | The state file can shed old records under pressure, shortening both history and strike memory. |
+| Threats | [THR-384](threats.md#thr-384) |
+| Why it is accepted | Shedding permits new protection to be recorded. |
+| What you can do | Check the retained window in status and export records that must be kept longer. |
+| Reopens when | Actual retention repeatedly falls below the configured target. |
+| Accepted | 2026-12-06 |
+
+### RSK-024
+
+| Field | Detail |
+|---|---|
+| In short | A shared or reassigned address can reach a permanent fourth strike. |
+| What can happen | A shared or reassigned address can reach a permanent fourth strike. |
+| Threats | [THR-395](threats.md#thr-395) |
+| Why it is accepted | The operator can see the cause and release the address. |
+| What you can do | Keep required peers in effective exclusions and release incorrect standing bans. |
+| Reopens when | An unintended permanent ban is reported. |
+| Accepted | 2026-12-06 |
+
+### RSK-025
+
+| Field | Detail |
+|---|---|
+| In short | A list can block a required peer that is outside the standing exemptions. |
+| What can happen | A list can block a required peer that is outside the standing exemptions. |
+| Threats | [THR-396](threats.md#thr-396) |
+| Why it is accepted | The lockout check uses information available to the calling client. |
+| What you can do | Protect the list file, preview it, and put required peers in each jail's effective exclusions. |
+| Reopens when | A list blocks a required peer. |
+| Accepted | 2026-12-06 |
+
+### RSK-026
+
+| Field | Detail |
+|---|---|
+| In short | Independent firewall management can change standing exemptions between checks. |
+| What can happen | Independent firewall management can change standing exemptions between checks. |
+| Threats | [THR-397](threats.md#thr-397) |
+| Why it is accepted | The other firewall manager already has permission to alter the kernel's rules. |
+| What you can do | Leave fail2zig's standing sets to fail2zig. |
+| Reopens when | A standing exemption differs from the intended rules. |
+| Accepted | 2026-12-06 |
+
+### RSK-027
+
+| Field | Detail |
+|---|---|
+| In short | A jail-specific exclusion can leave independently owned standing coverage in place. |
+| What can happen | A jail-specific exclusion can leave independently owned standing coverage in place. |
+| Threats | [THR-385](threats.md#thr-385) |
+| Why it is accepted | A jail's policy does not own every standing claim. |
+| What you can do | Use a shared effective exclusion or release the standing entry. |
+| Reopens when | An excluded address is unexpectedly blocked. |
+| Accepted | 2026-12-06 |
+
+### RSK-028
+
+| Field | Detail |
+|---|---|
+| In short | Standing detections can keep blocking after a jail is removed. |
+| What can happen | Standing detections can keep blocking after a jail is removed. |
+| Threats | [THR-386](threats.md#thr-386) |
+| Why it is accepted | The standing record retains its original jail and can be released independently. |
+| What you can do | Inspect standing entries after retiring a jail. |
+| Reopens when | A jail retirement leaves unexpected protection. |
+| Accepted | 2026-12-06 |
+
+### RSK-029
+
+| Field | Detail |
+|---|---|
+| In short | List replacement discards the old edition's members. |
+| What can happen | List replacement discards the old edition's members. |
+| Threats | [THR-390](threats.md#thr-390) |
+| Why it is accepted | The database reserves space for editions that are in use. |
+| What you can do | Archive list files if you need exact past membership. |
+| Reopens when | An audit requires past membership. |
+| Accepted | 2026-12-06 |
+
+### RSK-030
+
+| Field | Detail |
+|---|---|
+| In short | A staged list chunk has no audit record of its own. |
+| What can happen | A staged list chunk has no audit record of its own. |
+| Threats | [THR-391](threats.md#thr-391) |
+| Why it is accepted | Staging has no direct effect on enforcement and the load has a terminal audit record. |
+| What you can do | Use the load's audit record for attribution. |
+| Reopens when | Policy requires individual staging writes to be attributed. |
+| Accepted | 2026-12-06 |
+
+### RSK-031
+
+| Field | Detail |
+|---|---|
+| In short | A 0.4.14 installation over 16,384 temporary bans must wait to upgrade. |
+| What can happen | A 0.4.14 installation over 16,384 temporary bans must wait to upgrade. |
+| Threats | [THR-392](threats.md#thr-392) |
+| Why it is accepted | The fixed active pool bounds memory while retaining the existing bans on the earlier version. |
+| What you can do | Unban the number reported by the check on 0.4.14, or wait for those bans to expire and finish removal. |
+| Reopens when | An installation cannot reduce its temporary count. |
+| Accepted | 2026-12-07 |
+
+### RSK-032
+
+| Field | Detail |
+|---|---|
+| In short | Restoring one standing set can leave state and kernel rules out of sync. |
+| What can happen | Restoring one standing set can leave state and kernel rules out of sync. |
+| Threats | [THR-393](threats.md#thr-393) |
+| Why it is accepted | Set-level assurance checks the installation without reading every member. |
+| What you can do | Keep fail2zig's standing sets out of firewall restores. |
+| Reopens when | A deployment needs to restore individual standing sets. |
+| Accepted | 2026-12-07 |
+
+### RSK-033
+
+| Field | Detail |
+|---|---|
+| In short | An ipset save during publication can preserve inconsistent standing state. |
+| What can happen | An ipset save during publication can preserve inconsistent standing state. |
+| Threats | [THR-394](threats.md#thr-394) |
+| Why it is accepted | The supported restoration path is from the database. |
+| What you can do | Exclude standing sets from saved firewall state and let fail2zig rebuild them. |
+| Reopens when | An operator needs to restore standing state from an ipset save. |
+| Accepted | 2026-12-07 |
 
 ## Declined controls
 
@@ -261,6 +417,6 @@ These controls were considered and not built. The list holds the ones a reader w
 
 ## Open limits
 
-At this assessment no threat in the model is without a treatment: each is controlled, accepted above, or outside a limit stated in a [guarantee or non-guarantee](guarantees.md).
+The [threat register](threats.md) identifies cases that still await qualification. Let fail2zig rebuild standing sets from its SQLite state after a boot.
 
-Some proof remains open. 11 controls rest on one recorded showing from an earlier release, and 2 are not yet shown; [Controls](control-register.md#reading-a-proof) names them. Fuzzing of the log record decoder, the DNS reply parser, the control-socket frames and the client's reply reader is planned and not in place ([CTL-035](control-register.md#ctl-035), [CTL-044](control-register.md#ctl-044), [CTL-049](control-register.md#ctl-049), [CTL-055](control-register.md#ctl-055)).
+Some proof remains open. 3 controls rest on one recorded showing from an earlier release, and 44 are not yet shown; [Controls](control-register.md#reading-a-proof) names them. Fuzzing of the log record decoder, the DNS reply parser, the control-socket frames and the client's reply reader is planned and not in place ([CTL-035](control-register.md#ctl-035), [CTL-044](control-register.md#ctl-044), [CTL-049](control-register.md#ctl-049), [CTL-055](control-register.md#ctl-055)).

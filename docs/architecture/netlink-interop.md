@@ -102,8 +102,11 @@ be established. Explicit `"log-only"` allows degraded observation and reports th
 cause. All-log-only configurations need no enforcement backend.
 
 During operation, uncertain effects and degraded dependencies remain distinct
-from installed bans. Administrative exit classes 4 and 5 mean partial and uncertain,
-not success. Storage failure pauses affected admission while retaining protection.
+from installed bans. An iptables or ipset tool that exits non-zero or times out is
+retried with backoff, and protection stays uncertain until a complete readback
+succeeds; tool output that cannot be parsed is not retried. Administrative exit
+classes 4 and 5 mean partial and uncertain, not success. Storage failure pauses
+affected admission while retaining protection.
 
 ## Privilege and namespace scope
 

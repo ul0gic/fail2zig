@@ -6,7 +6,6 @@
 const std = @import("std");
 const shared = @import("shared");
 const sys = @import("shared").sys;
-pub const version: u16 = 1;
 pub const max_file_bytes = 1024 * 1024;
 pub const max_transitions = 32768;
 pub const max_types = 256;

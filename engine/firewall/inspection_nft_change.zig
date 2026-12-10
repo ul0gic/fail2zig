@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Creates the nftables installation, changes its set elements and scoped rules over netlink and applies set events to a snapshot.
+// Does:  Creates the nftables installation, changes its elements and scoped rules, probes standing elements and applies set events.
 // Holds: Each change goes to the kernel as one netlink batch, and progress is marked requested only just before that batch is sent.
 
 const std = @import("std");
@@ -27,12 +27,16 @@ const findEntry = @import("inspection_entries.zig").findEntry;
 const leaseDeadline = @import("inspection_entries.zig").leaseDeadline;
 const timingTransport = @import("inspection_entries.zig").timingTransport;
 const decodeSetElement = @import("inspection_nft_read.zig").decodeSetElement;
+const AttrMap = @import("inspection_nft_read.zig").AttrMap;
 const dump = @import("inspection_nft_read.zig").dump;
 const netlinkError = @import("inspection_nft_read.zig").netlinkError;
 const payloadAttrs = @import("inspection_nft_read.zig").payloadAttrs;
 const rejectedBatch = @import("inspection_nft_read.zig").rejectedBatch;
 const scopeBuildError = @import("inspection_nft_read.zig").scopeBuildError;
 const validateScopedDropRule = @import("inspection_nft_read.zig").validateScopedDropRule;
+const standing = @import("standing.zig");
+const Token = @import("../ban/marker.zig").Token;
+const ban_scope = @import("../ban/scope.zig");
 
 fn nftSetKey(address: shared.IpAddress, buf: *[16]u8) []const u8 {
     switch (address) {
@@ -45,6 +49,25 @@ fn nftSetKey(address: shared.IpAddress, buf: *[16]u8) []const u8 {
             return buf;
         },
     }
+}
+
+// Does:  Decodes the elements of an event on a standing host set into host scopes; null when they do not all fit in out.
+pub fn standingEventHosts(event: nft.ElementEvent, v6: bool, out: []ban_scope.Scope) Error!?usize {
+    var count: usize = 0;
+    var items = nl.Attributes{ .bytes = event.elements };
+    while (items.next() catch return error.Incomplete) |item| {
+        if (item.kind != 1 or (item.flags & 0x4000) != 0) return error.UnknownState;
+        const element = try AttrMap.parse(item.value, &.{ 1, 3, 4, 5, 8 });
+        const key = try AttrMap.parse(try element.get(1), &.{1});
+        const bytes = try key.get(1);
+        if (bytes.len != (if (v6) @as(usize, 16) else 4)) return error.UnknownState;
+        if (count == out.len) return null;
+        var addr: [16]u8 = @splat(0);
+        @memcpy(addr[0..bytes.len], bytes);
+        out[count] = .{ .set = if (v6) .ipv6_host else .ipv4_host, .addr = addr, .prefix = if (v6) 128 else 32 };
+        count += 1;
+    }
+    return count;
 }
 
 pub fn Methods(comptime Inspector: type) type {
@@ -115,7 +138,7 @@ pub fn Methods(comptime Inspector: type) type {
             var host_count: usize = 0;
             var scoped_count: usize = 0;
             for (present) |token| {
-                if (hostScope(token.scope)) host_count += 1 else scoped_count += 1;
+                if (hostScope(token.scope) and !token.legacy_full_prefix) host_count += 1 else scoped_count += 1;
             }
             var handles: [max_withdraw_messages]u64 = undefined;
             var handle_count: usize = 0;
@@ -131,13 +154,13 @@ pub fn Methods(comptime Inspector: type) type {
                     if (!mem.eql(u8, try attributes.text(1), name) or !mem.eql(u8, try attributes.text(2), "input") or attributes.values[7] == null) continue;
                     const metadata = try ScopedRuleMetadata.decode(try attributes.get(7));
                     const owner = for (present, 0..) |token, index| {
-                        if (mem.eql(u8, &metadata.effect_id, &token.effect_id) and !hostScope(token.scope)) break index;
+                        if (mem.eql(u8, &metadata.effect_id, &token.effect_id) and (token.legacy_full_prefix or !hostScope(token.scope))) break index;
                     } else continue;
-                    if (!std.meta.eql(metadata.scope, present[owner].scope)) return error.ForeignState;
+                    if (!std.meta.eql(metadata.scope, present[owner].scope) or metadata.legacy_full_prefix != present[owner].legacy_full_prefix) return error.ForeignState;
                     try validateScopedDropRule(name, attributes, metadata);
                     const handle = try attributes.number(u64, 3);
                     if (handle == 0) return error.UnknownState;
-                    if (per_token[owner] == nft.max_scope_rule_parts) continue;
+                    if (per_token[owner] == nft.max_effect_rules) continue;
                     per_token[owner] += 1;
                     collected += 1;
                     if (collected <= handles.len) {
@@ -155,6 +178,7 @@ pub fn Methods(comptime Inspector: type) type {
             batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
             var count: usize = 1;
             for (present) |token| {
+                if (token.legacy_full_prefix) continue;
                 const address = legacyAddress(token.scope) catch continue;
                 var key_buf: [16]u8 = undefined;
                 const payload = nft.buildSetElemDelPayload(
@@ -165,8 +189,9 @@ pub fn Methods(comptime Inspector: type) type {
                     nftSetKey(address, &key_buf),
                 ) catch |err| return netlinkError(err);
                 related[count] = sock.nextSeq();
+                // Why: NFT_MSG_DESTROYSETELEM succeeds for an element already gone, where DELSETELEM fails the batch (nf_tables_api.c).
                 batch.add(
-                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DELSETELEM),
+                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DESTROYSETELEM),
                     linux.NLM_F_REQUEST | linux.NLM_F_ACK,
                     related[count],
                     sock.port_id,
@@ -187,7 +212,6 @@ pub fn Methods(comptime Inspector: type) type {
             progress.requested = true;
             nl.sendKernel(&sock, bytes, send_timeout) catch |err| return netlinkError(err);
             nl.receiveAcknowledgments(&sock, related[count .. count + 1], related[0 .. count + 1], @min(try self.remainingMs(timer), 2000)) catch |err| return rejectedBatch(err, progress);
-            try self.afterMutation(1);
         }
         // Why: NLM_F_EXCL refuses an element already present, so one found in the baseline is deleted first in the same batch.
         pub fn installNft(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, baseline: *const Snapshot, elapsed: *shared.clock.Timer, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
@@ -219,7 +243,7 @@ pub fn Methods(comptime Inspector: type) type {
                 if (existed) {
                     const payload = nft.buildSetElemDelPayload(&payload_buf, nl.NFPROTO.INET, name, set, key) catch |err| return netlinkError(err);
                     related[count] = sock.nextSeq();
-                    batch.add(nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DELSETELEM), linux.NLM_F_REQUEST, related[count], sock.port_id, payload) catch |err| return netlinkError(err);
+                    batch.add(nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DESTROYSETELEM), linux.NLM_F_REQUEST, related[count], sock.port_id, payload) catch |err| return netlinkError(err);
                     count += 1;
                 }
                 const payload = nft.buildSetElemAddPayload(&payload_buf, nl.NFPROTO.INET, name, set, key, units) catch |err| return netlinkError(err);
@@ -247,7 +271,7 @@ pub fn Methods(comptime Inspector: type) type {
                 self.dropInstallSocket();
                 return rejectedBatch(err, progress);
             };
-            try self.afterMutation(1);
+
             return consumed;
         }
         pub fn mutateNft(self: *Inspector, token: DispatchToken, name: []const u8, existed: bool, timeout_ms: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
@@ -273,7 +297,7 @@ pub fn Methods(comptime Inspector: type) type {
                 related[count] = sock.nextSeq();
                 count += 1;
                 batch.add(
-                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DELSETELEM),
+                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.DESTROYSETELEM),
                     linux.NLM_F_REQUEST | linux.NLM_F_ACK,
                     related[count - 1],
                     sock.port_id,
@@ -301,8 +325,6 @@ pub fn Methods(comptime Inspector: type) type {
         }
 
         pub fn mutateScopedNft(self: *Inspector, token: DispatchToken, name: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
-            const part_count = nft.scopeRulePartCount(token.scope) catch |err| return scopeBuildError(err);
-            if (part_count > nft.max_scope_rule_parts) return error.LimitExceeded;
             var sock = try changeSocket(self);
             defer sock.close();
 
@@ -310,7 +332,7 @@ pub fn Methods(comptime Inspector: type) type {
             const request = nft.buildTablePayload(&request_buf, nl.NFPROTO.INET, name) catch |err| return netlinkError(err);
             var rules = try dump(self, &sock, nft.NFT_MSG.GETRULE, nft.NFT_MSG.NEWRULE, request, timer, 0);
             defer rules.deinit();
-            var handles: [nft.max_scope_rule_parts]u64 = undefined;
+            var handles: [nft.max_effect_rules]u64 = undefined;
             var handle_count: usize = 0;
             for (rules.values.items) |payload| {
                 const attributes = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 6, 7, 8 });
@@ -326,9 +348,9 @@ pub fn Methods(comptime Inspector: type) type {
                 handle_count += 1;
             }
 
-            var payloads: [nft.max_scope_rule_parts * 2][2048]u8 align(4) = undefined;
+            var payloads: [nft.max_effect_rules + 1][2048]u8 align(4) = undefined;
             var batch_bytes: [128 * 1024]u8 align(4) = undefined;
-            var related: [nft.max_scope_rule_parts * 2 + 2]u32 = undefined;
+            var related: [nft.max_effect_rules + 3]u32 = undefined;
             var batch = nl.Batch.init(&batch_bytes);
             related[0] = sock.nextSeq();
             batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
@@ -340,22 +362,19 @@ pub fn Methods(comptime Inspector: type) type {
                 count += 1;
             }
             if (token.operation == .ensure_present) {
-                const deadline = leaseDeadline(token.operation.ensure_present);
-                for (0..part_count) |part| {
-                    const metadata = ScopedRuleMetadata{ .effect_id = token.effect_id, .part = @intCast(part), .count = @intCast(part_count), .deadline_us = deadline, .scope = token.scope };
-                    const userdata = try metadata.encode();
-                    const payload = nft.buildScopedDropRulePayload(&payloads[handle_count + part], name, "input", token.scope, part, &userdata) catch |err| return scopeBuildError(err);
-                    related[count] = sock.nextSeq();
-                    // Why: 0x800 is NLM_F_APPEND (include/uapi/linux/netlink.h), which adds each rule at the end of the chain.
-                    batch.add(
-                        nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.NEWRULE),
-                        linux.NLM_F_REQUEST | linux.NLM_F_ACK | linux.NLM_F_CREATE | linux.NLM_F_EXCL | 0x800,
-                        related[count],
-                        sock.port_id,
-                        payload,
-                    ) catch |err| return netlinkError(err);
-                    count += 1;
-                }
+                const metadata = ScopedRuleMetadata{ .effect_id = token.effect_id, .deadline_us = leaseDeadline(token.operation.ensure_present), .scope = token.scope };
+                const userdata = try metadata.encode();
+                const payload = nft.buildScopedDropRulePayload(&payloads[handle_count], name, "input", token.scope, &userdata) catch |err| return scopeBuildError(err);
+                related[count] = sock.nextSeq();
+                // Why: 0x800 is NLM_F_APPEND (include/uapi/linux/netlink.h), which adds the rule at the end of the chain.
+                batch.add(
+                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.NEWRULE),
+                    linux.NLM_F_REQUEST | linux.NLM_F_ACK | linux.NLM_F_CREATE | linux.NLM_F_EXCL | 0x800,
+                    related[count],
+                    sock.port_id,
+                    payload,
+                ) catch |err| return netlinkError(err);
+                count += 1;
             }
             if (count == 1) return error.Changed;
             related[count] = sock.nextSeq();
@@ -378,28 +397,208 @@ pub fn Methods(comptime Inspector: type) type {
                 nft.buildDropRulePayload(&payloads[4], nl.NFPROTO.INET, name, "input", "banned_ipv4", nl.NFPROTO.IPV4, 12, 4) catch |err| return netlinkError(err),
                 nft.buildDropRulePayload(&payloads[5], nl.NFPROTO.INET, name, "input", "banned_ipv6", nl.NFPROTO.IPV6, 8, 16) catch |err| return netlinkError(err),
             };
-            var batch_bytes: [8192]u8 align(4) = undefined;
+            var batch_bytes: [16384]u8 align(4) = undefined;
             var batch = nl.Batch.init(&batch_bytes);
-            var related: [8]u32 = undefined;
+            var related: [standing_messages + 8]u32 = undefined;
             related[0] = sock.nextSeq();
             batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
             const kinds = [_]u16{ nft.NFT_MSG.NEWTABLE, nft.NFT_MSG.NEWSET, nft.NFT_MSG.NEWSET, nft.NFT_MSG.NEWCHAIN, nft.NFT_MSG.NEWRULE, nft.NFT_MSG.NEWRULE };
-            for (data, kinds, 1..) |payload, kind, index| {
-                related[index] = sock.nextSeq();
-                batch.add(
-                    nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, kind),
-                    linux.NLM_F_REQUEST | linux.NLM_F_ACK | linux.NLM_F_CREATE | linux.NLM_F_EXCL,
-                    related[index],
-                    sock.port_id,
-                    payload,
-                ) catch |err| return netlinkError(err);
+            var count: usize = 1;
+            for (data, kinds) |payload, kind| try addChange(&batch, &sock, kind, 0, payload, &related, &count);
+            if (self.standing_available) try addStanding(&batch, &sock, name, &related, &count);
+            try sendChange(self, &sock, &batch, related[0 .. count + 1], timer, progress);
+        }
+        // Does:  Adds the full standing scaffold or restores the missing marker of an otherwise complete scaffold.
+        pub fn createStandingNft(self: *Inspector, name: []const u8, marker_only: bool, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
+            var sock = try changeSocket(self);
+            defer sock.close();
+            var batch_bytes: [16384]u8 align(4) = undefined;
+            var batch = nl.Batch.init(&batch_bytes);
+            var related: [standing_messages + 2]u32 = undefined;
+            related[0] = sock.nextSeq();
+            batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
+            var count: usize = 1;
+            if (marker_only) {
+                try addStandingSet(&batch, &sock, name, standing.marker_set, &related, &count);
+            } else try addStanding(&batch, &sock, name, &related, &count);
+            try sendChange(self, &sock, &batch, related[0 .. count + 1], timer, progress);
+        }
+        // Does:  Sends one standing batch as one netlink batch: the strict delete of the current token, the change, the next token.
+        // Holds: The kernel commits it whole or not at all, so a current token that is absent leaves every set as it was.
+        pub fn standingBatchNft(self: *Inspector, change: standing.Change, current: ?Token, next: Token, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
+            var name_buf: [28]u8 = undefined;
+            const name = self.installation.name(&name_buf);
+            const sock = self.installSocket() catch |err| return netlinkError(err);
+            const batch_bytes = self.allocator.alignedAlloc(u8, .@"4", install_batch_bytes) catch return error.OutOfMemory;
+            defer self.allocator.free(batch_bytes);
+            var payload: [nft.max_element_list_bytes + 512]u8 align(4) = undefined;
+            var related: [standing_batch_messages]u32 = undefined;
+            var batch = nl.Batch.init(batch_bytes);
+            related[0] = sock.nextSeq();
+            batch.begin(related[0], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
+            var count: usize = 1;
+            const marker_name = standing.sets[standing.marker_set].nft;
+            // Why: DELSETELEM fails the batch for an absent element and flushes the set given no elements (nf_tables_api.c).
+            const first = if (current) |token| nft.buildSetElemDelPayload(&payload, nl.NFPROTO.INET, name, marker_name, &token) else nft.buildSetQueryPayload(&payload, name, marker_name);
+            try addElements(&batch, sock, nft.NFT_MSG.DELSETELEM, 0, first catch |err| return netlinkError(err), &related, &count);
+            const set = standing.sets[change.set];
+            switch (change.op) {
+                .none => {},
+                .flush => try addElements(&batch, sock, nft.NFT_MSG.DELSETELEM, 0, nft.buildSetQueryPayload(&payload, name, set.nft) catch |err| return netlinkError(err), &related, &count),
+                .add, .delete => {
+                    var rest = change.elements;
+                    while (rest.len != 0) {
+                        const built = nft.buildStandingElemsPayload(&payload, name, set.nft, set.kind == .range, rest) catch |err| return netlinkError(err);
+                        if (built.consumed == 0) return error.LimitExceeded;
+                        // Why: An add without NLM_F_EXCL keeps a present element; DESTROYSETELEM skips one already gone (nf_tables_api.c).
+                        if (change.op == .add) {
+                            try addElements(&batch, sock, nft.NFT_MSG.NEWSETELEM, linux.NLM_F_CREATE, built.payload, &related, &count);
+                        } else try addElements(&batch, sock, nft.NFT_MSG.DESTROYSETELEM, 0, built.payload, &related, &count);
+                        rest = rest[built.consumed..];
+                    }
+                },
             }
-            related[7] = sock.nextSeq();
-            const bytes = batch.commit(related[7], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
+            const last = nft.buildSetElemAddPayload(&payload, nl.NFPROTO.INET, name, marker_name, &next, 0) catch |err| return netlinkError(err);
+            try addElements(&batch, sock, nft.NFT_MSG.NEWSETELEM, linux.NLM_F_CREATE | linux.NLM_F_EXCL, last, &related, &count);
+            related[count] = sock.nextSeq();
+            const bytes = batch.commit(related[count], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
             const send_timeout = @min(try self.remainingMs(timer), 2000);
             progress.requested = true;
-            nl.sendKernel(&sock, bytes, send_timeout) catch |err| return netlinkError(err);
-            nl.receiveAcknowledgments(&sock, related[7..8], &related, @min(try self.remainingMs(timer), 2000)) catch |err| return netlinkError(err);
+            nl.sendKernel(sock, bytes, send_timeout) catch |err| {
+                self.dropInstallSocket();
+                return netlinkError(err);
+            };
+            nl.receiveAcknowledgments(sock, related[count .. count + 1], related[0 .. count + 1], @min(try self.remainingMs(timer), 2000)) catch |err| {
+                self.dropInstallSocket();
+                return rejectedBatch(err, progress);
+            };
+        }
+        // Why: The largest batch is 4,096 IPv6 intervals, five element lists, plus the batch begin, two marker messages and the end.
+        const standing_batch_messages = 16;
+        // Holds: Leaves room for the batch end, so the commit after the last add always has its sequence slot.
+        fn addElements(batch: *nl.Batch, sock: *nl.NetlinkSocket, kind: u16, flags: u16, payload: []const u8, related: []u32, count: *usize) Error!void {
+            if (count.* + 1 >= related.len) return error.LimitExceeded;
+            related[count.*] = sock.nextSeq();
+            batch.add(nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, kind), linux.NLM_F_REQUEST | flags, related[count.*], sock.port_id, payload) catch |err| return netlinkError(err);
+            count.* += 1;
+        }
+        // Does:  Asks the kernel for one element of a standing set; true when it answers with it, false when it answers ENOENT.
+        pub fn standingHoldsNft(self: *Inspector, set: standing.Set, element: ban_scope.Scope, timer: *shared.clock.Timer) Error!bool {
+            var name_buf: [28]u8 = undefined;
+            const name = self.installation.name(&name_buf);
+            var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            defer sock.close();
+            var payload: [256]u8 align(4) = undefined;
+            const width: usize = if (set.v6) 16 else 4;
+            const data = nft.buildSetElemDelPayload(&payload, nl.NFPROTO.INET, name, set.nft, element.addr[0..width]) catch |err| return netlinkError(err);
+            var request_bytes: [512]u8 align(4) = undefined;
+            var request = nl.MessageBuilder.init(&request_bytes);
+            const seq = sock.nextSeq();
+            request.append(nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.GETSETELEM), linux.NLM_F_REQUEST | linux.NLM_F_ACK, seq, sock.port_id, data) catch |err| return netlinkError(err);
+            nl.sendKernel(&sock, request.bytes(), @min(try self.remainingMs(timer), 2000)) catch |err| return netlinkError(err);
+            var found = false;
+            var scratch: [8192]u8 align(4) = undefined;
+            // Why: A get without NLM_F_DUMP answers with a NEWSETELEM message then the ack, or ENOENT alone (nf_tables_api.c).
+            for (0..4) |_| {
+                sock.setRecvTimeout(try self.remainingMs(timer)) catch |err| return netlinkError(err);
+                var messages = nl.StrictMessages{ .bytes = nl.recvKernel(&sock, &scratch) catch |err| return netlinkError(err) };
+                while (messages.next() catch return error.Incomplete) |item| {
+                    if (item.hdr.seq != seq or (item.hdr.pid != 0 and item.hdr.pid != sock.port_id)) return error.UnknownState;
+                    const kind = @backingInt(item.hdr.type);
+                    if (kind == nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, nft.NFT_MSG.NEWSETELEM)) {
+                        found = true;
+                        continue;
+                    }
+                    // Why: Type 2 is NLMSG_ERROR (include/uapi/linux/netlink.h); a zero code is the acknowledgement.
+                    if (kind != 2) return error.UnknownState;
+                    const code = nl.parseNlmsgerr(item.payload) catch return error.Incomplete;
+                    if (code == 0) return found;
+                    return switch (nl.errnoToError(code)) {
+                        error.NotFound => false,
+                        else => |err| netlinkError(err),
+                    };
+                }
+            }
+            return error.Incomplete;
+        }
+        // Does:  Dumps the marker set, which holds one 16-byte element at rest, and says what it holds.
+        pub fn standingMarkerNft(self: *Inspector, timer: *shared.clock.Timer) Error!standing.Marker {
+            var name_buf: [28]u8 = undefined;
+            const name = self.installation.name(&name_buf);
+            var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
+            defer sock.close();
+            var query_buf: [256]u8 = undefined;
+            const query = nft.buildSetQueryPayload(&query_buf, name, standing.sets[standing.marker_set].nft) catch |err| return netlinkError(err);
+            var elements = try dump(self, &sock, nft.NFT_MSG.GETSETELEM, nft.NFT_MSG.NEWSETELEM, query, timer, 0);
+            defer elements.deinit();
+            var found: standing.Marker = .empty;
+            for (elements.values.items) |payload| {
+                const a = try payloadAttrs(payload, &.{ 1, 2, 3 });
+                var items = nl.Attributes{ .bytes = try a.get(3) };
+                while (items.next() catch return error.Incomplete) |item| {
+                    if (item.kind != 1 or (item.flags & 0x4000) != 0) return error.UnknownState;
+                    const element = try AttrMap.parse(item.value, &.{ 1, 3, 4, 5, 8 });
+                    const key = try AttrMap.parse(try element.get(1), &.{1});
+                    const bytes = try key.get(1);
+                    if (bytes.len != 16) return error.UnknownState;
+                    found = if (found == .empty) .{ .one = bytes[0..16].* } else .several;
+                }
+            }
+            return found;
+        }
+        const standing_messages = standing.sets.len + 1 + standing.rules.len + 1;
+        fn addStandingSet(batch: *nl.Batch, sock: *nl.NetlinkSocket, name: []const u8, index: usize, related: []u32, count: *usize) Error!void {
+            var payload: [256]u8 align(4) = undefined;
+            const set = standing.sets[index];
+            const key_type = if (set.v6) nft.NFT_TYPE.IPV6_ADDR else nft.NFT_TYPE.IPV4_ADDR;
+            // Why: Set ids name a set inside one batch; the active sets of a new table take 1 and 2.
+            const data = nft.buildStandingSetPayload(&payload, name, set.nft, @intCast(3 + index), key_type, if (set.v6) 16 else 4, set.kind == .range) catch |err| return netlinkError(err);
+            try addChange(batch, sock, nft.NFT_MSG.NEWSET, 0, data, related, count);
+        }
+        // Does:  Adds the eleven sets, the chain, its ten rules in their order and the jump after the active drop rules of input.
+        fn addStanding(batch: *nl.Batch, sock: *nl.NetlinkSocket, name: []const u8, related: []u32, count: *usize) Error!void {
+            var payload: [1024]u8 align(4) = undefined;
+            for (0..standing.sets.len) |index| try addStandingSet(batch, sock, name, index, related, count);
+            try addChange(batch, sock, nft.NFT_MSG.NEWCHAIN, 0, nft.buildRegularChainPayload(&payload, name, standing.nft_chain) catch |err| return netlinkError(err), related, count);
+            for (standing.rules) |rule| {
+                const set = standing.sets[rule.set];
+                const data = nft.buildLookupRulePayload(
+                    &payload,
+                    nl.NFPROTO.INET,
+                    name,
+                    standing.nft_chain,
+                    set.nft,
+                    if (set.v6) nl.NFPROTO.IPV6 else nl.NFPROTO.IPV4,
+                    if (set.v6) nft.IPV6_SADDR_OFFSET else nft.IPV4_SADDR_OFFSET,
+                    if (set.v6) nft.IPV6_SADDR_LEN else nft.IPV4_SADDR_LEN,
+                    if (rule.verdict == .drop) nft.NF_VERDICT.DROP else nft.NF_VERDICT.RETURN,
+                ) catch |err| return netlinkError(err);
+                try addChange(batch, sock, nft.NFT_MSG.NEWRULE, append, data, related, count);
+            }
+            const jump = nft.buildJumpRulePayload(&payload, name, "input", standing.nft_chain) catch |err| return netlinkError(err);
+            try addChange(batch, sock, nft.NFT_MSG.NEWRULE, append, jump, related, count);
+        }
+        // Why: 0x800 is NLM_F_APPEND (include/uapi/linux/netlink.h); without it a new rule goes to the head of its chain.
+        const append: u16 = 0x800;
+        fn addChange(batch: *nl.Batch, sock: *nl.NetlinkSocket, kind: u16, flags: u16, payload: []const u8, related: []u32, count: *usize) Error!void {
+            related[count.*] = sock.nextSeq();
+            batch.add(
+                nl.nfnlMsgType(nl.NFNL.SUBSYS_NFTABLES, kind),
+                linux.NLM_F_REQUEST | linux.NLM_F_ACK | linux.NLM_F_CREATE | linux.NLM_F_EXCL | flags,
+                related[count.*],
+                sock.port_id,
+                payload,
+            ) catch |err| return netlinkError(err);
+            count.* += 1;
+        }
+        fn sendChange(self: *Inspector, sock: *nl.NetlinkSocket, batch: *nl.Batch, related: []u32, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
+            const last = related.len - 1;
+            related[last] = sock.nextSeq();
+            const bytes = batch.commit(related[last], sock.port_id, nl.NFNL.SUBSYS_NFTABLES) catch |err| return netlinkError(err);
+            const send_timeout = @min(try self.remainingMs(timer), 2000);
+            progress.requested = true;
+            nl.sendKernel(sock, bytes, send_timeout) catch |err| return netlinkError(err);
+            nl.receiveAcknowledgments(sock, related[last..], related, @min(try self.remainingMs(timer), 2000)) catch |err| return netlinkError(err);
         }
     };
 }

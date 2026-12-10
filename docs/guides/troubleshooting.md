@@ -89,7 +89,7 @@ file**. Deleting it discards every ban, every read position and the history.
 | --- | --- | --- |
 | `RetryGenerationMismatch` | A jail's source, filter profile or policy differs from what the state was saved with. The daemon also logs `source/profile or policy differs from saved state`. | Restore the previous source configuration and SSH executable layout, then restart. |
 | `SourceGenerationMismatch` | A saved source belongs to a different jail or source definition than the configured one. | Restore the source configuration the state was written with. |
-| `UnsupportedSchema` | The state was written by a newer release than this executable. | Run the release that wrote it, or [roll back](upgrading.md#roll-back) with the backup the upgrade kept. |
+| `UnsupportedSchema` | This executable cannot open the database schema. | For schema below 29, reach 0.4.14 first. For newer state, run a compatible release or [roll back](upgrading.md#roll-back) with the matching backup. |
 | `NativeStateMigrationRequired` | The state file is in a retired binary format that no supported release writes. | There is no converter; start from a fresh state. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
 | `CorruptDatabase` | The file is not empty and is not an SQLite database. | Check `state_file` points at the right file. Restore from a backup. |
 | `ForeignDatabase` | The file is an SQLite database that fail2zig did not create. | Check `state_file` points at the right file. |
@@ -196,6 +196,18 @@ entry. A rejected event contributes no failure. Later entries can still
 match. The daemon logs the source and byte count at most once per minute per
 source. Inspect the producer's logging format if ordinary events exceed the
 limit.
+
+A jail also matches nothing when its filter cannot read the lines, while its
+source still shows `ok`. The daemon logs this at most once a minute per jail:
+
+```text
+warning(source_text): jail sshd: 4 records the jail's filter could not read (malformed_body) excluded from detection; fail2zig rule-test on the log shows each line
+```
+
+These records add no failures. With a `syslog` or `iso8601` timestamp, the
+usual cause is a line without the `host tag[pid]:` prefix after the timestamp,
+such as one with a `facility.priority` word between the host and the tag. Run
+`rule-test` below on the same file to see each line.
 
 An incomplete file line waits for its newline. If a journal source pauses,
 check the cause in `status` and the daemon log. A malformed JSON entry or

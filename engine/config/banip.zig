@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Turns a jail's banip literals into ban-list entries and finds a banip entry that overlaps the same jail's ignoreip.
+// Does:  Turns a jail's banip literals into ban-list entries, counts permanent ones, and finds an entry that overlaps the jail's ignoreip.
 // Holds: A banip list longer than max_banip_entries or the output buffer is refused whole, never truncated.
 
 const shared = @import("shared");
@@ -27,6 +27,19 @@ pub fn effectiveBanList(cfg: *const native.Config, jail: *const native.JailConfi
         out[index] = .{ .entry = parsed.entry, .jail = jail.name, .duration_s = parsed.duration_s };
     }
     return literals.len;
+}
+
+// Does:  Counts the permanent entries, those with no duration, in the banip lists of the configuration's enabled jails.
+pub fn permanentCount(cfg: *const native.Config) usize {
+    var count: usize = 0;
+    for (cfg.jails) |*jail| {
+        if (!jail.enabled) continue;
+        for (jail.banip orelse cfg.defaults.banip) |literal| {
+            const parsed = TimedEntry.parse(literal, null) catch continue;
+            count += @intFromBool(parsed.duration_s == null);
+        }
+    }
+    return count;
 }
 
 pub fn findConflict(cfg: *const native.Config, out: *BanListConflict) bool {

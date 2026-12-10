@@ -64,7 +64,6 @@ pub const EventLoop = struct {
     wakeup_fd: posix.fd_t,
     registrations: std.AutoHashMap(posix.fd_t, Registration),
     running: std.atomic.Value(bool),
-    next_timer_id: u64,
     wake_cb: ?WakeCallback = null,
     wake_userdata: ?*anyopaque = null,
 
@@ -89,7 +88,6 @@ pub const EventLoop = struct {
             .wakeup_fd = wfd,
             .registrations = map,
             .running = std.atomic.Value(bool).init(false),
-            .next_timer_id = 1,
         };
 
         var ev: linux.epoll_event = .{
@@ -220,7 +218,6 @@ pub const EventLoop = struct {
             .userdata = userdata,
         });
 
-        self.next_timer_id += 1;
         const handle: TimerHandle = @fromBackingInt(@intCast(@as(u64, @intCast(tfd))));
         return handle;
     }

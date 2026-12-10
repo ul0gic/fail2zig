@@ -28,7 +28,7 @@ const bash_script =
     \\    local cur prev words cword
     \\    _init_completion || return
     \\
-    \\    local subcommands="status stats ban unban list jails reload version config history firewall jail ignore repair-source repair-effect-evidence support-bundle rule-test migrate completions help"
+    \\    local subcommands="status stats ban unban promote release lookup standing blocklist list jails reload version config history activity export firewall jail ignore repair-source support-bundle upgrade-check rule-test migrate completions help"
     \\    local global_flags="--socket --output --no-color --timeout --help --version"
     \\
     \\    # Flag-value completion for the previous word.
@@ -49,9 +49,17 @@ const bash_script =
     \\            COMPREPLY=( $(compgen -W "host net" -- "$cur") )
     \\            return 0 ;;
     \\        --origin)
-    \\            COMPREPLY=( $(compgen -W "detection manual config" -- "$cur") )
+    \\            case " ${words[*]} " in
+    \\                *" standing "*)
+    \\                    COMPREPLY=( $(compgen -W "detection manual config import list" -- "$cur") ) ;;
+    \\                *)
+    \\                    COMPREPLY=( $(compgen -W "detection manual config" -- "$cur") ) ;;
+    \\            esac
     \\            return 0 ;;
-    \\        --for|--duration)
+    \\        --out)
+    \\            _filedir
+    \\            return 0 ;;
+    \\        --for|--duration|--since|--until|--address|--name)
     \\            return 0 ;;
     \\    esac
     \\
@@ -82,13 +90,51 @@ const bash_script =
     \\        reload|version|config)
     \\            COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") ) ;;
     \\        history)
-    \\            COMPREPLY=( $(compgen -W "reset --jail --limit --cursor --all $global_flags" -- "$cur") ) ;;
+    \\            COMPREPLY=( $(compgen -W "reset --address --jail --limit --cursor --details --all $global_flags" -- "$cur") ) ;;
+    \\        activity)
+    \\            COMPREPLY=( $(compgen -W "offenders candidates --limit --cursor $global_flags" -- "$cur") ) ;;
+    \\        export)
+    \\            COMPREPLY=( $(compgen -W "--out --since --until $global_flags" -- "$cur") ) ;;
     \\        firewall)
     \\            COMPREPLY=( $(compgen -W "show --limit --cursor --details withdraw $global_flags" -- "$cur") ) ;;
     \\        ban)
-    \\            COMPREPLY=( $(compgen -W "--jail --duration --scope --force $global_flags" -- "$cur") ) ;;
+    \\            COMPREPLY=( $(compgen -W "--jail --duration --scope --force --permanent $global_flags" -- "$cur") ) ;;
     \\        unban)
     \\            COMPREPLY=( $(compgen -W "--jail --scope $global_flags" -- "$cur") ) ;;
+    \\        promote)
+    \\            COMPREPLY=( $(compgen -W "--force $global_flags" -- "$cur") ) ;;
+    \\        release|lookup)
+    \\            COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") ) ;;
+    \\        standing)
+    \\            COMPREPLY=( $(compgen -W "--origin --limit --cursor $global_flags" -- "$cur") ) ;;
+    \\        blocklist)
+    \\            local action=""
+    \\            local k=$((i + 1))
+    \\            while [ $k -lt $cword ]; do
+    \\                case "${words[k]}" in
+    \\                    --socket|--output|--timeout|--name|--out)
+    \\                        k=$((k + 2)) ;;
+    \\                    -*)
+    \\                        k=$((k + 1)) ;;
+    \\                    *)
+    \\                        action="${words[k]}"
+    \\                        break ;;
+    \\                esac
+    \\            done
+    \\            case "$action" in
+    \\                load)
+    \\                    if [[ "$cur" == -* ]]; then
+    \\                        COMPREPLY=( $(compgen -W "--name --header --dry-run --force --allow-wide $global_flags" -- "$cur") )
+    \\                    else
+    \\                        _filedir
+    \\                    fi ;;
+    \\                export)
+    \\                    COMPREPLY=( $(compgen -W "--out $global_flags" -- "$cur") ) ;;
+    \\                remove|list)
+    \\                    COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") ) ;;
+    \\                *)
+    \\                    COMPREPLY=( $(compgen -W "load remove list export $global_flags" -- "$cur") ) ;;
+    \\            esac ;;
     \\        jail)
     \\            COMPREPLY=( $(compgen -W "enable disable pause resume" -- "$cur") ) ;;
     \\        ignore)
@@ -144,20 +190,27 @@ const zsh_script =
     \\    commands=(
     \\        'status:Show daemon status'
     \\        'stats:Show retained enforcement statistics'
-    \\        'ban:Manually ban an IP'
-    \\        'unban:Manually unban an IP'
+    \\        'ban:Ban an address or network for up to 7 days, or permanently'
+    \\        'unban:End the active bans on an address and clear its strikes'
+    \\        'promote:Make an active ban a standing (permanent) entry'
+    \\        'release:End the standing entries that equal an address or network'
+    \\        'lookup:Show where an address is banned, since when, why and until when'
+    \\        'standing:Page the standing entries'
+    \\        'blocklist:Load, remove, list and export block lists'
     \\        'list:List active bans'
     \\        'jails:List configured jails'
     \\        'reload:Apply supported changes live; restart-only settings require restart'
     \\        'version:Show client and daemon version'
     \\        'config:Show effective configuration'
-    \\        'history:Page through confirmed ban history (or: history reset)'
+    \\        'history:Page through ended bans (or: history reset)'
+    \\        'activity:Bans placed per window, repeat offenders, promotion candidates'
+    \\        'export:Write every ban record as JSON Lines'
     \\        'firewall:Inspect sampled fail2zig-owned kernel protection'
     \\        'jail:Enable, disable, pause or resume a jail'
     \\        'ignore:Manage per-jail exclusions (add, remove, list)'
     \\        'repair-source:Acknowledge a truncated or replaced file source (daemon stopped)'
-    \\        'repair-effect-evidence:Inspect or repair invalid absence evidence offline'
     \\        'support-bundle:Write a redacted diagnostic bundle for a bug report'
+    \\        'upgrade-check:Preview the upgrade of the configured state file'
     \\        'rule-test:Evaluate a log, one line or the journal against a rule (offline)'
     \\        'migrate:Inspect, plan and carry out a fail2ban migration (offline)'
     \\        'completions:Generate shell completion script'
@@ -188,17 +241,58 @@ const zsh_script =
     \\                ban)
     \\                    _arguments \
     \\                        '--jail[Target jail (required)]:jail name:' \
-    \\                        '--duration[Ban length: seconds, or a duration such as 2m or 1h30m]:duration:' \
+    \\                        '--duration[Ban length up to 7 days: seconds, or a duration such as 2m or 1h30m]:duration:' \
     \\                        '--scope[Scope: host, or net <cidr>]:scope:(host net)' \
     \\                        '--force[Ban even a loopback, host or SSH peer address]' \
+    \\                        '--permanent[Place a standing entry that stays until released]' \
     \\                        $global_flags \
-    \\                        '1:ip address:' ;;
+    \\                        '1:address or cidr:' ;;
+    \\                promote)
+    \\                    _arguments \
+    \\                        '--force[Promote even a loopback, host or SSH peer address]' \
+    \\                        $global_flags \
+    \\                        '1:address or cidr:' ;;
+    \\                release)
+    \\                    _arguments $global_flags '1:address or cidr:' ;;
+    \\                lookup)
+    \\                    _arguments $global_flags '1:address:' ;;
+    \\                standing)
+    \\                    _arguments \
+    \\                        '--origin[Show only entries of one origin]:origin:(detection manual config import list)' \
+    \\                        '--limit[Rows per page (1..256)]:limit:' \
+    \\                        '--cursor[Continue from next_cursor]:cursor:' \
+    \\                        $global_flags ;;
+    \\                blocklist)
+    \\                    case $words[2] in
+    \\                        load)
+    \\                            _arguments \
+    \\                                '--name[The list name]:list name:' \
+    \\                                '--header[Skip line 1 of a file of lines]' \
+    \\                                '--dry-run[Read the file and show the cost; load nothing]' \
+    \\                                '--force[Load entries that cover a loopback, host or SSH peer address]' \
+    \\                                '--allow-wide[Load entries wider than a list entry may be]' \
+    \\                                $global_flags \
+    \\                                '2:list file:_files' ;;
+    \\                        remove)
+    \\                            _arguments $global_flags '2:list name:' ;;
+    \\                        export)
+    \\                            _arguments \
+    \\                                '--out[File to write, or - for standard output]:path:_files' \
+    \\                                $global_flags \
+    \\                                '2:list name:' ;;
+    \\                        list)
+    \\                            _arguments $global_flags ;;
+    \\                        *)
+    \\                            _arguments \
+    \\                                '1:action:(load remove list export)' \
+    \\                                $global_flags ;;
+    \\                    esac ;;
     \\                unban)
     \\                    _arguments \
-    \\                        '--jail[Target jail (required)]:jail name:' \
+    \\                        '--jail[End only the bans of that jail]:jail name:' \
     \\                        '--scope[Scope: host, or net <cidr>]:scope:(host net)' \
     \\                        $global_flags \
-    \\                        '1:ip address:' ;;
+    \\                        '1:address or cidr:' ;;
     \\                jail)
     \\                    _arguments \
     \\                        '1:action:(enable disable pause resume)' \
@@ -237,11 +331,25 @@ const zsh_script =
     \\                    _arguments '--details[Include table detail]' $global_flags ;;
     \\                history)
     \\                    _arguments \
-    \\                        '--jail[Filter by jail / reset one jail]:jail name:' \
-    \\                        '--limit[Events per page (1..256)]:limit:' \
+    \\                        '--address[Only records of this address]:address:' \
+    \\                        '--jail[Only records of this jail]:jail name:' \
+    \\                        '--limit[Records per page (1..256)]:limit:' \
     \\                        '--cursor[Continue from next_cursor]:cursor:' \
-    \\                        '--all[Reset history for all jails]' \
+    \\                        '--details[Include the matched log line]' \
+    \\                        '--all[Accepted by history reset; strikes are per address]' \
     \\                        '1:subcommand:(reset)' \
+    \\                        $global_flags ;;
+    \\                activity)
+    \\                    _arguments \
+    \\                        '1:list:(offenders candidates)' \
+    \\                        '--limit[Rows per page (1..256)]:limit:' \
+    \\                        '--cursor[Continue from next_cursor]:cursor:' \
+    \\                        $global_flags ;;
+    \\                export)
+    \\                    _arguments \
+    \\                        '--out[File to write, or - for standard output]:path:_files' \
+    \\                        '--since[Start: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ]:time:' \
+    \\                        '--until[End: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ]:time:' \
     \\                        $global_flags ;;
     \\                firewall)
     \\                    _arguments \
@@ -330,20 +438,27 @@ const fish_script =
     \\# Primary subcommands
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'status'       -d 'Show daemon status'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'stats'        -d 'Show retained enforcement statistics'
-    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'ban'          -d 'Manually ban an IP'
-    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'unban'        -d 'Manually unban an IP'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'ban'          -d 'Ban an address or network for up to 7 days, or permanently'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'unban'        -d 'End the active bans on an address and clear its strikes'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'promote'      -d 'Make an active ban a standing (permanent) entry'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'release'      -d 'End the standing entries that equal an address or network'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'lookup'       -d 'Show where an address is banned, since when, why and until when'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'standing'     -d 'Page the standing entries'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'blocklist'    -d 'Load, remove, list and export block lists'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'list'         -d 'List active bans'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'jails'        -d 'List configured jails'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'reload'       -d 'Apply supported changes live; restart-only settings require restart'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'version'      -d 'Show version'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'config'       -d 'Show effective configuration'
-    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'history'      -d 'Page through confirmed ban history'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'history'      -d 'Page through ended bans'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'activity'     -d 'Bans placed per window, repeat offenders, promotion candidates'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'export'       -d 'Write every ban record as JSON Lines'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'firewall'     -d 'Inspect sampled fail2zig-owned kernel protection'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'jail'         -d 'Enable, disable, pause or resume a jail'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'ignore'       -d 'Manage per-jail exclusions (add, remove, list)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'repair-source' -d 'Acknowledge a truncated or replaced file source (daemon stopped)'
-    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'repair-effect-evidence' -d 'Inspect or repair invalid absence evidence offline'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'support-bundle' -d 'Write a redacted diagnostic bundle for a bug report'
+    \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'upgrade-check' -d 'Preview the upgrade of the configured state file'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'rule-test'    -d 'Evaluate a log, one line or the journal against a rule (offline)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'migrate'      -d 'Inspect, plan and carry out a fail2ban migration (offline)'
     \\complete -c fail2zig -f -n '__fail2zig_client_needs_command' -a 'completions'  -d 'Generate completion script'
@@ -362,15 +477,20 @@ const fish_script =
     \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l duration -x -d 'Ban length: seconds, or a duration such as 2m or 1h30m'
     \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l scope    -x -a 'host net' -d 'Scope: host, or net <cidr>'
     \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l force    -d 'Ban even a loopback, host or SSH peer address'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command unban' -l jail     -x -d 'Target jail'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command ban'   -l permanent -d 'Place a standing entry that stays until released'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command promote' -l force -d 'Promote even a loopback, host or SSH peer address'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command standing' -l origin -x -a 'detection manual config import list' -d 'Show only entries of one origin'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command standing' -l limit  -x -d 'Rows per page (1..256)'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command standing' -l cursor -x -d 'Continue from next_cursor'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command unban' -l jail     -x -d 'End only the bans of that jail'
     \\complete -c fail2zig -n '__fail2zig_client_using_command unban' -l scope    -x -a 'host net' -d 'Scope: host, or net <cidr>'
     \\complete -c fail2zig -f -n '__fail2zig_client_using_command jail' -a 'enable disable pause resume'
-    \\complete -c fail2zig -f -n '__fail2zig_client_using_command history' -a 'reset' -d 'Reset an address ban history'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l all -d 'Reset history for all jails'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command list'  -l jail     -x -d 'Filter by jail'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command ignore'  -l origin -x -a 'detection manual config' -d 'Show only bans of one origin'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command ignore'  -l details -d 'Include ban counts in table output'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command ignore'  -l sort -d 'Sort by numeric IP address, then jail name'
+    \\complete -c fail2zig -f -n '__fail2zig_client_using_command history' -a 'reset' -d 'Clear the strikes of an address; its records are kept'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l all -d 'Accepted by history reset; strikes are per address'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command blocklist'  -l jail     -x -d 'Filter by jail'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command ignore; and not __fail2zig_client_using_command blocklist'  -l origin -x -a 'detection manual config' -d 'Show only bans of one origin'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command ignore; and not __fail2zig_client_using_command blocklist'  -l details -d 'Include ban counts in table output'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command list; and not __fail2zig_client_using_command ignore; and not __fail2zig_client_using_command blocklist'  -l sort -d 'Sort by numeric IP address, then jail name'
     \\complete -c fail2zig -f -n '__fail2zig_client_using_command ignore'
     \\complete -c fail2zig -f -n '__fail2zig_client_using_command ignore; and not __fish_seen_subcommand_from add remove list' -a 'add remove list' -d 'Ignore subcommand'
     \\complete -c fail2zig -n '__fail2zig_client_using_command ignore; and __fish_seen_subcommand_from add remove list' -l jail -x -d 'Target jail'
@@ -379,9 +499,23 @@ const fish_script =
     \\complete -c fail2zig -n '__fail2zig_client_using_command status' -l details -d 'Include table detail'
     \\complete -c fail2zig -n '__fail2zig_client_using_command stats' -l details -d 'Include additional counters'
     \\complete -c fail2zig -n '__fail2zig_client_using_command jails'  -l details -d 'Include table detail'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l jail   -x -d 'Filter by jail'
-    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l limit  -x -d 'Events per page (1..256)'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l address -x -d 'Only records of this address'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l jail   -x -d 'Only records of this jail'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l limit  -x -d 'Records per page (1..256)'
     \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l cursor -x -d 'Continue from next_cursor'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command history' -l details -d 'Include the matched log line'
+    \\complete -c fail2zig -f -n '__fail2zig_client_using_command activity; and not __fish_seen_subcommand_from offenders candidates' -a 'offenders candidates' -d 'Activity list'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command activity' -l limit  -x -d 'Rows per page (1..256)'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command activity' -l cursor -x -d 'Continue from next_cursor'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command export' -l out   -r -d 'File to write, or - for standard output'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command export; and not __fail2zig_client_using_command blocklist' -l since -x -d 'Start: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command export; and not __fail2zig_client_using_command blocklist' -l until -x -d 'End: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ'
+    \\complete -c fail2zig -f -n '__fail2zig_client_using_command blocklist; and not __fish_seen_subcommand_from load remove list export' -a 'load remove list export' -d 'Block list action'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command blocklist; and __fish_seen_subcommand_from load' -l name -x -d 'The list name'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command blocklist; and __fish_seen_subcommand_from load' -l header -d 'Skip line 1 of a file of lines'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command blocklist; and __fish_seen_subcommand_from load' -l dry-run -d 'Read the file and show the cost; load nothing'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command blocklist; and __fish_seen_subcommand_from load' -l force -d 'Load entries that cover a loopback, host or SSH peer address'
+    \\complete -c fail2zig -n '__fail2zig_client_using_command blocklist; and __fish_seen_subcommand_from load' -l allow-wide -d 'Load entries wider than a list entry may be'
     \\complete -c fail2zig -f -n '__fail2zig_client_using_command firewall' -a 'show' -d 'Show retained firewall observation'
     \\complete -c fail2zig -f -n '__fail2zig_client_using_command firewall' -a 'withdraw' -d 'Remove kernel rules and hold enforcement off until restart'
     \\complete -c fail2zig -n '__fail2zig_client_using_command firewall' -l limit  -x -d 'Sample entries per page (1..256)'

@@ -12,7 +12,6 @@ const journal_session = @import("../source/journal_session.zig");
 const consumer = @import("../detect/consumer.zig");
 const runtime = @import("consumer_runtime.zig");
 const effect = @import("../effect/effect.zig");
-const retry = @import("../detect/retry.zig");
 const effect_runtime = @import("effect_runtime.zig");
 const inspection = @import("../firewall/inspection.zig");
 const timezone = @import("../time/timezone.zig");
@@ -261,7 +260,7 @@ pub fn timezoneCost(count: usize) Error!Component {
 pub fn storeWorkspace() Component {
     return .{
         .live = .{ .fds = 4 },
-        .workspace = .{ .bytes = store.Limits.checkpoint_bytes + store.Limits.shared_bytes + consumer.max_prepared_bytes + store.Limits.sqlite_row_bytes, .allocations = 128 },
+        .workspace = .{ .bytes = store.Limits.checkpoint_bytes + consumer.max_prepared_bytes + store.Limits.sqlite_row_bytes, .allocations = 128 },
         .workspace_kind = .storage,
     };
 }
@@ -273,9 +272,8 @@ pub fn effectCost(environment: Environment) Error!Component {
     const work = try spawn.plus(.{ .bytes = try add(limits.max_bytes, vector), .allocations = try add(limits.max_messages, 64) });
     return .{ .live = live, .workspace = work, .workspace_kind = .effect };
 }
-pub fn publicationCost(subjects: usize, coordinator_capacity: usize) Error!Cost {
-    if (subjects > retry.max_pool_subjects) return error.InvalidResourceLimit;
-    return .{ .bytes = try add(coordinator_capacity, try mul(subjects, 3 * @sizeOf(store.Store.ActiveDecision))), .allocations = 4 * 128 };
+pub fn publicationCost(coordinator_capacity: usize) Cost {
+    return .{ .bytes = coordinator_capacity, .allocations = 4 * 128 };
 }
 pub fn controlCost(metrics: bool, response_capacity: usize) Error!Component {
     if (response_capacity == 0 or response_capacity > 2 * shared.protocol.max_payload_size) return error.InvalidResourceLimit;
@@ -307,9 +305,6 @@ pub const Ledger = struct {
     used_fds: usize = 0,
     peak_bytes: usize = 0,
     peak_fds: usize = 0,
-    pub fn init(requirements: Requirements) Ledger {
-        return .{ .limit_bytes = requirements.zig_bytes, .limit_fds = requirements.cost.fds };
-    }
     pub fn reserve(self: *Ledger, category: Category, cost: Cost) Error!Token {
         self.mutex.lockUncancelable(shared.runtime.io());
         defer self.mutex.unlock(shared.runtime.io());

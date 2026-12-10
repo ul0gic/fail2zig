@@ -46,6 +46,7 @@ pub fn Methods(comptime Coordinator: type) type {
             self.mutex.unlock(shared.runtime.io());
             if (admin) |request| finishAdmin(self, request);
             if (reload) |request| finishReload(self, request);
+            self.deliverChunk();
         }
 
         fn finishAdmin(self: *Coordinator, request: *AdminRequest) void {

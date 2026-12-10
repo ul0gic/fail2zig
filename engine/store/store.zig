@@ -11,23 +11,19 @@ const time_policy = @import("../source/source_time_policy.zig");
 const native_record = @import("../time/time_record.zig");
 const detection = @import("../detect/detection_record.zig");
 const retry = @import("../detect/retry.zig");
-const action_context = @import("../effect/action_context.zig");
 const consumers = @import("../detect/consumer.zig");
 const effects = @import("../effect/effect.zig");
-const effect_history = @import("../effect/effect_history.zig");
-const application_history = @import("../effect/application_history.zig");
-const action_outcome = @import("../effect/action_outcome.zig");
 const budget = @import("budget.zig");
-const retry_details = @import("retry_details.zig");
-pub const latest_schema: i64 = 29;
+pub const latest_schema: i64 = 30;
 pub const load_repair_schema: i64 = 24;
 pub const load_repair = @import("load_repair_migration.zig");
+pub const ban_records = @import("ban_records.zig");
 pub const SchemaReadyOptions = struct {
     maximum_pending: usize,
     migration: load_repair.Options,
     progress: ?@import("../platform/sd_notify.zig").Hook = null,
 };
-pub const max_native_detections = 16;
+pub const max_native_detections = detection.max_record_outcomes;
 pub const Db = opaque {};
 const Statement = opaque {};
 const Destructor = ?*const fn (?*anyopaque) callconv(.c) void;
@@ -64,7 +60,11 @@ pub const embedded_api: Api = blk: {
     }
     break :blk api;
 };
-pub const Error = application_history.Error || action_outcome.Error || retry.Error || consumers.Error || effects.Error || effect_history.Error || action_context.Error || error{
+pub const Error = retry.Error || consumers.Error || effects.Error || error{
+    InvalidActionContext,
+    InvalidApplicationHistoryQuery,
+    InvalidApplicationHistoryRow,
+    InvalidHistoryTransition,
     MaintenancePinned,
     StaleMaintenance,
     InvalidMaintenanceState,
@@ -82,7 +82,9 @@ pub const Error = application_history.Error || action_outcome.Error || retry.Err
     OpenFailed,
     UnsafePermissions,
     ForeignDatabase,
+    IncompatibleDevelopmentSchema,
     UnsupportedSchema,
+    UnsupportedSource,
     DatabaseFailure,
     Busy,
     StorageFull,
@@ -96,7 +98,6 @@ pub const Error = application_history.Error || action_outcome.Error || retry.Err
     InvalidRecord,
     OccurrenceConflict,
     StaleCheckpoint,
-    StaleSharedCheckpoint,
     InjectedFailure,
     OutOfMemory,
     ReceiptStorageRequired,
@@ -111,7 +112,6 @@ pub const Error = application_history.Error || action_outcome.Error || retry.Err
     RetryGenerationMismatch,
     RetryMigrationRequired,
     RetryCapacity,
-    RetryEligibilityPending,
     ReceiptClockReversed,
     HistoryResetStorageRequired,
     InvalidHistoryReset,
@@ -225,9 +225,6 @@ pub fn sqliteError(rc: c_int) Error {
     };
 }
 pub const CommitStage = enum {
-    during_load_repair_events_swap,
-    after_retry_detail_prune,
-    before_admin_schema_commit,
     before_migration_schema_commit,
     after_admin_request,
     after_migration_step_intent,
@@ -236,63 +233,29 @@ pub const CommitStage = enum {
     before_policy_transition_commit,
     before_config_generation_commit,
     before_config_generation_publish,
-    before_action_target_schema_commit,
-    after_action_target_intent,
-    before_action_target_dispatch_commit,
-    before_action_target_settlement_commit,
-    before_history_reset_schema_commit,
-    after_history_reset,
-    before_canonical_effect_schema_commit,
-    after_history_detail_delete,
-    after_history_event_delete,
-    before_history_retention_commit,
-    before_escalation_schema_commit,
-    before_application_history_schema_commit,
-    before_cleanup_schema_commit,
-    before_retry_lease_schema_commit,
     after_cleanup_mark,
-    before_cleanup_escalation_delete,
-    after_cleanup_escalation_delete,
-    before_cleanup_retry_delete,
-    after_cleanup_retry_delete,
     after_cleanup_delete,
     before_cleanup_commit,
     after_retry_retire,
-    before_maintenance_schema_commit,
     after_source_sequence,
     after_record,
     after_checkpoint,
-    after_shared_checkpoint,
     before_commit,
     before_receipt_commit,
     after_receipt_commit,
     after_receipt_delete,
-    before_receipt_schema_commit,
-    before_native_time_schema_commit,
     before_inference_schema_commit,
-    before_detection_schema_commit,
-    after_detection,
-    before_clock_schema_commit,
-    before_journal_detection_schema_commit,
-    before_retry_schema_commit,
     after_retry_state,
     after_retry_decision,
-    before_consumer_schema_commit,
     after_consumer_delta,
-    before_effect_schema_commit,
-    after_effect_owner,
-    after_effect_intent,
-    before_effect_dispatch_commit,
-    before_effect_receipt_commit,
-    before_manifest_schema_commit,
     before_manifest_commit,
     after_manifest_ready,
     before_consumer_input_commit,
 };
 pub const Limits = struct {
+    pub const work_callbacks: u32 = 1000;
     pub const pending_receipts = 4096;
     pub const checkpoint_bytes = 16 * 1024 * 1024;
-    pub const shared_bytes = 4 * 1024 * 1024;
     pub const cursor_bytes = 65536;
     pub const source_bytes = 16384;
     pub const sqlite_row_bytes = checkpoint_bytes + 128 * 1024;
@@ -312,19 +275,6 @@ pub const ReceiptIdentity = struct {
     }
 };
 pub const Receipt = struct { time: native_time.Timestamp, generation: [32]u8 };
-pub const HistoryResetScope = union(enum) { jail: []const u8, overall };
-pub const HistoryResetIntent = struct {
-    scope: HistoryResetScope,
-    subject: detection.Subject,
-    expected_revision: u64,
-    intent_id: [32]u8,
-};
-pub const HistoryResetResult = struct { revision: u64, through_sequence: u64, reset_us: i64 };
-pub const SharedState = struct {
-    name: []const u8,
-    expected_revision: u64,
-    payload: ?[]const u8 = null,
-};
 pub const Record = struct {
     jail: []const u8,
     source: []const u8,
@@ -345,42 +295,18 @@ pub const Record = struct {
     expected_revision: u64 = 0,
     disposition: []const u8,
     checkpoint: []const u8,
-    action_intent: ?[]const u8 = null,
-    shared_state: ?SharedState = null,
     consumers: ?consumers.Batch = null,
     zone_provenance: ?native_record.Provenance = null,
     effects_clock: ?effects.Clock = null,
 };
 pub const CommitResult = enum { committed, already_committed };
-pub const EscalationSelection = struct {
-    scope: retry.EscalationScope,
-    prior_confirmed: u64,
-    latest_confirmed_us: ?i64,
-    chosen_duration_us: i64,
-    jitter_us: i64,
-};
 pub const EffectInvalidation = struct {
     context: ?*anyopaque,
     invalidate: *const fn (?*anyopaque) void,
     retirement_pending: ?*const fn (?*anyopaque, effects.Hash, []const effects.Owner, effects.Lease) void = null,
 };
-pub const max_retention_page: u16 = 256;
-pub const ReclaimCursor = struct { phase: u2 = 0, cursor: i64 = 0, found: bool = false, rest: u8 = 0 };
 const statement_cache_slots = 512;
 const CachedStatement = struct { hash: u64 = 0, stmt: ?*Statement = null, in_use: bool = false };
-pub const RowTallies = struct {
-    effect_observations: ?i64 = null,
-    confirmed_effect_events: ?i64 = null,
-    effect_owners: ?i64 = null,
-    native_effects: ?i64 = null,
-    effect_owner_revisions: ?i64 = null,
-    effect_intents: ?i64 = null,
-    action_targets: ?i64 = null,
-    confirmed_event_details: ?i64 = null,
-    retry_states: ?i64 = null,
-    retry_decision_details: ?i64 = null,
-};
-pub const TalliedTable = std.meta.FieldEnum(RowTallies);
 pub const Store = struct {
     allocator: std.mem.Allocator,
     api: Api,
@@ -391,60 +317,35 @@ pub const Store = struct {
     effect_publication_epoch: u64 = 0,
     effect_invalidation: ?EffectInvalidation = null,
     attributed_changes: *[attribution_ring]AttributedChange,
-    noted_keys: [attribution_batch]effects.Hash = undefined,
+    noted_scopes: [attribution_batch]ban_records.Scope = undefined,
     noted_count: u8 = 0,
     noted_ambiguous: bool = false,
-    row_tallies: RowTallies = .{},
+    // Does:  The ban counts as last committed; held and tracked are read from their rows when the schema is made current.
+    ban_counts: ban_records.Counts = .{},
+    // Does:  The open transaction's change to ban_counts, added when it commits and dropped when it rolls back.
+    ban_delta: ban_records.Counts = .{},
+    // Does:  ban_delta as it was when the open startup operation began, restored when that operation rolls back.
+    ban_delta_mark: ban_records.Counts = .{},
+    standing: standing_move.Standing = .{},
     reopen_required: bool = false,
     startup_admission: bool = false,
     startup_operation: bool = false,
-    startup_rebind_effects_changed: bool = false,
     fail_at: ?CommitStage = null,
-    rekeyed_owners: bool = false,
     schema_version: i64 = 2,
     receipt_limit: ?usize = null,
     runtime_limits: bool = false,
     admission: budget.Class = .obligation,
     intake_closed: bool = false,
     runtime_path: ?[]const u8 = null,
-    work_remaining: u32 = 1000,
-    load_repair_backup_verified: bool = false,
-    load_repair_migrated: bool = false,
-    retention_page: u16 = max_retention_page,
-    retention_aux_turn: u2 = 0,
-    history_retention_rest: bool = false,
+    work_remaining: u32 = Limits.work_callbacks,
     cleanup_cursor: i64 = 0,
     cleanup_cycle_deleted: bool = false,
-    retired_cursor: i64 = 0,
-    retired_cycle_deleted: bool = false,
-    retired_sweep_done: bool = false,
     source_header_cursor: i64 = 0,
     source_header_sweep_done: bool = false,
-    reclaim: ReclaimCursor = .{},
-    reclaim_turn: bool = false,
-    prune_batch: u8 = attribution_batch,
-    prune_after: ?effects.Hash = null,
-    retry_detail_walk: retry_details.Walk = .{},
-    retry_detail_releases: retry_details.Releases = .{},
-    retry_detail_budget: retry_details.Budget = .{},
-    retry_detail_outer: ?retry_details.Releases.Mark = null,
-    retry_detail_startup: retry_details.Releases.Mark = .{},
     maintenance_operation: ?@import("../platform/storage_health.zig").MaintenanceOperation = null,
-    history_overload_notice_us: ?i64 = null,
-    escalation_jitter_context: ?*anyopaque = null,
-    escalation_jitter: *const fn (?*anyopaque, u64) u64 = systemEscalationJitter,
     retry_evictions: @import("consumer_retry.zig").Evictions = .{},
-    memory_evictions: @import("memory_caps.zig").Evictions = .{},
-    retry_projection_initialized: bool = false,
-    retry_admission_target_hint: ?i64 = null,
-    retry_admission_work_left: u16 = 256,
     diag_changes: if (build_options.diag) i64 else void = if (build_options.diag) 0 else {},
     statement_cache: ?*[statement_cache_slots]CachedStatement = null,
-
-    fn systemEscalationJitter(_: ?*anyopaque, maximum_seconds: u64) u64 {
-        const source: std.Random.IoSource = .{ .io = @import("shared").runtime.io() };
-        return source.interface().uintAtMost(u64, maximum_seconds);
-    }
 
     pub fn configureHeapLimit() void {
         const hard_limit = @extern(*const fn (i64) callconv(.c) i64, .{ .name = "sqlite3_hard_heap_limit64" });
@@ -495,7 +396,7 @@ pub const Store = struct {
         if (stat.size < 16 * 1024 * 1024) return;
         const checkpoint_span = if (comptime build_options.diag) diag_mod.enter(.checkpoint) else {};
         defer if (comptime build_options.diag) diag_mod.leave(checkpoint_span);
-        self.work_remaining = 1000;
+        self.work_remaining = Limits.work_callbacks;
         var row = try self.statement("PRAGMA wal_checkpoint(TRUNCATE);");
         defer row.deinit();
         if (!try row.row()) return error.DatabaseFailure;
@@ -528,11 +429,8 @@ pub const Store = struct {
             try self.exec("BEGIN IMMEDIATE;");
         }
         self.admission = class;
-        self.retry_detail_outer = self.retry_detail_releases.mark();
-        self.retry_detail_budget = .{};
-        self.retry_admission_work_left = 256;
         if (comptime build_options.diag) self.diagMarkChanges();
-        self.row_tallies = .{};
+        self.ban_delta = .{};
         self.noted_count = 0;
         self.noted_ambiguous = false;
     }
@@ -540,29 +438,15 @@ pub const Store = struct {
     pub fn beginStartupAdmission(self: *Store) Error!void {
         try self.beginWrite();
         self.startup_admission = true;
-        self.startup_rebind_effects_changed = false;
     }
     pub fn finishStartupAdmission(self: *Store) Error!void {
         if (!self.startup_admission or self.startup_operation) return error.DatabaseFailure;
-        self.exec("COMMIT;") catch |failure| {
-            if (self.startup_rebind_effects_changed) self.reopen_required = true;
-            self.startup_rebind_effects_changed = false;
-            return failure;
-        };
+        try self.exec("COMMIT;");
         if (comptime build_options.diag) self.diagCommitted();
+        self.keepBanDelta();
         self.startup_admission = false;
-        self.retry_detail_outer = null;
-        const changed = self.startup_rebind_effects_changed;
-        self.startup_rebind_effects_changed = false;
-        if (changed) {
-            if (self.effect_invalidation) |hook| hook.invalidate(hook.context);
-            self.effect_publication_epoch +|= 1;
-            const epoch = self.effect_publication_epoch;
-            self.attributed_changes[@intCast(epoch % attribution_ring)] = .{ .epoch = epoch, .count = 0 };
-        }
     }
     pub fn abortStartupAdmission(self: *Store) void {
-        self.startup_rebind_effects_changed = false;
         if (!self.startup_admission) return;
         self.startup_admission = false;
         self.startup_operation = false;
@@ -574,11 +458,9 @@ pub const Store = struct {
     fn beginStartupOperation(self: *Store) Error!void {
         try self.usable();
         if (!self.startupAdmissionActive()) return error.DatabaseFailure;
-        self.work_remaining = 1000;
-        self.retry_admission_work_left = 256;
-        self.row_tallies = .{};
+        self.work_remaining = Limits.work_callbacks;
         try self.exec("SAVEPOINT native_startup_operation;");
-        self.retry_detail_startup = self.retry_detail_releases.mark();
+        self.ban_delta_mark = self.ban_delta;
         self.startup_operation = true;
         self.noted_count = 0;
         self.noted_ambiguous = false;
@@ -594,12 +476,11 @@ pub const Store = struct {
     pub fn commitTransaction(self: *Store) Error!void {
         const diag_span = if (comptime build_options.diag) diag_mod.enter(.commit) else {};
         defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-        self.row_tallies = .{};
         defer self.admission = .obligation;
         if (!self.startup_admission) {
             try self.assertIntake();
             try self.exec("COMMIT;");
-            self.retry_detail_outer = null;
+            self.keepBanDelta();
             if (comptime build_options.diag) self.diagCommitted();
             return;
         }
@@ -607,10 +488,18 @@ pub const Store = struct {
         try self.exec("RELEASE native_startup_operation;");
         self.startup_operation = false;
     }
+    fn keepBanDelta(self: *Store) void {
+        if (self.ban_delta.held) |held| self.standing.noteHeld(held);
+        self.ban_counts = self.ban_counts.plus(self.ban_delta);
+        self.ban_delta = .{};
+    }
 
-    // Holds: A record transaction publishes only the owner changes left after savepoint rollback.
+    // Holds: A record transaction publishes only the ban scopes left noted after savepoint rollback.
     pub fn commitRecordTransaction(self: *Store) Error!void {
-        return self.commitEffectTransaction(self.noted_count != 0);
+        // Why: Only a ban decision notes a scope inside a record transaction, so noted scopes mean a placement was just made durable.
+        const decided = self.noted_count != 0;
+        try self.commitEffectTransaction(decided or self.noted_ambiguous);
+        if (comptime build_options.diag) if (decided) diag_mod.stopPoint(.ban_decided);
     }
 
     // Holds: Effect views are invalidated before COMMIT and never restored here, so a failed COMMIT leaves them invalid.
@@ -621,64 +510,33 @@ pub const Store = struct {
             self.effect_publication_epoch +|= 1;
             const epoch = self.effect_publication_epoch;
             var slot = AttributedChange{ .epoch = epoch, .count = if (self.noted_ambiguous) 0 else self.noted_count };
-            slot.keys = self.noted_keys;
+            slot.scopes = self.noted_scopes;
             self.attributed_changes[@intCast(epoch % attribution_ring)] = slot;
         }
         self.noted_count = 0;
         self.noted_ambiguous = false;
-    }
-    // Holds: A table is counted once per transaction; insertedRows and removedRows adjust the tally and deletedRows discards it.
-    pub fn tableRows(self: *Store, table: TalliedTable) Error!i64 {
-        switch (table) {
-            inline else => |known| {
-                const tally = &@field(self.row_tallies, @tagName(known));
-                if (tally.* == null) {
-                    const diag_span = if (comptime build_options.diag) diag_mod.enter(.capacity_count) else {};
-                    defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-                    tally.* = try self.integer("SELECT count(*) FROM " ++ @tagName(known) ++ ";");
-                }
-                return tally.*.?;
-            },
-        }
-    }
-    pub fn insertedRows(self: *Store, table: TalliedTable, rows: i64) void {
-        switch (table) {
-            inline else => |known| if (@field(self.row_tallies, @tagName(known))) |*tally| {
-                tally.* += rows;
-            },
-        }
-    }
-    pub fn removedRows(self: *Store, table: TalliedTable, rows: i64) void {
-        switch (table) {
-            inline else => |known| if (@field(self.row_tallies, @tagName(known))) |*tally| {
-                tally.* -= rows;
-            },
-        }
-    }
-    pub fn deletedRows(self: *Store, table: TalliedTable) void {
-        switch (table) {
-            inline else => |known| @field(self.row_tallies, @tagName(known)) = null,
-        }
     }
     pub const attribution_ring = 256;
     pub const attribution_batch = @import("group_commit.zig").max_batch_records;
     pub const AttributedChange = struct {
         epoch: u64 = 0,
         count: u8 = 0,
-        keys: [attribution_batch]effects.Hash = undefined,
-        pub fn slice(self: *const AttributedChange) []const effects.Hash {
-            return self.keys[0..self.count];
+        scopes: [attribution_batch]ban_records.Scope = undefined,
+        pub fn slice(self: *const AttributedChange) []const ban_records.Scope {
+            return self.scopes[0..self.count];
         }
     };
-    pub fn noteEffectChange(self: *Store, key: effects.Hash) void {
-        for (self.noted_keys[0..self.noted_count]) |noted| if (std.mem.eql(u8, &noted, &key)) return;
+    // Does:  Notes a ban scope whose active claims or evidence this transaction changes, so its commit names the scope to readers.
+    pub fn noteScope(self: *Store, scope: ban_records.Scope) void {
+        for (self.noted_scopes[0..self.noted_count]) |noted| if (std.meta.eql(noted, scope)) return;
         if (self.noted_count == attribution_batch) {
             self.noted_ambiguous = true;
             return;
         }
-        self.noted_keys[self.noted_count] = key;
+        self.noted_scopes[self.noted_count] = scope;
         self.noted_count += 1;
     }
+    // Does:  Notes a change no ban scope names, so readers of the commit's epoch read every scope again.
     pub fn attributedChange(self: *const Store, epoch: u64) ?*const AttributedChange {
         if (epoch == 0) return null;
         const slot = &self.attributed_changes[@intCast(epoch % attribution_ring)];
@@ -688,30 +546,7 @@ pub const Store = struct {
     const SchemaMethods = @import("schema.zig").Methods(@This());
     pub const prepareCurrentSchema = SchemaMethods.prepareCurrentSchema;
     pub const requireCurrentSchemaReady = SchemaMethods.requireCurrentSchemaReady;
-    pub const chainSchema = SchemaMethods.chainSchema;
-    pub const enableLoadRepair = SchemaMethods.enableLoadRepair;
-    pub const enableReceipts = SchemaMethods.enableReceipts;
     pub const validateReceiptIdentity = SchemaMethods.validateReceiptIdentity;
-    pub const enableNativeTime = SchemaMethods.enableNativeTime;
-    pub const enableDetection = SchemaMethods.enableDetection;
-    pub const enableClockRecovery = SchemaMethods.enableClockRecovery;
-    pub const enableJournalDetection = SchemaMethods.enableJournalDetection;
-    pub const enableRetry = SchemaMethods.enableRetry;
-    pub const enableConsumers = SchemaMethods.enableConsumers;
-    pub const enableConsumerManifests = SchemaMethods.enableConsumerManifests;
-    pub const enableConfirmedHistory = SchemaMethods.enableConfirmedHistory;
-    pub const enableMaintenance = SchemaMethods.enableMaintenance;
-    pub const enableCleanup = SchemaMethods.enableCleanup;
-    pub const enableRetryLeases = SchemaMethods.enableRetryLeases;
-    pub const enableApplicationHistory = SchemaMethods.enableApplicationHistory;
-    pub const enableEscalation = SchemaMethods.enableEscalation;
-    pub const enableCanonicalEffects = SchemaMethods.enableCanonicalEffects;
-    pub const enableHistoryResets = SchemaMethods.enableHistoryResets;
-    pub const enableActionTargets = SchemaMethods.enableActionTargets;
-    pub const enableAdminState = SchemaMethods.enableAdminState;
-    pub const enableMigrationState = SchemaMethods.enableMigrationState;
-    pub const enableRuntimeState = SchemaMethods.enableRuntimeState;
-    pub const enableParityState = SchemaMethods.enableParityState;
 
     pub const CursorRebinding = struct { old: [32]u8, new: [32]u8 };
     pub const PolicyTransition = struct { jail: []const u8, generation: [32]u8, next_generation: [32]u8, expected: retry.Policy, next: retry.Policy, cursor_rebinding: ?CursorRebinding = null };
@@ -719,17 +554,12 @@ pub const Store = struct {
     pub const ConfigIgnoreUpdate = AdminMethods.ConfigIgnoreUpdate;
     pub const ConfigConsumerUpdate = AdminMethods.ConfigConsumerUpdate;
     pub const commitReloadGeneration = AdminMethods.commitReloadGeneration;
-    pub const ConfigGenerationRecord = AdminMethods.ConfigGenerationRecord;
     pub const ConfigGenerationJail = AdminMethods.ConfigGenerationJail;
     pub const recordConfigGeneration = AdminMethods.recordConfigGeneration;
-    pub const ConfigGenerationHead = AdminMethods.ConfigGenerationHead;
     pub const latestConfigGeneration = AdminMethods.latestConfigGeneration;
     pub const AdminKind = AdminMethods.AdminKind;
     pub const AdminOutcome = AdminMethods.AdminOutcome;
     pub const admin_request_retention = AdminMethods.admin_request_retention;
-    pub const admin_request_max_age_us = AdminMethods.admin_request_max_age_us;
-    pub const AdminRequestRecord = AdminMethods.AdminRequestRecord;
-    pub const adminDecisionId = AdminMethods.adminDecisionId;
     pub const AdminReplay = AdminMethods.AdminReplay;
     pub const AdminAdmission = AdminMethods.AdminAdmission;
     pub const JailAdminState = AdminMethods.JailAdminState;
@@ -737,8 +567,6 @@ pub const Store = struct {
     pub const finishAdminRequest = AdminMethods.finishAdminRequest;
     pub const updateJailDisableOutcome = AdminMethods.updateJailDisableOutcome;
     pub const jailAdminState = AdminMethods.jailAdminState;
-    pub const currentOwner = AdminMethods.currentOwner;
-    pub const historyResetRevision = AdminMethods.historyResetRevision;
 
     const MigrationMethods = @import("migration.zig").Methods(@This());
     pub const MigrationState = MigrationMethods.MigrationState;
@@ -753,35 +581,24 @@ pub const Store = struct {
     pub const migrationSteps = MigrationMethods.migrationSteps;
     pub const StagedOwnerRow = MigrationMethods.StagedOwnerRow;
     pub const StagedHistoryRow = MigrationMethods.StagedHistoryRow;
-    pub const canonical_scope_bytes = MigrationMethods.canonical_scope_bytes;
     pub const stageMigrationRows = MigrationMethods.stageMigrationRows;
     pub const StagedCounts = MigrationMethods.StagedCounts;
     pub const stagedMigrationCounts = MigrationMethods.stagedMigrationCounts;
-    pub const JailGeneration = MigrationMethods.JailGeneration;
     pub const activateStagedOwners = MigrationMethods.activateStagedOwners;
-    pub const MigrationDeltaKind = MigrationMethods.MigrationDeltaKind;
-    pub const MigrationCarryBack = MigrationMethods.MigrationCarryBack;
     pub const MigrationDelta = MigrationMethods.MigrationDelta;
     pub const planMigrationDeltas = MigrationMethods.planMigrationDeltas;
     pub const recordMigrationDeltas = MigrationMethods.recordMigrationDeltas;
-    pub const releaseMigrationOwners = MigrationMethods.releaseMigrationOwners;
+    pub const retireMigrationPlacements = MigrationMethods.retireMigrationPlacements;
     pub const migrationOwnersRemaining = MigrationMethods.migrationOwnersRemaining;
-    pub const PendingStep = MigrationMethods.PendingStep;
     pub const pendingMigrationStep = MigrationMethods.pendingMigrationStep;
-    pub const migrationStagedKeys = MigrationMethods.migrationStagedKeys;
+    pub const migrationStagedScopes = MigrationMethods.migrationStagedScopes;
     pub const markMigrationDeltasApplied = MigrationMethods.markMigrationDeltasApplied;
     pub const migrationStepSucceeded = MigrationMethods.migrationStepSucceeded;
-    pub const migrationActivatedKeys = MigrationMethods.migrationActivatedKeys;
+    pub const migrationActivatedScopes = MigrationMethods.migrationActivatedScopes;
     pub const migrationStepDetail = MigrationMethods.migrationStepDetail;
 
     const LoadRepairMigrationMethods = @import("load_repair_migration.zig").Methods(@This());
-    pub const loadRepairStatus = LoadRepairMigrationMethods.loadRepairStatus;
     pub const loadRepairProgress = LoadRepairMigrationMethods.loadRepairProgress;
-    pub const stepLoadRepairMigration = LoadRepairMigrationMethods.stepLoadRepairMigration;
-    pub const takeSchemaBackup = LoadRepairMigrationMethods.takeSchemaBackup;
-    pub const prepareSchemaBackup = LoadRepairMigrationMethods.prepareSchemaBackup;
-    pub const takeEffectEvidenceBackup = LoadRepairMigrationMethods.takeEffectEvidenceBackup;
-    pub const ensureLoadRepairPrerequisites = LoadRepairMigrationMethods.ensureLoadRepairPrerequisites;
 
     const IgnoreEntriesMethods = @import("ignore_entries.zig").Methods(@This());
     pub const IgnoreJailCount = IgnoreEntriesMethods.IgnoreJailCount;
@@ -809,15 +626,81 @@ pub const Store = struct {
     const BudgetMethods = budget.Methods(@This());
     pub const owedPages = BudgetMethods.owedPages;
     pub const admitIntake = BudgetMethods.admitIntake;
+    pub const intakeHeld = BudgetMethods.intakeHeld;
     pub const assertIntake = BudgetMethods.assertIntake;
+
+    const BanRecordsMethods = ban_records.Methods(@This());
+    pub const placerId = BanRecordsMethods.placerId;
+    pub const placeActive = BanRecordsMethods.placeActive;
+    pub const retireActive = BanRecordsMethods.retireActive;
+    pub const placeStanding = BanRecordsMethods.placeStanding;
+    pub const raiseWantedGen = BanRecordsMethods.raiseWantedGen;
+    pub const notePlacementHour = BanRecordsMethods.notePlacementHour;
+    pub const noteRecordHour = BanRecordsMethods.noteRecordHour;
+    pub const noteRecordPlacer = BanRecordsMethods.noteRecordPlacer;
+    pub const confirmActive = BanRecordsMethods.confirmActive;
+    pub const activePage = BanRecordsMethods.activePage;
+    pub const activeScope = BanRecordsMethods.activeScope;
+    pub const closeExpired = BanRecordsMethods.closeExpired;
+    pub const strikeCount = BanRecordsMethods.strikeCount;
+    pub const appendLogOnly = BanRecordsMethods.appendLogOnly;
+    pub const covered = BanRecordsMethods.covered;
+    pub const currentBanCounts = BanRecordsMethods.currentBanCounts;
+    pub const readBanCounts = BanRecordsMethods.readBanCounts;
+    pub const activeClaimPage = BanRecordsMethods.activeClaimPage;
+    pub const activeClaimsForScope = BanRecordsMethods.activeClaimsForScope;
+    pub const commitDetections = @import("ban_decision.zig").Methods(@This()).commitDetections;
+    pub const ban_operator = @import("ban_operator.zig");
+    const BanOperatorMethods = ban_operator.Methods(@This());
+    pub const banOperator = BanOperatorMethods.banOperator;
+    pub const unbanAddress = BanOperatorMethods.unbanAddress;
+    pub const clearStrikes = BanOperatorMethods.clearStrikes;
+    const StandingEvidenceMethods = @import("standing_evidence.zig").Methods(@This());
+    pub const readStandingToken = StandingEvidenceMethods.readStandingToken;
+    pub const storeStandingToken = StandingEvidenceMethods.storeStandingToken;
+    pub const standing_work = @import("standing_work.zig");
+    const StandingWorkMethods = standing_work.Methods(@This());
+    pub const standingPublishPage = StandingWorkMethods.standingPublishPage;
+    pub const publishStanding = StandingWorkMethods.publishStanding;
+    pub const standingRetirePage = StandingWorkMethods.standingRetirePage;
+    pub const closeStanding = StandingWorkMethods.closeStanding;
+    pub const closeStandingNow = StandingWorkMethods.closeStandingNow;
+    pub const standingPublished = StandingWorkMethods.standingPublished;
+    pub const standingRetiring = StandingWorkMethods.standingRetiring;
+    pub const banPermanent = BanOperatorMethods.banPermanent;
+    pub const releaseStanding = BanOperatorMethods.releaseStanding;
+    pub const publishPromotedRanges = StandingWorkMethods.publishPromotedRanges;
+    pub const standing_move = @import("standing_move.zig");
+    pub const promote = standing_move.Methods(@This()).promote;
 
     const BanOriginsMethods = @import("ban_origins.zig").Methods(@This());
     pub const applyBanList = BanOriginsMethods.applyBanList;
-    pub const originForScope = BanOriginsMethods.originForScope;
-
-    const RetryReleaseMethods = @import("retry_release.zig").Methods(@This());
-    pub const closeRetryDecisionsTx = RetryReleaseMethods.closeRetryDecisionsTx;
-    pub const releaseRetryDecision = RetryReleaseMethods.releaseRetryDecision;
+    pub const retireJailPlacementsTx = BanOriginsMethods.retireJailPlacementsTx;
+    pub const retireDisabledJailPage = BanOriginsMethods.retireDisabledJailPage;
+    pub const jailHoldsActive = BanOriginsMethods.jailHoldsActive;
+    pub const retireJailConfigStandingTx = @import("standing_config.zig").Methods(@This()).retireJailConfigStandingTx;
+    pub const record_reads = @import("record_reads.zig");
+    const RecordReadsMethods = record_reads.Methods(@This());
+    pub const historyPage = RecordReadsMethods.historyPage;
+    pub const exportPage = RecordReadsMethods.exportPage;
+    pub const recordsSince = RecordReadsMethods.recordsSince;
+    pub const recordMatch = RecordReadsMethods.recordMatch;
+    pub const unbanRecords = RecordReadsMethods.unbanRecords;
+    pub const placementRecord = RecordReadsMethods.placementRecord;
+    pub const activity = RecordReadsMethods.activity;
+    pub const repeatPage = RecordReadsMethods.repeatPage;
+    pub const lookup = RecordReadsMethods.lookup;
+    pub const standingPage = RecordReadsMethods.standingPage;
+    pub const promotionsWaiting = RecordReadsMethods.promotionsWaiting;
+    pub const list_read = @import("list_read.zig");
+    const ListReadMethods = list_read.Methods(@This());
+    pub const listEditions = ListReadMethods.listEditions;
+    pub const listEntriesPage = ListReadMethods.listEntriesPage;
+    pub const record_retention = @import("record_retention.zig");
+    const RecordRetentionMethods = record_retention.Methods(@This());
+    pub const retainRecords = RecordRetentionMethods.retainRecords;
+    pub const shedRecords = RecordRetentionMethods.shedRecords;
+    pub const shedThroughUs = RecordRetentionMethods.shedThroughUs;
 
     const GroupCommitMethods = @import("group_commit.zig").Methods(@This());
     pub const beginBatch = GroupCommitMethods.beginBatch;
@@ -829,21 +712,14 @@ pub const Store = struct {
     const SourceRepairMethods = @import("source_repair.zig").Methods(@This());
     pub const repairSourceOnline = SourceRepairMethods.repairSourceOnline;
 
-    const EffectRepairMethods = @import("effect_repair.zig").Methods(@This());
-    pub const EffectEvidencePage = EffectRepairMethods.EffectEvidencePage;
-    pub const effectEvidencePage = EffectRepairMethods.effectEvidencePage;
-
     const JailLifecycleMethods = @import("jail_lifecycle.zig").Methods(@This());
     pub const JailRetirementIntent = JailLifecycleMethods.JailRetirementIntent;
-    pub const JailRetirementPhase = JailLifecycleMethods.JailRetirementPhase;
     pub const JailRetirementCursor = JailLifecycleMethods.JailRetirementCursor;
     pub const JailRetirementFinishProof = JailLifecycleMethods.JailRetirementFinishProof;
-    pub const JailRetirementReconciliation = JailLifecycleMethods.JailRetirementReconciliation;
     pub const JailRetirementPage = JailLifecycleMethods.JailRetirementPage;
     pub const jailRetirement = JailLifecycleMethods.jailRetirement;
+    pub const jailRetirementHoldsActive = JailLifecycleMethods.jailRetirementHoldsActive;
     pub const jailRetirements = JailLifecycleMethods.jailRetirements;
-    pub const jailRetirementOwnerKeys = JailLifecycleMethods.jailRetirementOwnerKeys;
-    pub const jailRetirementOwnerBefore = JailLifecycleMethods.jailRetirementOwnerBefore;
     pub const beginJailRetirementTx = JailLifecycleMethods.beginJailRetirementTx;
     pub const beginJailRetirement = JailLifecycleMethods.beginJailRetirement;
     pub const retireJailPage = JailLifecycleMethods.retireJailPage;
@@ -867,21 +743,14 @@ pub const Store = struct {
     pub const maintenanceEffectRevision = MaintenanceMethods.maintenanceEffectRevision;
     pub const cleanupClock = MaintenanceMethods.cleanupClock;
     pub const finishCleanupClock = MaintenanceMethods.finishCleanupClock;
-    pub const HistoryRetention = MaintenanceMethods.HistoryRetention;
-    pub const MaintenanceRequest = MaintenanceMethods.MaintenanceRequest;
     pub const ShedCounts = MaintenanceMethods.ShedCounts;
     pub const maintenanceStep = MaintenanceMethods.maintenanceStep;
     pub const shedStep = MaintenanceMethods.shedStep;
 
     const RecordCleanupMethods = @import("record_cleanup.zig").Methods(@This());
-    pub const InternalSource = RecordCleanupMethods.InternalSource;
-    pub const RecordCleanup = RecordCleanupMethods.RecordCleanup;
-    pub const max_cleanup_groups = RecordCleanupMethods.max_cleanup_groups;
     pub const releasePreviousRecords = RecordCleanupMethods.releasePreviousRecords;
-    pub const releaseHistoryRecords = RecordCleanupMethods.releaseHistoryRecords;
     pub const retireMaintenanceHeadersTx = RecordCleanupMethods.retireMaintenanceHeadersTx;
     pub const cleanupRecords = RecordCleanupMethods.cleanupRecords;
-    pub const RetiredRecordProgress = RecordCleanupMethods.RetiredRecordProgress;
     pub const retireRecordGroupsTx = RecordCleanupMethods.retireRecordGroupsTx;
     pub const MaintenanceValidation = RecordCleanupMethods.MaintenanceValidation;
     pub const validateMaintenanceTurn = RecordCleanupMethods.validateMaintenanceTurn;
@@ -889,163 +758,42 @@ pub const Store = struct {
 
     const RetryRetirementMethods = @import("retry_retirement.zig").Methods(@This());
     pub const CleanupFence = RetryRetirementMethods.CleanupFence;
-    pub const RetryRetirementCandidate = RetryRetirementMethods.RetryRetirementCandidate;
-    pub const retryRetirementCandidate = RetryRetirementMethods.retryRetirementCandidate;
-    pub const retiredTotal = RetryRetirementMethods.retiredTotal;
-    pub const changeRetiredTotal = RetryRetirementMethods.changeRetiredTotal;
-    pub const readRetired = RetryRetirementMethods.readRetired;
-    pub const retireRetrySubject = RetryRetirementMethods.retireRetrySubject;
     pub const max_retirement_batch = RetryRetirementMethods.max_retirement_batch;
-    pub const RetirementBatch = RetryRetirementMethods.RetirementBatch;
     pub const retireRetrySubjects = RetryRetirementMethods.retireRetrySubjects;
 
-    const HistoryMethods = @import("history.zig").Methods(@This());
-    pub const confirmedEffectPageTx = HistoryMethods.confirmedEffectPageTx;
-    pub const confirmedHistoryStartTx = HistoryMethods.confirmedHistoryStartTx;
-    pub const confirmedHistoryStart = HistoryMethods.confirmedHistoryStart;
-    pub const confirmedEffectPage = HistoryMethods.confirmedEffectPage;
-    pub const retainedMatchesForEventsTx = HistoryMethods.retainedMatchesForEventsTx;
-    pub const retainedMatchesForOwnersTx = HistoryMethods.retainedMatchesForOwnersTx;
-    pub const resetHistory = HistoryMethods.resetHistory;
-    pub const validateConfirmedEffectPage = HistoryMethods.validateConfirmedEffectPage;
-    pub const canonicalHistoryManifest = HistoryMethods.canonicalHistoryManifest;
-    pub const bootstrapConfirmedHistory = HistoryMethods.bootstrapConfirmedHistory;
-    pub const max_history_commit_pages = HistoryMethods.max_history_commit_pages;
-    pub const HistoryCommit = HistoryMethods.HistoryCommit;
-    pub const HistoryProgress = HistoryMethods.HistoryProgress;
-    pub const commitConfirmedHistory = HistoryMethods.commitConfirmedHistory;
-    pub const commitConfirmedHistoryGroup = HistoryMethods.commitConfirmedHistoryGroup;
-
     const HistoryRetentionMethods = @import("history_retention.zig").Methods(@This());
-    const RetryDetailMethods = retry_details.Methods(@This());
-    pub const noteRetryDetailRelease = RetryDetailMethods.noteRetryDetailRelease;
-    pub const reserveRetryDetailTx = RetryDetailMethods.reserveRetryDetailTx;
-    pub const reclaimRetryDetails = RetryDetailMethods.reclaimRetryDetails;
     pub const JailRetentionLimit = HistoryRetentionMethods.JailRetentionLimit;
     pub const RetentionUpdate = HistoryRetentionMethods.RetentionUpdate;
-    pub const RetentionPolicy = HistoryRetentionMethods.RetentionPolicy;
-    pub const RetentionOutcome = HistoryRetentionMethods.RetentionOutcome;
-    pub const history_overload_events = HistoryRetentionMethods.history_overload_events;
-    pub const readRetentionPolicy = HistoryRetentionMethods.readRetentionPolicy;
-    pub const effectiveHistoryLimitTx = HistoryRetentionMethods.effectiveHistoryLimitTx;
-    pub const historyLimitForJailTx = HistoryRetentionMethods.historyLimitForJailTx;
     pub const applyRetentionPolicyTx = HistoryRetentionMethods.applyRetentionPolicyTx;
     pub const setRetentionPolicies = HistoryRetentionMethods.setRetentionPolicies;
-    pub const setRetentionPolicy = HistoryRetentionMethods.setRetentionPolicy;
-    pub const retainDetailDeferredTx = HistoryRetentionMethods.retainDetailDeferredTx;
-    pub const refreshRetainedSubjectTx = HistoryRetentionMethods.refreshRetainedSubjectTx;
-    pub const clearConfirmedRetryEvidenceTx = HistoryRetentionMethods.clearConfirmedRetryEvidenceTx;
-    pub const historyRetentionStep = HistoryRetentionMethods.historyRetentionStep;
-    pub const shedHistoryPage = HistoryRetentionMethods.shedHistoryPage;
-
-    const ActionTargetsMethods = @import("action_targets.zig").Methods(@This());
-    pub const prepareActionTargetsTx = ActionTargetsMethods.prepareActionTargetsTx;
-    pub const actionTargets = ActionTargetsMethods.actionTargets;
-    pub const markActionTargetDispatched = ActionTargetsMethods.markActionTargetDispatched;
-    pub const settleActionTargetsTx = ActionTargetsMethods.settleActionTargetsTx;
-    pub const settleActionTarget = ActionTargetsMethods.settleActionTarget;
-    pub const unsettledActionScope = ActionTargetsMethods.unsettledActionScope;
-
-    const PruneMethods = @import("prune.zig").Methods(@This());
-    pub const ReclaimOutcome = PruneMethods.ReclaimOutcome;
-    pub const reclaimObsoleteOne = PruneMethods.reclaimObsoleteOne;
-    pub const reclaimCustomCompatibilityPage = PruneMethods.reclaimCustomCompatibilityPage;
-    pub const PruneResult = PruneMethods.PruneResult;
-    pub const max_prune_batch = PruneMethods.max_prune_batch;
-    pub const pruneSpentEffects = PruneMethods.pruneSpentEffects;
 
     const EffectsMethods = @import("effects.zig").Methods(@This());
-    pub const evictMemoryRows = EffectsMethods.evictMemoryRows;
-    pub const enableEffects = EffectsMethods.enableEffects;
     pub const effectSchema = EffectsMethods.effectSchema;
-    pub const enableTimeProvenance = EffectsMethods.enableTimeProvenance;
     pub const effectBlob = EffectsMethods.effectBlob;
-    pub const decodeStoredScope = EffectsMethods.decodeStoredScope;
-    pub const effectLease = EffectsMethods.effectLease;
-    pub const originSql = EffectsMethods.originSql;
-    pub const storedOrigin = EffectsMethods.storedOrigin;
-    pub const bindEffectLease = EffectsMethods.bindEffectLease;
     pub const readInstallation = EffectsMethods.readInstallation;
     pub const admitInstallation = EffectsMethods.admitInstallation;
     pub const effectClock = EffectsMethods.effectClock;
     pub const commitEffectClock = EffectsMethods.commitEffectClock;
-    pub const advanceEffectSnapshot = EffectsMethods.advanceEffectSnapshot;
-    pub const ReserveCost = EffectsMethods.ReserveCost;
-    pub const observations_per_intent = EffectsMethods.observations_per_intent;
-    pub const reserveEffectRows = EffectsMethods.reserveEffectRows;
-    pub const LiveOwnerRecount = EffectsMethods.LiveOwnerRecount;
-    pub const reconcileLiveOwners = EffectsMethods.reconcileLiveOwners;
-    pub const decodeEffect = EffectsMethods.decodeEffect;
-    pub const readEffect = EffectsMethods.readEffect;
-    pub const EffectWithOwners = EffectsMethods.EffectWithOwners;
-    pub const readEffectWithOwners = EffectsMethods.readEffectWithOwners;
-    pub const effectPage = EffectsMethods.effectPage;
-    pub const effectPageWithOwners = EffectsMethods.effectPageWithOwners;
-    pub const readOwners = EffectsMethods.readOwners;
-    pub const effectOwners = EffectsMethods.effectOwners;
-    pub const OperatorOwner = EffectsMethods.OperatorOwner;
-    pub const owner_page_rows = EffectsMethods.owner_page_rows;
-    pub const operatorOwnerPage = EffectsMethods.operatorOwnerPage;
-    pub const operatorOwnersForScope = EffectsMethods.operatorOwnersForScope;
-
-    const EffectOwnersMethods = @import("effect_owners.zig").Methods(@This());
-    pub const retireOwnerDecisionTx = EffectOwnersMethods.retireOwnerDecisionTx;
-    pub const replaceEffectIntent = EffectOwnersMethods.replaceEffectIntent;
-    pub const setOwnerTx = EffectOwnersMethods.setOwnerTx;
-    pub const setOwnerReservedTx = EffectOwnersMethods.setOwnerReservedTx;
-    pub const setOwner = EffectOwnersMethods.setOwner;
-    pub const setOwnerFromCanonical = EffectOwnersMethods.setOwnerFromCanonical;
-    pub const transitionOwnerTx = EffectOwnersMethods.transitionOwnerTx;
-    pub const transitionOwnerReservedTx = EffectOwnersMethods.transitionOwnerReservedTx;
-    pub const transitionOwner = EffectOwnersMethods.transitionOwner;
-    pub const jail_disable_page_rows = EffectOwnersMethods.jail_disable_page_rows;
-    pub const JailDisablePage = EffectOwnersMethods.JailDisablePage;
-    pub const releaseDisabledJailPage = EffectOwnersMethods.releaseDisabledJailPage;
-
-    const EffectSettlementMethods = @import("effect_settlement.zig").Methods(@This());
-    pub const effectObservationId = EffectSettlementMethods.effectObservationId;
-    pub const validateJailRetirementReconciliation = EffectSettlementMethods.validateJailRetirementReconciliation;
-    pub const settleJailRetirementReconciliation = EffectSettlementMethods.settleJailRetirementReconciliation;
-    pub const settleOutcome = EffectSettlementMethods.settleOutcome;
-    pub const settleExpired = EffectSettlementMethods.settleExpired;
-    pub const max_install_batch = EffectSettlementMethods.max_install_batch;
-    pub const InstallItem = EffectSettlementMethods.InstallItem;
-    pub const settleInstalled = EffectSettlementMethods.settleInstalled;
-    pub const ExpiryItem = EffectSettlementMethods.ExpiryItem;
-    pub const max_expiry_batch = EffectSettlementMethods.max_expiry_batch;
-    pub const prepareExpiry = EffectSettlementMethods.prepareExpiry;
-    pub const prepareExpiries = EffectSettlementMethods.prepareExpiries;
-    pub const confirmedEffectEvents = EffectSettlementMethods.confirmedEffectEvents;
 
     const ConsumerRetryMethods = @import("consumer_retry.zig").Methods(@This());
-    pub const EvictionReport = ConsumerRetryMethods.EvictionReport;
-    pub const PoolOccupancy = ConsumerRetryMethods.PoolOccupancy;
+    pub const RetryPoolSample = ConsumerRetryMethods.RetryPoolSample;
     pub const admitRetry = ConsumerRetryMethods.admitRetry;
     pub const RuntimeAdmission = ConsumerRetryMethods.RuntimeAdmission;
     pub const validateRuntimeAdmissions = ConsumerRetryMethods.validateRuntimeAdmissions;
     pub const readRetryPolicy = ConsumerRetryMethods.readRetryPolicy;
     pub const retryPoliciesEqual = ConsumerRetryMethods.retryPoliciesEqual;
-    pub const bindSubjectAt = ConsumerRetryMethods.bindSubjectAt;
     pub const bindSubject = ConsumerRetryMethods.bindSubject;
-    pub const readRetryState = ConsumerRetryMethods.readRetryState;
-    pub const retryState = ConsumerRetryMethods.retryState;
     pub const validateRuntimeOwnerNames = ConsumerRetryMethods.validateRuntimeOwnerNames;
     pub const validateCustomSourceManifests = ConsumerRetryMethods.validateCustomSourceManifests;
     pub const validateConsumerOwnership = ConsumerRetryMethods.validateConsumerOwnership;
-    pub const ActiveDecision = ConsumerRetryMethods.ActiveDecision;
-    pub const retryStateRevision = ConsumerRetryMethods.retryStateRevision;
     pub const validateRetry = ConsumerRetryMethods.validateRetry;
     pub const decodeRetrySubject = ConsumerRetryMethods.decodeRetrySubject;
-    pub const retryDecisions = ConsumerRetryMethods.retryDecisions;
-    pub const evictIdleSubject = ConsumerRetryMethods.evictIdleSubject;
     pub const evictionCount = ConsumerRetryMethods.evictionCount;
-    pub const commitRetry = ConsumerRetryMethods.commitRetry;
 
     const ConsumerManifestsMethods = @import("consumer_manifests.zig").Methods(@This());
     pub const ManifestStatus = ConsumerManifestsMethods.ManifestStatus;
     pub const ManifestSnapshot = ConsumerManifestsMethods.ManifestSnapshot;
     pub const ManifestKey = ConsumerManifestsMethods.ManifestKey;
-    pub const ManifestPage = ConsumerManifestsMethods.ManifestPage;
     pub const consumerHash = ConsumerManifestsMethods.consumerHash;
     pub const consumerRevision = ConsumerManifestsMethods.consumerRevision;
     pub const bumpConsumerRevision = ConsumerManifestsMethods.bumpConsumerRevision;
@@ -1073,55 +821,22 @@ pub const Store = struct {
     pub const writeConsumerBatch = ConsumerManifestsMethods.writeConsumerBatch;
     pub const RekeyReport = ConsumerManifestsMethods.RekeyReport;
     pub const CursorRekey = ConsumerManifestsMethods.CursorRekey;
-    pub const OwnerHeld = ConsumerManifestsMethods.OwnerHeld;
     pub const rekeySavedGenerations = ConsumerManifestsMethods.rekeySavedGenerations;
     pub const rekeyGenerationTablesTx = ConsumerManifestsMethods.rekeyGenerationTablesTx;
-    pub const GenerationRepair = ConsumerManifestsMethods.GenerationRepair;
     pub const completeGenerationRekey = ConsumerManifestsMethods.completeGenerationRekey;
-    pub const rekeyOwnersTx = ConsumerManifestsMethods.rekeyOwnersTx;
-    pub const readRekeyOwnerRowTx = ConsumerManifestsMethods.readRekeyOwnerRowTx;
-    pub const rekeyOwnerHeldTx = ConsumerManifestsMethods.rekeyOwnerHeldTx;
 
     const SharedDnsMethods = @import("shared_dns.zig").Methods(@This());
-    pub const DnsRetirement = SharedDnsMethods.DnsRetirement;
-    pub const DnsRetirementCommit = SharedDnsMethods.DnsRetirementCommit;
     pub const DnsRetired = SharedDnsMethods.DnsRetired;
-    pub const DnsRetirementOutcome = SharedDnsMethods.DnsRetirementOutcome;
     pub const retireDnsResult = SharedDnsMethods.retireDnsResult;
-    pub const UnusedSharedDnsPage = SharedDnsMethods.UnusedSharedDnsPage;
     pub const retireUnusedSharedDnsPage = SharedDnsMethods.retireUnusedSharedDnsPage;
-
-    const RetryProjectionMethods = @import("retry_projection.zig").Methods(@This());
-    pub const RetryAdmissionProgress = RetryProjectionMethods.RetryAdmissionProgress;
-    pub const RetryPoolSample = RetryProjectionMethods.RetryPoolSample;
-    pub const RetryJailSummary = RetryProjectionMethods.RetryJailSummary;
-    pub const RetryAdmissionVictim = RetryProjectionMethods.RetryAdmissionVictim;
-    pub const prepareRetryAdmissionView = RetryProjectionMethods.prepareRetryAdmissionView;
-    pub const requireRetryProjectionMutationTx = RetryProjectionMethods.requireRetryProjectionMutationTx;
-    pub const admitRetryProjectionJailTx = RetryProjectionMethods.admitRetryProjectionJailTx;
-    pub const changeRetryJailSummaryTx = RetryProjectionMethods.changeRetryJailSummaryTx;
-    pub const retryJailSummary = RetryProjectionMethods.retryJailSummary;
-    pub const syncRetryProjectionRowTx = RetryProjectionMethods.syncRetryProjectionRowTx;
-    pub const removeRetryProjectionRowTx = RetryProjectionMethods.removeRetryProjectionRowTx;
-    pub const retireRetryProjectionJailTx = RetryProjectionMethods.retireRetryProjectionJailTx;
-    pub const retryAdmissionStep = RetryProjectionMethods.retryAdmissionStep;
-    pub const requireRetryAdmissionTimeTx = RetryProjectionMethods.requireRetryAdmissionTimeTx;
-    pub const retryAdmissionCountsTx = RetryProjectionMethods.retryAdmissionCountsTx;
-    pub const retryPoolOccupancy = RetryProjectionMethods.retryPoolOccupancy;
-    pub const retryLiveDecisions = RetryProjectionMethods.retryLiveDecisions;
-    pub const retryAdmissionVictimsTx = RetryProjectionMethods.retryAdmissionVictimsTx;
 
     const CustomRebindMethods = @import("custom_rebind.zig").Methods(@This());
     pub const rekeyConsumerManifestsTx = CustomRebindMethods.rekeyConsumerManifestsTx;
     pub const CustomEvidenceCursor = CustomRebindMethods.CustomEvidenceCursor;
-    pub const CustomEvidence = CustomRebindMethods.CustomEvidence;
     pub const CustomRebindTarget = CustomRebindMethods.CustomRebindTarget;
     pub const CustomCheckpointRebind = CustomRebindMethods.CustomCheckpointRebind;
     pub const CustomSourceRebind = CustomRebindMethods.CustomSourceRebind;
-    pub const CustomIdentityPhase = CustomRebindMethods.CustomIdentityPhase;
     pub const CustomIdentityCursor = CustomRebindMethods.CustomIdentityCursor;
-    pub const CustomIdentityProgress = CustomRebindMethods.CustomIdentityProgress;
-    pub const CustomIgnoreState = CustomRebindMethods.CustomIgnoreState;
     pub const customIgnoreState = CustomRebindMethods.customIgnoreState;
     pub const customEvidenceNext = CustomRebindMethods.customEvidenceNext;
     pub const rebindUnopenedCustom = CustomRebindMethods.rebindUnopenedCustom;
@@ -1131,17 +846,19 @@ pub const Store = struct {
     pub const finishCustomRebind = CustomRebindMethods.finishCustomRebind;
 
     const OpenMethods = @import("open.zig").Methods(@This());
-    pub const open = OpenMethods.open;
     pub const openExisting = OpenMethods.openExisting;
+    pub const openExistingDetailed = OpenMethods.openExistingDetailed;
     pub const openRuntime = OpenMethods.openRuntime;
     pub const openRuntimeDetailed = OpenMethods.openRuntimeDetailed;
     pub const openReadOnly = OpenMethods.openReadOnly;
     pub const openReadOnlyDetailed = OpenMethods.openReadOnlyDetailed;
+    pub const openBeforeStart = OpenMethods.openBeforeStart;
+    pub const releaseBeforeStart = OpenMethods.releaseBeforeStart;
+    pub const countUpgradeClasses = @import("upgrade30_count.zig").countUpgradeClasses;
     pub const InstallationSnapshot = OpenMethods.InstallationSnapshot;
     pub const installationSnapshotDetailed = OpenMethods.installationSnapshotDetailed;
 
     const ReceiptsMethods = @import("receipts.zig").Methods(@This());
-    pub const receiptClock = ReceiptsMethods.receiptClock;
     pub const readRetryClock = ReceiptsMethods.readRetryClock;
     pub const admissionClock = ReceiptsMethods.admissionClock;
     pub const readAdmissionClock = ReceiptsMethods.readAdmissionClock;
@@ -1151,8 +868,6 @@ pub const Store = struct {
     pub const pendingReceiptCount = ReceiptsMethods.pendingReceiptCount;
     pub const committedReceipt = ReceiptsMethods.committedReceipt;
     pub const validateReceiptGeneration = ReceiptsMethods.validateReceiptGeneration;
-    pub const visitPendingReceipts = ReceiptsMethods.visitPendingReceipts;
-    pub const ReceiptStep = ReceiptsMethods.ReceiptStep;
     pub const beginReceipt = ReceiptsMethods.beginReceipt;
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
 
@@ -1173,12 +888,7 @@ pub const Store = struct {
     pub const advanceSourceSequence = SourcePositionsMethods.advanceSourceSequence;
     pub const sourceCursor = SourcePositionsMethods.sourceCursor;
     pub const revision = SourcePositionsMethods.revision;
-    pub const Snapshot = SourcePositionsMethods.Snapshot;
     pub const snapshot = SourcePositionsMethods.snapshot;
-    pub const sharedSnapshot = SourcePositionsMethods.sharedSnapshot;
-    pub const checkpoint = SourcePositionsMethods.checkpoint;
-    pub const visitSources = SourcePositionsMethods.visitSources;
-    pub const SourcePosition = SourcePositionsMethods.SourcePosition;
     pub const readSourcePosition = SourcePositionsMethods.readSourcePosition;
     pub const PendingSource = SourcePositionsMethods.PendingSource;
     pub const readPendingSource = SourcePositionsMethods.readPendingSource;
@@ -1211,19 +921,9 @@ pub const Store = struct {
     pub fn usable(self: *Store) Error!void {
         if (self.reopen_required) return error.ReopenRequired;
     }
-    pub fn canRetryInterrupted(self: *const Store, failure: anyerror) bool {
-        // Why: A failed rollback or an uncertain COMMIT requires reopening the handle before any retry.
-        return failure == error.Interrupted and !self.reopen_required and self.api.get_autocommit(self.db) != 0;
-    }
     pub fn rollback(self: *Store) void {
-        if (self.startup_admission and self.startup_operation) {
-            self.retry_detail_releases.restore(self.retry_detail_startup);
-        } else if (self.retry_detail_outer) |saved| {
-            self.retry_detail_releases.restore(saved);
-            self.retry_detail_outer = null;
-        }
-        self.work_remaining = 1000;
-        self.row_tallies = .{};
+        self.work_remaining = Limits.work_callbacks;
+        self.ban_delta = if (self.startup_admission and self.startup_operation) self.ban_delta_mark else .{};
         self.admission = .obligation;
         if (self.api.get_autocommit(self.db) != 0) {
             if (self.startup_admission) self.reopen_required = true;
@@ -1249,7 +949,7 @@ pub const Store = struct {
     }
     pub fn exec(self: *Store, sql: [:0]const u8) Error!void {
         try self.usable();
-        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = 1000;
+        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = Limits.work_callbacks;
         const rc = self.api.exec(self.db, sql, null, null, null);
         if (rc != 0 and std.mem.eql(u8, sql, "COMMIT;") and
             (self.api.get_autocommit(self.db) != 0 or rc & 0xff == 10 or rc & 0xff == 11)) self.reopen_required = true;
@@ -1257,7 +957,7 @@ pub const Store = struct {
     }
     pub fn statement(self: *Store, sql: [:0]const u8) Error!Stmt {
         try self.usable();
-        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = 1000;
+        if (self.runtime_limits and self.api.get_autocommit(self.db) != 0) self.work_remaining = Limits.work_callbacks;
         if (!self.runtime_limits) return self.prepare(sql);
         const cache = self.statement_cache orelse return self.prepare(sql);
         const hash = std.hash.Wyhash.hash(0, sql);
@@ -1298,9 +998,6 @@ pub const Store = struct {
         const sql_of = @extern(*const fn (*Statement) callconv(.c) ?[*:0]const u8, .{ .name = "sqlite3_sql" });
         const text = sql_of(prepared) orelse return false;
         return std.mem.eql(u8, std.mem.span(text), sql);
-    }
-    pub fn dataVersion(self: *Store) Error!i64 {
-        return self.integer("PRAGMA data_version;");
     }
     pub fn integer(self: *Store, sql: [:0]const u8) Error!i64 {
         var stmt = try self.statement(sql);

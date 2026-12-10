@@ -6,15 +6,21 @@ upgrade check lives with the lab tooling, outside this repository.
 
 ## Load
 
+**Needs:** A `-Ddiag` candidate beside the release candidate.
+
 ```bash
-sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig ruby tests/qualification/load.rb
+sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig FAIL2ZIG_DIAG_BIN=/absolute/path/diag/fail2zig ruby tests/qualification/load.rb
 ```
 
 It uses the proof helpers, so it runs in its own network namespace and transient
-unit and leaves nothing behind. About 16 minutes:
+unit and leaves nothing behind. The daemon is the diagnostic build with its clock
+at 30 times real time (`F2Z_DIAG_CLOCK_RATE=30`), so a first strike's hour-long
+ban lasts 2 minutes and a second strike's day outlasts the run. About 16 minutes:
 
-- 3 new offenders per second for 10 minutes with 2-minute bans, one offender
-  repeating every 2 seconds, and one permanent ban;
+- one operator permanent ban, placed first;
+- 3 new offenders per second for 10 minutes, each banned at strike 1, and one
+  offender repeating every 2 seconds, which is banned again at strike 2 once
+  its first ban ends;
 - a 5-minute drain.
 
 | Budget | Value |
@@ -23,21 +29,28 @@ unit and leaves nothing behind. About 16 minutes:
 | Daemon resident memory | 150 MiB |
 | State file and its WAL | 272 MiB |
 
-After the drain only the permanent ban may remain, with healthy storage, fresh
-kernel knowledge and no overdue removals.
+After the drain `list` and the active sets hold only the repeating offender at
+strike 2, `standing` holds only the permanent ban, which never left its standing
+set, and status reports healthy storage, fresh kernel knowledge and no overdue
+removals.
 
-## Publication
+## Log-only records
 
-**Needs:** An isolated `f2z-target` proof namespace, a `-Ddiag` candidate with metrics, Ruby, SQLite, curl and nftables.
+**Needs:** An isolated `f2z-target` proof namespace, Ruby and nftables; with `--ceiling`, the `f2z-load-fixture` generator
+(`FAIL2ZIG_LOAD_FIXTURE`, default `/usr/local/bin/f2z-load-fixture`).
 
 ```bash
 sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig ruby tests/qualification/log-only-publication.rb
-sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig ruby tests/qualification/kept-owner-publication.rb
 ```
 
-The first check compares a log-only jail's listings and enumeration counts across a below-threshold detection. The second checks owner reads when a native detection keeps an existing manual ban and verifies the following release and replacement against the kernel. Run each with the same inputs on both diagnostic binaries.
+A log-only jail's decision is a closed record with end `log_only` in `history`,
+never a `list` row, a strike or a kernel element. The check takes a decision
+below and at the threshold, reads `history` and `status.records`, and restarts
+on the same state.
 
-The page-boundary check uses the same private host with a release or diagnostic binary. It ingests 257 mixed-family subjects and checks the complete listing after restart. With `--ceiling`, it takes one genuine decision and prepares the remaining retry rows in the stopped fixture, then checks every position in the 65,536-row listing.
+The page-boundary check ingests 257 mixed-family subjects and walks every
+`history` page before and after a restart. With `--ceiling`, it starts on
+16,384 prepared closed records and one genuine decision.
 
 ```bash
 sudo env FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_BIN=/absolute/path/fail2zig ruby tests/qualification/log-only-page-boundary.rb

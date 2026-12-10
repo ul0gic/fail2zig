@@ -21,8 +21,6 @@ pub const Error = error{
     InterpolationOverflow,
     InterpolationUnterminated,
     OutOfMemory,
-    InvalidPath,
-    UnsupportedRegex,
     IncludeDepthExceeded,
     InterpolationMissingOption,
     InvalidParameter,

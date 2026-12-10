@@ -7,6 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const sys = shared.sys;
 const Parser = @import("parser.zig").Parser;
+const ban_limits = @import("../ban/limits.zig");
 pub const max_config_bytes: usize = 16 * 1024 * 1024;
 pub const max_supported_retry: usize = 128;
 pub const max_ban_duration: u64 = std.math.maxInt(u64) / 1000;
@@ -25,7 +26,6 @@ pub const Error = error{
     DuplicateKey,
     UnknownSection,
     UnknownKey,
-    MissingRequired,
     InvalidValue,
     TooManyJails,
     OutOfMemory,
@@ -118,8 +118,9 @@ pub const GlobalConfig = struct {
     metrics_enabled: bool = true,
     metrics_bind: []const u8 = "127.0.0.1",
     metrics_port: u16 = 9100,
-    history_retention: shared.Duration = 86_400,
+    history_retention: shared.Duration = ban_limits.retention_default_s,
     history_max_matches: u16 = 10,
+    standing_ceiling: u32 = ban_limits.standing_ceiling_default,
     on_no_backend: OnNoBackend = .@"fail-closed",
     firewall: FirewallSelection = .auto,
     timezone_root: []const u8 = "/usr/share/zoneinfo",
@@ -248,22 +249,27 @@ pub fn resolvedIgnoretime(j: *const JailConfig, defaults: JailDefaults) ?u64 {
     return if (seconds == 0) null else seconds;
 }
 
+// Does:  One setting, or one value of it, accepted but not applied as written; start and --test-config each warn once per entry.
+pub const IgnoredSetting = struct {
+    section: []const u8,
+    key: []const u8,
+    note: ?[]const u8,
+    // Does:  The one value of a list or the asked value the note is about; null when the whole setting is ignored.
+    entry: ?[]const u8 = null,
+};
+
 pub const Config = struct {
     retained_capacity: usize = 0,
     global: GlobalConfig = .{},
     defaults: JailDefaults = .{},
     jails: []JailConfig = &.{},
+    ignored: []const IgnoredSetting = &.{},
     diag: Diagnostic = .{},
     legacy_banaction_used: bool = false,
 
     pub fn loadFile(arena: std.mem.Allocator, path: []const u8) Error!Config {
         var scratch: Diagnostic = .{};
         return loadFileDiag(arena, path, &scratch);
-    }
-
-    pub fn parse(arena: std.mem.Allocator, source: []const u8) Error!Config {
-        var scratch: Diagnostic = .{};
-        return parseDiag(arena, source, &scratch);
     }
 
     pub fn loadFileDiag(arena: std.mem.Allocator, path: []const u8, out: *Diagnostic) Error!Config {
@@ -312,10 +318,6 @@ pub const Config = struct {
         if (source.len > max_config_bytes) return error.FileTooLarge;
         var p = Parser.init(arena, source);
         return p.parseConfig(out);
-    }
-
-    pub fn load(allocator: std.mem.Allocator, path: []const u8) Error!Config {
-        return loadFile(allocator, path);
     }
 };
 

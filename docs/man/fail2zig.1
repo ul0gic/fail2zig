@@ -1,4 +1,4 @@
-.TH FAIL2ZIG 1 "2026-12-06" "fail2zig 0.4.14" "User Commands"
+.TH FAIL2ZIG 1 "2026-12-06" "fail2zig 0.5.0" "User Commands"
 .
 .SH NAME
 fail2zig \- intrusion prevention daemon and its administration commands
@@ -30,9 +30,8 @@ fail2zig \- intrusion prevention daemon and its administration commands
 \fB\-\-acknowledge\-truncation\fR
 [\fB\-\-config\fR \fIpath\fR]
 .br
-.B fail2zig repair-effect-evidence
+.B fail2zig upgrade-check
 [\fB\-\-config\fR \fIpath\fR]
-[\fB\-\-check\fR | \fB\-\-apply\fR]
 .br
 .B fail2zig support-bundle
 [\fB\-\-out\fR \fIpath\fR|\fB\-\fR]
@@ -154,6 +153,9 @@ The client refuses a socket in a directory that other users can write, and one w
 .TP
 .B \-\-no\-color
 Disable ANSI colour.
+Colour is also off when standard output is not a terminal, or when
+.B NO_COLOR
+is set and not empty.
 .TP
 .BI \-\-timeout " ms"
 Time limit for each request to the daemon, from connecting to the last byte of the response;
@@ -606,76 +608,25 @@ While the jail holds a log line until a DNS lookup is answered, table output sho
 \fBdns_cause\fR and \fBdns_held_ms\fR; only an exclusion lookup holds a line, and the hold
 clears on the resolver's first definite or unusable answer.
 Plain output retains its 11 columns and enforcing Boolean position; an unknown ban
-count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement and bans; add
+count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement, bans and
+FAILURES, the log lines the jail has matched and counted toward a ban since the daemon started; the count
+stays cumulative across a reload, equals the metric \fBfail2zig_jail_failures_counted_total\fR, and is the
+additive JSON key \fBfailures\fR and the eleventh column of plain output. Add
 .B --details
 for thresholds and effective action. When the detailed table does not fit the
 terminal width, all detail fields are shown in stacked rows per jail.
 .TP
 .BI list " [--jail name] [--origin detection|manual|config] [--details] [--sort]"
-Active bans, optionally for one jail. Table output distinguishes
-confirmed and pending intent, permanent leases and unknown expiry; narrow terminals
-use stacked rows. Existing plain columns and JSON fields retain their meaning.
-The --details flag adds ban counts to the table view and the retained matched
-line of each current live owner decision. JSON adds a
-.B matches
-array containing the complete retained line or an empty array when unavailable.
-Table details escape controls and wrap the complete retained line across
-continuation rows at the terminal width. Plain details keep their escaped,
-96-byte truncated display; an ellipsis marks truncation.
-Log-only decisions, unconfirmed decisions without their own event, expired
-configured entries, pruned text and zero retention policy have no matched line.
-Shared scopes use the exact owning jail and current decision, without fallback.
-Ordinary output is unchanged. The detailed list walk uses 64-item pages and the
-same total row and 64 MiB client bounds. Sorted output retains its existing
-1 MiB payload bound.
-.IP
-Every ban has one origin:
-.B detection
-(a filter matched),
-.B manual
-.RB ( ban )
-or
-.B config
-.RB ( banip ).
-Table output shows it in the
-.B ORIGIN
-column after
-.BR JAIL ,
-and each JSON item carries
-.B origin
-and
-.B expired
-.RB ( false
-for every live ban). After the live bans, each timed
-.B banip
-entry whose period has run out is listed once as an item with
-.B expired
-set to
-.BR true ,
-.B origin
-.BR config ,
-.B ip
-the entry's canonical address,
-.BR jail ,
-.B expiry_us
-and
-.B ban_expiry
-the stored deadline,
+Active bans, optionally for one jail. Table output shows STRIKE after ORIGIN.
+JSON includes the placement ID, strike and held reason alongside the active
+ban fields.
 .B permanent
-false,
-.B ban_count
-0, and
-.B enforced
-and
-.B confirmed
-false; the table shows
-.B expired
-under
-.BR "TIME LEFT" .
-.B \-\-origin
-keeps only the bans of that origin, filtered by the client in every output format;
-.B \-\-origin config
-includes the expired entries.
+is false. Expired timed configuration entries still in the file appear as
+expired and have no open placement. Use
+.B standing
+for permanent bans and list editions.
+.B --details
+includes the matched log line where retained.
 .IP
 .B --sort
 sorts returned rows client-side in every output format: IPv4 before IPv6, numeric
@@ -738,32 +689,14 @@ stored state, so it has no request replay record; its audit line
 is the only record of the caller. Because a stop leaves
 rules in place, run it before stopping the daemon to leave an empty table.
 .TP
-.BI ban " ip --jail name [--duration seconds|duration] [--scope host|net cidr] [--force]"
-Manual ban. Exactly one
-.B \-\-jail
-is required.
-.B \-\-duration
-takes seconds or the configuration's duration syntax (2m, 1h30m); without it the
-ban runs for the jail's
-.BR bantime .
-.B \-\-scope net
-bans a network and needs a backend with set support (nftables or ipset).
-A log-only jail rejects manual bans. The ban has origin
-.BR manual .
-A
-.B ban
-of an address that holds a detection ban extends it to the requested duration and
-marks it
-.BR manual .
-A
-.B ban
-of an address that holds a config ban is refused with exit status 1 and
-.BR "banned by config: edit banip"
-(JSON
-.BR reasons[0] );
-edit
-.B banip
-in the configuration and reload instead.
+.BI ban " address|cidr --jail name [--duration duration] [--scope host|net cidr] [--force]"
+Place a temporary operator ban for one hour by default. Use
+.B --duration
+with integer seconds or a duration such as 1h30m, up to seven days. A longer
+duration exits 2 before contacting the daemon. A CIDR target and
+.B --scope net
+are equivalent. Write the network with its host bits cleared.
+Operator bans add no strike. Edit banip to change a configured ban.
 .IP
 Lockout guard. Before it contacts the daemon,
 .B ban
@@ -812,9 +745,7 @@ once you have checked the target is not this host's.
 skips the guard; the daemon's own authorization is unchanged, so the guard is a
 convenience against a typing mistake or a faulty script, not a security boundary.
 .B \-\-force
-on any command other than
-.B ban
-is a usage error (exit status 2).
+also applies to promote and blocklist load.
 .IP
 A
 .B ban
@@ -837,20 +768,102 @@ JSON output carries the same text in the
 .B warning
 field.
 .TP
-.BI unban " ip --jail name [--scope host|net cidr]"
-Release a manual or detection ban in one jail. A config ban is refused with exit status
-1 and
-.BR "banned by config: edit banip" .
-After the owner's release and coherent kernel state are confirmed, the command
-returns applied (exit status 0), even if another jail still bans the scope;
-the response reports that remaining protection. Releasing the final owner requires
-kernel confirmation that the scope is absent.
-After an unban the address's failure count starts from zero, so
-.B maxretry
-new failures inside
-.B findtime
-ban it again. Its escalation count is kept: that next ban is escalated as the next
-offence, not treated as a first one.
+.BI unban " address|cidr [--jail name] [--scope host|net cidr]"
+End exact matching active bans and clear strikes. A jail filter limits the
+bans ended. Strikes clear for the address across jails. Configured bans need
+a configuration edit, and standing bans need release. The output names any
+protection that remains.
+.TP
+.BI "ban" " address|cidr --permanent [--force]"
+Add a standing ban. Pass the target directly without a jail, duration or scope
+flag. The lockout guard applies unless overridden with
+.B --force .
+On iptables this command requires usable ipset. It exits 4 when the entry is
+recorded and kernel confirmation is still pending.
+.TP
+.BI promote " address|cidr [--force]"
+Move an exact active ban to standing. A missing active ban, a configured ban,
+or unavailable standing capacity is a refusal. The lockout guard applies.
+Existing active protection continues until the standing entry is confirmed or
+the active ban expires. Exit 4 means the move is recorded and confirmation
+is pending.
+.TP
+.BI release " address|cidr"
+End equal standing detection, operator and import placements and clear their
+strikes. The result reports each covering entry that still applies. Change a
+configured entry in the configuration, and a list entry with blocklist.
+Exit 1 means there was no releasable match. Exit 4 means kernel removal is
+pending.
+.TP
+.BI lookup " address"
+Report STANDING, ACTIVE or NOT BANNED, the address's strikes and up to 64
+covering placements. Use a host address. The Assurance row for standing
+reports confirmation of the set as a whole.
+.TP
+.BI standing " [--origin detection|manual|config|import|list] [--limit n] [--cursor token]"
+Page through standing placements in placement order. Pages hold 1 through 256
+items, 64 by default. Continue with the returned cursor. Origin list shows
+one row per list edition. The footer reports standing capacity and set
+confirmation.
+.TP
+.BI "blocklist load" " [file] [--name name] [--header] [--dry-run] [--force] [--allow-wide]"
+Load or replace a standing list from a regularly stored file of addresses and
+networks, or a JSON array of strings. A line can be quoted and can end in a
+comment or comma-separated fields. Skip a CSV header with
+.B --header .
+Use a 1 through 32 character name beginning with a lowercase letter or digit
+and containing only lowercase letters, digits, periods, underscores or hyphens.
+Omitting the file or name requires an interactive terminal. Use
+.B --dry-run
+to show what fits without loading it. IPv4 networks wider than /12 and IPv6
+networks wider than /29 need
+.B --allow-wide .
+.B --force
+overrides the lockout guard. The file must stay unchanged across both reads.
+Keep write access to the file and its directory with its operator or updater.
+Cancel before commit to keep the existing edition. Exit 5 after commit means
+the outcome is uncertain. Check it with blocklist list.
+.TP
+.BI "blocklist remove" " name"
+End a list edition and free its entries. Entries still covered by other
+placements remain protected.
+.TP
+.B "blocklist list"
+Show each list's name, number of entries, SHA-256, load time and state.
+.TP
+.BI "blocklist export" " name --out path|\-"
+Write the edition in force as a list file. A named file is created with mode
+0600 without replacing an existing file. A dash writes to stdout.
+.TP
+.B "activity"
+Show bans placed in the last hour, day, seven days and thirty days, in three
+tables: the count for each window with its change against the span of the same
+length before it; the same counts for each jail that placed a ban in the last
+60 days, with \fB(other)\fR for bans no jail placed; and, for the bans placed
+in each window, how many the kernel confirmed with the average and slowest time
+from decision to first confirmation in milliseconds. The change is \fB-\fR for
+the hour window and where the counts do not reach back over the earlier span.
+A ban placed straight into a standing set is counted and not timed. When a
+window exceeds available history it reports the coverage. Shows the first
+page of repeat offenders and promotion candidates. Administrator only.
+.TP
+.BI "activity offenders" " [--limit n] [--cursor token]"
+Page through addresses at strike two or higher with an open strike window.
+.TP
+.BI "activity candidates" " [--limit n] [--cursor token]"
+Page through third strikes and fourth strikes held as seven-day active bans.
+Use 1 through 256 rows per page and the returned cursor for the next page.
+.TP
+.BI export " --out path|\- [--since time] [--until time]"
+Write JSON Lines with a header, ban records and an end line. Dates use
+YYYY-MM-DD or UTC timestamps YYYY-MM-DDTHH:MM:SSZ. The bounds default to the
+oldest held record and the start of the command. The half-open interval includes
+the start and excludes the end. Open placements can be followed by their
+closed records under the same ID. Take the last record for each ID.
+A missing end line means the export is incomplete. A named file is created
+with mode 0600, and an existing file is refused. A dash writes to stdout.
+Exit 1 means refusal or lost retention, 2 means usage error, and 3 means the
+daemon could not be reached or stopped answering.
 .TP
 .BI "ignore add" " address|cidr --jail name [--for duration] [--unban]"
 Record a runtime exclusion for one jail. The address is an IPv4 or IPv6 host, or
@@ -1140,8 +1153,7 @@ See
 .BR fail2zig.toml (5).
 .IP
 Live keys: per-jail
-.BR maxretry ", " bantime ", " bantime_kind ", " bantime_increment ,
-.BR bantime_increment_decay ,
+.BR maxretry ,
 literal
 .B ignoreip
 and
@@ -1154,6 +1166,8 @@ and
 .BR [defaults] ),
 global
 .BR log_level ,
+.BR history_retention ,
+.BR standing_ceiling ,
 and the contents of a custom jail's
 .BR ignore_file .
 An
@@ -1185,29 +1199,19 @@ same way. If any jail of the proposed configuration fails validation, the whole 
 .B rejected
 with a reason naming that jail, and every running jail is unchanged.
 .TP
-.BI history " [--jail name] [--limit 1..256] [--cursor token] [--details]"
-Page through confirmed ban history;
-.B next_cursor
-continues a listing. Each event carries the origin of its ban
-.RB ( detection ", " manual " or " config ;
-JSON
-.BR origin ),
-and every origin change is kept as an event. Events written before 0.4.8 show
-.BR detection .
-With --details, include the stored matched line of each confirmed event.
-JSON adds a zero-or-one-element
-.B matches
-array with the complete retained line. Table and plain output escape untrusted
-controls. Table details wrap the complete retained line across continuation
-rows at the terminal width. Plain details truncate display to 96 bytes.
-Missing, pruned or zero-policy evidence is absent; confirmation facts remain.
-Detail queries require administrator access through the local socket and are
-not exposed by HTTP. The default page is 64 events. Explicit larger pages remain
-subject to the complete 1 MiB response limit; reduce --limit after a 413 response.
-Without --details, existing fields and output are unchanged.
+.BI history " [--address ip] [--jail name] [--limit 1..256] [--cursor token] [--details]"
+Page through closed records, newest first (64 per page by default). A returned
+cursor continues the page. The table gives address, placer, strike, term,
+placement and confirmation times, end reason and end time. Records carried
+from a release that kept no end show
+.BR "not recorded" .
+JSON uses the ban record format. With
+.B --details
+it includes retained matched text.
 .TP
-.BI "history reset " "ip (--jail name | --all)"
-Reset the durable history for one address.
+.BI "history reset" " ip [--jail name | --all]"
+Clear strikes across jails for an address. Existing records and enforcement
+stay in place. The compatibility flag --jail does not narrow the reset.
 .TP
 .BI "jail enable|disable|pause|resume " name
 Administer one jail. Disabling releases its effects; pausing keeps them. An unknown
@@ -1372,6 +1376,14 @@ host addresses or its ignore list); a skipped ban never becomes a firewall rule,
 report and
 .B status
 list it with its reason and the total.
+Activation is refused whole when a staged ban's destination jail is disabled, log-only
+.RB ( "enforce = false" )
+or not configured: the daemon answers
+.BR rejected ,
+no ban from the run reaches the firewall and the run stays staged.
+Enable the jail, set it to enforce or configure it, then rerun the same
+.B cutover \-\-run\-id
+command, which repeats activation.
 .B status
 (\fB\-\-plan \-\-state\-file \-\-staging\-dir \-\-backend nftables|ipset|iptables \-\-run\-id\fR) reports a run from its journal and the state file. Like
 .B cutover
@@ -1415,41 +1427,24 @@ partial (4), uncertain (5) or refused (1) releases leave the step open; an unrea
 daemon exits 3. See
 .IR docs/operations/command-migration.md .
 .
-.SH REPAIR-EFFECT-EVIDENCE
-Stop the daemon and run as the state-file owner. The default
-.B --check
-reports eligible current effect scopes without changing effect evidence.
-The configured state must already use the current schema; the command never
-creates or upgrades state and never contacts the firewall.
+.SH UPGRADE CHECK
+.BI "fail2zig upgrade-check" " [--config path]"
+reads the selected configuration and native SQLite state offline. The default
+configuration is /etc/fail2zig/config.toml. Run the new executable as root or
+the state owner. It uses no daemon socket, creates no backup and leaves the
+database unchanged. SQLite can create shared memory and an empty WAL file.
 .PP
-.B --apply
-accepts only an absence intent whose dispatch and observation timestamps are
-equal and earlier than its creation, with matching observation receipts and
-valid owners aggregating to absence. Other invalid effect state is refused.
-Before repair it creates and verifies a complete private SQLite backup beside
-the state, including committed WAL content, with mode 0600. Its unique name is
-.IR <state_file>.effect-evidence-<random>.backup ;
-the path and SHA-256 are printed. Existing backups are never overwritten.
-Free space must be twice the allocated database size plus 32 MiB.
-.PP
-Bounded transactions return only eligible intents to pending and revoke their
-invalid observation receipts. Owner facts, bans, source checkpoints, receipts
-and confirmed history are preserved. Start the daemon and check
-.B status
-and
-.B jails
-for confirmed protection; the daemon must obtain genuine kernel evidence.
-.PP
-Keep the backup: it contains the original invalid evidence and restoring it
-restores that refusal. An interrupted apply may be repeated; completed batches
-are skipped. A subsequent copy replaces a leftover
-.IR <state_file>.effect-evidence-backup.partial .
-Healthy state is a successful no-op and needs no backup.
-.PP
-A running writer, unsupported schema, changed state-file identity, insufficient
-backup space or unrecognized invalid effect state is refused with exit 1.
-Invalid arguments exit 2; completed check or apply exits 0. Preserve refused
-state and backups for diagnosis. This is not a general database salvage tool.
+The check prints the schema, the permanent bans to carry, the bans to shorten,
+the number that keep their deadlines, tracking and active capacity, ignored
+settings, and the standing backend and capacity. The exit status is 0 when the
+upgrade can proceed, including a first install or schema 30. It is 1 for an
+unreadable state, schema below 29, more than 16,384 temporary bans, or permanent
+bans requiring ipset on an iptables backend without usable ipset. Invalid
+configuration or arguments exit 2. Use
+.B --output json
+or
+.B --output plain
+for structured output.
 .
 .SH REPAIR-SOURCE
 A file source truncated in place below its committed position (for example a
@@ -1760,53 +1755,27 @@ Native destination migration must run as the service UID with the required
 capabilities and caller-owned private staging, with the destination daemon
 stopped. See docs/operations/command-migration.md and migration-continuity.md.
 .PP
-v0.4.7 is the minimum supported upgrade source. The first start of this version
-upgrades a state last written by v0.4.9 (schema 28) to schema 29, which drops the
-table that kept one row for every log line read and adds the counters the state-file
-page budget reads. A state last written by v0.4.8 (schema 26) first takes the step to
-schema 28, and one written by v0.4.7 (schema 25) the steps to 26 and 28. A state
-last written by an earlier release cannot be upgraded; start from a fresh state.
-Before each step the daemon writes a
-coherent, verified copy of the database to a backup, which needs free space of twice
-the database size plus 32 MiB, and refuses to start if that file already exists; move
-an old backup aside only when it is not the sole copy of earlier state.
-.IP \(bu 2
-The backup before the schema 29 step is
-.IR <state_file>.pre29-backup ,
-copied first as
-.I <state_file>.pre29-backup.partial
-and renamed just before the step commits. A start killed during the copy deletes the
-partial file and copies again.
-.IP \(bu 2
-A v0.4.8 state also gets
-.IR <state_file>.pre27-backup ,
-and a v0.4.7 state
-.I <state_file>.pre26-backup
-as well.
+The 0.5.0 daemon converts schema 29 on its first start. For older state,
+first install and start 0.4.14. Run the new
+.B upgrade-check
+before installation. More than 16,384 temporary bans, including removals
+still owed, prevent the upgrade. With 0.4.14 running, unban the number the
+check reports or let that many expire and finish removal.
 .PP
-Each step commits in one transaction, so an interrupted upgrade leaves the state at
-the schema it last committed. A start killed after the rename and before the commit
-leaves a schema 28 state beside a complete
-.IR .pre29-backup ;
-the next start refuses with
-.BR SchemaBackupExists .
-Stop the service, move that backup aside under another name without deleting it,
-and start again; the daemon then writes a new backup and completes the step.
-v0.4.9 and older binaries refuse schema 29 state with their
-.B UnsupportedSchema
-message. Keep the backup until the upgraded daemon has been checked. Rollback means stopping the daemon, restoring the
-backup the upgrade wrote over the state file, removing the upgraded database's
-WAL/SHM files, and reinstalling the binary that last wrote that state.
-.PP
-The first start on state whose saved detection generations hashed the ignore list
-or the per-jail subject share (since replaced by one shared capacity) rekeys them once, before admission validation, and logs
-.BR "saved detection generations rekeyed without the ignore list or the subject share" .
-No ban, deadline, checkpoint or retry subject changes, and later starts write nothing.
-A configuration that still differs from saved state in another way keeps its existing
-.B RetryGenerationMismatch
-refusal.
+The first start writes a verified schema backup and converts state before
+admitting sources. It needs twice the database size plus 32 MiB free. The
+upgrade resumes from the last committed page. Permanent bans become standing
+entries. Finite bans with more than seven days remaining end seven days from
+the recorded upgrade instant. The journal reports eligible tracking that did
+not fit. For rollback and backup recovery see docs/guides/upgrading.md.
 .
 .SH ENVIRONMENT
+.TP
+.B NO_COLOR
+Read by the administration commands: set and not empty, it turns colour off, as
+.B \-\-no\-color
+does.
+An empty value is ignored.
 .TP
 .B NOTIFY_SOCKET
 Set by
@@ -1867,7 +1836,7 @@ Report bugs at
 .SH HISTORY
 fail2zig 0.4.7 was released October 2026 with runtime ignore entries, a
 truncation policy per jail and the batched stop.
-fail2zig 0.4.8 was released October 2026 with one shared 65,536-ban pool,
+fail2zig 0.4.8 was released October 2026 with one shared live-ban pool,
 .BR banip ,
 ban origins, the lockout guard, online
 .BR repair-source ,

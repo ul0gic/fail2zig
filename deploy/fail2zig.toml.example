@@ -18,7 +18,6 @@ on_no_backend = "fail-closed"
 
 [defaults]
 
-bantime = "10m"
 
 findtime = "10m"
 
@@ -35,21 +34,7 @@ filter  = "sshd"
 source = "journald"
 journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 maxretry = 3
-bantime  = "1h"
 
-bantime_increment_enabled    = true
-bantime_increment_multiplier = 1
-bantime_increment_factor     = 2
-bantime_increment_formula    = "exponential"
-bantime_increment_max_bantime = "1w"
-
-[jails.recidive]
-enabled  = true
-filter   = "recidive"
-source   = "internal"
-maxretry = 2
-findtime = "1d"
-bantime  = "1w"
 
 [jails.nginx-http-auth]
 enabled = false

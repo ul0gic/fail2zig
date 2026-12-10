@@ -1,236 +1,110 @@
 ---
 title: 'Upgrading fail2zig'
-description: 'Reach the current release from v0.4.9, v0.4.8 or v0.4.7, with the state backups the first start writes, the settings to review, rollback and the checks to run afterwards.'
+description: 'Check the native database before upgrading to 0.5.0 and recover or roll back the first start.'
 sidebar_position: 3
 category: Getting Started
 audience: operator
 last_verified: 2026-11-16
 ---
 
-This page covers what changes for an existing installation when you move to
-0.4.14. The [installation guide](../operations/installation.md) has the install
-steps, and the [release notes](../../RELEASE_NOTES.md) list every change.
-
 ## Which releases can upgrade
 
-| State last written by | Path to 0.4.14                                                                  |
-| --------------------- | ------------------------------------------------------------------------------- |
-| v0.4.13 (schema 29)   | Install 0.4.14 and start it. No state change.                                   |
-| v0.4.12 (schema 29)   | Install 0.4.14 and start it. No state change.                                   |
-| v0.4.11 (schema 29)   | Install 0.4.14 and start it. No state change.                                   |
-| v0.4.10 (schema 29)   | Install 0.4.14 and start it. No state change.                                   |
-| v0.4.9 (schema 28)    | Install 0.4.14 and start it. One step, to schema 29.                            |
-| v0.4.8 (schema 26)    | Install 0.4.14 and start it. Two steps in the same start: schema 28, then 29.   |
-| v0.4.7 (schema 25)    | Install 0.4.14 and start it. Three steps in the same start: 26, 28, then 29.    |
+0.5.0 converts schema 29 to schema 30. Use 0.4.14 as the intermediate release
+for an older database. Install and start 0.4.14, check that it has restored
+protection, then check and install 0.5.0. Follow 0.4.14's own upgrade procedure
+to reach it from an earlier release.
 
-v0.4.7 is the oldest release that upgrades. A state last written by an earlier
-release cannot be upgraded: start from a fresh state and plan the protection gap.
+## Check before you install
 
-## Before you upgrade
+Download the new executable according to the
+[installation guide](../operations/installation.md). Run the check while
+0.4.14 is still available. It can read the state while the service runs.
+Use the same configuration path as the service.
 
-1. Stop the daemon and every other process that writes the state file.
-2. Keep the current executable, the configuration, and a copy of the database
-   together with its `-wal` and `-shm` files.
-3. Check free space beside the state file. Each upgrade step copies the whole
-   database to its backup and refuses to start without free space of twice the
-   database size plus 32 MiB. The size is the file's allocated size, so a state
-   file of 1 GiB needs 2 GiB plus 32 MiB free. The backups of earlier steps stay on
-   disk, so a v0.4.8 or v0.4.7 state needs room for each copy in turn.
-4. Check that no backup from an earlier upgrade is in the way. The daemon
-   refuses to start if the backup file it is about to write already exists. Move
-   an old backup aside only when it is not your only copy of earlier state.
-5. Check the architecture. 0.4.14 is released for x86_64 and aarch64 only; a host
-   on ARM hard float or MIPS stays on 0.4.11, and the installer refuses it.
-6. Use the current installer. The `install.sh` shipped with v0.4.9, v0.4.10 and
-   v0.4.11 refuses to upgrade an installation that already has a configuration,
-   with `configuration does not validate with this release`, whatever the
-   configuration says. Fetch the installer from `main` as the
-   [installation guide](../operations/installation.md) shows, or use the
-   `install.sh` of this release.
+```bash
+sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml
+```
 
-## What the first start does
+| Result | What to do |
+| --- | --- |
+| Upgrade can proceed (exit 0) | Preserve the old binary, configuration and state as described below. |
+| More than 16,384 temporary bans (exit 1) | With 0.4.14 running, unban the number reported or let that many bans expire and complete removal. Re-run the check. |
+| Permanent bans need ipset (exit 1) | Install ipset and run the check again. |
+| State older than schema 29 (exit 1) | Upgrade to and start 0.4.14. |
+| Cannot read state (exit 1) | Check the state path and permissions and re-run the check. |
+| Invalid configuration (exit 2) | Fix the diagnostic and re-run the check. |
 
-The first start of 0.4.14 on a state older than v0.4.10 upgrades it in place and
-logs the result and the backup path. A state from v0.4.10 to v0.4.14 is
-already at schema 29 and is opened as it is, with no backup and no upgrade step.
+The active count includes finite bans whose deadline passed and ended bans
+whose kernel removal is still owed. Permanent bans move to standing and are
+outside that count. The check and the daemon both refuse an over-cap upgrade
+before creating a backup or touching kernel rules. The database contents
+stay unchanged. SQLite may create shared memory and an empty WAL.
 
-| Step            | Backup written first        | What it changes                                                         |
-| --------------- | --------------------------- | ----------------------------------------------------------------------- |
-| Schema 25 to 26 | `<state_file>.pre26-backup` | Ban origins, ignore-entry deadlines and timed configuration entries.    |
-| Schema 26 to 28 | `<state_file>.pre27-backup` | The records that let a removed or disabled jail be cleaned up in steps. |
-| Schema 28 to 29 | `<state_file>.pre29-backup` | Drops the table that kept one row for every log line read, and adds the counters the state-file page budget reads. |
+Excess tracked addresses do not stop the upgrade. The new tracking pool has
+16,384 slots. Eligible addresses that do not fit start counting failures again
+when they next appear. The check reports the expected number and the first
+start reports the actual number. Upgrading carries existing permanent bans
+even when they put standing entries above the ceiling. Admission for new
+standing entries resumes when there is room.
 
-A v0.4.9 state takes only the last step, a v0.4.8 state the last two. Each step
-commits in one transaction, so an interrupted upgrade leaves the state at the
-schema it last committed.
+## Install and start
 
-The schema 29 step takes longer as the file grows. It copies, verifies and hashes
-the whole database under the temporary name `<state_file>.pre29-backup.partial`,
-then drops the per-line table in the schema transaction, renames the copy to
-`<state_file>.pre29-backup` and commits. The pages the dropped table held are free
-for reuse as soon as the step commits; the file does not shrink. A start killed
-while the copy is being made deletes the temporary file at the next start and
-copies again, with no action from you.
+1. Stop the service and every other writer. Keep a copy of the old executable
+   and configuration, plus a coherent offline backup of the database with any
+   WAL/SHM siblings. Keep a matching binary and database together.
+2. Review the settings reported by `upgrade-check`. The fixed strike ladder
+   replaces the previous ban-length settings and internal repeat-offender
+   jail. If that was the only enabled jail, enable a file or journal jail before
+   upgrading. Permanent `banip` entries become standing bans, and timed
+   `banip` entries run for a maximum of seven days.
+3. Run the [installer](../operations/installation.md#installer). It runs the
+   configuration and upgrade checks before changing the installation. It
+   leaves starting the service to you.
+4. Start and inspect the service.
 
-A state that 0.4.9 filled to its limit upgrades the same way. The daemon starts,
-keeps the installed bans enforced, and admits new work again once the state file
-has room below its capacity.
+   ```bash
+   sudo systemctl start fail2zig
+   sudo fail2zig status --details
+   sudo fail2zig standing
+   sudo fail2zig list
+   ```
+
+The first start writes a verified `<state_file>.pre30-backup`, requiring
+free disk space of twice the database size plus 32 MiB. It converts the state
+in pages before admitting sources. Review the journal for the upgrade summary.
+Permanent bans move to standing. Finite deadlines up to seven days away stay
+as they are. A longer deadline is reduced to seven days from the recorded
+upgrade instant. Each carried detection ban counts as strike one. Earlier
+escalation counts are discarded.
+
+On the iptables backend, an upgrade that carries permanent bans refills the
+active rule chain after publishing the standing bans. Temporary rules are
+absent during the refill. If the daemon stops during the refill, the next start
+repeats it.
+
+Look up a known carried address with `sudo fail2zig lookup 203.0.113.7`,
+using an address from your own state. Confirm that standing sets are confirmed,
+that active bans have the expected deadlines, and that `history` includes the
+old retained records. Carried records with no old end show `not recorded`.
+
+## Resume an interrupted first start
+
+After the schema change commits, the next start resumes at the last
+committed page and uses the original upgrade instant.
 
 ### If the start was killed between the rename and the commit
 
-One short window needs you. If the daemon dies after the backup has its final name
-and before the schema step commits, the state is still at schema 28 and
-`<state_file>.pre29-backup` exists. Every later start refuses: the log says the
-schema 29 migration was refused because that backup already exists, and the start
-fails with `SchemaBackupExists`. The daemon never adopts a backup it did not just
-write.
-
-The backup is a complete, verified copy of the schema 28 state. Keep it, and give
-the daemon room to write a new one:
-
-1. Stop the service so the unit does not keep restarting it:
-   `sudo systemctl stop fail2zig`.
-2. Move the existing backup out of the way under a new name, for example
-   `sudo mv /var/lib/fail2zig/state.bin.pre29-backup /var/lib/fail2zig/state.bin.pre29-backup.kept`.
-   Do not delete it. If it stays on the same filesystem, the next start still needs
-   free space of twice the database plus 32 MiB besides it; move it to another
-   filesystem if there is not enough room.
-3. Start the daemon: `sudo systemctl start fail2zig`. It copies the state again,
-   writes a new `<state_file>.pre29-backup` and completes the step.
-4. Check `fail2zig status` and `fail2zig jails` as below. When nothing else wrote
-   the state between the kill and this start, both backups hold the same schema 28
-   state; keep at least one until you no longer need to roll back.
-
-Use your own `state_file` path in place of `/var/lib/fail2zig/state.bin`.
-
-## If startup refuses invalid effect evidence
-
-The daemon continues to refuse invalid effect state. A specific absence-settlement
-defect can leave dispatch and observation timestamps earlier than the intent they
-claim to settle. Updating the executable prevents new instances, but cannot make
-those existing timestamps valid.
-
-For that exact signature, stop the service and inspect the state as its owner:
-
-```bash
-sudo systemctl stop fail2zig
-sudo -u fail2zig fail2zig repair-effect-evidence --config /etc/fail2zig/config.toml --check
-```
-
-The state must already have completed its schema upgrade. A successful check
-reports the eligible count; it does not change effect evidence. If eligible
-intents are reported, apply the repair:
-
-```bash
-sudo -u fail2zig fail2zig repair-effect-evidence --config /etc/fail2zig/config.toml --apply
-sudo systemctl start fail2zig
-sudo fail2zig status
-sudo fail2zig jails
-```
-
-Use your actual service user and config path. Apply first creates a private,
-verified backup beside the state file and prints its path and hash; it requires
-twice the database size plus 32 MiB free. It returns only recognized malformed
-absence intents to pending and preserves the owner, ban, source-progress and
-history facts. Normal startup then obtains fresh firewall evidence. Check that
-protection is confirmed before considering recovery complete.
-
-Keep the backup: it contains the pre-repair state, including the invalid evidence.
-If the command refuses an unrecognized state, preserve it for diagnosis; this
-procedure does not repair arbitrary `InvalidEffect` failures. See the
-[command reference](../reference/cli-fail2zig.md#effect-evidence-repair) for
-interrupted runs, backups and refusal meanings.
-
-## Settings to review
-
-Coming from v0.4.9:
-
-- `bantime_increment_decay = 0` still means escalation memory is never reset by
-  time. The memory for each jail and address is now trimmed back toward 65,536
-  rows per table: above it, the oldest addresses with no retry decision and no
-  firewall rule still in place or unsettled are forgotten, so a returning address can start again at the base
-  `bantime`. Addresses that still have one are kept, so a table can stay above
-  65,536 rows until enough of them become idle.
-- `state_file_max_pages` and the `State file:` line now report SQLite's limit of
-  278,528 pages, 16,384 above the capacity of 262,144 pages that new work is
-  measured against. An alert that compares `fail2zig_state_file_pages` with
-  262,144 should use `fail2zig_state_file_used_pages` instead.
-- When the state file reaches its capacity, a manual `ban`, `ignore add` and a
-  new `reload` are rejected with `StorageCapacity`, and sources show
-  `waiting (StorageCapacity)`. Scripts that call these commands should treat that
-  rejection as temporary.
-
-Coming from v0.4.8, also review what 0.4.9 changed:
-
-- `/api/bans` on the HTTP listener now returns 403. Monitoring that read it
-  must use `fail2zig list` as an administrator.
-- Members of the `fail2zig` group can no longer list bans, history or the
-  firewall inventory through the socket. They keep aggregate status, statistics
-  and the redacted configuration.
-- `native_fd_ceiling` now defaults to 8192, so more than ten jails start under
-  the shipped unit. A configuration that sets the key keeps its value.
-- Above about twenty jails the default `native_memory_ceiling_mb` (512) refuses
-  startup with `NativeMemoryAdmission`. Raise it for larger configurations.
-- A custom `state_file` or `socket_path` directory under the shipped unit needs
-  a unit override. The installer prints the override for your configuration and
-  never edits the unit; see the
-  [custom state directory procedure](../operations/installation.md#custom-state-directory-under-systemd).
-
-Coming from v0.4.7, also review what 0.4.8 changed:
-
-- `native_memory_ceiling_mb` defaults to 512. A configuration that sets 256
-  explicitly must raise it or the daemon refuses with `NativeMemoryAdmission`.
-- The state file limit was raised from 256 MiB; 0.4.10 measures new work against
-  262,144 used pages (1 GiB). It never shrinks; freed pages are reused inside it.
-- Rotation under `on_truncation = "restart"` no longer pauses the jail, and a
-  missing log is reported as `missing (FileNotFound)`, not as a truncation.
-  See the [log file lifecycle](log-lifecycle.md).
-- `ignoreself` defaults to `true`: the host's own addresses join every jail's
-  ignore list with source `self`. `ban` refuses a loopback, host or SSH-peer
-  address unless `--force` is given.
-- A healthy `systemctl stop` leaves installed rules in the kernel with their
-  timeouts, and the next start reconciles them with durable state. A stop no
-  longer unbans anyone. To stop with an empty table, run
-  `sudo fail2zig firewall withdraw` first; `status` then reports
-  `DEGRADED (FirewallWithdrawn)` until the next start.
-
-## Check protection after starting
-
-```bash
-sudo fail2zig version
-sudo fail2zig status --details
-sudo fail2zig jails
-sudo fail2zig list --details
-sudo fail2zig firewall show
-```
-
-`version` reports the running daemon, which must read 0.4.14. `status` shows the
-state file's allocated pages and, on the `Used pages:` line, the pages in use;
-the tracking pool against its limits; each paused, waiting, broken or missing
-source; and retained loss events. `jails` shows source health per jail and agrees
-with `status` on protection; `missing (FileNotFound)` is a healthy state.
-`list --details` shows each ban's origin and the log line that triggered it. A
-retained firewall observation is not proof of current packet reachability; use a
-controlled external check. See the
-[administration reference](../reference/cli-fail2zig-client.md).
+The database can still be at schema 29 with a complete `.pre30-backup`
+beside it. If the next start reports that the backup already exists, stop
+the service, preserve the backup under a different name and start again.
+Keep the backup until you have checked the upgraded service.
 
 ## Roll back
 
-An older binary refuses a newer state with `UnsupportedSchema`, so rollback
-restores the backup; swapping the executable alone does not work. After the
-schema 29 step, the `.pre29-backup` is the only way back to 0.4.9.
-
-Returning from 0.4.14 to 0.4.13, 0.4.12, 0.4.11 or 0.4.10 is the exception: all five
-use schema 29, so stop the daemon, reinstall the older executable and start it. No
-backup is involved.
-
-1. Stop the daemon.
-2. Restore the backup over the state file: `.pre29-backup` to return to v0.4.9,
-   `.pre27-backup` to return to v0.4.8, `.pre26-backup` to return to v0.4.7.
-3. Remove the upgraded database's `-wal` and `-shm` files.
-4. Reinstall the binary that last wrote that state and start it.
-
-Everything written after the backup is lost: bans, expiries, history and source
-positions. If you copied the backup into place instead of moving it, move the
-backup file aside before the next upgrade, because an existing backup file
-refuses the start.
+Stop the new daemon and all other writers. Preserve the upgraded database with
+its WAL/SHM siblings under another name before restoring the earlier state.
+Restore your coherent offline backup (including its own siblings) or the
+standalone verified `.pre30-backup`. Keep any siblings from the upgraded state
+away from the restored database. Restore the matching executable and
+configuration, then start it and check the firewall and state. The old binary
+requires its own schema.

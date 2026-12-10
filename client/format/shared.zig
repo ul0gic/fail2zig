@@ -30,6 +30,8 @@ pub const Color = struct {
 
 pub fn shouldColor(allow_color: bool) bool {
     if (!allow_color) return false;
+    // Why: The NO_COLOR convention (no-color.org) disables colour when the variable is present and not empty.
+    if (sys.getenv("NO_COLOR")) |value| if (value.len != 0) return false;
     const fd = std.Io.File.stdout().handle;
     return sys.isatty(fd);
 }
@@ -256,7 +258,7 @@ pub fn matchedText(buffer: []u8, matches: ?[]const []const u8) []const u8 {
     return if (buffer.len != 0) "-" else "";
 }
 
-fn writeMatchedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
+fn writeWrappedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
     if (chunk.len > width - column.*) {
         try writer.writeAll("\n");
         try writer.writeAll(continuation);
@@ -295,27 +297,39 @@ pub fn writeMatchedLine(writer: *std.Io.Writer, matches: ?[]const []const u8, co
     }
     var column: usize = if (wide) label.len else 0;
     if (matches) |lines| if (lines.len != 0) {
-        const line = lines[0];
-        var unit_buffer: [16]u8 = undefined;
-        var index: usize = 0;
-        while (index < line.len) {
-            const unit = diagnosticUnit(line[index..]);
-            emitUnit(unit_buffer[0..unit.output_len], line[index..][0..unit.input_len], unit);
-            if (unit.kind == .hex and unit.input_len > 1) {
-                // Why: Each \xNN goes out as its own chunk, so a wrap may fall between byte escapes but never inside one.
-                var offset: usize = 0;
-                while (offset < unit.output_len) : (offset += 4) {
-                    try writeMatchedChunk(out, unit_buffer[offset..][0..4], width, continuation, &column);
-                }
-            } else {
-                try writeMatchedChunk(out, unit_buffer[0..unit.output_len], width, continuation, &column);
-            }
-            index += unit.input_len;
-        }
+        try writeWrappedEscaped(out, lines[0], width, continuation, &column);
         try out.writeAll("\n");
         return;
     };
     try out.writeAll("-\n");
+}
+
+pub fn writeWrappedRow(writer: *std.Io.Writer, label: []const u8, value: []const u8, columns: usize) !void {
+    const width = @max(columns, 4);
+    const continuation: []const u8 = if (width >= 6) "  " else "";
+    var column: usize = 0;
+    try writeWrappedEscaped(writer, label, width, continuation, &column);
+    try writeWrappedEscaped(writer, value, width, continuation, &column);
+    try writer.writeAll("\n");
+}
+
+fn writeWrappedEscaped(writer: *std.Io.Writer, line: []const u8, width: usize, continuation: []const u8, column: *usize) !void {
+    var unit_buffer: [16]u8 = undefined;
+    var index: usize = 0;
+    while (index < line.len) {
+        const unit = diagnosticUnit(line[index..]);
+        emitUnit(unit_buffer[0..unit.output_len], line[index..][0..unit.input_len], unit);
+        if (unit.kind == .hex and unit.input_len > 1) {
+            // Why: Each \xNN goes out as its own chunk, so a wrap may fall between byte escapes but never inside one.
+            var offset: usize = 0;
+            while (offset < unit.output_len) : (offset += 4) {
+                try writeWrappedChunk(writer, unit_buffer[offset..][0..4], width, continuation, column);
+            }
+        } else {
+            try writeWrappedChunk(writer, unit_buffer[0..unit.output_len], width, continuation, column);
+        }
+        index += unit.input_len;
+    }
 }
 
 pub fn padRightPrint(writer: *std.Io.Writer, s: []const u8, width: usize) !void {
@@ -403,18 +417,6 @@ pub const ScopeView = struct {
     address: ?[]const u8 = null,
     prefix: ?u8 = null,
     subject_kind: ?[]const u8 = null,
-    protocols: ?[]const []const u8 = null,
-    port_ranges: ?[]const PortRangeView = null,
-    legacy_exact: ?bool = null,
-    protocol: ?[]const u8 = null,
-    port: ?u16 = null,
-    direction: ?[]const u8 = null,
-    target: ?[]const u8 = null,
-};
-
-pub const PortRangeView = struct {
-    first: ?u16 = null,
-    last: ?u16 = null,
 };
 
 pub fn formatQuery(
@@ -492,61 +494,86 @@ pub fn scopeAddress(buffer: *[64]u8, scope: ?ScopeView) []const u8 {
     return std.fmt.bufPrint(buffer, "{s}/{d}", .{ address, prefix }) catch address;
 }
 
-pub const scope_match_max_bytes: usize = 384;
+pub const plain_key_max_bytes: usize = 256;
 
-pub fn scopeMatch(buffer: []u8, scope: ?ScopeView) []const u8 {
-    const s = scope orelse return "-";
-    if (s.protocols) |protocols| {
-        if (protocols.len == 0) return "unknown";
-        var stream: std.Io.Writer = .fixed(buffer);
-        const writer = &stream;
-        const all = protocols.len == 1 and std.mem.eql(u8, protocols[0], "all");
-        if (all) {
-            writer.writeAll("any") catch return "unknown";
-        } else {
-            for (protocols, 0..) |protocol, index| {
-                if (index != 0) writer.writeByte(',') catch return "unknown";
-                var diagnostic: [diagnostic_max_bytes]u8 = undefined;
-                writer.writeAll(renderDiagnostic(&diagnostic, protocol)) catch return "unknown";
+// Does:  Writes a decoded JSON value as plain lines: an object's members and an array's elements under key, joined with dots.
+// Holds: Recursion ends within 128 levels, because each level lengthens the key by at least two bytes and a longer key is an error.
+pub fn plainValue(writer: *std.Io.Writer, key: []const u8, value: std.json.Value) !void {
+    var buffer: [plain_key_max_bytes]u8 = undefined;
+    switch (value) {
+        .object => |object| {
+            var members = object.iterator();
+            while (members.next()) |member| {
+                const child = std.fmt.bufPrint(&buffer, "{s}.{s}", .{ key, member.key_ptr.* }) catch return error.NameTooLong;
+                try plainValue(writer, child, member.value_ptr.*);
             }
+        },
+        .array => |array| for (array.items, 0..) |element, index| {
+            const child = std.fmt.bufPrint(&buffer, "{s}.{d}", .{ key, index }) catch return error.NameTooLong;
+            try plainValue(writer, child, element);
+        },
+        .null => try plainOpt(writer, key, null),
+        .string, .number_string => |text| try plainOpt(writer, key, text),
+        .bool => |flag| try plainBool(writer, key, flag),
+        .integer => |number| try plainInt(writer, key, @as(?i64, number)),
+        .float => |number| {
+            try writeEscaped(writer, key);
+            try writer.print("\t{d}\n", .{number});
+        },
+    }
+}
+
+// Does:  Writes each member of a decoded JSON object as plain lines under its own key.
+pub fn plainObject(writer: *std.Io.Writer, value: std.json.Value) !void {
+    const object = switch (value) {
+        .object => |members| members,
+        else => return error.UnexpectedPayload,
+    };
+    var members = object.iterator();
+    while (members.next()) |member| try plainValue(writer, member.key_ptr.*, member.value_ptr.*);
+}
+
+// Does:  Writes n in decimal with commas between groups of three digits from 1,000 up.
+pub fn formatGrouped(buffer: *[32]u8, n: u64) []const u8 {
+    var digits: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&digits, "{d}", .{n}) catch return "-";
+    var len: usize = 0;
+    for (text, 0..) |digit, index| {
+        if (index != 0 and (text.len - index) % 3 == 0) {
+            buffer[len] = ',';
+            len += 1;
         }
-        if (s.port_ranges) |ranges| if (ranges.len != 0) {
-            writer.writeByte('/') catch return "unknown";
-            for (ranges, 0..) |range, index| {
-                if (index != 0) writer.writeByte(',') catch return "unknown";
-                const first = range.first orelse {
-                    writer.writeByte('?') catch return "unknown";
-                    continue;
-                };
-                const last = range.last orelse {
-                    writer.writeByte('?') catch return "unknown";
-                    continue;
-                };
-                if (first == last) {
-                    writer.print("{d}", .{first}) catch return "unknown";
-                } else {
-                    writer.print("{d}-{d}", .{ first, last }) catch return "unknown";
-                }
-            }
-        };
-        return stream.buffered();
+        buffer[len] = digit;
+        len += 1;
     }
-    if (s.protocol == null and s.port == null) return "any";
-    if (s.port) |port| {
-        var diagnostic: [diagnostic_max_bytes]u8 = undefined;
-        const protocol = if (s.protocol) |value| renderDiagnostic(&diagnostic, value) else "any";
-        return std.fmt.bufPrint(buffer, "{s}/{d}", .{ protocol, port }) catch "unknown";
-    }
-    return renderDiagnostic(buffer, s.protocol.?);
+    return buffer[0..len];
 }
 
 pub fn itemKey(buffer: *[64]u8, index: usize, field_name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buffer, "items.{d}.{s}", .{ index, field_name }) catch error.NameTooLong;
 }
 
-pub fn formatOptU64Local(opt: ?u64) []const u8 {
-    const v = opt orelse return "-";
-    return std.fmt.bufPrint(&scratch, "{d}", .{v}) catch "-";
+// Does:  Writes a span as its largest unit and the next one when that is not zero: 9d 4h, 4h 10m, 10m.
+pub fn formatSpan(buffer: *[32]u8, seconds: u64) []const u8 {
+    const sizes = [_]u64{ 86_400, 3_600, 60, 1 };
+    const suffixes = "dhms";
+    for (sizes, 0..) |size, index| {
+        const count = seconds / size;
+        if (count == 0) continue;
+        const next = if (index + 1 < sizes.len) (seconds % size) / sizes[index + 1] else 0;
+        if (next == 0) return std.fmt.bufPrint(buffer, "{d}{c}", .{ count, suffixes[index] }) catch "-";
+        return std.fmt.bufPrint(buffer, "{d}{c} {d}{c}", .{ count, suffixes[index], next, suffixes[index + 1] }) catch "-";
+    }
+    return "0s";
+}
+
+// Does:  The time as formatUtc writes it followed by " UTC", or formatUtc's own word when there is no time to print.
+pub fn formatUtcZone(buffer: *[36]u8, us: ?i64) []const u8 {
+    const text = formatUtc(buffer[0..32], us);
+    // Why: formatUtc returns a slice of the buffer only for a printed time; "-" and "out-of-range" are its constant words.
+    if (text.ptr != @as([*]const u8, buffer)) return text;
+    @memcpy(buffer[text.len..][0..4], " UTC");
+    return buffer[0 .. text.len + 4];
 }
 
 pub fn formatUtc(buffer: *[32]u8, confirmed_us: ?i64) []const u8 {

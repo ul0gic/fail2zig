@@ -83,7 +83,6 @@ fn oldGeneration(allocator: std.mem.Allocator, jail: anytype, parent: [32]u8, in
             const processor = try journal_session.Session.prepareProcessor(allocator, options, &scratch, .{ .us = 0 });
             break :blk processor.generation;
         },
-        .internal => error.CustomLegacyIdentityMismatch,
     };
 }
 fn proves(allocator: std.mem.Allocator, jail: anytype, parent: [32]u8, payload: []const u8, saved: retry.Admission, resolver: ?[32]u8, progress: Progress) !bool {
@@ -99,7 +98,7 @@ fn proves(allocator: std.mem.Allocator, jail: anytype, parent: [32]u8, payload: 
 }
 
 // Holds: Runs inside startup admission; every store write it makes refuses outside it.
-pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytype, resolver: ?[32]u8, planned: [32]u8, reclaim_completed: *bool, progress: Progress) !bool {
+pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytype, resolver: ?[32]u8, planned: [32]u8, progress: Progress) !bool {
     const assets = jail.custom_plan orelse return false;
     const saved = try store.readRetryPolicy(jail.name);
     const existing = try store.customIgnoreState(allocator, jail.name);
@@ -154,7 +153,6 @@ pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytyp
             } };
         },
         .journal => .journal,
-        .internal => return error.CustomLegacyIdentityMismatch,
     };
     var target = durable.Store.CustomRebindTarget{
         .jail = try detection.Name.init(jail.name),
@@ -179,16 +177,6 @@ pub fn migrate(allocator: std.mem.Allocator, store: *durable.Store, jail: anytyp
     var source_hash = transcript();
     target.source_count = try sources(allocator, store, assets, &target, resolver, &source_hash, false, progress, &examined);
     target.source_proof_sha256 = source_hash.finalResult();
-    if (!reclaim_completed.*) {
-        var cursor = durable.ReclaimCursor{ .phase = 1 };
-        var window: u16 = 1024;
-        while (cursor.phase < 3) {
-            try store.reclaimCustomCompatibilityPage(&cursor, &window);
-            examined += 1;
-            progress.report(progress.context, examined);
-        }
-        reclaim_completed.* = true;
-    }
     var revision = try store.stageCustomIgnoreRebind(&target, .{
         .old_key = .{ .kind = .ignore, .jail = jail.name, .source = "@shared", .rule = "allowlist", .generation = old_parent },
         .new_key = .{ .kind = .ignore, .jail = jail.name, .source = "@shared", .rule = "allowlist", .generation = assets.parent_generation },

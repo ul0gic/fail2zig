@@ -87,4 +87,28 @@ Proof.run "CTL-087" do
     set = nft.call("list", "set", "inet", table.to_s, "banned_ipv4").output
     [listed.call.include?(ours) && set.include?(ours), set.include?(ours) ? "#{ours} still in inet set" : "#{ours} missing"]
   end
+
+  standing_ours = "198.51.100.8"
+  standing_foreign = "203.0.113.98"
+  confirmed = -> { status.call.dig("standing", "sets")&.all? { |row| row.fetch("confirmed") } }
+  in_inet = -> { nft.call("list", "set", "inet", table.to_s, "standing_ipv4").output.include?(standing_ours) }
+  fail2zig "--socket", socket, "ban", standing_ours, "--permanent", "--force"
+  wait_until(15, "the permanent ban in the daemon's standing set") { confirmed.call && in_inet.call }
+  reloads = -> { journal(unit).scan("is not confirmed").size }
+  before_reloads = reloads.call
+  nft.call "add", "set", "ip", table.to_s, "standing_ipv4", "{ type ipv4_addr; }"
+  nft.call "add", "element", "ip", table.to_s, "standing_ipv4", "{ #{standing_foreign}, #{standing_ours} }"
+  nft.call "delete", "element", "ip", table.to_s, "standing_ipv4", "{ #{standing_ours} }"
+  nft.call "add", "set", "ip", table.to_s, "standing_marker", "{ type ipv6_addr; }"
+  nft.call "add", "element", "ip", table.to_s, "standing_marker", "{ 2001:db8::98 }"
+  sleep 3
+
+  holds "accepted: the daemon's standing sets stay confirmed and unreloaded after foreign-family changes to same-named sets" do
+    reloaded = reloads.call - before_reloads
+    [confirmed.call && reloaded.zero? && in_inet.call, "confirmed=#{confirmed.call}; reload lines #{reloaded}; #{standing_ours} in the inet set=#{in_inet.call}"]
+  end
+
+  accepts "an address added to a foreign same-named standing set is not reported as standing", without: standing_foreign do
+    Proof::Result.new(fail2zig("--socket", socket, "standing").output, nil)
+  end
 end

@@ -49,10 +49,6 @@ pub const Notifier = struct {
         return self;
     }
 
-    pub fn enabled(self: *const Notifier) bool {
-        return self.fd != -1;
-    }
-
     pub fn deinit(self: *Notifier) void {
         if (self.fd != -1) sys.close(self.fd);
         self.* = .{};

@@ -27,7 +27,6 @@ Proof.run "CTL-083" do
     enforce = false
     maxretry = 3
     findtime = 600
-    bantime = 60
     [jails.sshd]
     filter = "sshd"
     source = "file"

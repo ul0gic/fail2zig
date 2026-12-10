@@ -59,11 +59,11 @@ pub fn Methods(comptime Coordinator: type) type {
             const bytes = config.Config.readFile(arena.allocator(), self.config_path, &diag) catch |err|
                 return ReloadOutcome.single(.rejected, "config: {s}: {s}", .{ self.config_path, @errorName(err) });
             const proposed = arena.allocator().create(config.Config) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
-            proposed.* = config.Config.parseDiag(arena.allocator(), bytes, &diag) catch |err| return ReloadOutcome.single(
-                .rejected,
-                "config: {s}:{d}:{d}: {s}",
-                .{ self.config_path, diag.line, diag.col, @errorName(err) },
-            );
+            proposed.* = config.Config.parseDiag(arena.allocator(), bytes, &diag) catch |err| {
+                var out = ReloadOutcome.single(.rejected, "config: {s}:{d}:{d}: {s}", .{ self.config_path, diag.line, diag.col, @errorName(err) });
+                if (diag.hint.len != 0) addReason(&out, "{s}", .{diag.hint});
+                return out;
+            };
             var validation_diag: config.ValidationDiagnostic = .{};
             config.validateDiag(proposed, &validation_diag) catch |err| {
                 var out = ReloadOutcome.single(.rejected, "config: validation failed: {s}", .{@errorName(err)});
@@ -72,6 +72,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 out.reason_count = 2;
                 return out;
             };
+            _ = Coordinator.enabledJailCount(proposed) catch return ReloadOutcome.single(.rejected, "config: enable between 1 and {d} jails", .{max_jails});
             var collision: paths.Collision = .{};
             paths.checkCollisions(arena.allocator(), proposed, &collision) catch |err| return if (err == error.NativePathAlias)
                 ReloadOutcome.single(.rejected, "config: {s} and {s}{s} are the same file", .{ collision.first, collision.second, collision.suffix })
@@ -184,6 +185,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (runtime_retiring or try self.store.jailRetirement(jail_cfg.name) != null)
                     return ReloadOutcome.single(.rejected, "jails.{s}: retirement in progress; retry after completion", .{jail_cfg.name});
             };
+            if (try self.standingBanListRefusal(proposed, classification.banipSlice(), classification.jails.addedSlice())) |refusal| return refusal;
             const removed = classification.jails.removedSlice();
             var reservations: [max_jails]?resource.Token = @as([max_jails]?resource.Token, @splat(null));
             var reserved: usize = 0;
@@ -300,7 +302,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
             }
             const changes = count + refreshed + ignore_changes + classification.banipSlice().len + classification.decaySlice().len + classification.jails.added_count + removed.len +
-                @intFromBool(classification.retention_changed) + @intFromBool(classification.log_level != null);
+                @intFromBool(classification.retention_changed) + @intFromBool(classification.standing_ceiling_changed) + @intFromBool(classification.log_level != null);
             if (changes == 0) {
                 outcome.kind = .noop;
                 outcome.generation = self.published_generation;
@@ -313,6 +315,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         next_lists[i] = null;
                         self.replaceIgnoreList(jail, list);
                     };
+                    reloadGlobalIgnore(self, &outcome, now);
                     reportHostChange(self, &outcome);
                 }
                 return outcome;
@@ -338,8 +341,6 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             var retention_rows: [config.max_configured_jails]durable.Store.JailRetentionLimit = undefined;
             const retention = try Coordinator.retentionUpdate(proposed, &retention_rows);
-            var admitted_names: [max_jails][]const u8 = undefined;
-            for (self.jail_storage[base..][0..created], 0..) |jail, i| admitted_names[i] = jail.name;
             var retired_names: [max_jails][]const u8 = undefined;
             var retired_count: usize = 0;
             for (removed) |name| if (self.findJail(name)) |jail| {
@@ -353,7 +354,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 digests[0..digest_count],
                 ignore_updates[0..ignore_count],
                 custom_updates[0..custom_count],
-                admitted_names[0..created],
                 retired_names[0..retired_count],
                 retention,
                 .{ .prepared_us = now, .context = self, .read = wallClockEffect },
@@ -367,9 +367,7 @@ pub fn Methods(comptime Coordinator: type) type {
             for (transitions[0..count]) |change| if (self.findJail(change.jail)) |jail| {
                 jail.policy = change.next;
                 jail.rekeyed = !std.mem.eql(u8, &change.generation, &change.next_generation);
-                jail.retry_revision = null;
             };
-            if (count != 0) self.owner_read_epoch = null;
             if (classification.log_level) |level| log_level.set(std.meta.stringToEnum(std.log.Level, @tagName(level)) orelse .info);
             const old_arena = self.replaceLiveConfigLocked(request.arena, proposed);
             // Why: The classification borrows names from the old configuration, so its arena is freed only when this function returns.
@@ -379,6 +377,8 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             request.arena = null;
             self.jails = self.jail_storage[0 .. base + created];
+            // Why: A newly configured name can already hold a carried ban in the published owner rows.
+            for (self.jails[base..]) |*jail| jail.owner_range = daemon.OperatorOwner.jailRange(self.owner_active[0..self.owner_count], jail.name);
             for (removed) |name| if (self.findJail(name)) |jail| {
                 jail.retiring = true;
             };
@@ -389,7 +389,6 @@ pub fn Methods(comptime Coordinator: type) type {
             } else IgnoreMethods.publishHostExclusions(self);
             self.published_health = self.gate.snapshot();
             self.published_generation = generation;
-            self.published_config_digest = request.config_digest;
             self.mutex.unlock(shared.runtime.io());
             for (classification.decaySlice(), 0..) |name, i| if (self.findJail(name)) |jail| {
                 jail.decay = decays[i];
@@ -402,6 +401,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 next_lists[i] = null;
                 self.replaceIgnoreList(jail, list);
             };
+            reloadGlobalIgnore(self, &outcome, now);
             if (host_changed) reportHostChange(self, &outcome);
             if (committed_revision) |_| {} else |err| {
                 outcome.kind = .partial;
@@ -433,6 +433,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 addReason(&outcome, "host addresses could not be refreshed: {s}; the last known host addresses stay excluded", .{@errorName(failure)});
                 return outcome;
             };
+            reloadGlobalIgnore(self, &outcome, self.clock.wallUs());
             reportHostChange(self, &outcome);
             return outcome;
         }
@@ -455,6 +456,13 @@ pub fn Methods(comptime Coordinator: type) type {
             if (a.len != b.len) return false;
             for (a, b) |left, right| if (!left.eql(right)) return false;
             return true;
+        }
+        // Does:  Rebuilds the global ignore list after a reload swapped jail lists; a failure makes the reload partial and names it.
+        fn reloadGlobalIgnore(self: *Coordinator, outcome: *ReloadOutcome, now_us: i64) void {
+            self.publishGlobalIgnore(now_us) catch |failure| {
+                outcome.kind = .partial;
+                addReason(outcome, "the global ignore list was not rebuilt: {s}; standing bans follow the previous list until the next reload", .{@errorName(failure)});
+            };
         }
         fn addReason(outcome: *ReloadOutcome, comptime fmt: []const u8, args: anytype) void {
             if (outcome.reason_count == reload_mod.max_reasons) return;

@@ -1,9 +1,9 @@
 # Installation and upgrades
 
 The [latest release](https://github.com/ul0gic/fail2zig/releases/latest) is the
-recommended installation. v0.4.7 is the minimum supported upgrade source; states last
-written by older releases upgrade through v0.4.7 first (see Upgrades below). The shipped
-installer does not start or restart the service. Review configuration and state before enabling protection.
+recommended installation. A new 0.5.0 daemon converts schema 29. For an
+older database, reach 0.4.14 first. The installer leaves starting the service
+to you. See the [upgrade guide](../guides/upgrading.md).
 
 ## Installer
 
@@ -121,6 +121,8 @@ install. To report accurate checks, it still does the following:
   fail2zig: running the staged executable with --test-config to read state and socket paths from /etc/fail2zig/config.toml
   ```
 
+- It runs the staged executable's `upgrade-check` with the same configuration.
+  Exit 1 or 2 stops the dry run at the reported cause.
 - It checks the existing `fail2zig` account and the state files. It skips the
   check for a running service or state writer.
 
@@ -403,10 +405,11 @@ database. Until the first audit of the new table, `fail2zig status` reports prot
 `unknown` with cause `InstallationLost`; then the cause clears and the confirmed counts
 rise as the replay proceeds. Bans are not enforced between the deletion and their replay.
 
-A table that is still present but damaged is not repaired. If its chain, rules or a set
-were removed, for example by `nft flush table inet f2z_<hash>`, the audit refuses it as
-`ForeignState` and enforcement stops. Stop the daemon, delete the table and start it
-again; the start installs the table and replays every live ban:
+If only the standing marker set is missing from an otherwise intact, owned
+table, fail2zig recreates it and reloads the standing sets from its database.
+For other partial damage to the installed table, such as a flushed chain, the
+audit reports `ForeignState` and enforcement stops. Stop the daemon, delete
+the table and start it again to reinstall the table and replay every live ban.
 
 ```bash
 sudo systemctl stop fail2zig
@@ -416,51 +419,24 @@ sudo systemctl start fail2zig
 
 Find the table name with `sudo nft list tables | grep ' f2z_'`.
 
+Exclude fail2zig's table from nftables text backups restored at boot.
+Fail2zig rebuilds its standing sets from its database. A text restore can
+preserve every address and the standing marker while losing the table's
+ownership data. In that case startup reports `ForeignState` and leaves the
+rules and database intact. For owned sets the daemon can detect an old
+copy restored as a whole. A restore of one standing set that leaves the
+others intact can go undetected.
+
 ## Upgrading existing state
 
-Stop the daemon and all other state writers before installation. Preserve the
-executable, configuration and a coherent backup of the native database with its
-WAL/SHM siblings. An older binary cannot read newer checkpoint and marker data.
-Rollback requires the matching backup and binary, not an executable swap.
+Run `upgrade-check` from the new executable with the service's configuration.
+The installer runs the staged executable's check immediately after configuration
+validation and stops if either check fails. A refused check leaves the installed
+service in place. Stop the daemon and all other state writers before going ahead
+with installation.
 
-The first start of this release upgrades older state in place:
-
-| State last written by | Steps                   |
-| --------------------- | ----------------------- |
-| v0.4.9 (schema 28)    | To 29                   |
-| v0.4.8 (schema 26)    | To 28, then 29          |
-| v0.4.7 (schema 25)    | To 26, then 28, then 29 |
-
-Schema 29 drops the table that kept one row for every log line read and adds the
-counters the state-file page budget reads. v0.4.7 is the oldest release that
-upgrades; a state last written by an earlier release cannot be upgraded, so start
-from a fresh state.
-
-- Before each change it writes a coherent, verified copy of the database to a
-  backup. It needs free space of twice the database size plus 32 MiB, and refuses
-  to start if that backup file already exists. Move an old backup aside only when
-  it is not the sole copy of earlier state.
-- The backup before the schema 29 step is `<state_file>.pre29-backup`; a v0.4.8
-  state also gets `<state_file>.pre27-backup`, and a v0.4.7 state
-  `<state_file>.pre26-backup` as well.
-- Each step commits in one transaction, so an interrupted upgrade leaves the state
-  at the schema it last committed. The schema 29 step copies the whole file for its
-  backup, so its time grows with the state. A start killed during that copy copies
-  again at the next start; a start killed after the backup's rename and before the
-  commit needs the step in the
-  [upgrade guide](../guides/upgrading.md#if-the-start-was-killed-between-the-rename-and-the-commit).
-  The log reports completion and the backup path.
-
-v0.4.9 and older binaries refuse a schema 29 database with their schema-version
-message, so an older binary cannot be started on upgraded state without
-restoring the backup.
-
-To roll back, stop the daemon, restore the backup the upgrade wrote over the state
-file, remove the upgraded database's `-wal`/`-shm` files and reinstall the binary
-that last wrote that state: v0.4.9 for `.pre29-backup`, v0.4.8 for
-`.pre27-backup`, v0.4.7 for `.pre26-backup`. If you copied the backup into place instead of moving it, move the
-backup file aside before the next upgrade, because an existing backup file refuses
-the start.
+See the [upgrade guide](../guides/upgrading.md) for the two-step route through
+0.4.14, the 16,384-active-ban limit, the backup and rollback.
 
 A file source that cannot resume does not stop the daemon. This covers a file
 truncated in place below its saved position, a rotated-out file removed while it
@@ -500,8 +476,7 @@ also leaves installed rules in the kernel with their timeouts; run
 The installer changes ownership only for the configured native SQLite state path
 and refuses active writers, unsafe state directories and legacy binary state. Follow the
 [state upgrade boundary](migration-continuity.md#upgrading-fail2zig-state) before
-replacing an installation; never delete state to bypass a refusal. Releases
-before v0.4.7 are not an upgrade source: start from a fresh state.
+replacing an installation.
 
 ## Daemon log file and rotation
 

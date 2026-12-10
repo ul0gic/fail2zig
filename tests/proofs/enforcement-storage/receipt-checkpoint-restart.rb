@@ -24,7 +24,10 @@ Proof.run "CTL-060" do
       require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read main PID").strip == "0"
     end
   end
-  history = -> { proof_json(daemon.fetch(:client).call("history", "--limit", "32"), "read confirmed history").fetch("items") }
+  # Why: History pages closed records only, so a live decision is read from the active list with the id that names it for its life.
+  bans = lambda do
+    proof_json(daemon.fetch(:client).call("list"), "read active bans").map { |row| row.values_at("id", "ip", "expiry_us", "confirmed") }.sort_by(&:first)
+  end
   owner_deadline = lambda do |address|
     rows = proof_json(daemon.fetch(:client).call("list"), "read confirmed deadline")
     rows.find { |row| row.fetch("ip") == address }&.fetch("expiry_us")
@@ -55,29 +58,30 @@ Proof.run "CTL-060" do
 
   holds "refused: a confirmed decision repeats or disappears on restart" do
     expected = [peer, marker].sort
-    before = history.call
-    raise "expected one confirmation per fixture peer" unless before.size == expected.size
+    before = bans.call
+    raise "expected one confirmed ban per fixture peer" unless before.map { |row| row[1] }.sort == expected && before.all?(&:last)
 
     stopped_fixture daemon, unit
     launch.call("confirmed")
     wait_until(15, "the confirmed decisions and owner view after restart") do
       firewall_peers(daemon) == expected && firewall_owners_match?(daemon, expected)
     end
-    after = history.call
+    after = bans.call
     active = firewall_status(daemon).fetch("active_bans")
     [after == before && active == firewall_peers(daemon).size,
-     "confirmations=#{after.size}; active_bans=#{active}; independent kernel count=#{firewall_peers(daemon).size}"]
+     "bans=#{after.inspect}; active_bans=#{active}; independent kernel count=#{firewall_peers(daemon).size}"]
   end
 
   holds "refused: a SIGKILL restart gives a confirmed decision a new deadline" do
     short = "192.0.2.62"
     issued = Time.now.to_r
-    firewall_failures daemon.fetch(:short), [short, short]
+    require_success(daemon.fetch(:client).call("ban", short, "--jail", "short", "--duration", "#{daemon.fetch(:short_seconds)}s"),
+                    "place the short decision")
     deadline = nil
     wait_until(8, "the short decision to be confirmed and listed") do
       firewall_peers(daemon).include?(short) && (deadline = owner_deadline.call(short))
     end
-    original_history = history.call
+    original = bans.call
     latest = Time.now.to_r + daemon.fetch(:short_seconds)
     due = Rational(deadline, 1_000_000)
     raise "deadline outside the configured lease" unless due.between?(issued + daemon.fetch(:short_seconds) - 1, latest)
@@ -88,11 +92,11 @@ Proof.run "CTL-060" do
     wait_until(8, "the same short owner after SIGKILL") do
       firewall_peers(daemon).include?(short) && (recovered = owner_deadline.call(short))
     end
-    persisted = history.call == original_history
+    persisted = bans.call == original
     wait_until(20, "expiry at the original deadline") { !firewall_peers(daemon).include?(short) }
     expired = Time.now.to_r
     [recovered == deadline && persisted && expired.between?(due - 1, due + 3),
-     format("deadline=%d after restart=%d; history preserved=%s; expiry observed %.2fs from the deadline",
+     format("deadline=%d after restart=%d; active bans preserved=%s; expiry observed %.2fs from the deadline",
             deadline, recovered, persisted, expired - due)]
   end
 end

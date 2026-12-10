@@ -10,14 +10,6 @@ const shared = @import("shared");
 const AtomicCounter = struct {
     value: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
-    fn init(v: u64) AtomicCounter {
-        return .{ .value = std.atomic.Value(u64).init(v) };
-    }
-
-    fn inc(self: *AtomicCounter) void {
-        _ = self.value.fetchAdd(1, .monotonic);
-    }
-
     fn load(self: *AtomicCounter) u64 {
         return self.value.load(.monotonic);
     }
@@ -30,16 +22,6 @@ const AtomicCounter = struct {
 const MutexCounter = struct {
     mutex: std.Io.Mutex = .init,
     value: u64 = 0,
-
-    fn init(v: u64) MutexCounter {
-        return .{ .value = v };
-    }
-
-    fn inc(self: *MutexCounter) void {
-        self.mutex.lockUncancelable(shared.runtime.io());
-        defer self.mutex.unlock(shared.runtime.io());
-        self.value += 1;
-    }
 
     fn load(self: *MutexCounter) u64 {
         self.mutex.lockUncancelable(shared.runtime.io());
@@ -71,10 +53,6 @@ pub const PerJail = struct {
     ignored_detections: Counter = .{},
     pool_evictions: Counter = .{},
     source_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
-
-    pub fn name(self: *const PerJail) []const u8 {
-        return self.name_buf[0..self.name_len];
-    }
 };
 
 pub const PerJailSnapshot = struct {
@@ -149,10 +127,6 @@ pub const Metrics = struct {
 
     jails: [max_jails]PerJail = @splat(.{}),
     jails_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-
-    pub fn init() Metrics {
-        return .{};
-    }
 
     pub fn setStateFile(self: *Metrics, bytes: u64, pages: u64, used_pages: u64) void {
         self.state_file_bytes.store(bytes);

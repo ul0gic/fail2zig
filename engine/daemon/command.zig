@@ -9,7 +9,6 @@ const config = @import("../config/config.zig");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
-const inspection = @import("../firewall/inspection.zig");
 const pipeline = @import("../source/record_pipeline.zig");
 const health = @import("../platform/storage_health.zig");
 const ipc = @import("../net/ipc.zig");
@@ -73,15 +72,9 @@ pub fn Methods(comptime Coordinator: type) type {
             return count;
         }
 
-        pub fn formatListSubject(subject: inspection.canonical_scope.Subject, buffer: *[64]u8) ![]const u8 {
-            const address: shared.IpAddress = switch (subject.family) {
-                .v4 => .{ .ipv4 = std.mem.readInt(u32, subject.address[0..4], .big) },
-                .v6 => .{ .ipv6 = std.mem.readInt(u128, &subject.address, .big) },
-            };
-            return switch (subject.kind) {
-                .host => std.fmt.bufPrint(buffer, "{f}", .{address}),
-                .network => std.fmt.bufPrint(buffer, "{f}/{d}", .{ address, subject.prefix }),
-            };
+        pub fn formatListSubject(scope: @import("../ban/scope.zig").Scope, buffer: *[64]u8) ![]const u8 {
+            if (!scope.range()) return std.fmt.bufPrint(buffer, "{f}", .{scope.address()});
+            return std.fmt.bufPrint(buffer, "{f}/{d}", .{ scope.address(), scope.prefix });
         }
 
         pub fn commandAuth(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {
@@ -89,6 +82,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return switch (cmd) {
                 .admin_v1 => |request| self.adminSubmit(a, request, peer),
                 .reload_v1 => self.reloadSubmit(a, peer),
+                .load_v1 => |body| self.loadSubmit(a, body, peer),
                 else => .{ .now = try commandNow(self, cmd, peer, a) },
             };
         }
@@ -186,6 +180,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .source_missing = jail.source_missing,
                     .revision = jail.revision,
                     .decisions = jail.summary.decisions,
+                    .failures = jail.summary.failures,
                     .cause = jail.source_error,
                     .diagnostic = jail.source_diagnostic,
                     .stderr = jail.source_stderr,
@@ -223,6 +218,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         .source = @tagName(row.source),
                         .revision = row.revision,
                         .decisions = row.decisions,
+                        .failures = row.failures,
                         .cause = if (row.cause) |cause| @errorName(cause) else "none",
                         .source_exit_code = if (row.diagnostic) |detail| detail.exit_code else null,
                         .source_signal = if (row.diagnostic) |detail| detail.signal else null,
@@ -256,7 +252,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .list_jails => try writeJails(self, &output, a),
                 .ban, .unban => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy ban/unban are retired; use admin_v1") } },
                 .reload => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy reload is retired; use reload_v1") } },
-                .reload_v1, .admin_v1 => return error.MutationHandlerNotInstalled,
+                .reload_v1, .admin_v1, .load_v1 => return error.MutationHandlerNotInstalled,
                 .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
                 .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{
                     .code = 400,

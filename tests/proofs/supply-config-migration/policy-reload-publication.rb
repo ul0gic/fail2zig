@@ -60,15 +60,14 @@ Proof.run "CTL-075" do
   end
 
   holds "refused: a stopped-time retry edit opens the saved generation" do
-    admitted = current.sub('bantime = "10m"', 'bantime = "11m"')
+    admitted = current.sub("[global]\n", "[global]\nstanding_ceiling = 1000\n")
     File.write config, admitted
-    require_success(command("systemctl", "kill", "--kill-who=main", "--signal=HUP", reopened), "reload live bantime")
+    require_success(command("systemctl", "kill", "--kill-who=main", "--signal=HUP", reopened), "reload the live standing ceiling")
     generation = nil
-    wait_until(15, "the live bantime and new generation") do
-      rows = proof_json(client.call("config"), "read live jail settings").fetch("jails")
-      generation = firewall_status(daemon).fetch("generation")
-      new_bantime = rows.find { |row| row.fetch("name") == "live" }.fetch("bantime")
-      generation != accepted && new_bantime == 11 * 60
+    wait_until(15, "the live standing ceiling and new generation") do
+      status = firewall_status(daemon)
+      generation = status.fetch("generation")
+      generation != accepted && status.dig("standing", "ceiling") == 1000
     end
     stopped_fixture daemon, reopened
 

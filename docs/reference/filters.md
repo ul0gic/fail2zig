@@ -7,8 +7,7 @@ audience: operator
 last_verified: 2026-11-15
 ---
 
-fail2zig ships 16 compiled built-in filter names (15 external-service filters plus
-internal `recidive`) and supports bounded custom
+fail2zig ships compiled built-in service filters and supports bounded custom
 JSON rules through `rule_files`. Built-in names accept hyphen/underscore aliases.
 A service name does not establish equivalence with a fail2ban filter of the same name.
 
@@ -93,12 +92,10 @@ filter   = "sshd"
 source = "journald"
 journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 maxretry = 3      # SSH is high-value; tighten the threshold
-bantime  = 3600   # 1 hour first offense; pair with bantime_increment
 ```
 
 When to tune: Lower `maxretry` to 2 on servers that see constant brute-force
-volume. Enable bantime increment (see `[defaults]`) — SSH attackers typically
-probe the same IP multiple times over days.
+volume.
 
 ---
 
@@ -137,7 +134,6 @@ source = "file"
 timestamp = "undated"
 logpath  = ["/var/log/nginx/error.log"]
 maxretry = 5
-bantime  = 600
 ```
 
 ---
@@ -170,7 +166,6 @@ timestamp = "undated"
 logpath  = ["/var/log/nginx/error.log"]
 maxretry = 10     # rate-limit bursts are common; tune to your traffic baseline
 findtime = 60
-bantime  = 300
 ```
 
 When to tune: If legitimate users behind NAT trigger rate limits,
@@ -211,7 +206,6 @@ timestamp = "undated"
 logpath  = ["/var/log/nginx/access.log"]
 maxretry = 2      # even one probe is suspicious; two is a pattern
 findtime = 3600   # wide window — bots may space probes out
-bantime  = 86400  # 1 day for confirmed scanner
 ```
 
 ---
@@ -251,7 +245,6 @@ logpath  = [
     "/var/log/httpd/error_log",
 ]
 maxretry = 5
-bantime  = 600
 ```
 
 ---
@@ -286,7 +279,6 @@ logpath  = [
     "/var/log/httpd/access_log",
 ]
 maxretry = 2
-bantime  = 86400
 ```
 
 ---
@@ -322,7 +314,6 @@ logpath  = [
     "/var/log/httpd/error_log",
 ]
 maxretry = 2
-bantime  = 3600
 ```
 
 ---
@@ -361,7 +352,6 @@ logpath  = [
 ]
 maxretry = 5
 findtime = 600
-bantime  = 1800
 ```
 
 When to tune: Mail servers legitimately see high reject rates from misconfigured
@@ -408,7 +398,6 @@ source = "file"
 timestamp = "undated"
 logpath  = ["/var/log/mail.log"]
 maxretry = 5
-bantime  = 1800
 ```
 
 ---
@@ -442,7 +431,6 @@ source = "file"
 timestamp = "undated"
 logpath  = ["/var/log/mail.log"]
 maxretry = 5
-bantime  = 1800
 ```
 
 Courier can log IPv4 addresses in IPv6 notation (`::ffff:192.0.2.21`). fail2zig
@@ -480,7 +468,6 @@ timestamp = "undated"
 logpath  = ["/var/log/named/default", "/var/log/syslog"]
 maxretry = 10     # DNS resolvers have high query rates; tune carefully
 findtime = 60
-bantime  = 600
 ```
 
 When to tune: Misconfigured resolvers and CDN nodes may legitimately query your
@@ -514,7 +501,6 @@ source = "file"
 timestamp = "undated"
 logpath  = ["/var/log/vsftpd.log"]
 maxretry = 5
-bantime  = 3600
 ```
 
 ---
@@ -548,7 +534,6 @@ source = "file"
 timestamp = "undated"
 logpath  = ["/var/log/proftpd/proftpd.log"]
 maxretry = 5
-bantime  = 3600
 ```
 
 ---
@@ -586,7 +571,6 @@ logpath  = [
     "/var/log/mariadb/mariadb.log",
 ]
 maxretry = 5
-bantime  = 3600
 ```
 
 When to tune: MySQL access-denied messages are also emitted for
@@ -624,30 +608,10 @@ PortSentry recreates its history file at every start; choose the jail's
 
 ## Meta
 
-### `recidive`
+### Repeat offenders
 
-**What it matches:** Repeat offenders. Every ban enforced in another jail is
-recorded in-process as one attempt against `recidive` — no log file, no
-`logpath`. `fail2zig jails` shows `SOURCE internal`,
-`HEALTH ok`. Restores, unbans, failed bans, and log-only would-bans do not
-count.
-
-**Log file:** None. The shipped default config includes a `recidive` jail with
-no `logpath`.
-
-**Recommended jail settings** (the values of the shipped example, in seconds):
-
-```toml
-[jails.recidive]
-enabled  = true
-filter   = "recidive"
-source   = "internal"
-maxretry = 2          # 2 enforced bans in any jail → recidive escalation
-findtime = 86400      # within a 24-hour window
-bantime  = 604800     # 1 week for persistent repeat offenders
-```
-
----
+The strike ladder applies across jails. The loader ignores jails selecting
+the former internal repeat-offender source.
 
 ## Summary table
 
@@ -667,7 +631,6 @@ bantime  = 604800     # 1 week for persistent repeat offenders
 | `vsftpd`           | FTP      | `/var/log/vsftpd.log`                      |
 | `proftpd`          | FTP      | `/var/log/proftpd/proftpd.log`             |
 | `mysqld-auth`      | Database | `/var/log/mysql/error.log`                 |
-| `recidive`         | Meta     | None (in-process `internal` source)        |
 | `portsentry`       | Scan detection | `/var/log/portsentry.log` (v2.0.7 history) |
 
 ## Custom native rules

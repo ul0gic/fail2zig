@@ -356,6 +356,15 @@ pub const NetlinkSocket = struct {
         };
     }
 
+    // Does:  Reads the bytes queued for this socket and its receive buffer size; null when the kernel does not answer.
+    pub fn receiveQueue(self: *const NetlinkSocket) ?struct { queued: u32, capacity: u32 } {
+        // Why: SO_MEMINFO fills SK_MEMINFO_VARS u32s, receive-queue bytes first and the receive buffer second (linux/sock_diag.h).
+        var info: [9]u32 = @splat(0);
+        var len: posix.socklen_t = @sizeOf(@TypeOf(info));
+        if (sys.linuxErrno(linux.getsockopt(self.fd, linux.SOL.SOCKET, linux.SO.MEMINFO, @ptrCast(&info), &len)) != .SUCCESS) return null;
+        return .{ .queued = info[0], .capacity = info[1] };
+    }
+
     pub fn setRecvTimeout(self: *NetlinkSocket, ms: u64) Error!void {
         const secs: @FieldType(posix.timeval, "sec") = @intCast(ms / 1000);
         const usecs: @FieldType(posix.timeval, "usec") = @intCast((ms % 1000) * 1000);

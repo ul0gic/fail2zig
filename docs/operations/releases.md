@@ -37,6 +37,10 @@ Zig compiler.
    `build.zig.zon` and writes `RELEASE_NOTES.md`.
 2. Merge it once CI passes.
 
+For a release that changes a security guarantee, refresh its threat-model
+pages during preparation. Once the tag exists, record its exact commit in
+the model and verify the source and proof links against that revision.
+
 Every push to `main` runs **Release**. When the in-tree version already has a
 tag it stops there, which is the case for every merge that does not change the
 version. When the version is new it:

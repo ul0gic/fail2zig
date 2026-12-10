@@ -1,11 +1,8 @@
 name: Pinned Zig toolchain
-description: Install the pinned Zig compiler after checking its archive digest, and optionally cache the compiler archive and build output.
+description: Install the pinned Zig compiler after checking its archive digest.
 inputs:
-  target:
-    description: Compilation target used to isolate build caches
-    default: x86_64-linux-musl
   cache:
-    description: Restore and save the compiler archive and the Zig build caches (never for published builds)
+    description: Restore and save the compiler archive
     default: "true"
 outputs:
   executable:
@@ -50,10 +47,3 @@ runs:
         tar -xf "$archive" -C "$RUNNER_TEMP/zig" --strip-components=1
         test "$("$RUNNER_TEMP/zig/zig" version)" = "$VERSION"
         printf 'executable=%s/zig/zig\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-      if: inputs.cache == 'true'
-      with:
-        path: .zig-cache
-        key: zig-v4-${{ runner.os }}-${{ steps.pin.outputs.sha256 }}-${{ inputs.target }}-${{ github.sha }}
-        restore-keys: |
-          zig-v4-${{ runner.os }}-${{ steps.pin.outputs.sha256 }}-${{ inputs.target }}-

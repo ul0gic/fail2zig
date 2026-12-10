@@ -692,15 +692,3 @@ fn scanForHost(line: []const u8, cursor: usize, scan: bool) ?usize {
     }
     return null;
 }
-
-pub const Error = error{NoMatch};
-
-pub const Parser = struct {
-    allocator: std.mem.Allocator,
-    match_fn: MatchFn,
-
-    pub fn init(allocator: std.mem.Allocator) Parser {
-        const default_match = comptime compile("<*><IP>");
-        return .{ .allocator = allocator, .match_fn = default_match };
-    }
-};

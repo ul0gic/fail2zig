@@ -1,6 +1,6 @@
 ---
 title: 'Log watching and continuity'
-description: 'File identity, durable checkpoints, journal origins and the confirmed-ban recidive source.'
+description: 'File identity, durable checkpoints, and journal origins.'
 sidebar_position: 3
 category: Architecture
 audience: engineer
@@ -95,21 +95,6 @@ read, retried after 1, 2, 4, 8 and 16 seconds and then every 30 seconds; after 1
 failed retries the source pauses with its cause and other jails keep enforcing. Native journal progress is durable. This
 differs from importing fail2ban state: fail2ban has no saved journal cursor to
 transfer, so that migration requires a disclosed reset/replay boundary.
-
-## Internal recidive
-
-```toml
-[jails.recidive]
-filter = "recidive"
-source = "internal"
-maxretry = 2
-findtime = "1d"
-bantime = "1w"
-```
-
-Recidive consumes confirmed bans from other jails through the internal source.
-It needs no log file, journal selector or custom rule file. A policy decision or
-log-only would-ban is not confirmation of installed protection.
 
 ## Source selection and health
 

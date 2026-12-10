@@ -12,9 +12,14 @@ Proof.run "CTL-003" do
     unless backend == "nftables"
       tools = scratch_dir "reader-#{backend}"
       fault = "#{tools}/fail"
+      helper_state = scratch_dir "reader-state-#{backend}", mode: 0o700, owner: "fail2zig"
+      one_shot = "#{helper_state}/exit-once"
       observed = "#{tools}/attempted"
+      exit_observed = "#{helper_state}/exit-attempted"
       File.write observed, ""
+      File.write exit_observed, ""
       chown "fail2zig", observed
+      chown "fail2zig", exit_observed
       bin = backend == "ipset" ? "/usr/sbin/ipset" : "/usr/sbin/iptables"
       real = "#{tools}/#{File.basename(File.realpath(bin))}"
       wrapper = "#{tools}/read"
@@ -22,6 +27,11 @@ Proof.run "CTL-003" do
       condition = backend == "ipset" ? 'ARGV.first == "save"' : 'File.basename($0) == "iptables" && ARGV.include?("-S")'
       File.write wrapper, <<~RUBY
         #!/usr/bin/ruby
+        if File.exist?(#{one_shot.inspect}) && #{condition}
+          File.unlink(#{one_shot.inspect})
+          File.write(#{exit_observed.inspect}, "exited\n", mode: "a")
+          exit 1
+        end
         if File.exist?(#{fault.inspect}) && #{condition}
           File.write(#{observed.inspect}, "started\n", mode: "a")
           sleep 30
@@ -75,6 +85,30 @@ Proof.run "CTL-003" do
        "stalled helper witnessed; stale count=#{stale.fetch('active_bans')}; fresh readback recovered"]
     ensure
       File.unlink fault if File.exist?(fault)
+    end
+
+    holds "accepted: #{backend} retries a helper that exits nonzero once" do
+      before = firewall_status(daemon).fetch("confirmed_at_us")
+      File.write one_shot, ""
+      wait_until(15, "the one-shot nonzero helper exit") { File.size(exit_observed).positive? }
+      stale = nil
+      wait_until(15, "stale readback after the one-shot exit") do
+        row = firewall_status(daemon)
+        stale = row if row.fetch("knowledge") == "stale"
+      end
+      wait_until(cadence + 12, "fresh readback after the one-shot exit") do
+        row = firewall_status(daemon)
+        row.fetch("knowledge") == "fresh" && row.fetch("confirmed_at_us") > before
+      end
+      row = firewall_status(daemon)
+      no_intervention = !journal(daemon.fetch(:unit)).match?(/intervention/i)
+      [stale.fetch("storage") == "healthy" && row.fetch("storage") == "healthy" && no_intervention &&
+         firewall_peers(daemon) == [peer] &&
+         firewall_owners_match?(daemon, [peer]),
+       "one nonzero helper exit observed; stale storage=#{stale.fetch('storage')}; recovered storage=#{row.fetch('storage')}; " \
+       "intervention journaled=#{!no_intervention}; owner and kernel still agree"]
+    ensure
+      File.unlink one_shot if File.exist?(one_shot)
     end
   end
 end

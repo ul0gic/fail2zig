@@ -9,12 +9,9 @@ const pipeline = @import("engine_probe").core.record_pipeline;
 const records = @import("engine_probe").core.source_record;
 const Request = struct {
     jail: []const u8,
-    shared_name: []const u8,
     occurrence: ?[]const u8 = null,
     checkpoint: []const u8 = "",
-    shared_payload: ?[]const u8 = null,
     jail_revision: u64 = 0,
-    shared_revision: u64 = 0,
     fail: bool = false,
 };
 const Proposal = struct {
@@ -34,7 +31,6 @@ const Proposal = struct {
         return .{
             .checkpoint = self.request.checkpoint,
             .disposition = "original-ignore-observation",
-            .shared_state = .{ .name = self.request.shared_name, .expected_revision = self.request.shared_revision, .payload = self.request.shared_payload },
             .context = self,
             .publish = publish,
             .release = release,
@@ -51,13 +47,13 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(9 * 1024 * 1024 + 1));
     const parsed = try std.json.parseFromSlice(Request, a, bytes, .{});
     const request = parsed.value;
-    var store = try durable.Store.open(a, args[1]);
+    var store = try durable.Store.openExisting(a, args[1]);
     defer store.close();
     var proposal = Proposal{ .request = request };
     var owner = pipeline.Pipeline{ .store = &store, .jail = request.jail, .processor = .{ .context = &proposal, .prepare = Proposal.prepare, .prepare_restore = Proposal.restore } };
     var outcome: []const u8 = "read";
     if (request.occurrence) |occurrence| {
-        if (request.fail) store.fail_at = .after_shared_checkpoint;
+        if (request.fail) store.fail_at = .after_checkpoint;
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(occurrence, &hash, .{});
         try owner.restore(a);
@@ -74,8 +70,7 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     const jail = try store.snapshot(a, request.jail);
-    const shared = try store.sharedSnapshot(a, request.shared_name);
     const cursor = try store.sourceCursor(a, request.jail, "original-source");
     var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
-    try std.json.Stringify.value(.{ .outcome = outcome, .jail = jail, .shared = shared, .cursor = cursor, .published = proposal.published, .ready = owner.ready }, .{}, &stdout_writer.interface);
+    try std.json.Stringify.value(.{ .outcome = outcome, .jail = jail, .cursor = cursor, .published = proposal.published, .ready = owner.ready }, .{}, &stdout_writer.interface);
 }

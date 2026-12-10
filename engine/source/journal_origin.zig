@@ -6,7 +6,6 @@
 const std = @import("std");
 const records = @import("source_record.zig");
 const detection = @import("../detect/detection_record.zig");
-pub const version: u16 = 1;
 pub const Profile = struct {
     machine_id: [32]u8,
     executables: []const []const u8,

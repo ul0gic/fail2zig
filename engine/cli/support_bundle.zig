@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Collects daemon, configuration, state, firewall, memory, log and host diagnostics into one redacted JSON support bundle.
+// Does:  Collects daemon, configuration, state, firewall, standing, memory, log and host diagnostics into one redacted JSON support bundle.
 // Holds: A root run parses nothing as root, every string is redacted before it is written, and the named output appears only whole.
 
 const std = @import("std");
@@ -172,7 +172,7 @@ fn collectInChild(arena: std.mem.Allocator, options: Options, version: []const u
     const io = shared.runtime.io();
     const pipe: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     defer pipe.close(io);
-    writeContent(io, pipe, collected) catch |err| {
+    client.exclusive_file.writeContent(io, pipe, collected) catch |err| {
         stderr.print("support-bundle: {s}\n", .{@errorName(err)}) catch {};
         return .rejected;
     };
@@ -204,7 +204,7 @@ const Collector = struct {
     fd: ?std.posix.fd_t,
     status: ?u32 = null,
 
-    fn writeTo(self: *Collector, writer: *std.Io.Writer) !void {
+    pub fn writeTo(self: *Collector, writer: *std.Io.Writer) !void {
         var buffer: [4096]u8 = undefined;
         const file: std.Io.File = .{ .handle = self.fd.?, .flags = .{ .nonblocking = false } };
         var reader = file.readerStreaming(shared.runtime.io(), &buffer);
@@ -239,7 +239,7 @@ const Collected = struct {
     tree: Value,
     failures: []const []const u8,
 
-    fn writeTo(self: Collected, writer: *std.Io.Writer) !void {
+    pub fn writeTo(self: Collected, writer: *std.Io.Writer) !void {
         try std.json.Stringify.value(self.tree, .{ .whitespace = .indent_2 }, writer);
         try writer.writeByte('\n');
     }
@@ -286,7 +286,8 @@ fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, jour
 
     var daemon: ObjectMap = .empty;
     try daemon.put(arena, "version", try section(&bundle, "daemon.version", request(&bundle, .{ .version = {} })));
-    const status = request(&bundle, .{ .status = {} });
+    var status = request(&bundle, .{ .status = {} });
+    const standing_status = takeStandingStatus(&status);
     try daemon.put(arena, "status", try section(&bundle, "daemon.status", status));
     try daemon.put(arena, "jails", try section(&bundle, "daemon.jails", request(&bundle, .{ .list_jails = {} })));
     const stats = request(&bundle, try queryCommand("stats", null));
@@ -296,7 +297,9 @@ fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, jour
 
     try root.put(arena, "config", try configSection(&bundle, options.config, loaded, effective));
     try root.put(arena, "state", try stateSection(&bundle, loaded));
-    try root.put(arena, "kernel_readback", try readbackSection(&bundle, stats));
+    var standing_sets: ?Value = null;
+    try root.put(arena, "kernel_readback", try readbackSection(&bundle, stats, &standing_sets));
+    try root.put(arena, "standing", try standingSection(&bundle, standing_status, standing_sets));
     try root.put(arena, "memory", try memorySection(&bundle, loaded, status));
     try root.put(arena, "log", try logSection(&bundle, loaded, options.log_lines, journal));
     try root.put(arena, "host", try hostSection(&bundle));
@@ -314,43 +317,16 @@ fn collect(arena: std.mem.Allocator, options: Options, version: []const u8, jour
     return .{ .tree = tree, .failures = bundle.failures.items };
 }
 
-// Does:  Writes the bundle to an owner-only temporary file beside out_path and renames it to out_path; false means stderr says why.
-// Holds: out_path is never replaced and appears only with the whole bundle in it; a failed attempt removes its temporary file.
+// Does:  Writes the bundle to out_path through the client's exclusive writer; false means stderr says why.
 fn writeFile(arena: std.mem.Allocator, out_path: []const u8, content: anytype, stderr: *std.Io.Writer) !bool {
-    const io = shared.runtime.io();
-    const dir = std.Io.Dir.cwd();
-    var nonce: [8]u8 = undefined;
-    io.random(&nonce);
-    const temp_path = try std.fmt.allocPrint(arena, "{s}.{s}.partial", .{ out_path, &std.fmt.bytesToHex(nonce, .lower) });
-    // Why: The bundle carries host and daemon detail, so even the temporary file is created owner-only and exclusively.
-    const file = dir.createFile(io, temp_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| {
-        stderr.print("support-bundle: cannot create {s}: {s}\n", .{ temp_path, @errorName(err) }) catch {};
-        return false;
-    };
-    const written = writeContent(io, file, content);
-    file.close(io);
-    written catch |err| {
-        removeTemp(io, dir, temp_path, stderr);
-        return err;
-    };
-    // Why: renameat2(2) with RENAME_NOREPLACE moves the finished file into place in one step and fails with EEXIST instead of replacing.
-    dir.renamePreserve(temp_path, dir, out_path, io) catch |err| {
-        removeTemp(io, dir, temp_path, stderr);
-        stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(err) }) catch {};
-        return false;
-    };
-    return true;
-}
-
-fn writeContent(io: std.Io, file: std.Io.File, content: anytype) !void {
-    var buffer: [4096]u8 = undefined;
-    var file_writer = file.writerStreaming(io, &buffer);
-    try content.writeTo(&file_writer.interface);
-    try file_writer.interface.flush();
-}
-
-fn removeTemp(io: std.Io, dir: std.Io.Dir, temp_path: []const u8, stderr: *std.Io.Writer) void {
-    dir.deleteFile(io, temp_path) catch |err| stderr.print("support-bundle: cannot remove {s}: {s}\n", .{ temp_path, @errorName(err) }) catch {};
+    const failure = try client.exclusive_file.writeNew(arena, out_path, content) orelse return true;
+    if (failure.cleanup) |err| stderr.print("support-bundle: cannot remove {s}: {s}\n", .{ failure.temp_path, @errorName(err) }) catch {};
+    switch (failure.step) {
+        .create => stderr.print("support-bundle: cannot create {s}: {s}\n", .{ failure.temp_path, @errorName(failure.err) }) catch {},
+        .content => return failure.err,
+        .rename => stderr.print("support-bundle: cannot create {s}: {s}\n", .{ out_path, @errorName(failure.err) }) catch {},
+    }
+    return false;
 }
 
 fn section(bundle: *Bundle, name: []const u8, reply: Reply) !Value {
@@ -495,7 +471,96 @@ fn stateSection(bundle: *Bundle, loaded: ?config_mod.Config) !Value {
     return .{ .object = object };
 }
 
-fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
+const StandingStatus = struct { standing: ?Value, records: ?Value };
+
+// Does:  Moves the standing and records objects out of the status reply, so the standing section holds them and they appear once.
+fn takeStandingStatus(status: *Reply) ?StandingStatus {
+    switch (status.*) {
+        .value => |*value| {
+            if (value.* != .object) return null;
+            return .{
+                .standing = if (value.object.fetchOrderedRemove("standing")) |entry| entry.value else null,
+                .records = if (value.object.fetchOrderedRemove("records")) |entry| entry.value else null,
+            };
+        },
+        .failed => return null,
+    }
+}
+
+// Why: A list's name says what the operator blocks and its SHA-256 names a published list, so a list appears only under its label.
+fn standingSection(bundle: *Bundle, status: ?StandingStatus, standing_sets: ?Value) !Value {
+    const arena = bundle.arena;
+    var object: ObjectMap = .empty;
+    const rows = listRows(bundle);
+    if (status) |moved| {
+        if (moved.standing) |standing| try labelLoad(arena, standing, switch (rows) {
+            .rows => |items| items,
+            .failed => &.{},
+        });
+        try object.put(arena, "standing", moved.standing orelse try bundle.failed("standing.standing", "the daemon's status carries no standing object"));
+        try object.put(arena, "records", moved.records orelse try bundle.failed("standing.records", "the daemon's status carries no records object"));
+    } else {
+        try object.put(arena, "standing", try bundle.failed("standing.standing", "daemon status unavailable"));
+        try object.put(arena, "records", try bundle.failed("standing.records", "daemon status unavailable"));
+    }
+    try object.put(arena, "standing_sets", standing_sets orelse try bundle.failed("standing.standing_sets", "the firewall reply carries no standing sets"));
+    try object.put(arena, "lists", switch (rows) {
+        .rows => |items| try labelledLists(arena, items),
+        .failed => |message| try bundle.failed("standing.lists", message),
+    });
+    return .{ .object = object };
+}
+
+const ListRow = struct { name: []const u8, object: ObjectMap };
+
+// Does:  The rows of the blocklists reply in the daemon's order with their names, or why they could not be read.
+fn listRows(bundle: *Bundle) union(enum) { rows: []const ListRow, failed: []const u8 } {
+    const command = queryCommand("blocklists", null) catch return .{ .failed = "could not encode the blocklists request" };
+    const reply = switch (request(bundle, command)) {
+        .value => |value| value,
+        .failed => |message| return .{ .failed = message },
+    };
+    const malformed = "malformed blocklists response from daemon";
+    if (reply != .object) return .{ .failed = malformed };
+    const items = switch (reply.object.get("items") orelse return .{ .failed = malformed }) {
+        .array => |array| array.items,
+        else => return .{ .failed = malformed },
+    };
+    const rows = bundle.arena.alloc(ListRow, items.len) catch return .{ .failed = "out of memory" };
+    for (items, rows) |item, *row| {
+        if (item != .object) return .{ .failed = malformed };
+        const name = item.object.get("name") orelse return .{ .failed = malformed };
+        if (name != .string) return .{ .failed = malformed };
+        row.* = .{ .name = name.string, .object = item.object };
+    }
+    return .{ .rows = rows };
+}
+
+// Holds: Each list is keyed list-1, list-2 in reply order and keeps only its state, entries and loaded_us: no name and no SHA-256.
+fn labelledLists(arena: std.mem.Allocator, rows: []const ListRow) !Value {
+    var lists: ObjectMap = .empty;
+    for (rows, 1..) |row, number| {
+        var kept: ObjectMap = .empty;
+        for ([_][]const u8{ "state", "entries", "loaded_us" }) |key| if (row.object.get(key)) |value| try kept.put(arena, key, value);
+        try lists.put(arena, try std.fmt.allocPrint(arena, "list-{d}", .{number}), .{ .object = kept });
+    }
+    return .{ .object = lists };
+}
+
+// Does:  Replaces the list name in status's running load with that list's label, and drops it when no listed row matches.
+fn labelLoad(arena: std.mem.Allocator, standing: Value, rows: []const ListRow) !void {
+    if (standing != .object) return;
+    const load = standing.object.getPtr("load") orelse return;
+    if (load.* != .object) return;
+    const name = load.object.get("name") orelse return;
+    for (rows, 1..) |row, number| if (name == .string and std.mem.eql(u8, row.name, name.string)) {
+        try load.object.put(arena, "name", .{ .string = try std.fmt.allocPrint(arena, "list-{d}", .{number}) });
+        return;
+    };
+    _ = load.object.orderedRemove("name");
+}
+
+fn readbackSection(bundle: *Bundle, stats: Reply, standing_sets: *?Value) !Value {
     const arena = bundle.arena;
     var object: ObjectMap = .empty;
     try object.put(arena, "stats", try section(bundle, "kernel_readback.stats", stats));
@@ -529,6 +594,7 @@ fn readbackSection(bundle: *Bundle, stats: Reply) !Value {
             observation = page;
             _ = observation.object.orderedRemove("items");
             _ = observation.object.orderedRemove("next_cursor");
+            if (observation.object.fetchOrderedRemove("standing_sets")) |entry| standing_sets.* = entry.value;
         }
         if (cursor == null) {
             try object.put(arena, "observation", observation);

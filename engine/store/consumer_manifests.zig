@@ -5,9 +5,8 @@
 
 const std = @import("std");
 const consumers = @import("../detect/consumer.zig");
-const effects = @import("../effect/effect.zig");
+const retry = @import("../detect/retry.zig");
 const store = @import("store.zig");
-const canonical_scope = @import("../firewall/scope.zig");
 const Error = @import("store.zig").Error;
 const Stmt = @import("store.zig").Stmt;
 const Limits = store.Limits;
@@ -300,7 +299,7 @@ pub fn Methods(comptime Store: type) type {
             }
             try self.commitTransaction();
         }
-        pub fn checkManifestBatch(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, allow_first_use: bool, allow_history: bool) Error!void {
+        pub fn checkManifestBatch(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, allow_first_use: bool) Error!void {
             const status = try self.checkManifest(manifest);
             if (!allow_first_use and status == .first_use) return error.MissingRequiredConsumer;
             for (manifest.required) |requirement| {
@@ -326,7 +325,7 @@ pub fn Methods(comptime Store: type) type {
                     if (consumers.Key.eql(requirement.key, dependency.key)) break;
                 } else try checkSharedDnsDependency(self, manifest, batch, dependency);
             }
-            try self.checkConsumerBatch(batch, allow_history);
+            try self.checkConsumerBatch(batch);
         }
         fn dnsAuthority(key: consumers.Key) bool {
             return key.kind == .dns and std.mem.eql(u8, key.jail, "@shared") and std.mem.eql(u8, key.source, "@resolver") and std.mem.eql(u8, key.rule, "authority");
@@ -380,7 +379,7 @@ pub fn Methods(comptime Store: type) type {
             _ = try manifest.digest();
             try self.requireManifestSchema();
             if (initialize) try self.admitManifestTx(manifest);
-            try self.checkManifestBatch(manifest, batch, initialize, false);
+            try self.checkManifestBatch(manifest, batch, initialize);
             try self.writeConsumerBatch(batch);
             try self.readyManifest(manifest);
             try self.fault(.before_consumer_input_commit);
@@ -435,11 +434,11 @@ pub fn Methods(comptime Store: type) type {
             if (current != expected) return error.StaleConsumerCheckpoint;
             if (deadline) |required| if (required.value != expiry) return error.StaleConsumerCheckpoint;
         }
-        pub fn checkConsumerBatch(self: *Store, batch: consumers.Batch, allow_history: bool) Error!void {
+        pub fn checkConsumerBatch(self: *Store, batch: consumers.Batch) Error!void {
             for (batch.dependencies) |dependency|
                 try checkConsumerRevision(self, dependency.key, dependency.expected_revision, .{ .value = dependency.valid_until_us });
             for (batch.deltas) |delta| {
-                if (delta.key.kind == .history and !allow_history) return error.InvalidHistoryTransition;
+                if (delta.key.kind == .history) return error.InvalidHistoryTransition;
                 if (dnsAuthority(delta.key) and (delta.expected_revision != 0 or delta.format_version != 1 or delta.valid_until_us != null or !std.mem.eql(
                     u8,
                     delta.payload,
@@ -481,7 +480,6 @@ pub fn Methods(comptime Store: type) type {
 
         // Why: A rekey rewrites a jail's records in single statements, which can exceed the default 1,000-callback progress budget.
         const rekey_work_callbacks: u32 = 100_000;
-        pub const OwnerHeld = struct { key: [32]u8, revision: u64, scope: [canonical_scope.encoded_bytes]u8, absent: bool };
 
         fn cursorBindingFragment(buffer: []u8, binding: [32]u8) Error![]const u8 {
             var stream: std.Io.Writer = .fixed(buffer);
@@ -495,9 +493,10 @@ pub fn Methods(comptime Store: type) type {
             return stream.buffered();
         }
 
-        pub fn rekeySavedGenerations(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, cursors: CursorRekey) Error!RekeyReport {
+        pub fn rekeySavedGenerations(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, cursors: CursorRekey, replacement: ?retry.Policy) Error!RekeyReport {
             var report = RekeyReport{ .retry_rows = 0, .pending_receipts = 0, .manifests = 0, .cursors = 0 };
-            if (std.mem.eql(u8, &legacy, &planned)) return report;
+            const same_generation = std.mem.eql(u8, &legacy, &planned);
+            if (same_generation and replacement == null) return report;
             if (jail.len == 0 or jail.len > 64 or std.mem.indexOfScalar(u8, jail, 0) != null) return error.InvalidRecord;
             try self.beginAdmissionWrite();
             errdefer self.rollback();
@@ -544,14 +543,27 @@ pub fn Methods(comptime Store: type) type {
                 }
             };
             if (!bound) {
+                if (replacement != null) return error.RetryGenerationMismatch;
                 try self.commitTransaction();
                 return report;
             }
             try self.exec("PRAGMA defer_foreign_keys=ON;");
-            for ([_][:0]const u8{
-                "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-                "UPDATE retry_escalation_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-            }) |sql| report.retry_rows = std.math.add(u32, report.retry_rows, try rekeyRows(self, sql, jail, legacy, planned)) catch return error.StorageLimit;
+            if (replacement) |policy| {
+                const encoded = try policy.encode();
+                var row = try self.statement("UPDATE retry_policies SET generation=?3,policy=?4 WHERE jail=?1 AND generation=?2;");
+                defer row.deinit();
+                try row.text(1, jail);
+                try row.blob(2, &legacy);
+                try row.blob(3, &planned);
+                try row.blob(4, &encoded);
+                try row.done();
+                if (self.api.changes(self.db) != 1) return error.RetryGenerationMismatch;
+                report.retry_rows = 1;
+            } else report.retry_rows = try rekeyRows(self, "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;", jail, legacy, planned);
+            if (same_generation) {
+                try self.commitEffectTransaction(false);
+                return report;
+            }
             try self.rekeyGenerationTablesTx(jail, legacy, planned, &report);
             switch (cursors) {
                 .none => {},
@@ -566,8 +578,7 @@ pub fn Methods(comptime Store: type) type {
                 },
                 .journal => {},
             }
-            const owners_changed = try self.rekeyOwnersTx(jail, legacy, planned, null, error.StaleEffect);
-            try self.commitEffectTransaction(owners_changed);
+            try self.commitEffectTransaction(false);
             return report;
         }
 
@@ -652,99 +663,6 @@ pub fn Methods(comptime Store: type) type {
             try update.blob(3, &planned);
             try update.done();
             return std.math.cast(u32, self.api.changes(self.db)) orelse error.StorageLimit;
-        }
-
-        // Does:  Moves the jail's owners to the planned generation; with now_us null it commits the effect clock only if one moved.
-        pub fn rekeyOwnersTx(self: *Store, jail: []const u8, legacy: [32]u8, planned: [32]u8, now_us: ?i64, stale_failure: error{ StaleEffect, StalePolicyTransition }) Error!bool {
-            var held = std.ArrayListUnmanaged(OwnerHeld).empty;
-            defer held.deinit(self.allocator);
-            {
-                var owners = try self.statement("SELECT o.scope_key,o.revision,n.canonical_scope,o.lease_kind,o.deadline_us,EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.generation=o.generation AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind AND h.deadline_us IS o.deadline_us AND h.decided_us=o.decided_us) FROM effect_owners o JOIN native_effects n USING(scope_key) WHERE o.jail=?1 AND o.generation=?2 ORDER BY o.scope_key;");
-                defer owners.deinit();
-                try owners.text(1, jail);
-                try owners.blob(2, &legacy);
-                while (try owners.row()) {
-                    if (held.items.len == effects.max_effects) return error.EffectCapacity;
-                    const owner_revision = try owners.signed(1);
-                    if (owner_revision <= 0 or owner_revision >= std.math.maxInt(i64) or try owners.signed(5) != 1) return error.InvalidEffect;
-                    const lease = try Store.effectLease(&owners, 3, 4);
-                    try held.append(
-                        self.allocator,
-                        .{
-                            .key = try Store.effectBlob(&owners, 0, 32),
-                            .revision = @intCast(owner_revision),
-                            .scope = try Store.effectBlob(&owners, 2, canonical_scope.encoded_bytes),
-                            .absent = lease == .absent,
-                        },
-                    );
-                }
-            }
-            if (held.items.len == 0 and now_us == null) return false;
-            const clock = effects.Clock{ .prepared_us = 0 };
-            const now = now_us orelse try self.effectClock(clock);
-            const count: i64 = @intCast(held.items.len);
-            var live_count: i64 = 0;
-            for (held.items) |owner| if (!owner.absent) {
-                live_count += 1;
-            };
-            try self.reserveEffectRows(.{ .revisions = count, .intents = live_count, .observations = live_count * store.load_repair.observations_per_intent });
-            if (try self.tableRows(.effect_owner_revisions) + count > effects.max_owner_revisions) return error.EffectCapacity;
-            for (held.items) |owner| try self.rekeyOwnerHeldTx(owner, jail, legacy, planned, now, stale_failure);
-            if (now_us == null) _ = try self.commitEffectClock(clock);
-            return held.items.len != 0;
-        }
-
-        pub fn readRekeyOwnerRowTx(self: *Store, rowid: i64, jail: []const u8, legacy: [32]u8) Error!?OwnerHeld {
-            var row = try self.statement("SELECT o.scope_key,o.revision,n.canonical_scope,o.lease_kind,o.deadline_us,EXISTS(SELECT 1 FROM effect_owner_revisions h WHERE h.scope_key=o.scope_key AND h.jail=o.jail AND h.revision=o.revision AND h.generation=o.generation AND h.decision_id=o.decision_id AND h.lease_kind=o.lease_kind AND h.deadline_us IS o.deadline_us AND h.decided_us=o.decided_us) FROM effect_owners o LEFT JOIN native_effects n USING(scope_key) WHERE o.rowid=?1 AND o.jail=?2 AND o.generation=?3;");
-            defer row.deinit();
-            try row.int(1, rowid);
-            try row.text(2, jail);
-            try row.blob(3, &legacy);
-            if (!try row.row()) return null;
-            const revision = try row.signed(1);
-            if (revision <= 0 or revision >= std.math.maxInt(i64) or try row.signed(5) != 1) return error.InvalidEffect;
-            return .{
-                .key = try Store.effectBlob(&row, 0, 32),
-                .revision = @intCast(revision),
-                .scope = try Store.effectBlob(&row, 2, canonical_scope.encoded_bytes),
-                .absent = try Store.effectLease(&row, 3, 4) == .absent,
-            };
-        }
-        pub fn rekeyOwnerHeldTx(self: *Store, owner: OwnerHeld, jail: []const u8, legacy: [32]u8, planned: [32]u8, now: i64, stale_failure: error{ StaleEffect, StalePolicyTransition }) Error!void {
-            const scope = canonical_scope.Scope.decode(&owner.scope) catch return error.InvalidEffect;
-            if (owner.absent) {
-                const installation = try self.readInstallation() orelse return error.InstallationRequired;
-                const exact = try effects.Scope.exact(scope);
-                if (!std.mem.eql(u8, &owner.key, &try exact.key(installation))) return error.InvalidEffect;
-                var update = try self.statement("UPDATE effect_owners SET generation=?4,revision=?5 WHERE scope_key=?1 AND jail=?2 AND revision=?3 AND generation=?6 AND lease_kind=0 AND deadline_us IS NULL;");
-                defer update.deinit();
-                try update.blob(1, &owner.key);
-                try update.text(2, jail);
-                try update.int(3, @intCast(owner.revision));
-                try update.blob(4, &planned);
-                try update.int(5, @intCast(owner.revision + 1));
-                try update.blob(6, &legacy);
-                try update.done();
-                if (self.api.changes(self.db) != 1) return stale_failure;
-                self.insertedRows(.effect_owner_revisions, 1);
-                try self.advanceEffectSnapshot();
-                return;
-            }
-            const transition_id = effects.hashParts("fail2zig-generation-rekey-v1", &.{ &planned, &owner.key });
-            _ = try self.transitionOwnerReservedTx(
-                .{
-                    .scope = scope,
-                    .jail = jail,
-                    .current_generation = legacy,
-                    .next_generation = planned,
-                    .expected_owner_revision = owner.revision,
-                    .transition_id = transition_id,
-                    .mode = .retain,
-                    .occurred_us = now,
-                },
-                now,
-                false,
-            );
         }
     };
 }

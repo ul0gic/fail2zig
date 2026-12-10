@@ -34,9 +34,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 return try self.store.finishJailRetirement(.{ .intent = intent, .verification = .no_installation }, clock);
             try self.ensureRetirementEffects();
             const manager = self.effects.?;
-            const before = .{ self.store.effect_publication_epoch, manager.staged_count, manager.view_revision, manager.counters.full_readbacks, cursor.after };
+            const before = .{ self.store.effect_publication_epoch, manager.view_revision, manager.counters.full_readbacks, cursor.after };
             const outcome = manager.withdrawJailRetirement(intent, cursor);
-            const after = .{ self.store.effect_publication_epoch, manager.staged_count, manager.view_revision, manager.counters.full_readbacks, cursor.after };
+            const after = .{ self.store.effect_publication_epoch, manager.view_revision, manager.counters.full_readbacks, cursor.after };
             if (self.gate.snapshot().phase != .healthy and !std.meta.eql(before, after)) {
                 self.startup_retirement_progress +|= 1;
                 self.reportStartup(.maintenance, "jail retirement withdrawal", self.startup_retirement_progress, 0);
@@ -56,11 +56,9 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn completeStartupRetirement(self: *Coordinator, intent: durable.Store.JailRetirementIntent) !void {
-            if (self.effects) |manager| manager.beginJailRetirementObservation();
             var cursor: durable.Store.JailRetirementCursor = .{};
             var withdrawal: effect_runtime.JailRetirementWithdrawalCursor = .{};
             var max_rows: u8 = 64;
-            var owners_released: u32 = 0;
             var bans_lifted: u32 = 0;
             var deleted_rows: u64 = 0;
             while (true) {
@@ -82,42 +80,23 @@ pub fn Methods(comptime Coordinator: type) type {
                     continue;
                 }
                 cursor = page.next;
-                owners_released = std.math.add(u32, owners_released, page.owners_released) catch return error.EffectCapacity;
+                if (page.standing_retired != 0) if (self.effects) |manager| {
+                    manager.standing_retire = 0;
+                };
                 bans_lifted = std.math.add(u32, bans_lifted, page.bans_lifted) catch return error.EffectCapacity;
                 deleted_rows +|= page.deleted_rows;
                 self.startup_retirement_progress +|= 1;
                 var label: [96]u8 = undefined;
                 self.reportStartup(
                     .maintenance,
-                    std.fmt.bufPrint(&label, "jail retirement: {d} releases, {d} deleted", .{ owners_released, deleted_rows }) catch "jail retirement",
+                    std.fmt.bufPrint(&label, "jail retirement: {d} bans retired, {d} deleted", .{ bans_lifted, deleted_rows }) catch "jail retirement",
                     self.startup_retirement_progress,
                     0,
                 );
-                if (page.reconcile) |request| {
-                    try self.ensureRetirementEffects();
-                    while (true) {
-                        if (stopRequested(self)) return error.NativeStartupStopped;
-                        const manager = self.effects.?;
-                        const before = .{ self.store.effect_publication_epoch, manager.staged_count, manager.view_revision, manager.counters.full_readbacks };
-                        const outcome = manager.reconcileJailRetirement(request);
-                        const after = .{ self.store.effect_publication_epoch, manager.staged_count, manager.view_revision, manager.counters.full_readbacks };
-                        if (!std.meta.eql(before, after)) {
-                            self.startup_retirement_progress +|= 1;
-                            self.reportStartup(.maintenance, "jail retirement reconciliation", self.startup_retirement_progress, 0);
-                        }
-                        switch (outcome) {
-                            .idle => break,
-                            .progress => {},
-                            .wait => retirementWait(self),
-                            .stop => if (stopRequested(self)) return error.NativeStartupStopped else retirementWait(self),
-                            .fatal => |failure| return failure,
-                        }
-                    }
-                }
             }
             std.log.info(
-                "native: jail={f} retirement completed this start: {d} owner releases, {d} bans lifted, {d} operational rows deleted",
-                .{ shared.types.fmtEscapes(intent.jail.slice()), owners_released, bans_lifted, deleted_rows },
+                "native: jail={f} retirement completed this start: {d} bans retired, {d} operational rows deleted",
+                .{ shared.types.fmtEscapes(intent.jail.slice()), bans_lifted, deleted_rows },
             );
             if (self.findJail(intent.jail.slice())) |jail| if (jail.retiring) {
                 const index = (@intFromPtr(jail) - @intFromPtr(self.jails.ptr)) / @sizeOf(Jail);
@@ -195,6 +174,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (finished == null) return false;
                     logJailRemoved(jail.name, jail.removal_bans_lifted);
                     try removeJail(self, index);
+                    try self.gate.requestRebuild();
                     return true;
                 }
                 const now = self.clock.wallUs();
@@ -207,8 +187,10 @@ pub fn Methods(comptime Coordinator: type) type {
                     return false;
                 }
                 jail.removal_cursor = page.next;
+                if (page.standing_retired != 0) if (self.effects) |manager| {
+                    manager.standing_retire = 0;
+                };
                 jail.removal_bans_lifted = std.math.add(u32, jail.removal_bans_lifted, page.bans_lifted) catch return error.EffectCapacity;
-                jail.removal_owners_released = std.math.add(u32, jail.removal_owners_released, page.owners_released) catch return error.EffectCapacity;
                 return false;
             }
             return false;
@@ -230,10 +212,8 @@ pub fn Methods(comptime Coordinator: type) type {
             std.mem.copyForwards(Jail, self.jails[index..], self.jails[index + 1 ..]);
             self.jails = self.jail_storage[0 .. self.jails.len - 1];
             self.refreshRetirementHook();
-            self.owner_read_epoch = null;
             self.mutex.unlock(shared.runtime.io());
             self.releaseJail(&gone);
-            try self.gate.requestRebuild();
         }
 
         pub fn retirementStep(self: *Coordinator) !void {
@@ -243,14 +223,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.retire_jail = (self.retire_jail + 1) % self.jails.len;
                 if (jail.retiring) continue;
                 const session = jail.session orelse continue;
-                if (session == .internal) continue;
                 const now_us = self.clock.wallUs();
                 const generation = session.generation();
-                const retry_revision = try self.store.retryStateRevision();
                 const effect_revision = try self.store.maintenanceEffectRevision();
                 var pass = jail.retirement;
-                const changed = (if (pass.retry_revision) |mark| mark != retry_revision else false) or
-                    (if (pass.effect_revision) |mark| mark != effect_revision else false) or
+                const changed = (if (pass.effect_revision) |mark| mark != effect_revision else false) or
                     (if (pass.generation) |mark| !std.mem.eql(u8, &mark, &generation) else false);
                 if (pass.parked) {
                     if (!changed and (pass.next_us == null or now_us < pass.next_us.?)) continue;
@@ -280,14 +257,13 @@ pub fn Methods(comptime Coordinator: type) type {
                 }
                 if (batch.last) |last| pass.after = last;
                 if (batch.next_check_us) |next| pass.next_us = if (pass.next_us) |prior| @min(prior, next) else next;
-                pass.retry_revision = batch.retry_revision;
                 pass.effect_revision = batch.effect_revision;
                 pass.generation = generation;
                 var restarted = false;
                 if (batch.exhausted) {
                     if (pass.dirty or (if (pass.next_us) |next| now_us >= next else false)) {
                         // Why: Restarting from the first subject revisits those behind the cursor after outside changes or a due recheck.
-                        pass = .{ .retry_revision = batch.retry_revision, .effect_revision = batch.effect_revision, .generation = generation, .max = pass.max };
+                        pass = .{ .effect_revision = batch.effect_revision, .generation = generation, .max = pass.max };
                         restarted = true;
                     } else {
                         pass.after = null;
@@ -316,7 +292,6 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.plan.deinit(self.allocator);
             destroyZone(self.allocator, jail.zone);
             if (jail.source_status_arena) |*arena| arena.deinit();
-            self.allocator.free(jail.active);
             self.allocator.free(jail.name);
         }
     };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Advances per-source record sequences and reads source maintenance, cursors, jail and shared checkpoints and pending positions.
+// Does:  Advances per-source record sequences and reads source maintenance, cursors, jail checkpoints and pending positions.
 // Holds: A sequence advances by one from the newest retained record's head; checkpoint fields are read only in their written storage class.
 
 const std = @import("std");
@@ -159,35 +159,6 @@ pub fn Methods(comptime Store: type) type {
             const saved_revision = self.api.column_int64(stmt.ptr, 1);
             if (saved_revision <= 0) return error.DatabaseFailure;
             return .{ .payload = allocator.dupe(u8, try stmt.boundedBytes(0, Limits.checkpoint_bytes)) catch return error.OutOfMemory, .revision = @intCast(saved_revision) };
-        }
-        pub fn sharedSnapshot(self: *Store, allocator: std.mem.Allocator, name: []const u8) Error!Snapshot {
-            var stmt = try self.statement("SELECT payload,revision FROM shared_checkpoints WHERE name=?1;");
-            defer stmt.deinit();
-            try stmt.text(1, name);
-            if (!try stmt.row()) return .{ .payload = null, .revision = 0 };
-            try requireClass(&stmt, 0, 4);
-            try requireClass(&stmt, 1, 1);
-            const saved_revision = self.api.column_int64(stmt.ptr, 1);
-            if (saved_revision <= 0) return error.DatabaseFailure;
-            return .{ .payload = allocator.dupe(u8, try stmt.boundedBytes(0, Limits.shared_bytes)) catch return error.OutOfMemory, .revision = @intCast(saved_revision) };
-        }
-        pub fn checkpoint(self: *Store, allocator: std.mem.Allocator, jail: []const u8) Error!?[]u8 {
-            var stmt = try self.statement("SELECT payload FROM checkpoints WHERE jail=?1;");
-            defer stmt.deinit();
-            try stmt.text(1, jail);
-            if (!try stmt.row()) return null;
-            try requireClass(&stmt, 0, 4);
-            return allocator.dupe(u8, try stmt.boundedBytes(0, Limits.checkpoint_bytes)) catch error.OutOfMemory;
-        }
-
-        pub fn visitSources(self: *Store, jail: []const u8, callback: *const fn ([]const u8, []const u8, []const u8, ?*anyopaque) anyerror!void, context: ?*anyopaque) !void {
-            var stmt = try self.statement("SELECT source,COALESCE(path,''),cursor FROM source_cursors WHERE jail=?1 ORDER BY source;");
-            defer stmt.deinit();
-            try stmt.text(1, jail);
-            while (try stmt.row()) {
-                inline for (.{ 3, 3, 4 }, 0..) |class, column| try requireClass(&stmt, column, class);
-                try callback(try stmt.boundedBytes(0, Limits.source_bytes), try stmt.boundedBytes(1, Limits.source_bytes), try stmt.boundedBytes(2, Limits.cursor_bytes), context);
-            }
         }
 
         pub const SourcePosition = struct {

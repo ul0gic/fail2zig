@@ -56,7 +56,6 @@ pub const rc = struct {
 pub const open_flags = struct {
     pub const readonly: c_int = 0x1;
     pub const readwrite: c_int = 0x2;
-    pub const create: c_int = 0x4;
     pub const uri: c_int = 0x40;
     pub const exrescode: c_int = 0x02000000;
 };
@@ -331,12 +330,6 @@ pub const Log = struct {
     path: Optional([]u8),
     firstlinemd5: Optional([]u8),
     lastfilepos: Optional(i64),
-    pub fn deinit(self: *Log, allocator: std.mem.Allocator) void {
-        allocator.free(self.jail);
-        freeOptional(allocator, self.path);
-        freeOptional(allocator, self.firstlinemd5);
-        self.* = undefined;
-    }
 };
 pub const Ban = struct {
     jail: []u8,

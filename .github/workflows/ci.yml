@@ -89,9 +89,6 @@ jobs:
     if: needs.select.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      # Why: Zig keeps its build runner, libc and compiler_rt builds in the global cache, so it lives inside the cached .zig-cache.
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache/global
     strategy:
       fail-fast: false
       matrix:
@@ -102,13 +99,24 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-zig
         id: zig
+      - id: inputs
+        run: |
+          digest=$(git rev-parse HEAD:build.zig HEAD:build.zig.zon HEAD:engine HEAD:client HEAD:shared HEAD:vendor HEAD:.github | sha256sum)
+          printf 'digest=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: candidate
         with:
-          target: ${{ matrix.target }}
+          path: zig-out/bin/fail2zig
+          key: pr-executable-${{ runner.os }}-${{ matrix.target }}-${{ steps.inputs.outputs.digest }}
       - name: Build and check the executable
         env:
           F2Z_ZIG: ${{ steps.zig.outputs.executable }}
           TARGET: ${{ matrix.target }}
-        run: python3 .github/scripts/ci.py build --target "$TARGET" --out zig-out
+          CACHE_HIT: ${{ steps.candidate.outputs.cache-hit }}
+        run: |
+          options=()
+          if [[ "$CACHE_HIT" == true ]]; then options+=(--check-existing); fi
+          python3 .github/scripts/ci.py build --target "$TARGET" --out zig-out "${options[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: fail2zig-${{ matrix.target }}

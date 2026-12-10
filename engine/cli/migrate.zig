@@ -175,7 +175,7 @@ fn runSnapshot(allocator: std.mem.Allocator, parsed: Parsed, stdout: *std.Io.Wri
         stderr.writeAll("error: migrate snapshot requires --staging-dir <dir>\n") catch {};
         return .usage;
     };
-    var captured = snapshot.capture(allocator, source_db, staging_dir, .{}) catch |err| {
+    var captured = snapshot.capture(allocator, source_db, staging_dir) catch |err| {
         stderr.print("migrate snapshot: {s}: {s}\n", .{ source_db, @errorName(err) }) catch {};
         return switch (err) {
             error.OpenFailed, error.AccessDenied, error.NotRegularFile, error.StagingUnavailable, error.PathTooLong, error.OutOfMemory => .usage,
@@ -254,7 +254,7 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
             stderr.writeAll("error: --source-db requires --staging-dir <dir>\n") catch {};
             return .usage;
         };
-        captured = snapshot.capture(allocator, source_db, staging_dir, .{}) catch |err| {
+        captured = snapshot.capture(allocator, source_db, staging_dir) catch |err| {
             stderr.print("migrate plan: snapshot {s}: {s}\n", .{ source_db, @errorName(err) }) catch {};
             return switch (err) {
                 error.OpenFailed, error.AccessDenied, error.NotRegularFile, error.StagingUnavailable, error.PathTooLong, error.OutOfMemory => .usage,
@@ -262,7 +262,8 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
             };
         };
     }
-    var built = plan_mod.plan(allocator, .{ .source_dir = source_dir, .source_db = parsed.source_db, .snapshot = if (captured) |*value| value else null, .continuity = parsed.continuity, .replay_window_s = parsed.replay_window_s, .now_us = shared.clock.microTimestamp(), .host_id = journal.localHostId(), .tool_version = tool_version, .runtime_socket = parsed.runtime_socket }) catch |err| {
+    const now = shared.clock.microTimestamp();
+    var built = plan_mod.plan(allocator, .{ .source_dir = source_dir, .source_db = parsed.source_db, .snapshot = if (captured) |*value| value else null, .continuity = parsed.continuity, .replay_window_s = parsed.replay_window_s, .now_us = now, .host_id = journal.localHostId(), .tool_version = tool_version, .runtime_socket = parsed.runtime_socket }) catch |err| {
         stderr.print("migrate plan: {s}: {s}\n", .{ source_dir, @errorName(err) }) catch {};
         return .usage;
     };
@@ -275,6 +276,16 @@ fn runPlan(allocator: std.mem.Allocator, parsed: Parsed, tool_version: []const u
         .json => plan_mod.renderJson(&built, stdout) catch return .usage,
         .table => plan_mod.renderTable(&built, stdout) catch return .usage,
     }
+    if (captured) |*value| if (built.doc.blockers.len == 0) {
+        // Why: Without --backend the count includes network scopes, the most any backend imports.
+        var staging = import_mod.import(allocator, .{ .snapshot_path = value.destination_path, .document = &built.doc, .backend = parsed.backend orelse .nftables, .now_us = now }) catch |err| {
+            stderr.print("migrate plan: cannot count the permanent bans: {s}\n", .{@errorName(err)}) catch {};
+            return .rejected;
+        };
+        defer staging.deinit();
+        const permanent = cutover.permanentScopes(allocator, &staging) catch return .usage;
+        stderr.print("migrate plan: {d} permanent bans need standing entries at activation, counted before exclusions\n", .{permanent}) catch {};
+    };
     return if (built.doc.blockers.len == 0) .success else .rejected;
 }
 

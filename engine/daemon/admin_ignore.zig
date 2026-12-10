@@ -6,9 +6,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const config = @import("../config/config.zig");
-const detection = @import("../detect/detection_record.zig");
-const effect = @import("../effect/effect.zig");
-const inspection = @import("../firewall/inspection.zig");
+const ban_origin = @import("../effect/ban_origin.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
@@ -31,7 +29,6 @@ pub fn Methods(comptime Coordinator: type) type {
         const max_lifted_bans = Coordinator.max_lifted_bans;
         const max_listed_bans = Coordinator.max_listed_bans;
         const monotonic = Coordinator.monotonic;
-        const wallClockEffect = Coordinator.wallClockEffect;
         const ignore_lift_budget_ms: u64 = 1000;
         const ignore_lift_settle_ms: u64 = 2000;
 
@@ -59,12 +56,6 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn entryLess(_: void, a: shared.types.IgnoreEntry, b: shared.types.IgnoreEntry) bool {
             return a.order(b) == .lt;
         }
-        pub fn subjectEntry(subject: inspection.canonical_scope.Subject) shared.types.IgnoreEntry {
-            return .{ .family = switch (subject.family) {
-                .v4 => .v4,
-                .v6 => .v6,
-            }, .address = subject.address, .prefix = subject.prefix };
-        }
         pub fn banRelation(entry: shared.types.IgnoreEntry, ban: shared.types.IgnoreEntry) ?IgnoreRelation {
             if (entry.family != ban.family) return null;
             if (ban.prefix >= entry.prefix) return if (entry.contains(ban.network())) .inside_entry else null;
@@ -79,32 +70,19 @@ pub fn Methods(comptime Coordinator: type) type {
             const entry = request.ignore_entry.?;
             ignore_state.jail_enabled = jail.admin_enabled;
             ignore_state.jail_paused = jail.admin_paused;
-            const enforces = self.jailEnforces(jail);
-            if (enforces) {
-                self.publishOwners() catch |failure| if (failure != error.StaleEffect) return failure;
-                if (self.owner_publication_pending) return error.EffectReconciliationRequired;
-            } else {
-                try self.publishJail(jail);
-                if (jail.retry_revision == null) return error.RetryEligibilityPending;
-            }
+            // Why: A jail that does not enforce holds no bans, so it has none to relate.
+            if (!self.jailEnforces(jail)) return;
+            self.publishOwners() catch |failure| if (failure != error.StaleEffect) return failure;
+            if (self.owner_publication_pending) return error.EffectReconciliationRequired;
             const now = self.clock.wallUs();
             const range = jail.owner_range;
-            const found = try self.allocator.alloc(RelatedBan, if (enforces) range.len else jail.active.len);
+            const found = try self.allocator.alloc(RelatedBan, range.len);
             defer self.allocator.free(found);
             var count: usize = 0;
             var inside: usize = 0;
-            if (enforces) {
-                for (self.owner_active[range.start..][0..range.len], range.start..) |owner, i| {
-                    if (!owner.lease.live(now)) continue;
-                    const ban = subjectEntry(owner.scope.canonical.subject);
-                    const relation = banRelation(entry, ban) orelse continue;
-                    found[count] = .{ .order = ban, .index = @intCast(i), .relation = relation };
-                    count += 1;
-                    inside += @intFromBool(relation == .inside_entry);
-                }
-            } else for (jail.active[0..jail.active.len], 0..) |decision, i| {
-                if (!decision.lease.live(now)) continue;
-                const ban = subjectEntry(decisionScope(decision.subject).subject);
+            for (self.owner_active[range.start..][0..range.len], range.start..) |owner, i| {
+                if (!owner.lease.live(now)) continue;
+                const ban = owner.scope.canonical.ignoreEntry();
                 const relation = banRelation(entry, ban) orelse continue;
                 found[count] = .{ .order = ban, .index = @intCast(i), .relation = relation };
                 count += 1;
@@ -115,19 +93,14 @@ pub fn Methods(comptime Coordinator: type) type {
             ignore_state.inside_total = inside;
             ignore_state.ban_count = @min(count, if (request.unban) ignore_state.bans.len else max_listed_bans);
             for (found[0..ignore_state.ban_count], ignore_state.bans[0..ignore_state.ban_count]) |item, *slot| {
-                if (enforces) {
-                    const owner = self.owner_active[item.index];
-                    slot.* = .{
-                        .canonical = owner.scope.canonical,
-                        .key = owner.key,
-                        .deadline_us = leaseDeadline(owner.lease),
-                        .confirmed = self.owner_confirmed[item.index] and self.confirmationKnown(monotonic(self)),
-                        .relation = item.relation,
-                    };
-                } else {
-                    const decision = jail.active[item.index];
-                    slot.* = .{ .canonical = decisionScope(decision.subject), .key = @as([32]u8, @splat(0)), .deadline_us = leaseDeadline(decision.lease), .confirmed = false, .relation = item.relation };
-                }
+                const owner = self.owner_active[item.index];
+                slot.* = .{
+                    .canonical = owner.scope.canonical,
+                    .key = owner.key,
+                    .deadline_us = leaseDeadline(owner.lease),
+                    .confirmed = self.owner_confirmed[item.index] and self.confirmationKnown(monotonic(self)),
+                    .relation = item.relation,
+                };
             }
         }
         pub fn leaseDeadline(lease: anytype) ?i64 {
@@ -136,18 +109,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 else => null,
             };
         }
-        pub fn decisionScope(subject: detection.Subject) inspection.CanonicalScope {
-            const address: shared.IpAddress = switch (subject) {
-                .v4 => |v| .{ .ipv4 = std.mem.readInt(u32, &v, .big) },
-                .v6 => |v| .{ .ipv6 = std.mem.readInt(u128, &v, .big) },
-            };
-            return .{ .subject = inspection.canonical_scope.Subject.host(address) };
-        }
         pub fn liftIgnoredBans(self: *Coordinator, request: *AdminRequest, jail: ?*Jail) void {
             const ignore_state = request.ignore.?;
             const name = request.jailName();
             const budget_end = monotonic(self) + ignore_lift_budget_ms;
-            for (ignore_state.bans[0..ignore_state.ban_count], 0..) |*ban, index| {
+            for (ignore_state.bans[0..ignore_state.ban_count]) |*ban| {
                 if (ban.relation == .contains_entry) {
                     ban.lift = .refused;
                     ban.reason = "network ban wider than the entry";
@@ -164,33 +130,20 @@ pub fn Methods(comptime Coordinator: type) type {
                     ban.reason = "not attempted within the command's time limit; run the command again";
                     continue;
                 }
-                const current = self.store.currentOwner(ban.key, name) catch |failure| {
+                // Why: The address is ignored by this jail from now on, so its strikes are left as they are and only the ban ends.
+                const lifted = self.store.unbanAddress(ban.canonical, null, name, self.clock.wallUs()) catch |failure| {
                     ban.lift = .unknown;
                     ban.reason = @errorName(failure);
                     continue;
-                } orelse {
-                    ban.lift = .refused;
-                    ban.reason = "no owner for this scope in the jail";
-                    continue;
                 };
-                if (current.lease == .absent) {
+                if (lifted.retired == 0) {
                     ban.lift = .refused;
-                    ban.reason = "owner already released";
+                    ban.reason = if (lifted.refusal) |refusal| switch (refusal) {
+                        .config_owned => ban_origin.refused_config_text,
+                        .standing_only => "standing: use release",
+                    } else "no active ban for this scope in the jail";
                     continue;
                 }
-                // Why: The transition id derives from the request id and ban index, so replaying the request reuses the same ids.
-                var counter: [4]u8 = undefined;
-                std.mem.writeInt(u32, &counter, @intCast(index), .little);
-                const transition = effect.hashParts("fail2zig-ignore-unban-v1", &.{ &request.request_id, &counter });
-                const prepared = self.clock.wallUs();
-                _ = self.store.transitionOwner(.{ .scope = ban.canonical, .jail = name, .current_generation = current.generation, .next_generation = current.generation, .expected_owner_revision = current.revision, .transition_id = transition, .mode = .release, .occurred_us = prepared }, .{ .prepared_us = prepared, .context = self, .read = wallClockEffect }) catch |failure| {
-                    ban.reason = @errorName(failure);
-                    ban.lift = switch (failure) {
-                        error.StaleEffect, error.EffectGenerationMismatch, error.EffectReconciliationRequired => .refused,
-                        else => .unknown,
-                    };
-                    continue;
-                };
                 ban.lift = .pending;
                 ignore_state.lifting = true;
                 ignore_state.mutated = true;
@@ -211,11 +164,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     },
                     .pending => pending += 1,
                     .coherent => {
-                        var removed = true;
-                        for (manager.live[0..manager.count]) |live| if (std.mem.eql(u8, &live.scope_key, &ban.key)) {
-                            removed = live.status == .absent or live.status == .expired or !live.desired.live(now);
-                        };
-                        if (removed) ban.lift = .confirmed else pending += 1;
+                        if (!manager.wantedKey(ban.key, now)) ban.lift = .confirmed else pending += 1;
                     },
                 }
             }
@@ -346,6 +295,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (jail) |value| {
                 self.replaceIgnoreList(value, after);
                 installed = true;
+                try self.publishGlobalIgnore(now);
             }
             if (ignore_state.entry_state == .added) {
                 const lifting = if (request.unban) ignore_state.inside_total else 0;
@@ -446,6 +396,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (jail) |value| if (ignoreCell(value) != null) {
                 self.replaceIgnoreList(value, after);
                 installed = true;
+                try self.publishGlobalIgnore(now);
             };
             std.log.info(
                 "native: jail={f} ignore entry removed: {f} (runtime); configuration still covers it: {s}",

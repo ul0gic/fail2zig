@@ -7,9 +7,9 @@ fail2zig reads logs that remote clients write into, decides bans and changes the
 | Field | Detail |
 |---|---|
 | Product | fail2zig: the daemon, the administrative client, the migration and repair tools, the installer and the release process. |
-| Assessed | 2026-12-03, by the project's maintainers, by reading the source and running the proofs named with each control. |
+| Evidence | The 2026-12-03 assessment covered the earlier release. This update describes the schema 30 implementation for 0.5.0. The control register distinguishes dated proof from pending qualification. |
 | Method | STRIDE over every trust boundary. Each threat is controlled, accepted as a risk, or outside a stated limit of what fail2zig promises. |
-| Upgrade sources | v0.4.7 and later. |
+| Upgrade source | Schema 29 (0.4.14). Upgrade an older database to and start 0.4.14 first. |
 | Platform | Debian 13 x86_64 is the only platform with live qualification ([GUAR-044](guarantees.md#guar-044)). |
 
 This is the maintainers' own assessment. It is not a third-party audit, and it claims no certification. Where this page and the code disagree, the code is right and the page has a bug; please report it.
@@ -23,12 +23,12 @@ The model is one chain. fail2zig makes a promise (a guarantee). The promise can 
 | Page | Holds |
 |---|---|
 | Threat model (this page) | Scope, assets, adversaries, trust boundaries and a summary of the rest. |
-| [Guarantees](guarantees.md) | 63 guarantees, 16 non-guarantees and 19 assumptions about the deployment. |
-| [Threats](threats.md) | 174 threats, by trust boundary and STRIDE category, each with its treatment. |
-| [Controls](control-register.md) | 120 controls: what each does, what you see when it acts, its proof and its limits. |
-| [Accepted risks](risks.md) | 20 accepted risks, the declined controls a reader would look for, and open limits. |
+| [Guarantees](guarantees.md) | 63 guarantees, 15 non-guarantees and 19 assumptions about the deployment. |
+| [Threats](threats.md) | 209 threats, by trust boundary and STRIDE category, each with its treatment. |
+| [Controls](control-register.md) | 128 controls: what each does, what you see when it acts, its proof and its limits. |
+| [Accepted risks](risks.md) | 33 accepted risks, the declined controls a reader would look for, and open limits. |
 
-The pages are split because the registers are long: one page holding 174 threats and 120 controls would bury the scope and boundaries a reader needs first.
+The pages are split because the registers are long: one page holding 209 threats and 128 controls would bury the scope and boundaries a reader needs first.
 
 Every entry has an id that an issue or a report can cite. An id is never reused or renumbered.
 
@@ -86,6 +86,7 @@ Confidentiality, integrity and availability have specific meanings here:
 | <span id="adv-010"></span>ADV-010 | The operator making a mistake | Root or the daemon uid; a typo in the configuration, a ban of their own address, a metrics listener bound to every interface, a state file copied from another host. | Nothing hostile; the harm is self-lockout, a silently different policy or lost state. | Yes |
 | <span id="adv-011"></span>ADV-011 | An attacker who already controls root or the kernel | Full control of the host. | Anything. | No ([GUAR-034](guarantees.md#guar-034)) |
 | <span id="adv-012"></span>ADV-012 | An attacker who has compromised a watched service itself | Code execution inside sshd, the web server or another watched service, with that service's identity and its log files. | To use the service's own privileges; fail2zig is incidental. | No ([GUAR-035](guarantees.md#guar-035)) |
+| <span id="adv-013"></span>ADV-013 | The author or publisher of a block list an operator loads, or anyone who can alter that list before it is loaded | No host access. Supplies the list content an administrator chooses to load. | To have a chosen address or range banned for good, to cut the operator or a required peer off, or to break or exhaust the loader. | Yes |
 
 ## Trust boundaries
 
@@ -112,11 +113,13 @@ flowchart LR
     daemon -->|"BND-014"| bundle["Support bundle and its reader"]
     fail2ban["fail2ban configuration and database"] -->|"BND-011"| migrate["Migration tools"]
     migrate --> state
+    list["Blocklist file"] -->|"BND-015"| client
+    client -->|"BND-002 load chunks"| daemon
     release["Release channel"] -->|"BND-012"| installer["Installer, as root"]
     installer -.->|"installs"| daemon
 ```
 
-The table lists the boundaries most exposed first, by how easily the far side is reached and how bad the worst outcome is.
+The table lists the established boundaries by exposure and adds the blocklist file boundary at the end.
 
 | Id | Crossing | On the untrusted side | What crosses | Worst credible outcome |
 |---|---|---|---|---|
@@ -134,29 +137,31 @@ The table lists the boundaries most exposed first, by how easily the far side is
 | <span id="bnd-013"></span>BND-013 | The service manager and host environment | systemd and root; in practice the operator's own deviation ([ADV-010](#adv-010)), and the daemon account for signals to its own process ([ADV-009](#adv-009)). | The effective uid and capabilities, `NOTIFY_SOCKET` and `PATH`, signals with their sender uid, the wall and monotonic clocks, `/etc/machine-id`, the network namespace and the file-descriptor limit. | The daemon runs without its confinement, two daemons enforce at once, or bans are timed by a wrong clock. |
 | <span id="bnd-010"></span>BND-010 | The client and the operator's terminal | The daemon's replies, which carry text from log lines an attacker wrote ([ADV-001](#adv-001)); whoever sets the client's environment or can place a socket at the path it connects to ([ADV-002](#adv-002)). | Reply frames of at most 1 MiB with JSON payloads (jail names, matched lines, reasons, addresses); the `SSH_CONNECTION` variable and the socket path. | The terminal shows the operator something false, or the lockout guard misses the operator's address. |
 | <span id="bnd-014"></span>BND-014 | The support bundle | The reader the operator sends the bundle to; a local user who could influence which host tool the collector runs ([ADV-002](#adv-002)); remote clients whose text is in the logs ([ADV-001](#adv-001)). | Status and configuration, filesystem statistics, aggregate firewall information, host-command output and selected daemon log text, written to a JSON file or standard output. | Banned and ignored addresses, host paths or log text reach a recipient who should not have them. |
+| <span id="bnd-015"></span>BND-015 | Blocklist files | A list publisher, anyone able to change the supplied list ([ADV-013](#adv-013)), and local writers with access to the file or its directory ([ADV-006](#adv-006)). | A regular file of addresses and CIDRs, read in the client. The daemon receives bounded chunks of canonical entries from an administrator. | A list blocks the operator or a required peer, or exhausts the available standing capacity. |
 
-Four inputs cross no boundary of their own. The recidive jail reads the daemon's own ban history from the state file. The host's own addresses come from the kernel, which the model trusts. The `rule-test` tool and the command-line arguments of the daemon and client act with the authority of whoever runs them.
+The host’s own addresses come from the kernel, which the model trusts. The rule-test tool and command-line arguments act with the authority of whoever runs them.
 
 ## Threats and controls
 
-STRIDE was applied to every boundary: spoofing, tampering, repudiation, information disclosure, denial of service and elevation of privilege. That gave 174 threats. 144 are met by a control, 20 are accepted as risks, and 10 fall outside a stated limit of what fail2zig promises. None is left without a treatment.
+STRIDE was applied to every boundary: spoofing, tampering, repudiation, information disclosure, denial of service and elevation of privilege. That gave 209 threats. 164 are met by a control, 33 are accepted as risks, and 11 fall outside a stated limit of what fail2zig promises. 1 await qualification.
 
-| Boundary | Crossing | Threats | Controlled | Accepted | Outside the promise | Detail |
-|---|---|---|---|---|---|---|
-| BND-001 | Log records written by remote clients | 14 | 12 | 0 | 2 | [Threats](threats.md#bnd-001-log-records-written-by-remote-clients) |
-| BND-002 | The admin socket | 15 | 14 | 1 | 0 | [Threats](threats.md#bnd-002-the-admin-socket) |
-| BND-006 | Kernel firewall state shared with other tools | 18 | 13 | 3 | 2 | [Threats](threats.md#bnd-006-kernel-firewall-state-shared-with-other-tools) |
-| BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 | [Threats](threats.md#bnd-012-the-release-channel-and-the-installer) |
-| BND-004 | The configuration and the files it names | 14 | 14 | 0 | 0 | [Threats](threats.md#bnd-004-the-configuration-and-the-files-it-names) |
-| BND-005 | The state file read back from disk | 24 | 17 | 5 | 2 | [Threats](threats.md#bnd-005-the-state-file-read-back-from-disk) |
-| BND-007 | The journal | 5 | 5 | 0 | 0 | [Threats](threats.md#bnd-007-the-journal) |
-| BND-008 | Watched log paths | 9 | 7 | 2 | 0 | [Threats](threats.md#bnd-008-watched-log-paths) |
-| BND-003 | The HTTP monitoring listener | 7 | 6 | 0 | 1 | [Threats](threats.md#bnd-003-the-http-monitoring-listener) |
-| BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 | [Threats](threats.md#bnd-011-a-fail2ban-installation-read-by-the-migration-tools) |
-| BND-009 | DNS answers | 7 | 4 | 2 | 1 | [Threats](threats.md#bnd-009-dns-answers) |
-| BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 | [Threats](threats.md#bnd-013-the-service-manager-and-host-environment) |
-| BND-010 | The client and the operator's terminal | 9 | 8 | 0 | 1 | [Threats](threats.md#bnd-010-the-client-and-the-operators-terminal) |
-| BND-014 | The support bundle | 9 | 8 | 1 | 0 | [Threats](threats.md#bnd-014-the-support-bundle) |
+| Boundary | Crossing | Threats | Controlled | Accepted | Outside the promise | Pending | Detail |
+|---|---|---|---|---|---|---|---|
+| BND-001 | Log records written by remote clients | 18 | 14 | 2 | 2 | 0 | [Threats](threats.md#bnd-001-log-records-written-by-remote-clients) |
+| BND-002 | The admin socket | 19 | 16 | 3 | 0 | 0 | [Threats](threats.md#bnd-002-the-admin-socket) |
+| BND-006 | Kernel firewall state shared with other tools | 26 | 16 | 7 | 2 | 1 | [Threats](threats.md#bnd-006-kernel-firewall-state-shared-with-other-tools) |
+| BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 | 0 | [Threats](threats.md#bnd-012-the-release-channel-and-the-installer) |
+| BND-004 | The configuration and the files it names | 17 | 15 | 2 | 0 | 0 | [Threats](threats.md#bnd-004-the-configuration-and-the-files-it-names) |
+| BND-005 | The state file read back from disk | 32 | 22 | 7 | 3 | 0 | [Threats](threats.md#bnd-005-the-state-file-read-back-from-disk) |
+| BND-007 | The journal | 5 | 5 | 0 | 0 | 0 | [Threats](threats.md#bnd-007-the-journal) |
+| BND-008 | Watched log paths | 9 | 7 | 2 | 0 | 0 | [Threats](threats.md#bnd-008-watched-log-paths) |
+| BND-003 | The HTTP monitoring listener | 7 | 6 | 0 | 1 | 0 | [Threats](threats.md#bnd-003-the-http-monitoring-listener) |
+| BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 | 0 | [Threats](threats.md#bnd-011-a-fail2ban-installation-read-by-the-migration-tools) |
+| BND-009 | DNS answers | 7 | 4 | 2 | 1 | 0 | [Threats](threats.md#bnd-009-dns-answers) |
+| BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 | 0 | [Threats](threats.md#bnd-013-the-service-manager-and-host-environment) |
+| BND-010 | The client and the operator's terminal | 9 | 8 | 0 | 1 | 0 | [Threats](threats.md#bnd-010-the-client-and-the-operators-terminal) |
+| BND-014 | The support bundle | 10 | 9 | 1 | 0 | 0 | [Threats](threats.md#bnd-014-the-support-bundle) |
+| BND-015 | Blocklist files | 7 | 6 | 1 | 0 | 0 | [Threats](threats.md#bnd-015-blocklist-files) |
 
 [Threats](threats.md) gives every threat with its adversary and treatment, and says why a STRIDE category has no threat at a boundary where that is so. [Controls](control-register.md) gives each control.
 
@@ -168,15 +173,15 @@ A proof shows the cases it runs, on the day it ran. Each control names its scrip
 
 | Evidence | Controls |
 |---|---|
-| A proof script with a dated run | 107 |
-| One recorded showing on an earlier release, with no repeatable script | 11 |
-| Not yet shown | 2 |
+| A proof script with a dated run | 81 |
+| One recorded showing on an earlier release, with no repeatable script | 3 |
+| Not yet shown | 44 |
 
 Where part of a control cannot be observed from outside the product, its entry says which part and why.
 
 ## Accepted risks
 
-20 risks are accepted. Each entry in [Accepted risks](risks.md) says what can happen, why it is accepted, what you can do about it and what would reopen the decision.
+33 risks are accepted. Each entry in [Accepted risks](risks.md) says what can happen, why it is accepted, what you can do about it and what would reopen the decision.
 
 | Id | In short |
 |---|---|
@@ -200,6 +205,19 @@ Where part of a control cannot be observed from outside the product, its entry s
 | [RSK-018](risks.md#rsk-018) | Some expired rules outlive a stopped daemon |
 | [RSK-019](risks.md#rsk-019) | Replaying a full pool of bans takes minutes |
 | [RSK-020](risks.md#rsk-020) | The memory ceiling refuses large jail counts |
+| [RSK-021](risks.md#rsk-021) | An active ban can expire before its pending promotion reaches the standing set. |
+| [RSK-022](risks.md#rsk-022) | Standing assurance applies to the set as a whole. Other firewall tools can change individual members between checks. |
+| [RSK-023](risks.md#rsk-023) | The state file can shed old records under pressure, shortening both history and strike memory. |
+| [RSK-024](risks.md#rsk-024) | A shared or reassigned address can reach a permanent fourth strike. |
+| [RSK-025](risks.md#rsk-025) | A list can block a required peer that is outside the standing exemptions. |
+| [RSK-026](risks.md#rsk-026) | Independent firewall management can change standing exemptions between checks. |
+| [RSK-027](risks.md#rsk-027) | A jail-specific exclusion can leave independently owned standing coverage in place. |
+| [RSK-028](risks.md#rsk-028) | Standing detections can keep blocking after a jail is removed. |
+| [RSK-029](risks.md#rsk-029) | List replacement discards the old edition's members. |
+| [RSK-030](risks.md#rsk-030) | A staged list chunk has no audit record of its own. |
+| [RSK-031](risks.md#rsk-031) | A 0.4.14 installation over 16,384 temporary bans must wait to upgrade. |
+| [RSK-032](risks.md#rsk-032) | Restoring one standing set can leave state and kernel rules out of sync. |
+| [RSK-033](risks.md#rsk-033) | An ipset save during publication can preserve inconsistent standing state. |
 
 ## What the deployment must provide
 

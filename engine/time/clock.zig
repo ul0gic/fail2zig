@@ -21,9 +21,6 @@ pub const SystemClock = struct {
     pub inline fn wallUs(_: *SystemClock) i64 {
         return shared.clock.microTimestamp();
     }
-    pub inline fn wallS(_: *SystemClock) i64 {
-        return shared.clock.timestamp();
-    }
     pub inline fn monotonicNs(self: *SystemClock) u64 {
         // Why: shared.clock.Timer.read writes the timer's previous sample, so concurrent reads would race on it.
         self.mutex.lockUncancelable(shared.runtime.io());
@@ -32,9 +29,6 @@ pub const SystemClock = struct {
     }
     pub inline fn monotonicMs(self: *SystemClock) u64 {
         return self.monotonicNs() / std.time.ns_per_ms;
-    }
-    pub inline fn rate(_: *SystemClock) u32 {
-        return 1;
     }
 };
 
@@ -76,9 +70,6 @@ pub const VirtualClock = struct {
         self.mutex.lockUncancelable(shared.runtime.io());
         defer self.mutex.unlock(shared.runtime.io());
         return self.wallLocked(self.sampleLocked());
-    }
-    pub fn wallS(self: *VirtualClock) i64 {
-        return @divFloor(self.wallUs(), std.time.us_per_s);
     }
     pub fn monotonicNs(self: *VirtualClock) u64 {
         self.mutex.lockUncancelable(shared.runtime.io());

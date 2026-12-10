@@ -16,7 +16,7 @@ Proof.run "CTL-070" do
   FileUtils.cp daemon.fetch(:state), state, preserve: true
   config = daemon.fetch(:config)
   File.write config, File.read(config).sub(/^state_file = .+$/, %Q(state_file = "#{state}"))
-  run = local_installer_dry_run(configs, target)
+  run = local_installer(configs, target)
   checksum = Digest::SHA256.file(state).hexdigest
   holds "accepted: the installer recognizes private offline native state" do
     result = run.call

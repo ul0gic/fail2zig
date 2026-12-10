@@ -13,6 +13,7 @@ const renderDiagnostic = @import("shared.zig").renderDiagnostic;
 const repeatChar = @import("shared.zig").repeatChar;
 const padRightPrint = @import("shared.zig").padRightPrint;
 const formatOptU32Local = @import("shared.zig").formatOptU32Local;
+const formatOptU64 = @import("shared.zig").formatOptU64;
 const colWidth = @import("shared.zig").colWidth;
 const writeCell = @import("shared.zig").writeCell;
 const formatDurationSecs = @import("shared.zig").formatDurationSecs;
@@ -22,6 +23,7 @@ pub const JailEntry = struct {
     enabled: ?bool = null,
     paused: ?bool = null,
     active_bans: ?u32 = null,
+    failures: ?u64 = null,
     maxretry: ?u32 = null,
     findtime: ?u32 = null,
     bantime: ?u32 = null,
@@ -30,7 +32,6 @@ pub const JailEntry = struct {
     enforcing: ?bool = null,
     log_source: ?[]const u8 = null,
     source_healthy: ?bool = null,
-    lines_seen: ?u64 = null,
     cause: ?[]const u8 = null,
     source_exit_code: ?u8 = null,
     source_signal: ?u32 = null,
@@ -94,7 +95,7 @@ fn writeJailsPlain(writer: *std.Io.Writer, jails: []const JailEntry) !void {
         var name_buffer: [diagnostic_max_bytes]u8 = undefined;
         var action_buffer: [diagnostic_max_bytes]u8 = undefined;
         var source_buffer: [diagnostic_max_bytes]u8 = undefined;
-        try writer.print("{s}\t{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{s}\t{s}\t{d}\n", .{
+        try writer.print("{s}\t{s}\t{s}\t{d}\t{d}\t{d}\t{s}\t{s}\t{s}\t{s}\t", .{
             if (j.name) |name| renderDiagnostic(&name_buffer, name) else "-",
             if (j.enabled orelse false) "enabled" else "disabled",
             formatOptU32Local(j.active_bans),
@@ -105,8 +106,9 @@ fn writeJailsPlain(writer: *std.Io.Writer, jails: []const JailEntry) !void {
             if (j.enforcing) |e| (if (e) "true" else "false") else "-",
             if (j.log_source) |source| renderDiagnostic(&source_buffer, source) else "-",
             sourceHealthStr(j.source_healthy),
-            j.lines_seen orelse 0,
         });
+        // Why: The count shares one text buffer with the ban count above, so it is formatted after that one is written.
+        try writer.print("{s}\n", .{formatOptU64(j.failures)});
     }
 }
 
@@ -127,6 +129,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
     const name_col = colWidth("JAIL", longestJailNameLen(jails));
     const state_col = colWidth("STATE", w.state);
     const active_col = colWidth("ACTIVE", w.active);
+    const failures_col = colWidth("FAILURES", longestFailures(jails));
     const max_col = colWidth("MAX RETRY", w.max);
     const find_col = colWidth("FIND TIME", w.find);
     const ban_col = colWidth("BAN TIME", w.ban);
@@ -135,7 +138,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
     const protection_col = colWidth("PROTECTION", w.protection);
     const source_col = colWidth("SOURCE", longestJailText(jails, "log_source"));
     const health_col = @max("HEALTH".len, @min(w.health, diagnostic_max_bytes)) + 1;
-    const full_width = name_col + state_col + active_col + max_col + find_col + ban_col + action_col + mode_col + protection_col + source_col + health_col;
+    const full_width = name_col + state_col + active_col + failures_col + max_col + find_col + ban_col + action_col + mode_col + protection_col + source_col + health_col;
     // Why: Too narrow for every column, the detail view stacks rows so max retry, find time and ban time are still shown.
     if (full_width > columns) return writeJailsStacked(writer, jails, color, columns, true);
 
@@ -143,6 +146,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
     try padRightPrint(writer, "JAIL", name_col);
     try padRightPrint(writer, "STATE", state_col);
     try padRightPrint(writer, "ACTIVE", active_col);
+    try padRightPrint(writer, "FAILURES", failures_col);
     try padRightPrint(writer, "MAX RETRY", max_col);
     try padRightPrint(writer, "FIND TIME", find_col);
     try padRightPrint(writer, "BAN TIME", ban_col);
@@ -154,7 +158,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
     try color.off(writer);
     try writer.writeAll("\n");
 
-    try repeatChar(writer, '-', name_col + state_col + active_col + max_col + find_col + ban_col + action_col + mode_col + protection_col + source_col + health_col);
+    try repeatChar(writer, '-', full_width);
     try writer.writeAll("\n");
 
     for (jails) |j| {
@@ -166,6 +170,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
         try writeCell(writer, stateStr(j), state_col);
         try color.off(writer);
         try writeCell(writer, formatOptU32Local(j.active_bans), active_col);
+        try writeCell(writer, formatOptU64(j.failures), failures_col);
         try writeCell(writer, formatOptU32Local(j.maxretry), max_col);
         try writeCell(writer, formatDurationSecs(j.findtime), find_col);
         try writeCell(writer, formatDurationSecs(j.bantime), ban_col);
@@ -182,7 +187,7 @@ fn writeJailsTable(writer: *std.Io.Writer, jails: []const JailEntry, color: Colo
         try writer.writeAll("\n");
     }
 
-    try writer.print("Total: {d} jails\n", .{jails.len});
+    try writeJailsFooter(writer, jails.len);
 }
 
 fn writeJailsSummary(writer: *std.Io.Writer, jails: []const JailEntry, color: Color, columns: usize) !void {
@@ -193,7 +198,8 @@ fn writeJailsSummary(writer: *std.Io.Writer, jails: []const JailEntry, color: Co
     const mode_col = colWidth("MODE", "log-only".len);
     const protection_col = colWidth("PROTECTION", 11);
     const bans_col = colWidth("BANS", 10);
-    const full_width = name_col + state_col + source_col + health_col + mode_col + protection_col + bans_col;
+    const failures_col = colWidth("FAILURES", longestFailures(jails));
+    const full_width = name_col + state_col + source_col + health_col + mode_col + protection_col + bans_col + failures_col;
     if (full_width > columns) return writeJailsStacked(writer, jails, color, columns, false);
     try color.on(writer, Color.bold);
     try padRightPrint(writer, "JAIL", name_col);
@@ -203,6 +209,7 @@ fn writeJailsSummary(writer: *std.Io.Writer, jails: []const JailEntry, color: Co
     try padRightPrint(writer, "MODE", mode_col);
     try padRightPrint(writer, "PROTECTION", protection_col);
     try padRightPrint(writer, "BANS", bans_col);
+    try padRightPrint(writer, "FAILURES", failures_col);
     try color.off(writer);
     try writer.writeAll("\n");
     try repeatChar(writer, '-', full_width);
@@ -222,9 +229,21 @@ fn writeJailsSummary(writer: *std.Io.Writer, jails: []const JailEntry, color: Co
         try writeCell(writer, modeStr(j), mode_col);
         try writeCell(writer, protectionStr(j), protection_col);
         try writeCell(writer, formatOptU32Local(j.active_bans), bans_col);
+        try writeCell(writer, formatOptU64(j.failures), failures_col);
         try writer.writeAll("\n");
     }
-    try writer.print("Total: {d} jails\n", .{jails.len});
+    try writeJailsFooter(writer, jails.len);
+}
+
+fn longestFailures(jails: []const JailEntry) usize {
+    var widest: usize = 0;
+    for (jails) |jail| widest = @max(widest, formatOptU64(jail.failures).len);
+    return widest;
+}
+
+fn writeJailsFooter(writer: *std.Io.Writer, count: usize) !void {
+    try writer.print("Total: {d} jails\n", .{count});
+    try writer.writeAll("FAILURES counts matched lines since the daemon started.\n");
 }
 
 fn longestJailHealth(jails: []const JailEntry) usize {
@@ -252,6 +271,8 @@ fn writeJailsStacked(writer: *std.Io.Writer, jails: []const JailEntry, color: Co
         try color.off(writer);
         try writer.writeAll("\nACTIVE: ");
         try writeCell(writer, formatOptU32Local(j.active_bans), value_width);
+        try writer.writeAll("\nFAILURES: ");
+        try writeCell(writer, formatOptU64(j.failures), @max(@as(usize, 4), columns -| "FAILURES: ".len));
         try writer.writeAll("\nSOURCE: ");
         try writeCell(writer, if (j.log_source) |source| renderDiagnostic(&source_buffer, source) else "-", value_width);
         try writer.writeAll("\nMODE:   ");
@@ -269,7 +290,7 @@ fn writeJailsStacked(writer: *std.Io.Writer, jails: []const JailEntry, color: Co
             try writeStatusNarrowRow(writer, "BAN TIME: ", formatDurationSecs(j.bantime), columns);
         }
     }
-    try writer.print("Total: {d} jails\n", .{jails.len});
+    try writeJailsFooter(writer, jails.len);
 }
 
 const JailsWidths = struct {

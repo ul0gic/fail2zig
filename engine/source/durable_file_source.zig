@@ -276,8 +276,6 @@ pub const FileSource = struct {
     last_oversized_notice_ms: ?u64 = null,
     framing: Framing = .bytes,
     max_record_bytes: usize = 1024 * 1024,
-    frame_callback: ?records.FrameCallback = null,
-    frame_context: ?*anyopaque = null,
     codec_configuration_hash: ?[32]u8 = null,
     native_encoding: ?native_text.Encoding = null,
     resume_search: ?ResumeSearch = null,
@@ -312,7 +310,6 @@ pub const FileSource = struct {
     pub fn setNativeFraming(self: *FileSource, encoding: native_text.Encoding, configuration_hash: [32]u8, max_bytes: usize) !void {
         if (max_bytes < encoding.width() or max_bytes > native_text.max_record_bytes) return error.InvalidFramingLimit;
         if (self.file != null) return error.SourceAlreadyOpened;
-        if (self.frame_callback != null) return error.FramerAlreadyBound;
         const binding = framingBinding(encoding, configuration_hash, max_bytes);
         const framing: Framing = switch (encoding) {
             .utf8, .ascii, .latin1 => .bytes,
@@ -606,7 +603,6 @@ pub const FileSource = struct {
             if (fingerprint == null or r.device != stat.dev or r.inode != stat.ino or stat.size < 0 or @as(u64, @intCast(stat.size)) < r.offset or !std.mem.eql(u8, &fingerprint.?, &r.prefix_hash))
                 try self.lostOrRestarted(f, r, observed);
         } else {
-            if (self.start == .tail and self.frame_callback != null and stat.size > 0) return error.UnsupportedFramingBoundary;
             self.committed = try newResume(f, 0, self.framing, self.start);
             self.committed.?.codec_configuration_hash = self.codec_configuration_hash;
             if (self.start == .tail and stat.size > 0) {
@@ -633,17 +629,8 @@ pub const FileSource = struct {
         try self.acceptDescriptor(.{ .handle = @intCast(fd), .flags = retained.flags });
     }
 
-    pub fn verifyContinuity(self: *FileSource) !bool {
-        while (true) {
-            return self.verifyContinuityTurn() catch |err| {
-                if (err == error.SourceRepairPending) continue;
-                return err;
-            };
-        }
-    }
-
     pub fn verifyContinuityTurn(self: *FileSource) !bool {
-        if (self.committed) |r| if (r.codec_configuration_hash != null and self.frame_callback == null and self.native_encoding == null)
+        if (self.committed) |r| if (r.codec_configuration_hash != null and self.native_encoding == null)
             return error.FramingProfileMismatch;
         self.continuity_failure = null;
         self.continuity_reported = false;
@@ -720,18 +707,6 @@ pub const FileSource = struct {
             return;
         };
         return error.PendingRecordUnavailable;
-    }
-
-    pub fn replaced(self: *FileSource) !bool {
-        if (self.file == null) return false;
-        const current = openRegularAt(std.Io.Dir.cwd(), self.path) catch |err| {
-            if (err == error.FileNotFound) return true;
-            return err;
-        };
-        defer current.close(shared.runtime.io());
-        const stat = try sys.fstat(current.handle);
-        const r = self.committed.?;
-        return stat.dev != r.device or stat.ino != r.inode;
     }
 
     pub fn markUnlinkedAndDrained(self: *FileSource, now_ms: u64) !bool {
@@ -827,25 +802,13 @@ pub const FileSource = struct {
 
         fn collect(record: records.Record, context: ?*anyopaque) !void {
             const self: *BatchCollector = @ptrCast(@alignCast(context.?));
-            var needed = record.occurrence.len + record.cursor.len + record.message.len;
-            if (record.predecoded) |decoded| needed += decoded.text.len + decoded.codec.len + decoded.disposition.len + (if (decoded.diagnostic) |value| value.len else 0) + decoded.codec_context_json.len + decoded.profile_hash.len + decoded.config_generation.len;
+            const needed = record.occurrence.len + record.cursor.len + record.message.len;
             if (self.bytes + needed > self.budget) return error.BatchFull;
             self.bytes += needed;
             var owned = record;
             owned.occurrence = try self.allocator.dupe(u8, record.occurrence);
             owned.cursor = try self.allocator.dupe(u8, record.cursor);
             owned.message = try self.allocator.dupe(u8, record.message);
-            if (record.predecoded) |decoded| {
-                var copy = decoded;
-                copy.text = try self.allocator.dupe(u8, decoded.text);
-                copy.codec = try self.allocator.dupe(u8, decoded.codec);
-                copy.disposition = try self.allocator.dupe(u8, decoded.disposition);
-                copy.diagnostic = if (decoded.diagnostic) |value| try self.allocator.dupe(u8, value) else null;
-                copy.codec_context_json = try self.allocator.dupe(u8, decoded.codec_context_json);
-                copy.profile_hash = try self.allocator.dupe(u8, decoded.profile_hash);
-                copy.config_generation = try self.allocator.dupe(u8, decoded.config_generation);
-                owned.predecoded = copy;
-            }
             self.items[self.count] = owned;
             if (record.kind == .checkpoint) {
                 self.marks[self.count] = self.source.mark();
@@ -886,7 +849,7 @@ pub const FileSource = struct {
         return data;
     }
     pub fn pollTurn(self: *FileSource, callback: records.AckCallback, userdata: ?*anyopaque, preserve_checkpoint: bool) !bool {
-        if (self.committed) |saved_resume| if (saved_resume.codec_configuration_hash != null and self.frame_callback == null and self.native_encoding == null) return error.FramingProfileMismatch;
+        if (self.committed) |saved_resume| if (saved_resume.codec_configuration_hash != null and self.native_encoding == null) return error.FramingProfileMismatch;
         if (self.pending_loss != null) return error.LossNotRecorded;
         self.continuity_failure = null;
         self.continuity_reported = false;
@@ -947,9 +910,6 @@ pub const FileSource = struct {
         defer line.deinit();
         var offset = r.offset;
         var chunk: [4096]u8 = undefined;
-        var frame_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer frame_arena.deinit();
-        var predecoded: ?records.Predecoded = null;
         var native_payload_len: ?usize = null;
         while (true) {
             const remaining = self.max_record_bytes -| line.items.len;
@@ -962,29 +922,7 @@ pub const FileSource = struct {
                 self.health = .healthy;
                 return false;
             }
-            if (self.frame_callback) |frame| {
-                const eof = count == 0 or offset + count >= (try f.stat(shared.runtime.io())).size;
-                const framed = frame(self.path, line.items, eof, frame_arena.allocator(), self.frame_context) catch |err| {
-                    self.health = switch (err) {
-                        error.RecordTooLarge => .record_too_long,
-                        error.UnsupportedFramingBoundary, error.InvalidFramingResult => .malformed_record,
-                        else => .child_failed,
-                    };
-                    return err;
-                };
-                if (framed) |result| {
-                    if (result.consumed == 0 or result.consumed > line.items.len) return error.InvalidFramingResult;
-                    line.shrinkRetainingCapacity(result.consumed);
-                    offset = r.offset + result.consumed;
-                    predecoded = result.decoded;
-                    break;
-                }
-                if (eof and line.items.len < self.max_record_bytes) {
-                    self.in_operation = true;
-                    self.health = .healthy;
-                    return false;
-                }
-            } else if (self.native_encoding) |encoding| {
+            if (self.native_encoding) |encoding| {
                 const framed = native_text.frame(encoding, line.items, r.offset) catch |err| {
                     self.health = .malformed_record;
                     return err;
@@ -1001,10 +939,6 @@ pub const FileSource = struct {
                 break;
             }
             if (line.items.len >= self.max_record_bytes) {
-                if (self.frame_callback != null) {
-                    self.health = .record_too_long;
-                    return error.RecordTooLong;
-                }
                 self.oversized = .{ .observed = .from(stat) };
                 const partial_unit: usize = @intCast((r.offset + line.items.len) % self.framing.width());
                 self.oversized.?.consume(line.items[0..line.items.len -| partial_unit]);
@@ -1018,14 +952,12 @@ pub const FileSource = struct {
                 return false;
             }
             offset += count;
-            _ = frame_arena.reset(.retain_capacity);
         }
 
         var hash: [32]u8 = undefined;
         Sha256.hash(line.items, &hash, .{});
-        if (predecoded) |decoded| if (!std.mem.eql(u8, &decoded.raw_hash, &hash)) return error.InvalidFramingResult;
-        const message = if (native_payload_len) |length| line.items[0..length] else if (predecoded != null) line.items else stripTerminator(self.framing, line.items);
-        return self.acknowledgeLine(f, r, .{ .end = offset, .prefix = line.items, .hash = hash, .message = message, .predecoded = predecoded }, callback, userdata);
+        const message = if (native_payload_len) |length| line.items[0..length] else stripTerminator(self.framing, line.items);
+        return self.acknowledgeLine(f, r, .{ .end = offset, .prefix = line.items, .hash = hash, .message = message }, callback, userdata);
     }
 
     fn rebaseInitialTail(self: *FileSource, file: std.Io.File, stat: std.Io.File.Stat) !bool {
@@ -1115,7 +1047,6 @@ pub const FileSource = struct {
         prefix: []const u8,
         hash: [32]u8,
         message: []const u8,
-        predecoded: ?records.Predecoded = null,
         oversized_bytes: ?u64 = null,
     };
 
@@ -1164,7 +1095,6 @@ pub const FileSource = struct {
             .cursor = cursor,
             .message = line.message,
             .raw_hash = line.hash,
-            .predecoded = line.predecoded,
             .byte_start = r.offset,
             .byte_end = offset,
             .oversized_bytes = line.oversized_bytes,

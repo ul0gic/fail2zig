@@ -17,6 +17,8 @@ sudo FAIL2ZIG_PROOF_HOST=1 ruby tests/proofs/run.rb --check CTL-082  # one proof
 
 `FAIL2ZIG_BIN` selects another executable; the default is `/usr/local/bin/fail2zig`.
 
+CTL-124 and CTL-131 need the `-Ddiag` build of the same candidate. CTL-124 stops the daemon between the steps of a move. CTL-131 pauses it after restoring the expected host entries and before recording their confirmation. Set `FAIL2ZIG_DIAG_BIN` to its absolute path. The `fail2zig` service account must be able to execute it.
+
 CTL-009, CTL-022 and CTL-025 also use `f2z-load-fixture` built from the candidate tree. Set `FAIL2ZIG_LOAD_FIXTURE` to the helper's absolute path on the proof host, or place it at `/usr/local/bin/f2z-load-fixture`. The `fail2zig` service account must be able to execute it. The CTL-022 capacity case needs two GiB free under `/var/tmp`. [Build the fixture generator](../tools/load_fixture/README.md).
 
 The CTL-009 legacy custom-jail case uses the fail2zig 0.4.8 release to create its original binding. Set `FAIL2ZIG_LEGACY_CUSTOM_BIN` to that executable's absolute path, or place it at `/usr/local/bin/fail2zig-0.4.8`.

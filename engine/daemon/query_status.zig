@@ -16,14 +16,24 @@ const metrics_mod = @import("../diag/metrics.zig");
 const http = @import("../net/http.zig");
 const health = @import("../platform/storage_health.zig");
 const daemon = @import("daemon.zig");
+const ban_limits = @import("../ban/limits.zig");
+const effect = @import("../effect/effect.zig");
+const standing_check = @import("../runtime/standing_check.zig");
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
 const query_mod = @import("query.zig");
+const query_lists = @import("query_lists.zig");
 const CaptureMemory = query_mod.CaptureMemory;
 const legacy_allowance = query_mod.legacy_allowance;
 const LossJson = query_mod.LossJson;
 const SourceJson = query_mod.SourceJson;
 const status_capture_bytes = query_mod.status_capture_bytes;
+
+// Does:  Why standing is unavailable, as status names it: ipset_missing on the iptables backend without ipset, else null.
+pub fn standingUnavailableCause(standing: bool, backend: ?effect.Backend) ?[]const u8 {
+    // Why: Standing is unavailable with a cause only on the iptables backend, where it needs the ipset tool.
+    return if (!standing and backend == .iptables) "ipset_missing" else null;
+}
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
@@ -167,7 +177,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 .none => if (self.published_effects.?.cause == null) "ReadbackPending" else null,
                 .fresh => null,
             } else null;
-            const none_cause: []const u8 = if (paused_sources != 0 and unpaused_unhealthy == 0) "SourcePaused" else blocked_source orelse source_cause orelse "none";
+            const standing_cause: ?[]const u8 = if (self.published_standing) |standing| if (standing.not_confirmed) "StandingNotConfirmed" else null else null;
+            const none_cause: []const u8 = standing_cause orelse if (paused_sources != 0 and unpaused_unhealthy == 0) "SourcePaused" else blocked_source orelse source_cause orelse "none";
             const cause: []const u8 = if (gate.phase == .intervention and gate.last_failure != null) @errorName(gate.last_failure.?.cause) else if (observation.clock_uncertain) "ClockUncertain" else if (observation.stalled) "WorkerStalled" else if (withdrawn) "FirewallWithdrawn" else if (known != null and known.? == .none and knowledge_cause != null) knowledge_cause.? else if (self.overBlocking()) "EffectRemovalOverdue" else if (knowledge_cause) |value| value else if (gate.last_failure) |failure| @errorName(failure.cause) else if (self.published_effects) |effects| if (effects.cause) |value| @errorName(value) else none_cause else if (self.backend_failure) |failure| @errorName(failure) else none_cause;
             return .{ .protection = protection, .cause = cause };
         }
@@ -292,9 +303,50 @@ pub fn Methods(comptime Coordinator: type) type {
                 const pool = sample.occupancy;
                 writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit }) catch |raw| return sink.failure orelse raw;
             }
+            const retention_s, const now_us, const ceiling, const standing, const standing_view, const list_load = retention: {
+                self.mutex.lockUncancelable(shared.runtime.io());
+                defer self.mutex.unlock(shared.runtime.io());
+                const cfg = self.live_cfg.global;
+                const shown: ?@import("../runtime/list_table.zig").Row = if (query_lists.statusRow(&self.list_table)) |row| row.* else null;
+                break :retention .{ cfg.history_retention, self.observationWall() orelse self.start_us, cfg.standing_ceiling, self.startup_standing, self.published_standing, shown };
+            };
+            const records_since_us: ?i64, const shed_through_us: ?i64, const waiting: ?i64 = if (self.history_reader) |*reader|
+                .{ try reader.recordsSince(), try reader.shedThroughUs(), try reader.promotionsWaiting() }
+            else
+                .{ null, null, null };
+            const held_s = if (shed_through_us) |through| @min(retention_s, @as(u64, @intCast(@divFloor(@max(0, now_us -| through), std.time.us_per_s)))) else retention_s;
+            writer.writeAll(",\"active\":{\"held\":") catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(if (captured.pool.sample) |sample| @as(?u32, sample.occupancy.banned) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"cap\":{d}}},\"standing\":{{\"available\":{},\"unavailable_cause\":", .{ ban_limits.active_cap, standing }) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(standingUnavailableCause(standing, self.startup_backend), .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.writeAll(",\"entries\":") catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(captured.pool.standing_entries, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.print(",\"ceiling\":{d},\"ceiling_setting\":\"standing_ceiling\",\"promotions_waiting\":", .{ceiling}) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(waiting, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.writeAll(",\"pending\":") catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(if (standing_view) |view| @as(?u64, view.pending) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
+            renderStandingSets(writer, standing_view) catch |raw| return sink.failure orelse raw;
+            query_lists.writeStatusLoad(writer, list_load, redact) catch |raw| return sink.failure orelse raw;
+            writer.writeByte('}') catch |raw| return sink.failure orelse raw;
+            writer.print(",\"records\":{{\"retention_asked_s\":{d},\"retention_held_s\":{d},\"records_since_us\":", .{ retention_s, held_s }) catch |raw| return sink.failure orelse raw;
+            std.json.Stringify.value(records_since_us, .{}, writer) catch |raw| return sink.failure orelse raw;
+            writer.writeByte('}') catch |raw| return sink.failure orelse raw;
             writer.writeAll(",\"sources\":") catch |raw| return sink.failure orelse raw;
             renderSources(out, writer, captured.sources, captured.held) catch |raw| return sink.failure orelse raw;
             writer.print(",\"schema_version\":{d}}}", .{query_v1.schema_version}) catch |raw| return sink.failure orelse raw;
+        }
+        // Does:  Writes the sets key of the standing object: one item a set, empty when no firewall manager has published them.
+        fn renderStandingSets(writer: *std.Io.Writer, view: ?standing_check.View) std.Io.Writer.Error!void {
+            try writer.writeAll(",\"sets\":[");
+            if (view) |published| for (published.sets, 0..) |set, index| {
+                if (index != 0) try writer.writeByte(',');
+                try writer.print("{{\"name\":\"{s}\",\"family\":\"{s}\",\"entries\":{d},\"confirmed\":{},\"confirmed_us\":", .{ set.name, set.family, set.entries, set.confirmed });
+                try std.json.Stringify.value(set.confirmed_us, .{}, writer);
+                try writer.writeAll(",\"loaded_us\":");
+                try std.json.Stringify.value(set.loaded_us, .{}, writer);
+                if (set.reload_percent) |percent| try writer.print(",\"reload\":{{\"percent\":{d}}}}}", .{percent}) else try writer.writeAll(",\"reload\":null}");
+            };
+            try writer.writeByte(']');
         }
         pub fn knowledgeAgeMs(self: *const Coordinator, now_ms: ?u64) ?u64 {
             const readback = self.published_view.readback_ns orelse return null;

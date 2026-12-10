@@ -30,6 +30,7 @@ pub const CommandId = enum(u8) {
     admin_v1 = 8,
     reload_v1 = 9,
     diag_v1 = 10,
+    load_v1 = 11,
 };
 
 pub const Command = union(CommandId) {
@@ -44,6 +45,7 @@ pub const Command = union(CommandId) {
     admin_v1: Request,
     reload_v1: Request,
     diag_v1: Body,
+    load_v1: Body,
 
     pub const Body = struct {
         len: u32 = 0,
@@ -138,7 +140,7 @@ pub fn deserializeCommand(reader: *std.Io.Reader) DeserializeError!Command {
 fn commandBodySize(cmd: Command) u32 {
     const body: u32 = switch (cmd) {
         .status, .list_jails, .reload, .version => 0,
-        .query_v1, .diag_v1 => |q| 4 + q.len,
+        .query_v1, .diag_v1, .load_v1 => |q| 4 + q.len,
         .admin_v1, .reload_v1 => |r| request_id_bytes + 4 + r.body.len,
         .ban => |b| ipSize(b.ip) + jailIdSize(b.jail) + optDurationSize(b.duration),
         .unban => |u| ipSize(u.ip) + optJailIdSize(u.jail),
@@ -151,7 +153,7 @@ fn writeCommandBody(cmd: Command, writer: *std.Io.Writer) std.Io.Writer.Error!vo
     try writer.writeByte(@backingInt(std.meta.activeTag(cmd)));
     switch (cmd) {
         .status, .list_jails, .reload, .version => {},
-        .query_v1, .diag_v1 => |q| {
+        .query_v1, .diag_v1, .load_v1 => |q| {
             try writer.writeInt(u32, q.len, .little);
             try writer.writeAll(q.slice());
         },
@@ -185,6 +187,7 @@ fn readCommandBody(reader: *std.Io.Reader) DeserializeError!Command {
         .admin_v1 => .{ .admin_v1 = try readRequest(reader) },
         .reload_v1 => .{ .reload_v1 = try readRequest(reader) },
         .diag_v1 => .{ .diag_v1 = try readBody(reader) },
+        .load_v1 => .{ .load_v1 = try readBody(reader) },
         .ban => blk: {
             const ip = try readIp(reader);
             const jail = try readJailId(reader);

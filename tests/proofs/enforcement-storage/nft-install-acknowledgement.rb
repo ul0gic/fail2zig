@@ -12,7 +12,7 @@ Proof.run "CTL-001" do
   first = "192.0.2.101"
   second = "192.0.2.102"
   stats = -> { proof_json(daemon.fetch(:client).call("stats"), "read published firewall counters") }
-  confirmations = -> { fixture_sql(state, "SELECT hex(event_id) FROM confirmed_effect_events WHERE jail='live' ORDER BY event_id;").lines }
+  confirmations = -> { fixture_sql(state, "SELECT id FROM placement WHERE confirmed_us IS NOT NULL ORDER BY id;").lines }
 
   holds "accepted: one host is acknowledged and confirmed without another full readback" do
     before = after = nil

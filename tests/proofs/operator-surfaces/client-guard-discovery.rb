@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves the client refuses a guarded ban when it could not read every host address, and lets --force through.
+# Does:  Proves the client refuses a guarded ban, permanent ban, promotion or list load when it could not read every host address.
 # Holds: The daemon, its firewall and the host addresses live in a network namespace the proof creates and deletes.
 
 require "securerandom"
@@ -58,5 +58,41 @@ Proof.run "CTL-104" do
     result = client.call "ban", target, "--jail", "sshd", "--force"
     listed = client.call("list").output.include?(target)
     [result.success? && listed, "exit #{result.status.exitstatus}; #{target} listed=#{listed}"]
+  end
+
+  permanent = "203.0.113.78"
+  refuses "a guarded permanent ban when host address discovery was incomplete", with: "host address discovery was incomplete" do
+    client.call "ban", permanent, "--permanent"
+  end
+
+  refuses "a guarded promotion when host address discovery was incomplete", with: "host address discovery was incomplete" do
+    client.call "promote", target
+  end
+
+  holds "accepted: --force lets the operator ban permanently and promote anyway" do
+    results = [client.call("ban", permanent, "--permanent", "--force"), client.call("promote", target, "--force")]
+    states = [permanent, target].map { |address| JSON.parse(client.call("--output", "json", "lookup", address).output).fetch("state") }
+    [results.all? { |result| [0, 4].include?(result.status.exitstatus) } && states == %w[standing standing],
+     "exits #{results.map { |result| result.status.exitstatus }.inspect}; lookups #{states.inspect}"]
+  end
+
+  listed = "#{logs}/guard-list.txt"
+  File.write listed, "203.0.113.90\n203.0.113.96/28\n"
+  holds "refused: a list load when host address discovery was incomplete, and --force loads it" do
+    refused = client.call "blocklist", "load", listed, "--name", "guarded"
+    absent = !client.call("--output", "json", "blocklist", "list").output.include?("\"guarded\"")
+    forced = client.call "blocklist", "load", listed, "--name", "guarded", "--force"
+    found = JSON.parse(client.call("--output", "json", "lookup", "203.0.113.90").output).fetch("state")
+    [refused.status.exitstatus == 1 && refused.output.include?("host address discovery was incomplete") && refused.output.include?("--force") && absent &&
+       forced.status.exitstatus.zero? && found == "standing",
+     "exit #{refused.status.exitstatus}: #{refused.first_line}; no list begun=#{absent}; --force exit #{forced.status.exitstatus}; lookup #{found}"]
+  end
+
+  holds "refused: --allow-wide alone overrides the incomplete-discovery refusal of a list load" do
+    wide = "#{logs}/guard-wide.txt"
+    File.write wide, "203.0.113.90\n203.0.0.0/11\n"
+    result = client.call "blocklist", "load", wide, "--name", "guardedwide", "--allow-wide"
+    absent = !client.call("--output", "json", "blocklist", "list").output.include?("\"guardedwide\"")
+    [result.status.exitstatus == 1 && result.output.include?("host address discovery was incomplete") && absent, "exit #{result.status.exitstatus}: #{result.first_line}; no list begun=#{absent}"]
   end
 end

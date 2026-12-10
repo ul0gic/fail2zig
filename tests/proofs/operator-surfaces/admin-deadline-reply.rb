@@ -17,7 +17,7 @@ Proof.run "CTL-114" do
   socket = "#{run_dir}/fail2zig.sock"
   config = "#{run_dir}/config.toml"
   unit = "f2z-proof-busy-#{token}.service"
-  body = ->(bantime) { <<~TOML }
+  body = ->(maxretry) { <<~TOML }
     [global]
     native_ingestion = true
     state_file = "#{run_dir}/fail2zig.sqlite"
@@ -25,14 +25,14 @@ Proof.run "CTL-114" do
     metrics_enabled = false
     firewall = "nftables"
     [defaults]
-    bantime = #{bantime}
+    maxretry = #{maxretry}
     [jails.sshd]
     filter = "sshd"
     source = "file"
     timestamp = "undated"
     logpath = ["#{logs}/auth.log"]
   TOML
-  File.write config, body.call(600)
+  File.write config, body.call(5)
   on_exit { command "ip", "netns", "delete", netns }
   command "ip", "netns", "add", netns
   command "ip", "-n", netns, "link", "set", "lo", "up"
@@ -89,7 +89,7 @@ Proof.run "CTL-114" do
   end
 
   holds "accepted: a reload held by a slow worker replies pending at its 2 s deadline and never claims the old generation" do
-    File.write config, body.call(900)
+    File.write config, body.call(6)
     slow_worker.call
     _, took, reply = client.call("reload")
     text = reply["reasons"].to_a.join(" ")

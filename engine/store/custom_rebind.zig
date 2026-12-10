@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Moves a jail's custom consumer inputs, cursors, checkpoints and owners from an old configuration generation to a new one.
+// Does:  Moves a jail's custom consumer inputs, cursors and checkpoints from an old configuration generation to a new one.
 // Holds: Each rebind step runs only under startup admission and refuses unless the consumer revision equals the one its caller observed.
 
 const std = @import("std");
 const store = @import("store.zig");
 const consumers = @import("../detect/consumer.zig");
 const detection = @import("../detect/detection_record.zig");
-const effects = @import("../effect/effect.zig");
-const retry = @import("../detect/retry.zig");
 const files = @import("../source/durable_file_source.zig");
 const journal = @import("../source/journal_session.zig");
 const processor = @import("../source/source_processor.zig");
@@ -136,14 +134,13 @@ pub fn Methods(comptime Store: type) type {
             expected_consumer_revision: u64,
             checkpoints: []const CustomCheckpointRebind,
         };
-        pub const CustomIdentityPhase = enum { records, pending_receipts, source_cursors, checkpoint, source_maintenance, owners, policies, orphan_check, done };
+        pub const CustomIdentityPhase = enum { records, pending_receipts, source_cursors, checkpoint, source_maintenance, policies, orphan_check, done };
         pub const CustomIdentityCursor = struct {
             phase: CustomIdentityPhase = .records,
             after_rowid: ?i64 = null,
             expected_consumer_revision: u64,
             examined: u64 = 0,
             changed: u64 = 0,
-            owners_changed: bool = false,
         };
         pub const CustomIdentityProgress = struct { cursor: CustomIdentityCursor, consumer_revision: u64, done: bool };
 
@@ -324,15 +321,7 @@ pub fn Methods(comptime Store: type) type {
                 "SELECT 1 FROM source_cursors WHERE jail=?1 LIMIT 1;",
                 "SELECT 1 FROM source_maintenance WHERE jail=?1 LIMIT 1;",
                 "SELECT 1 FROM consumer_manifests WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM action_intents WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM retry_states WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM retry_retired WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM retry_retired_totals WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM retry_decisions WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM retry_decision_details WHERE jail=?1 LIMIT 1;",
-                "SELECT 1 FROM retry_decision_escalations WHERE jail=?1 LIMIT 1;",
                 "SELECT 1 FROM consumer_requirements WHERE manifest_jail=?1 LIMIT 1;",
-                "SELECT 1 FROM effect_owners INDEXED BY effect_owners_jail WHERE jail=?1 LIMIT 1;",
             }) |sql| {
                 var row = try self.statement(sql);
                 defer row.deinit();
@@ -353,27 +342,12 @@ pub fn Methods(comptime Store: type) type {
             }
             const saved = try self.readRetryPolicy(target.jail.slice()) orelse return error.RetryAdmissionRequired;
             if (!same(saved.generation, target.old_generation)) return error.RetryGenerationMismatch;
-            var policy: [retry.policy_bytes]u8 = undefined;
-            var escalation: [retry.escalation_bytes]u8 = undefined;
             {
-                var row = try self.statement("SELECT p.policy,e.policy FROM retry_policies p JOIN retry_escalation_policies e USING(jail) WHERE p.jail=?1 AND p.generation=?2 AND e.generation=?2;");
-                defer row.deinit();
-                try row.text(1, target.jail.slice());
-                try row.blob(2, &target.old_generation);
-                if (!try row.row()) return error.RetryGenerationMismatch;
-                policy = try Store.effectBlob(&row, 0, policy.len);
-                escalation = try Store.effectBlob(&row, 1, escalation.len);
-            }
-            for ([_][:0]const u8{
-                "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2 AND policy=?4;",
-                "UPDATE retry_escalation_policies SET generation=?3 WHERE jail=?1 AND generation=?2 AND policy=?4;",
-            }, 0..) |sql, i| {
-                var row = try self.statement(sql);
+                var row = try self.statement("UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;");
                 defer row.deinit();
                 try row.text(1, target.jail.slice());
                 try row.blob(2, &target.old_generation);
                 try row.blob(3, &target.new_generation);
-                if (i == 0) try row.blob(4, &policy) else try row.blob(4, &escalation);
                 try row.done();
                 if (self.api.changes(self.db) != 1) return error.RetryGenerationMismatch;
             }
@@ -526,7 +500,6 @@ pub fn Methods(comptime Store: type) type {
                 .pending_receipts => if (after != null) "SELECT rowid,jail FROM pending_receipts WHERE rowid>?1 ORDER BY rowid LIMIT 1;" else "SELECT rowid,jail FROM pending_receipts ORDER BY rowid LIMIT 1;",
                 .source_cursors => if (after != null) "SELECT rowid,jail FROM source_cursors WHERE rowid>?1 ORDER BY rowid LIMIT 1;" else "SELECT rowid,jail FROM source_cursors ORDER BY rowid LIMIT 1;",
                 .source_maintenance => if (after != null) "SELECT rowid,jail FROM source_maintenance WHERE rowid>?1 ORDER BY rowid LIMIT 1;" else "SELECT rowid,jail FROM source_maintenance ORDER BY rowid LIMIT 1;",
-                .owners => if (after != null) "SELECT rowid,jail FROM effect_owners WHERE rowid>?1 ORDER BY rowid LIMIT 1;" else "SELECT rowid,jail FROM effect_owners ORDER BY rowid LIMIT 1;",
                 .orphan_check => if (after != null) "SELECT rowid,jail FROM consumer_checkpoints WHERE rowid>?1 ORDER BY rowid LIMIT 1;" else "SELECT rowid,jail FROM consumer_checkpoints ORDER BY rowid LIMIT 1;",
                 else => return error.InvalidConsumer,
             };
@@ -643,17 +616,14 @@ pub fn Methods(comptime Store: type) type {
         }
         fn customPoliciesTx(self: *Store, target: *const CustomRebindTarget) Error!bool {
             var changed = false;
-            for ([_][:0]const u8{
-                "UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-                "UPDATE retry_escalation_policies SET generation=?3 WHERE jail=?1 AND generation=?2;",
-            }) |sql| {
-                var row = try self.statement(sql);
+            {
+                var row = try self.statement("UPDATE retry_policies SET generation=?3 WHERE jail=?1 AND generation=?2;");
                 defer row.deinit();
                 try row.text(1, target.jail.slice());
                 try row.blob(2, &target.old_generation);
                 try row.blob(3, &target.new_generation);
                 try row.done();
-                changed = changed or self.api.changes(self.db) != 0;
+                changed = self.api.changes(self.db) != 0;
             }
             var row = try self.statement("SELECT generation FROM retry_policies WHERE jail=?1;");
             defer row.deinit();
@@ -701,46 +671,13 @@ pub fn Methods(comptime Store: type) type {
             }
             if (count == 0) return error.ConsumerManifestMismatch;
         }
-        fn customOwnerPageTx(self: *Store, target: *const CustomRebindTarget, cursor: *CustomIdentityCursor, maximum: u8) Error!void {
-            var held: [64]Store.OwnerHeld = undefined;
-            var count: usize = 0;
-            var raw: usize = 0;
-            while (raw < maximum) : (raw += 1) {
-                const next = try customRawNextTx(self, .owners, cursor.after_rowid, target.jail.slice()) orelse {
-                    cursor.phase = .policies;
-                    cursor.after_rowid = null;
-                    break;
-                };
-                cursor.after_rowid = next.rowid;
-                cursor.examined = std.math.add(u64, cursor.examined, 1) catch return error.ConsumerCapacity;
-                if (next.matches) if (try self.readRekeyOwnerRowTx(next.rowid, target.jail.slice(), target.old_generation)) |owner| {
-                    held[count] = owner;
-                    count += 1;
-                };
-            }
-            if (count == 0) return;
-            const clock = effects.Clock{ .prepared_us = 0 };
-            const now = try self.effectClock(clock);
-            var live: i64 = 0;
-            for (held[0..count]) |owner| if (!owner.absent) {
-                live += 1;
-            };
-            try self.reserveEffectRows(.{ .revisions = @intCast(count), .intents = live, .observations = live * store.load_repair.observations_per_intent });
-            if (try self.tableRows(.effect_owner_revisions) + @as(i64, @intCast(count)) > effects.max_owner_revisions) return error.EffectCapacity;
-            for (held[0..count]) |owner| try self.rekeyOwnerHeldTx(owner, target.jail.slice(), target.old_generation, target.new_generation, now, error.StaleEffect);
-            _ = try self.commitEffectClock(clock);
-            cursor.changed = std.math.add(u64, cursor.changed, count) catch return error.ConsumerCapacity;
-            cursor.owners_changed = true;
-        }
         pub fn customIdentityStep(self: *Store, target: *const CustomRebindTarget, cursor: CustomIdentityCursor, max_rows: u8) Error!CustomIdentityProgress {
             if (max_rows == 0 or max_rows > 64) return error.InvalidConsumer;
             try customStartup(self, target, cursor.expected_consumer_revision);
             errdefer self.rollback();
             try self.exec("PRAGMA defer_foreign_keys=ON;");
             var next = cursor;
-            if (cursor.phase == .owners) {
-                try customOwnerPageTx(self, target, &next, max_rows);
-            } else if (cursor.phase == .checkpoint or cursor.phase == .policies) {
+            if (cursor.phase == .checkpoint or cursor.phase == .policies) {
                 const changed = if (cursor.phase == .checkpoint) try customJailCheckpointTx(self, target) else try customPoliciesTx(self, target);
                 if (changed) next.changed = std.math.add(u64, next.changed, 1) catch return error.ConsumerCapacity;
                 next.phase = if (cursor.phase == .checkpoint) .source_maintenance else .orphan_check;
@@ -753,7 +690,7 @@ pub fn Methods(comptime Store: type) type {
                             .records => .pending_receipts,
                             .pending_receipts => .source_cursors,
                             .source_cursors => .checkpoint,
-                            .source_maintenance => .owners,
+                            .source_maintenance => .policies,
                             .orphan_check => .done,
                             else => return error.InvalidConsumer,
                         };
@@ -782,7 +719,6 @@ pub fn Methods(comptime Store: type) type {
             next.expected_consumer_revision = revision;
             try self.fault(.before_consumer_input_commit);
             try self.commitTransaction();
-            if (next.owners_changed != cursor.owners_changed or (cursor.phase == .owners and next.changed != cursor.changed)) self.startup_rebind_effects_changed = true;
             return .{ .cursor = next, .consumer_revision = revision, .done = next.phase == .done };
         }
 

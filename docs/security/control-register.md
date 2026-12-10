@@ -13,7 +13,7 @@ Each entry has the same fields:
 | What you see | What an operator or an attacker observes when the control acts. |
 | Proven by | The proof script, the number of cases that passed and the date of its last recorded run; or a single earlier showing; or not yet shown. |
 | Not shown | The part of the control no proof observes, and why. Absent when the proof covers the control. |
-| Limits | What the control leaves open. |
+| Limits | What the control leaves open, where the entry has a scope limit. |
 
 ## Reading a proof
 
@@ -21,20 +21,20 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Evidence | Controls | Which |
 |---|---|---|
-| A proof script with a dated run | 107 | All others |
-| One recorded showing on an earlier release, with no repeatable script | 11 | [CTL-001](#ctl-001), [CTL-004](#ctl-004), [CTL-008](#ctl-008), [CTL-009](#ctl-009), [CTL-011](#ctl-011), [CTL-012](#ctl-012), [CTL-015](#ctl-015), [CTL-025](#ctl-025), [CTL-026](#ctl-026), [CTL-027](#ctl-027), [CTL-029](#ctl-029) |
-| Not yet shown | 2 | [CTL-023](#ctl-023), [CTL-031](#ctl-031) |
+| A proof script with a dated run | 81 | All others |
+| One recorded showing on an earlier release, with no repeatable script | 3 | [CTL-001](#ctl-001), [CTL-008](#ctl-008), [CTL-012](#ctl-012) |
+| Not yet shown | 44 | [CTL-002](#ctl-002), [CTL-003](#ctl-003), [CTL-005](#ctl-005), [CTL-006](#ctl-006), [CTL-007](#ctl-007), [CTL-009](#ctl-009), [CTL-010](#ctl-010), [CTL-013](#ctl-013), [CTL-014](#ctl-014), [CTL-015](#ctl-015), [CTL-021](#ctl-021), [CTL-024](#ctl-024), [CTL-025](#ctl-025), [CTL-026](#ctl-026), [CTL-027](#ctl-027), [CTL-028](#ctl-028), [CTL-031](#ctl-031), [CTL-034](#ctl-034), [CTL-041](#ctl-041), [CTL-045](#ctl-045), [CTL-048](#ctl-048), [CTL-050](#ctl-050), [CTL-054](#ctl-054), [CTL-057](#ctl-057), [CTL-060](#ctl-060), [CTL-061](#ctl-061), [CTL-062](#ctl-062), [CTL-063](#ctl-063), [CTL-073](#ctl-073), [CTL-080](#ctl-080), [CTL-087](#ctl-087), [CTL-090](#ctl-090), [CTL-099](#ctl-099), [CTL-102](#ctl-102), [CTL-104](#ctl-104), [CTL-110](#ctl-110), [CTL-112](#ctl-112), [CTL-116](#ctl-116), [CTL-117](#ctl-117), [CTL-119](#ctl-119), [CTL-120](#ctl-120), [CTL-125](#ctl-125), [CTL-126](#ctl-126), [CTL-127](#ctl-127) |
 
 ## Controls by boundary
 
 | Boundary | Crossing | Controls |
 |---|---|---|
-| BND-001 | [Log records written by remote clients](#controls-at-bnd-001-log-records-written-by-remote-clients) | [CTL-013](#ctl-013), [CTL-019](#ctl-019), [CTL-023](#ctl-023), [CTL-024](#ctl-024), [CTL-025](#ctl-025), [CTL-032](#ctl-032), [CTL-033](#ctl-033), [CTL-034](#ctl-034), [CTL-035](#ctl-035), [CTL-036](#ctl-036), [CTL-037](#ctl-037), [CTL-090](#ctl-090), [CTL-093](#ctl-093), [CTL-100](#ctl-100), [CTL-115](#ctl-115) |
-| BND-002 | [The admin socket](#controls-at-bnd-002-the-admin-socket) | [CTL-015](#ctl-015), [CTL-016](#ctl-016), [CTL-045](#ctl-045), [CTL-046](#ctl-046), [CTL-047](#ctl-047), [CTL-048](#ctl-048), [CTL-049](#ctl-049), [CTL-050](#ctl-050), [CTL-106](#ctl-106), [CTL-114](#ctl-114), [CTL-117](#ctl-117), [CTL-118](#ctl-118), [CTL-119](#ctl-119) |
-| BND-006 | [Kernel firewall state shared with other tools](#controls-at-bnd-006-kernel-firewall-state-shared-with-other-tools) | [CTL-001](#ctl-001), [CTL-002](#ctl-002), [CTL-003](#ctl-003), [CTL-004](#ctl-004), [CTL-005](#ctl-005), [CTL-006](#ctl-006), [CTL-010](#ctl-010), [CTL-062](#ctl-062), [CTL-063](#ctl-063), [CTL-087](#ctl-087), [CTL-102](#ctl-102), [CTL-112](#ctl-112), [CTL-116](#ctl-116), [CTL-120](#ctl-120) |
+| BND-001 | [Log records written by remote clients](#controls-at-bnd-001-log-records-written-by-remote-clients) | [CTL-013](#ctl-013), [CTL-019](#ctl-019), [CTL-024](#ctl-024), [CTL-025](#ctl-025), [CTL-032](#ctl-032), [CTL-033](#ctl-033), [CTL-034](#ctl-034), [CTL-035](#ctl-035), [CTL-036](#ctl-036), [CTL-037](#ctl-037), [CTL-090](#ctl-090), [CTL-093](#ctl-093), [CTL-100](#ctl-100), [CTL-115](#ctl-115), [CTL-122](#ctl-122), [CTL-123](#ctl-123) |
+| BND-002 | [The admin socket](#controls-at-bnd-002-the-admin-socket) | [CTL-015](#ctl-015), [CTL-016](#ctl-016), [CTL-045](#ctl-045), [CTL-046](#ctl-046), [CTL-047](#ctl-047), [CTL-048](#ctl-048), [CTL-049](#ctl-049), [CTL-050](#ctl-050), [CTL-106](#ctl-106), [CTL-114](#ctl-114), [CTL-117](#ctl-117), [CTL-118](#ctl-118), [CTL-119](#ctl-119), [CTL-125](#ctl-125) |
+| BND-006 | [Kernel firewall state shared with other tools](#controls-at-bnd-006-kernel-firewall-state-shared-with-other-tools) | [CTL-001](#ctl-001), [CTL-002](#ctl-002), [CTL-003](#ctl-003), [CTL-004](#ctl-004), [CTL-005](#ctl-005), [CTL-006](#ctl-006), [CTL-010](#ctl-010), [CTL-062](#ctl-062), [CTL-063](#ctl-063), [CTL-087](#ctl-087), [CTL-102](#ctl-102), [CTL-112](#ctl-112), [CTL-116](#ctl-116), [CTL-120](#ctl-120), [CTL-128](#ctl-128), [CTL-131](#ctl-131) |
 | BND-012 | [The release channel and the installer](#controls-at-bnd-012-the-release-channel-and-the-installer) | [CTL-018](#ctl-018), [CTL-031](#ctl-031), [CTL-069](#ctl-069), [CTL-070](#ctl-070), [CTL-071](#ctl-071), [CTL-072](#ctl-072), [CTL-085](#ctl-085), [CTL-086](#ctl-086), [CTL-092](#ctl-092), [CTL-109](#ctl-109) |
 | BND-004 | [The configuration and the files it names](#controls-at-bnd-004-the-configuration-and-the-files-it-names) | [CTL-073](#ctl-073), [CTL-074](#ctl-074), [CTL-075](#ctl-075), [CTL-076](#ctl-076), [CTL-095](#ctl-095), [CTL-107](#ctl-107) |
-| BND-005 | [The state file read back from disk](#controls-at-bnd-005-the-state-file-read-back-from-disk) | [CTL-007](#ctl-007), [CTL-008](#ctl-008), [CTL-009](#ctl-009), [CTL-011](#ctl-011), [CTL-012](#ctl-012), [CTL-014](#ctl-014), [CTL-021](#ctl-021), [CTL-022](#ctl-022), [CTL-026](#ctl-026), [CTL-027](#ctl-027), [CTL-028](#ctl-028), [CTL-029](#ctl-029), [CTL-030](#ctl-030), [CTL-059](#ctl-059), [CTL-060](#ctl-060), [CTL-061](#ctl-061), [CTL-096](#ctl-096), [CTL-110](#ctl-110), [CTL-113](#ctl-113) |
+| BND-005 | [The state file read back from disk](#controls-at-bnd-005-the-state-file-read-back-from-disk) | [CTL-007](#ctl-007), [CTL-008](#ctl-008), [CTL-009](#ctl-009), [CTL-012](#ctl-012), [CTL-014](#ctl-014), [CTL-021](#ctl-021), [CTL-026](#ctl-026), [CTL-027](#ctl-027), [CTL-028](#ctl-028), [CTL-029](#ctl-029), [CTL-059](#ctl-059), [CTL-060](#ctl-060), [CTL-061](#ctl-061), [CTL-096](#ctl-096), [CTL-110](#ctl-110), [CTL-124](#ctl-124), [CTL-129](#ctl-129), [CTL-130](#ctl-130), [CTL-133](#ctl-133) |
 | BND-007 | [The journal](#controls-at-bnd-007-the-journal) | [CTL-038](#ctl-038), [CTL-039](#ctl-039) |
 | BND-008 | [Watched log paths](#controls-at-bnd-008-watched-log-paths) | [CTL-040](#ctl-040), [CTL-041](#ctl-041), [CTL-042](#ctl-042), [CTL-084](#ctl-084), [CTL-101](#ctl-101) |
 | BND-003 | [The HTTP monitoring listener](#controls-at-bnd-003-the-http-monitoring-listener) | [CTL-020](#ctl-020), [CTL-051](#ctl-051), [CTL-052](#ctl-052), [CTL-097](#ctl-097) |
@@ -43,6 +43,7 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 | BND-013 | [The service manager and host environment](#controls-at-bnd-013-the-service-manager-and-host-environment) | [CTL-017](#ctl-017), [CTL-064](#ctl-064), [CTL-065](#ctl-065), [CTL-066](#ctl-066), [CTL-067](#ctl-067), [CTL-068](#ctl-068), [CTL-083](#ctl-083), [CTL-088](#ctl-088), [CTL-091](#ctl-091) |
 | BND-010 | [The client and the operator's terminal](#controls-at-bnd-010-the-client-and-the-operators-terminal) | [CTL-053](#ctl-053), [CTL-054](#ctl-054), [CTL-055](#ctl-055), [CTL-082](#ctl-082), [CTL-089](#ctl-089), [CTL-104](#ctl-104), [CTL-108](#ctl-108) |
 | BND-014 | [The support bundle](#controls-at-bnd-014-the-support-bundle) | [CTL-056](#ctl-056), [CTL-057](#ctl-057), [CTL-058](#ctl-058), [CTL-094](#ctl-094), [CTL-098](#ctl-098) |
+| BND-015 | [Blocklist files](#controls-at-bnd-015-blocklist-files) | [CTL-121](#ctl-121), [CTL-126](#ctl-126), [CTL-127](#ctl-127), [CTL-132](#ctl-132) |
 
 ## Controls at BND-001 Log records written by remote clients
 
@@ -50,13 +51,13 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | When the tracking pool is full, admitting a new address examines up to 16 idle tracked addresses for one to evict. The pool's counts are kept in the writing transaction. |
+| What fail2zig does | At 16,384 tracked addresses, admission evicts the oldest detection evidence row. The deciding transaction consumes that address's evidence when it places a detection ban. |
 | Stops | [THR-008](threats.md#thr-008) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/store/retry_projection.zig`](../../engine/store/retry_projection.zig), [`engine/store/consumer_retry.zig`](../../engine/store/consumer_retry.zig) |
-| What you see | `RetryCapacity` shows in status when none of the examined addresses can be evicted. |
-| Proven by | [`tests/proofs/enforcement-storage/tracking-pool-admission.rb`](../../tests/proofs/enforcement-storage/tracking-pool-admission.rb): 1 of 1 case passed, last run 2026-12-03. With 65,536 tracked addresses, both existing bans were kept and a new attacker was banned and listed in 0.28 s. No time budget is set for this case. |
-| Limits | If every examined address is held by a live ban or pending work, the new address is refused until one frees. |
+| Where | [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig) |
+| What you see | Evictions are counted. The upgrade reports addresses above the carry bound. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/tracking-pool-admission.rb`](../../tests/proofs/enforcement-storage/tracking-pool-admission.rb). |
+| Limits | Admission refuses a new address when no idle candidate can be evicted. |
 
 ### CTL-019
 
@@ -71,44 +72,29 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 | Not shown | The branch where storage is healthy and a source still cannot retry has no supported trigger. |
 | Limits | A source position moved backwards can replay a record whose row was already cleaned up ([RSK-003](risks.md#rsk-003)). |
 
-### CTL-023
-
-| Field | Detail |
-|---|---|
-| What fail2zig does | When a per-address memory table passes 65,536 rows, each maintenance pass considers up to 32 old rows for removal and keeps any row a decision or an installed ban still needs. |
-| Stops | [THR-015](threats.md#thr-015) |
-| Trade | Protects availability; spends integrity. |
-| Where | [`engine/store/memory_caps.zig`](../../engine/store/memory_caps.zig), [`engine/store/consumer_retry.zig`](../../engine/store/consumer_retry.zig), [`engine/store/effect_settlement.zig`](../../engine/store/effect_settlement.zig), [`engine/store/maintenance.zig`](../../engine/store/maintenance.zig) |
-| What you see | Each eviction adds to a per-table counter and can log a rate-limited warning. |
-| Proven by | Not yet shown. |
-| Not shown | The pass width and the kept rows are not observable from outside. |
-| Limits | Kept rows can hold a table above 65,536 for an unknown time ([GUAR-050](guarantees.md#guar-050)). |
-
 ### CTL-024
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The state file reserves pages by class of work, from used pages and work already owed. At capacity new intake pauses while settlement, expiry, unban and cleanup keep their headroom. |
-| Stops | [THR-015](threats.md#thr-015), [THR-216](threats.md#thr-216) |
+| What fail2zig does | Admit list intake against state capacity. Keep settlement and reclamation available while intake is paused. |
+| Stops | [THR-015](threats.md#thr-015), [THR-216](threats.md#thr-216), [THR-374](threats.md#thr-374) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/store/budget.zig`](../../engine/store/budget.zig), [`engine/store/maintenance.zig`](../../engine/store/maintenance.zig) |
-| What you see | Intake shows `StorageCapacity` while existing bans stay enforced and unban still works. |
-| Proven by | [`tests/proofs/enforcement-storage/storage-capacity-admission.rb`](../../tests/proofs/enforcement-storage/storage-capacity-admission.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Not shown | The weighting of owed work and the automatic reopening of intake. |
-| Limits | A full filesystem is outside the page reserve ([RSK-004](risks.md#rsk-004)). The thresholds for reopening intake are provisional. |
+| Where | [`engine/store/budget.zig`](../../engine/store/budget.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig) |
+| What you see | Intake shows StorageCapacity while protected work can proceed. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/storage-capacity-admission.rb`](../../tests/proofs/enforcement-storage/storage-capacity-admission.rb). |
+| Limits | The state-file admission limit excludes the write-ahead log, temporary files and filesystem space. |
 
 ### CTL-025
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Under storage pressure the daemon sheds, in order, spent bookkeeping, eligible diagnostic detail, history already consumed, and eligible per-address memory. |
-| Stops | [THR-015](threats.md#thr-015), [THR-216](threats.md#thr-216) |
+| What fail2zig does | Shed eligible closed ban records before intake is refused. Preserve live placements and pending work. |
+| Stops | [THR-015](threats.md#thr-015), [THR-216](threats.md#thr-216), [THR-374](threats.md#thr-374) |
 | Trade | Protects availability; spends integrity. |
-| Where | [`engine/store/maintenance.zig`](../../engine/store/maintenance.zig) |
-| What you see | Stored detail can shrink, and intake reopens. |
-| Proven by | No repeatable script. Shown once on 2026-11-16 on an earlier release: intake paused and recovered. The shedding order itself is read from the code. |
-| Not shown | No near-capacity state with known candidates in each class was available. |
-| Limits | Operators can lose retained detail early. Shedding at the largest state and long-run stability have no showing. |
+| Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig) |
+| What you see | Detail may be reduced and intake can reopen. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/retry-detail-shedding.rb`](../../tests/proofs/enforcement-storage/retry-detail-shedding.rb). |
+| Limits | Earlier shedding can shorten retained history and the strike window shown by the surviving records. |
 
 ### CTL-032
 
@@ -138,13 +124,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | An address in the jail's effective ignore list is dropped before it can be counted toward a ban. |
-| Stops | [THR-005](threats.md#thr-005) |
+| What fail2zig does | Apply exclusions before retry admission. The intersection of every jail's effective ignore ranges precedes standing drop rules. |
+| Stops | [THR-005](threats.md#thr-005), [THR-363](threats.md#thr-363) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/detect/builtin_detector.zig`](../../engine/detect/builtin_detector.zig), [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/detect/consumer_coordinator.zig`](../../engine/detect/consumer_coordinator.zig), [`engine/store/consumer_retry.zig`](../../engine/store/consumer_retry.zig) |
-| What you see | The detection is recorded as ignored and adds nothing to the failure count. |
-| Proven by | [`tests/proofs/ingestion-detection/exclusion-before-retry.rb`](../../tests/proofs/ingestion-detection/exclusion-before-retry.rb): 4 of 4 cases passed, last run 2026-12-02. |
-| Limits | Coverage is the ignore list actually built for that jail; [CTL-090](#ctl-090) covers the host's own addresses. |
+| Where | [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | The detection is ignored and contributes no retry decision. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/ingestion-detection/exclusion-before-retry.rb`](../../tests/proofs/ingestion-detection/exclusion-before-retry.rb). |
 
 ### CTL-035
 
@@ -187,13 +172,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Every jail, built-in or custom-rule, excludes the host's own addresses unless `ignoreself` is off. Every accepted reload re-reads them, even when the configuration is unchanged, and keeps the last known set if the read fails. |
-| Stops | [THR-004](threats.md#thr-004), [THR-329](threats.md#thr-329) |
+| What fail2zig does | Refresh the host's own addresses for runtime exclusions and global standing ignores. |
+| Stops | [THR-004](threats.md#thr-004), [THR-329](threats.md#thr-329), [THR-363](threats.md#thr-363) |
 | Trade | Protects availability. Spends nothing. |
-| Where | [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`docs/reference/config.md`](../reference/config.md) |
-| What you see | The log records the host addresses read at start and any change on reload. |
-| Proven by | [`tests/proofs/ingestion-detection/host-self-exclusion.rb`](../../tests/proofs/ingestion-detection/host-self-exclusion.rb): 5 of 5 cases passed, last run 2026-12-02. |
-| Limits | An address assigned between reloads is excluded only from the next reload ([GUAR-039](guarantees.md#guar-039)). A failed read at start leaves no host address excluded until a retry succeeds ([CTL-093](#ctl-093)). |
+| Where | [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | The log records host addresses read at start and changed on reload; the reload reason names the change. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/ingestion-detection/host-self-exclusion.rb`](../../tests/proofs/ingestion-detection/host-self-exclusion.rb). |
 
 ### CTL-093
 
@@ -231,20 +215,43 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 | Proven by | [`tests/proofs/ingestion-detection/oversized-records.rb`](../../tests/proofs/ingestion-detection/oversized-records.rb): 8 of 8 cases passed, last run 2026-12-02. |
 | Limits | An event written inside an oversized record is not counted. A journal entry whose cursor or JSON cannot be verified still pauses its source. After a downgrade, an older executable may refuse a position stored after such a rejection. |
 
+### CTL-122
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | A detection on an address with no live ban advances its strike across jails: one hour, one day, seven days, then standing when room permits. The strike lapses 30 days after the last detection ban ends. A successful host unban or history reset clears the address's strikes. A release clears them when it retires a standing detection placement. |
+| Stops | [THR-383](threats.md#thr-383) |
+| Trade | Protects integrity and availability, and spends some integrity to do it. |
+| Where | [`engine/ban/strike.zig`](../../engine/ban/strike.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig) |
+| What you see | Lookup shows the strike used by the deciding transaction. |
+| Proven by | [`tests/proofs/enforcement-storage/strike-ladder.rb`](../../tests/proofs/enforcement-storage/strike-ladder.rb), 2026-12-08: unban, detection-owned release and history reset each cleared strikes before a detection in another jail. Reset preserved active enforcement and historical records. |
+| Not shown | The original ladder failed to finish jail retirement before the third-strike check. |
+| Limits | State pressure can remove the records underlying a strike ([RSK-023](risks.md#rsk-023)). |
+
+### CTL-123
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | No active ban lasts more than 7 days: an operator's longer timed ban is refused, a configured one is held at 7 days and reported, and at upgrade a stored finite ban with more than 7 days left is cut once to 7 days from one recorded instant. |
+| Stops | [THR-388](threats.md#thr-388) |
+| Trade | Protects availability; spends integrity. |
+| Where | [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/config/parser.zig`](../../engine/config/parser.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig) |
+| What you see | The client rejects an excessive active term. The upgrade check counts the finite deadlines the carry will shorten. |
+| Proven by | [`tests/proofs/enforcement-storage/active-term-limit.rb`](../../tests/proofs/enforcement-storage/active-term-limit.rb): 6 of 6 cases passed, last run 2026-12-08. The upgrade proof in [CTL-129](#ctl-129) separately covers the first cut and its persisted instant across restart. |
+| Limits | The upgrade applies the deadline cut once. A finite rule can outlive its deadline on plain iptables until the daemon removes it. |
+
 ## Controls at BND-002 The admin socket
 
 ### CTL-015
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | At start the daemon pages through stored ban owners by key and validates each before it publishes the list of live bans. |
+| What fail2zig does | Read and validate the active placement work in key order before publishing it. Standing placements stay outside the active startup walk. |
 | Stops | [THR-111](threats.md#thr-111) |
 | Trade | Protects availability. Spends nothing. |
-| Where | [`engine/store/effects.zig`](../../engine/store/effects.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig) |
-| What you see | A large state reaches ready and lists the expected bans. |
-| Proven by | No repeatable script. Shown once on 2026-10-26 on an earlier release: a state of 131,072 ban owners completed reconstruction. |
-| Not shown | The walk and its validation order are not visible in listings. |
-| Limits | A full walk takes worker time. No latency budget is set. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | A qualified large state reaches readiness and exposes the expected owners. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/stored-scope-validation.rb`](../../tests/proofs/enforcement-storage/stored-scope-validation.rb). |
 
 ### CTL-016
 
@@ -263,13 +270,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The daemon classes each socket peer from the credentials the kernel reports and refuses every mutation unless the peer's uid is 0 or the daemon's own. |
+| What fail2zig does | Classify peers from kernel credentials and require root or the daemon uid for mutations, including load_v1 chunks. |
 | Stops | [THR-100](threats.md#thr-100), [THR-108](threats.md#thr-108) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig), [`engine/net/ipc.zig`](../../engine/net/ipc.zig) |
-| What you see | A monitoring user can read status. A ban, unban or reload from that user returns 403, is logged, and changes nothing. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-refused-mutation.rb`](../../tests/proofs/operator-surfaces/monitor-refused-mutation.rb): 6 of 6 cases passed, last run 2026-12-02. |
-| Limits | Root and the daemon's own account keep full authority. |
+| Where | [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
+| What you see | A monitor can read status. A protected mutation returns 403. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/monitor-refused-mutation.rb`](../../tests/proofs/operator-surfaces/monitor-refused-mutation.rb). |
 
 ### CTL-046
 
@@ -300,13 +306,13 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Queries for ban details, history and firewall items are refused for monitoring peers, and the views they share with administrators have configuration paths, ignore entries and repair instructions redacted. |
+| What fail2zig does | Restrict address-level lookup, records, lists and exports to administrators. Monitor status redacts list names. |
 | Stops | [THR-104](threats.md#thr-104) |
 | Trade | Protects confidentiality; spends availability. |
-| Where | [`engine/daemon/query.zig`](../../engine/daemon/query.zig), [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/daemon/query_history.zig`](../../engine/daemon/query_history.zig) |
-| What you see | A monitor receives a refusal for a private query, or a redacted field in a shared view. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb): 7 of 7 cases passed, last run 2026-12-03. |
-| Limits | The listener's bind address stays visible, and a member of the `fail2zig` group can read the configuration file directly ([RSK-015](risks.md#rsk-015)). |
+| Where | [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
+| What you see | A monitor receives a private-query refusal or a redacted public field. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb). |
+| Limits | Monitoring peers can still see aggregate counts. |
 
 ### CTL-049
 
@@ -325,26 +331,23 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | List and history queries capture a bounded amount, return bounded output, and release the shared lock before formatting. |
+| What fail2zig does | Bound paged queries, export pages and the placements returned by lookup. |
 | Stops | [THR-110](threats.md#thr-110) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig), [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig) |
-| What you see | The caller gets bounded output or a limit reply. |
-| Proven by | [`tests/proofs/operator-surfaces/history-response-bound.rb`](../../tests/proofs/operator-surfaces/history-response-bound.rb): 2 of 2 cases passed, last run 2026-12-02. |
-| Not shown | Capture width and lock ownership are internal. |
-| Limits | A steady stream of legitimate queries still takes time on the shared event loop. No latency budget is set. |
+| Where | [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| What you see | The caller receives bounded output or a limit response. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/history-response-bound.rb`](../../tests/proofs/operator-surfaces/history-response-bound.rb). |
 
 ### CTL-106
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Every administrative mutation the daemon applies or rejects after parsing writes one audit line naming the command, target, jail, peer uid and outcome. That includes firewall withdraw, migration activation and rollback, and setting batches. |
+| What fail2zig does | Audit admitted admin commands. Attribute each load to the starting peer and record its terminal outcome. Chunks stage without separate audit lines. |
 | Stops | [THR-103](threats.md#thr-103) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig) |
-| What you see | The daemon log shows lines such as `audit: command="firewall withdraw"` and `audit: command="migrate activate"`. |
-| Proven by | Cases in [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb) and [`tests/proofs/supply-config-migration/migration-exclusions.rb`](../../tests/proofs/supply-config-migration/migration-exclusions.rb), last run 2026-12-02: firewall withdraw and migration activation each wrote their audit line. |
-| Limits | A request refused with 400 while it is parsed writes no audit line. |
+| Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig) |
+| What you see | The journal shows audit: command="firewall withdraw" and audit: command="migrate activate" lines. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): a run is recorded for 2026-12-02. |
 
 ### CTL-114
 
@@ -363,13 +366,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Every admin mutation carries a request id. A repeated id is answered with the outcome recorded for it (applied, partial or uncertain) and is not applied again, and a stale expected revision is refused. |
+| What fail2zig does | Use request identities for admin mutations. Stage a repeated list chunk once using its session and chunk number. |
 | Stops | [THR-358](threats.md#thr-358) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/store/admin.zig`](../../engine/store/admin.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig) |
-| What you see | The repeated request returns the recorded outcome and revision, with no second kernel change and one audited mutation. |
-| Proven by | [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb): 5 of 5 cases passed, last run 2026-12-03. |
-| Limits | A retry with a new request id is a new request. |
+| Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
+| What you see | The repeated request returns the recorded outcome and revision; no second owner or kernel change, and the audit shows one mutation. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb). |
 
 ### CTL-118
 
@@ -387,13 +389,25 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | An address or network banned by more than one jail is one kernel rule. Releasing one jail's hold (an unban or a jail disable) keeps the rule with the remaining jail's deadline and says so in the reply; only the last release removes it, after the kernel reads back as absent. |
+| What fail2zig does | Keep distinct placements for independent owners of the same scope. Ending one leaves every other claim effective. |
 | Stops | [THR-361](threats.md#thr-361) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig) |
-| What you see | An unban in one jail reports applied and names the remaining protection; `list` and the kernel still show the ban with the other jail's deadline. |
-| Proven by | [`tests/proofs/enforcement-storage/shared-firewall-owners.rb`](../../tests/proofs/enforcement-storage/shared-firewall-owners.rb): 7 of 7 cases passed, last run 2026-12-03. |
-| Limits | The final release waits for the kernel readback. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig), [`engine/store/list_edition.zig`](../../engine/store/list_edition.zig) |
+| What you see | unban in one jail exits 0 with applied and names the remaining protection; list and the kernel still show the scope with the other jail's deadline; the final unban removes it from the kernel. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/shared-firewall-owners.rb`](../../tests/proofs/enforcement-storage/shared-firewall-owners.rb). |
+| Limits | Ending one claim can leave the address blocked; inspect it with lookup. |
+
+### CTL-125
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | A list reaches the daemon only as one load session over the admin socket: begin declares the name and count, chunks of at most 512 canonical entries are staged one a worker turn in their own transactions, and the edition takes effect only at a commit whose counts match. One load runs at a time, at most 64 lists are held, a name is 1 to 32 safe characters, a load idle for 60 s is abandoned, and an unfinished load is never resumed or enforced. |
+| Stops | [THR-368](threats.md#thr-368), [THR-369](threats.md#thr-369) |
+| Trade | Protects integrity and availability, and spends some availability to do it. |
+| Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/store/list_load.zig`](../../engine/store/list_load.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
+| What you see | Only a committed edition becomes eligible for publication. An abandoned load records a terminal outcome. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/list-load-session.rb`](../../tests/proofs/enforcement-storage/list-load-session.rb). |
+| Limits | The load is audited as one operation. A staged chunk has no audit line of its own ([RSK-030](risks.md#rsk-030)). |
 
 ## Controls at BND-006 Kernel firewall state shared with other tools
 
@@ -414,161 +428,177 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | On nftables the daemon subscribes to the kernel's change events, applies recognized changes to the elements of its own sets to its picture of the kernel, and schedules reconciliation when membership changed. |
-| Stops | [THR-233](threats.md#thr-233) |
+| What fail2zig does | Reconcile recognized external changes. A foreign event on a standing object schedules a new set check. |
+| Stops | [THR-233](threats.md#thr-233), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/firewall/inspection_nft_change.zig`](../../engine/firewall/inspection_nft_change.zig), [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig) |
-| What you see | Status and the ban view change after another tool adds or removes an element in an owned set, and a removed ban is installed again. |
-| Proven by | [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Limits | An update that leaves the same key in place need not change the published view. Events for another address family are not applied ([CTL-087](#ctl-087)). Loss of the whole table or set is handled by [CTL-102](#ctl-102). |
+| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | The view changes after recognized foreign element drift. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb). |
+| Limits | Firewall changes made by another administrator can occur between confirmations. |
 
 ### CTL-003
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The daemon reads back everything it owns in the kernel on a schedule (every 60 seconds on nftables, every 5 seconds on ipset and iptables) and at once when the event feed loses continuity. A failed read is retried, and status tells stale knowledge from uncertain knowledge. |
-| Stops | [THR-233](threats.md#thr-233), [THR-241](threats.md#thr-241) |
+| What fail2zig does | Refresh active kernel evidence after event loss and periodically. Check each standing set's presence, probe and publication marker. |
+| Stops | [THR-233](threats.md#thr-233), [THR-241](threats.md#thr-241), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig) |
-| What you see | After a failed read, status shows protection as stale or uncertain until a fresh read succeeds. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 5 of 5 cases passed, last run 2026-12-02. |
-| Not shown | Event-feed overflow and interrupted nftables dumps were not induced; that needs kernel fault injection. The proof stalls the read helper and covers the stale path. |
-| Limits | The intervals are scheduling intervals, not deadlines: an interrupted or failed read delays fresh knowledge, and status shows its age. |
+| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | A failed read leaves stale or uncertain protection until fresh evidence arrives. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb). |
+| Limits | The standing check confirms a set as a whole. It cannot establish each member independently. |
 
 ### CTL-004
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The daemon recognizes the kernel's echo of its own acknowledged batches by netlink port id and does not treat it as another tool's change. |
+| What fail2zig does | Suppress the inspector's acknowledged nftables echoes by socket port id, including echoes of standing batches. |
 | Stops | [THR-235](threats.md#thr-235) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/firewall/inspection_nft_change.zig`](../../engine/firewall/inspection_nft_change.zig), [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig) |
-| What you see | The daemon's own ban batches cause no foreign-change report. |
-| Proven by | No repeatable script. Shown once on 2026-10-21 on an earlier release: the daemon's own batches were not reported as foreign under a burst of bans. |
-| Not shown | Which event was suppressed cannot be observed from outside; converged kernel state is what the proofs show. |
-| Limits | Port attribution covers the persistent socket used for batches; it does not identify every change the process can originate. |
+| Where | [`engine/firewall/inspection_nft_change.zig`](../../engine/firewall/inspection_nft_change.zig) |
+| What you see | The batch's own echo does not introduce a foreign change. |
+| Proven by | A run is recorded for 2026-10-21. |
 
 ### CTL-005
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Kernel results are settled in the state file in groups of at most 64, each with a note attributing the change; before publishing, the daemon verifies the attribution or re-reads the settled rows. |
+| What fail2zig does | Settle batches in groups. A stale answer cannot settle another revision of a placement. |
 | Stops | [THR-232](threats.md#thr-232) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/store/store.zig`](../../engine/store/store.zig), [`engine/runtime/effect_settlement.zig`](../../engine/runtime/effect_settlement.zig) |
-| What you see | An unattributed change forces a refresh before the result is published. |
-| Proven by | [`tests/proofs/enforcement-storage/settled-backend-burst.rb`](../../tests/proofs/enforcement-storage/settled-backend-burst.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Not shown | Individual commit widths and the refresh after an unattributed change were not observed; the burst proof covers the published results. |
-| Limits | One kernel batch can span several durable commits, so an interruption can leave earlier groups settled and later ones pending; the pending ones are reconciled from readback. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | Unattributed changes require a refresh before publication. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/settled-backend-burst.rb`](../../tests/proofs/enforcement-storage/settled-backend-burst.rb). |
 
 ### CTL-006
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | An expired ban leaves the daemon's confirmed view only after the kernel shows it expired or removed and the outcome is settled in the state file. |
+| What fail2zig does | Close an expired placement after its deadline and confirmed kernel absence, then retire it from the active view. |
 | Stops | [THR-237](threats.md#thr-237) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig) |
-| What you see | An expired ban disappears from `fail2zig list` and from the kernel. |
-| Proven by | [`tests/proofs/enforcement-storage/confirmed-expiry.rb`](../../tests/proofs/enforcement-storage/confirmed-expiry.rb): 8 of 8 cases passed, last run 2026-12-03. |
-| Limits | Only finite host bans on nftables and ipset expire in the kernel on their own. Other finite rules are removed by the daemon and stay past their deadline while it is stopped ([RSK-018](risks.md#rsk-018)). |
+| Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | An expired lease disappears from the confirmed view. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/confirmed-expiry.rb`](../../tests/proofs/enforcement-storage/confirmed-expiry.rb). |
+| Limits | Plain iptables has no kernel timeout and needs the daemon to finish expiry. |
 
 ### CTL-010
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The enforcement loop alternates new installs with expiry preparation, readback and settlement, and counts work across the whole expiry sequence, so neither starves the other. |
+| What fail2zig does | Serve active work before one expiry group of at most 64 per worker turn. |
 | Stops | [THR-237](threats.md#thr-237) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig) |
-| What you see | Expiries settle while new bans are being installed. |
-| Proven by | [`tests/proofs/enforcement-storage/expiry-with-live-work.rb`](../../tests/proofs/enforcement-storage/expiry-with-live-work.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Not shown | The exact turn order, and latency at the largest state. |
-| Limits | No bound is recorded for expiry when 65,536 bans reach their deadline at once. |
+| Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig) |
+| What you see | Prepared expiries reach settlement alongside live installs. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/expiry-with-live-work.rb`](../../tests/proofs/enforcement-storage/expiry-with-live-work.rb). |
+| Limits | The worker turn is bounded by a count, and wall-clock latency depends on the backend. |
 
 ### CTL-062
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A kernel table with fail2zig's name is treated as its own only when it carries this installation's marker and the complete expected structure. |
+| What fail2zig does | Inspect the firewall installation's owned structure, including its standing chain, set layout and jump, before using it. |
 | Stops | [THR-230](threats.md#thr-230) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/firewall/inspection_nft_read.zig`](../../engine/firewall/inspection_nft_read.zig), [`engine/firewall/inspection.zig`](../../engine/firewall/inspection.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig) |
-| What you see | A same-named table, set or chain from another tool is left unchanged. |
-| Proven by | [`tests/proofs/enforcement-storage/nft-installation-admission.rb`](../../tests/proofs/enforcement-storage/nft-installation-admission.rb): 6 of 6 cases passed, last run 2026-12-03. |
-| Limits | A missing marker and a wrong marker are reported differently. With `on_no_backend = log-only` the daemon can run observe-only instead ([CTL-116](#ctl-116)). |
+| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | A foreign table remains unchanged. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/nft-installation-admission.rb`](../../tests/proofs/enforcement-storage/nft-installation-admission.rb). |
 
 ### CTL-063
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | An element in an owned set that no stored ban accounts for is treated as someone else's: the daemon neither adopts nor deletes it, and reports protection as degraded. |
-| Stops | [THR-236](threats.md#thr-236) |
+| What fail2zig does | Report foreign nftables changes in the owned firewall. On tool backends a foreign standing or ignore member can remain until a rebuild. |
+| Stops | [THR-236](threats.md#thr-236), [THR-379](threats.md#thr-379) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig) |
-| What you see | Status shows degraded protection until the element is removed. |
-| Proven by | [`tests/proofs/enforcement-storage/foreign-firewall-membership.rb`](../../tests/proofs/enforcement-storage/foreign-firewall-membership.rb): 6 of 6 cases passed, last run 2026-12-02. |
-| Limits | The operator or the other tool must remove the element. |
+| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig) |
+| What you see | Protection degrades until the foreign element leaves. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/foreign-firewall-membership.rb`](../../tests/proofs/enforcement-storage/foreign-firewall-membership.rb). |
 
 ### CTL-087
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The daemon treats an nftables change or object as its own only when the family, table and set all match what it installed. |
+| What fail2zig does | Scope firewall operations to installation-owned objects, including the standing chain and sets. |
 | Stops | [THR-231](threats.md#thr-231) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/firewall/inspection_nft_change.zig`](../../engine/firewall/inspection_nft_change.zig), [`docs/architecture.md`](../architecture.md) |
-| What you see | Events for another address family leave status, the ban count and the ban list unchanged. |
-| Proven by | [`tests/proofs/enforcement-storage/nftables-family-ownership.rb`](../../tests/proofs/enforcement-storage/nftables-family-ownership.rb): 6 of 6 cases passed, last run 2026-12-02. |
-| Limits | Loss of the daemon's own table or set is handled by [CTL-102](#ctl-102). |
+| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig) |
+| What you see | Foreign-family events leave status, ban count and ban list unchanged. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/nftables-family-ownership.rb`](../../tests/proofs/enforcement-storage/nftables-family-ownership.rb). |
 
 ### CTL-102
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A change to the owned nftables table by any other program, a destroyed element included, marks the daemon's knowledge as no longer fresh at once. A missing table is installed again and every live ban replayed from the state file without a restart. A table that is present but damaged keeps being refused. |
-| Stops | [THR-234](threats.md#thr-234) |
+| What fail2zig does | Report the freshness of kernel evidence. Standing confirmation is per set and an absent or stale set queues recovery. |
+| Stops | [THR-234](threats.md#thr-234), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity and availability. Spends nothing. |
-| Where | [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig), [`engine/firewall/inspection.zig`](../../engine/firewall/inspection.zig), [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig) |
-| What you see | Status leaves `fresh`, shows protection unknown with `InstallationLost`, then active again with confirmed counts rising. The log records the loss and the re-install. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 7 of 7 cases passed, last run 2026-12-02. At 65,536 bans over 16 jails, measured 2026-12-02 on an 8-vCPU, 16 GiB host: status left `fresh` 0.31 s after the table was deleted and every ban was back after 271.1 s, against a budget of 300 s. |
-| Limits | A deletion that lands during the daemon's own readback is handled by one extra existence check whose timing was not exercised. Re-installation on iptables and ipset was not exercised. |
+| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | Status leaves fresh, shows protection unknown with InstallationLost, then active with confirmed counts rising; the journal logs the loss and the re-install. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb). |
+| Limits | Set confirmation applies to the set as a whole, and kernel state can change afterwards. |
 
 ### CTL-112
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A finite ban keeps its original deadline across stop and restart on every backend. A stop leaves the kernel rule in place, a restart reconciles it without resetting the listed deadline or the kernel timeout, and the rule leaves the kernel at that deadline. |
+| What fail2zig does | Keep finite wall-clock deadlines through stop and restart. At the schema-29 upgrade cut only bans with more than seven days left, once, from the durable upgrade instant. |
 | Stops | [THR-354](threats.md#thr-354) |
 | Trade | Protects integrity and availability. Spends nothing. |
-| Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/runtime/effect_settlement.zig`](../../engine/runtime/effect_settlement.zig), [`engine/runtime/effect_stop.zig`](../../engine/runtime/effect_stop.zig), [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig), [`engine/firewall/ipset.zig`](../../engine/firewall/ipset.zig), [`engine/firewall/iptables.zig`](../../engine/firewall/iptables.zig) |
-| What you see | `fail2zig list --output json` shows the same `expiry_us` before and after a restart, and the address leaves each backend's listing at that deadline. |
-| Proven by | [`tests/proofs/enforcement-storage/ban-deadline-restart.rb`](../../tests/proofs/enforcement-storage/ban-deadline-restart.rb): 12 of 12 cases passed, last run 2026-12-02. |
-| Limits | While the daemon is stopped, an iptables rule has no kernel timeout and stays until the next start ([RSK-018](risks.md#rsk-018)). |
+| Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/runtime/effect_stop.zig`](../../engine/runtime/effect_stop.zig), [`engine/store/upgrade30_owners.zig`](../../engine/store/upgrade30_owners.zig) |
+| What you see | fail2zig list --output json shows the same expiry_us before and after a restart, and each backend's listing loses the address at that deadline. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/ban-deadline-restart.rb`](../../tests/proofs/enforcement-storage/ban-deadline-restart.rb). |
+| Limits | While the daemon is stopped, an iptables rule has no kernel timeout ([RSK-018](risks.md#rsk-018)). |
 
 ### CTL-116
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | With an enforcing jail and no usable firewall backend the daemon refuses to start, unless `on_no_backend` is `log-only`, which runs degraded and says so. A backend named in the configuration, or with `auto` the backend recorded for an existing installation, is never replaced by another. |
+| What fail2zig does | Refuse to start when the required backend capability is unavailable. On plain iptables without usable ipset, a standing requirement also blocks upgrade. |
 | Stops | [THR-356](threats.md#thr-356), [THR-357](threats.md#thr-357) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/firewall/backend.zig`](../../engine/firewall/backend.zig) |
-| What you see | Exit 1 with `firewall: no usable backend (<cause>); refusing to run unprotected`. Under `log-only`, a warning and status showing protection `DEGRADED` with the cause. |
-| Proven by | [`tests/proofs/supply-config-migration/backend-admission-policy.rb`](../../tests/proofs/supply-config-migration/backend-admission-policy.rb): 5 of 5 cases passed, last run 2026-12-03. |
-| Limits | With `on_no_backend = log-only` the daemon observes and bans nothing; status says so. |
+| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig) |
+| What you see | Exit 1 names the unusable backend. With log-only configured, status reports degraded protection. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/supply-config-migration/backend-admission-policy.rb`](../../tests/proofs/supply-config-migration/backend-admission-policy.rb). |
+| Limits | The selected iptables backend needs ipset for standing protection. |
 
 ### CTL-120
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Each backend places its drop for banned addresses on the input path of the daemon's network namespace for both address families, so a confirmed ban refuses the peer's new connections and its removal restores them. |
+| What fail2zig does | Send covered traffic through the active rules and the standing chain for its address family. Return global ignore matches before standing drops. |
 | Stops | [THR-362](threats.md#thr-362) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig), [`engine/firewall/iptables.zig`](../../engine/firewall/iptables.zig), [`engine/firewall/ipset.zig`](../../engine/firewall/ipset.zig) |
-| What you see | A TCP connection from a banned address to a listener in the daemon's namespace gets no answer; after the unban it connects. |
-| Proven by | [`tests/proofs/enforcement-storage/traffic-enforcement.rb`](../../tests/proofs/enforcement-storage/traffic-enforcement.rb): 25 of 25 cases passed, last run 2026-12-03. nftables, ipset and iptables each dropped a banned IPv4 and IPv6 source, kept another source reachable and restored the first after unban. |
-| Limits | A rule another tool placed earlier that accepts the traffic is outside this ([GUAR-070](guarantees.md#guar-070)). |
+| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig) |
+| What you see | From a banned source address, a TCP connect to a listener in the daemon's namespace gets no answer; after unban it connects. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/traffic-enforcement.rb`](../../tests/proofs/enforcement-storage/traffic-enforcement.rb). |
+
+### CTL-128
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The storage worker takes its work in a fixed order each turn: active work first, then one group of at most 64 expiries, one list chunk, and one standing batch of at most 4,096 elements. No transaction is held between chunks or batches. |
+| Stops | [THR-382](threats.md#thr-382) |
+| Trade | Protects availability, and spends some availability to do it. |
+| Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/runtime/standing_batch.zig`](../../engine/runtime/standing_batch.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| What you see | An active request can be serviced between standing batches and list chunks. |
+| Proven by | [`tests/proofs/enforcement-storage/list-worker-order.rb`](../../tests/proofs/enforcement-storage/list-worker-order.rb): both cases passed on 2026-12-08. The SQLite writer was free between list chunks. Five operator bans reached the kernel in at most 152 ms during a 100,000-entry upload. |
+| Not shown | Runtime evidence for the exact expiry and standing batch limits and their order within a turn remains open. Source inspection confirms those limits and the order. |
+| Limits | A turn bounds the number of rows or elements. Operation time depends on the backend. |
+
+### CTL-131
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The daemon checks a changing marker when confirming its standing sets and reloads those it finds stale. Qualification of saved-state restoration is pending. |
+| Stops | [THR-378](threats.md#thr-378) |
+| Trade | Protects integrity; spends availability. |
+| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig), [`engine/ban/marker.zig`](../../engine/ban/marker.zig) |
+| What you see | A stale marker queues a rebuild and clears set confirmation. The recovery removes stale elements before restoring confirmation. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-stale-copy.rb`](../../tests/proofs/enforcement-storage/standing-stale-copy.rb): 8 of 12 cases passed on 2026-12-08, including all six restore cases within one boot. |
+| Not shown | Three unchanged restarts advanced the marker. One restore at startup returned Incomplete. Traffic before confirmation remains unverified. |
+| Limits | The standing set assurance is limited to the set as a whole. Keep standing sets out of saved firewall state. |
 
 ## Controls at BND-012 The release channel and the installer
 
@@ -700,13 +730,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The configuration file is read within a 16 MiB limit and refused for an unsafe write mode, invalid syntax, an unknown key or an out-of-range value. |
+| What fail2zig does | Validate the configured standing ceiling and retention range. Report legacy ban-length settings that are now ignored. |
 | Stops | [THR-332](threats.md#thr-332) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/config/config.zig`](../../engine/config/config.zig) |
-| What you see | Start, reload or `--validate-config` names the location and the reason. |
-| Proven by | [`tests/proofs/supply-config-migration/config-parsing.rb`](../../tests/proofs/supply-config-migration/config-parsing.rb): 6 of 6 cases passed, last run 2026-12-02. |
-| Limits | Type and link checks on the file itself are in [CTL-095](#ctl-095). |
+| Where | [`engine/config/parser.zig`](../../engine/config/parser.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| What you see | A refused write mode produces a configuration error before startup proceeds. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/supply-config-migration/config-parsing.rb`](../../tests/proofs/supply-config-migration/config-parsing.rb). |
 
 ### CTL-074
 
@@ -775,13 +804,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Row counts for the capped tables are maintained inside the transaction that changes them, and a count that cannot be maintained is invalidated, so capacity checks do not rescan tables. |
+| What fail2zig does | Derive ban and tracking counts from rows when opening the store. The one writer applies count changes at transaction commit. |
 | Stops | [THR-213](threats.md#thr-213) |
 | Trade | Protects availability. Spends nothing. |
-| Where | [`engine/store/store.zig`](../../engine/store/store.zig), [`engine/store/group_commit.zig`](../../engine/store/group_commit.zig) |
-| What you see | Nothing in normal operation. |
-| Proven by | [`tests/proofs/enforcement-storage/crash-campaign.rb`](../../tests/proofs/enforcement-storage/crash-campaign.rb): 1 of 1 case passed, last run 2026-12-03. The script kills the daemon at random points under load, during a reload and during a jail retirement; each of 505 threshold crossings was confirmed exactly once and the kernel matched the stored bans after every restart. |
-| Limits | Some remaining count operations cost more page work than their instruction charge suggests ([RSK-002](risks.md#rsk-002)). |
+| Where | [`engine/store/store.zig`](../../engine/store/store.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | No trace during normal operation. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/crash-campaign.rb`](../../tests/proofs/enforcement-storage/crash-campaign.rb). |
 
 ### CTL-008
 
@@ -800,27 +828,13 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Finished rows are reclaimed in bounded, indexed steps. Progress is published after each commit, and a step that exhausts its work budget yields to other work. |
+| What fail2zig does | Reclaim eligible closed records from the head in batches of 4,096, with their details and obsolete references. |
 | Stops | [THR-215](threats.md#thr-215) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/store/prune.zig`](../../engine/store/prune.zig), [`engine/store/maintenance.zig`](../../engine/store/maintenance.zig) |
+| Where | [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig) |
 | What you see | Eligible rows drain over successive maintenance turns. |
-| Proven by | No repeatable script. Shown once on 2026-10-25 on an earlier release: a 12,000-event churn drained and a copied state of 65,536 bans completed reclamation. |
-| Not shown | Index selection, yielding and the commit-to-publication order were not observed; reclamation itself is shown under [CTL-021](#ctl-021). |
-| Limits | A long backlog takes several turns. |
-
-### CTL-011
-
-| Field | Detail |
-|---|---|
-| What fail2zig does | Action outcomes left unresolved by an older state are settled only after the kernel state is verified, and finished ones are resolved when their owner is gone. |
-| Stops | [THR-215](threats.md#thr-215) |
-| Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/runtime/effect_settlement.zig`](../../engine/runtime/effect_settlement.zig), [`engine/store/effect_settlement.zig`](../../engine/store/effect_settlement.zig) |
-| What you see | Previously unresolved outcomes reach a final state after an upgrade. |
-| Proven by | No repeatable script. Shown once on 2026-10-25 on an earlier release: a saved state completed with its 65,589 history events preserved. |
-| Not shown | No verified state with unresolved outcomes of that kind was available. The release upgrade check from the previous release covers supported upgrades. |
-| Limits | One retry-marker path in old states has no showing. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/retry-detail-reclamation.rb`](../../tests/proofs/enforcement-storage/retry-detail-reclamation.rb). |
+| Limits | A large backlog of eligible closed records takes several turns. |
 
 ### CTL-012
 
@@ -839,102 +853,68 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Removing a jail records a retirement intent, settles the jail's existing work, then retires its rows in bounded pages before a later reload can reuse the jail's name. |
+| What fail2zig does | Retire a removed jail's active and configured claims in bounded pages. Its standing detection claims retain their placer and can be released later. |
 | Stops | [THR-207](threats.md#thr-207) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/store/jail_lifecycle.zig`](../../engine/store/jail_lifecycle.zig), [`engine/runtime/effect_retirement.zig`](../../engine/runtime/effect_retirement.zig) |
-| What you see | A retirement interrupted by a restart resumes. |
-| Proven by | [`tests/proofs/enforcement-storage/crash-campaign.rb`](../../tests/proofs/enforcement-storage/crash-campaign.rb): 1 of 1 case passed, last run 2026-12-03. The script kills the daemon at random points under load, once during a jail retirement; the kernel matched the stored bans after every restart. |
-| Limits | The time for retirement followed by re-adding the jail at the largest state has no showing. |
+| Where | [`engine/store/ban_origins.zig`](../../engine/store/ban_origins.zig), [`engine/store/standing_config.zig`](../../engine/store/standing_config.zig) |
+| What you see | A retirement resumes after restart. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/jail-retirement-ownership.rb`](../../tests/proofs/enforcement-storage/jail-retirement-ownership.rb). |
 
 ### CTL-021
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Cleanup of consumed log records keeps each source's current position and the records a live decision still depends on, inside one transaction. |
+| What fail2zig does | Clean up consumed record groups inside the owning transaction, preserving the current source cursor. |
 | Stops | [THR-208](threats.md#thr-208) |
 | Trade | Protects availability, and spends some availability to do it. |
 | Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig) |
-| What you see | The current source position survives removal of older records. |
-| Proven by | [`tests/proofs/enforcement-storage/crash-campaign.rb`](../../tests/proofs/enforcement-storage/crash-campaign.rb): 1 of 1 case passed, last run 2026-12-03. The script kills the daemon at random points under load; each of 505 threshold crossings was confirmed exactly once. |
-| Limits | The recidive jail's internal source has its own rule ([CTL-022](#ctl-022)). |
-
-### CTL-022
-
-| Field | Detail |
-|---|---|
-| What fail2zig does | Ban-history records the recidive jail has not yet read are kept, and cleanup holds them when no usable reader position exists. |
-| Stops | [THR-208](threats.md#thr-208) |
-| Trade | Protects integrity; spends availability. |
-| Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig) |
-| What you see | After a kill and restart, the recidive jail still sees every ban written before the kill. |
-| Proven by | [`tests/proofs/enforcement-storage/history-consumer-interruption.rb`](../../tests/proofs/enforcement-storage/history-consumer-interruption.rb): 3 of 3 cases passed, last run 2026-12-02. The daemon was killed right after a failure line was written and again right after a third ban; after each restart the history held exactly the bans written and the recidive jail banned the address. |
-| Limits | The proof interrupts the daemon at two points; other interruption points are not shown. |
+| What you see | The current source position survives removal of older groups. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/retained-record-anchors.rb`](../../tests/proofs/enforcement-storage/retained-record-anchors.rb). |
 
 ### CTL-026
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A schema upgrade that needs one first writes a private backup beside the state file, verifies and hashes it, publishes it under its final name, and only then commits the schema step. An ambiguous leftover from an interrupted attempt is refused. |
+| What fail2zig does | Verify and publish a private backup before changing schema 29 to schema 30. Keep the backup distinguishable from an interrupted partial copy. |
 | Stops | [THR-209](threats.md#thr-209) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`engine/store/load_repair_migration.zig`](../../engine/store/load_repair_migration.zig), [`engine/store/schema.zig`](../../engine/store/schema.zig) |
-| What you see | A private backup sits beside the upgraded state file. |
-| Proven by | No repeatable script. Shown once on 2026-11-16 on an earlier release: a 320 MiB upgrade completed, and an interruption during the copy recovered. |
-| Not shown | No verified state at the previous schema was available for an outside proof. Durability across power loss and the low-disk refusal were not shown. |
-| Limits | A crash between publishing the backup and the commit needs operator action ([RSK-005](risks.md#rsk-005)). The upgrade needs free disk space ([RSK-006](risks.md#rsk-006)). |
+| Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig) |
+| What you see | A private recovery copy exists beside the upgraded database. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/supply-config-migration/schema29-upgrade.rb`](../../tests/proofs/supply-config-migration/schema29-upgrade.rb). |
+| Limits | An interruption between backup publication and schema commit can need operator action ([RSK-005](risks.md#rsk-005)). |
 
 ### CTL-027
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Before settling an outcome from kernel evidence, the daemon compares the time of the observation with the state being settled and takes a fresh readback when the evidence is older than the change. |
+| What fail2zig does | Apply kernel evidence only to the current wanted revision of a scope. |
 | Stops | [THR-206](threats.md#thr-206) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/store/effect_settlement.zig`](../../engine/store/effect_settlement.zig), [`engine/runtime/effect_settlement.zig`](../../engine/runtime/effect_settlement.zig), [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig) |
-| What you see | An old observation cannot settle a newer change. |
-| Proven by | No repeatable script. Shown once on 2026-11-16 on an earlier release: a restart with 750 bans exposed stale evidence, and the correction was recorded. |
-| Not shown | Holding an older valid snapshot across a change needs fault injection. Restart reconciliation against the current kernel is proven under [CTL-061](#ctl-061). |
-| Limits | An observation with the same timestamp and different content has no separate showing. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | An old observation cannot settle a newer transition. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/released-owner-reacquisition.rb`](../../tests/proofs/enforcement-storage/released-owner-reacquisition.rb). |
 
 ### CTL-028
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A ban owner that is released and acquired again gets a new revision, so a late result for the old ownership cannot settle the new one. |
+| What fail2zig does | Advance wanted_rev on an ownership change. Set confirmed_rev only when the kernel answer matches that revision. |
 | Stops | [THR-207](threats.md#thr-207) |
 | Trade | Protects integrity. Spends nothing. |
-| Where | [`engine/store/effect_owners.zig`](../../engine/store/effect_owners.zig), [`engine/store/jail_lifecycle.zig`](../../engine/store/jail_lifecycle.zig) |
-| What you see | A re-acquired ban carries a newer revision. |
-| Proven by | [`tests/proofs/enforcement-storage/released-owner-reacquisition.rb`](../../tests/proofs/enforcement-storage/released-owner-reacquisition.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Not shown | A delayed result arriving after re-acquisition was not induced. The sequence passed on all three backends. |
-| Limits | Timing at the largest state has no showing. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | A fresh owner binding has a newer revision. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/released-owner-reacquisition.rb`](../../tests/proofs/enforcement-storage/released-owner-reacquisition.rb). |
 
 ### CTL-029
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Bookkeeping for sources that no longer exist is retired after their records drain, in bounded groups. |
+| What fail2zig does | Retire a source maintenance header after the source records and detection evidence that depend on it have drained. |
 | Stops | [THR-215](threats.md#thr-215) |
 | Trade | Protects availability, and spends some availability to do it. |
 | Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig) |
-| What you see | Leftover source rows are reclaimed over successive turns. |
-| Proven by | No repeatable script. Shown once on 2026-11-16 on an earlier release: row counts levelled off under the observed workload. |
-| Not shown | Selection, group bounds and ordering are internal. |
-| Limits | Behaviour at the largest state has no showing. |
-
-### CTL-030
-
-| Field | Detail |
-|---|---|
-| What fail2zig does | The offline `fail2zig repair-effect-evidence` command repairs one recognized kind of invalid stored kernel evidence, on a locked state with the daemon stopped, after checking the candidates and keeping a verified backup. |
-| Stops | [THR-206](threats.md#thr-206) |
-| Trade | Protects integrity; spends availability. |
-| Where | [`engine/store/effect_repair.zig`](../../engine/store/effect_repair.zig), [`engine/cli/repair_effect_evidence.zig`](../../engine/cli/repair_effect_evidence.zig) |
-| What you see | The command reports how many candidates it checked and repaired. |
-| Proven by | [`tests/proofs/enforcement-storage/offline-effect-repair-admission.rb`](../../tests/proofs/enforcement-storage/offline-effect-repair-admission.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Not shown | A healthy no-op and two refusals passed. Repair of the damaged form itself, backup fidelity and interruption were not shown, because states with that damage no longer exist. |
-| Limits | Interruption partway, repair near the page limit and the largest owner count have no showing. |
+| What you see | Orphan headers are reclaimed over successive turns. |
+| Proven by | A run is recorded for 2026-11-16. |
 
 ### CTL-059
 
@@ -953,26 +933,24 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A record's receipt, its outcome and the source position are committed in one transaction, and the source is acknowledged only after the commit returns. |
+| What fail2zig does | Commit a detection's placements, claims, evidence and durable source progress in the deciding transaction. |
 | Stops | [THR-202](threats.md#thr-202) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/source/record_pipeline.zig`](../../engine/source/record_pipeline.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig), [`engine/store/group_commit.zig`](../../engine/store/group_commit.zig) |
-| What you see | A restart resumes from the committed record without repeating its outcome. |
-| Proven by | [`tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb`](../../tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb): 5 of 5 cases passed, last run 2026-12-03. |
-| Limits | Relies on the filesystem honouring `fsync` ([ASM-008](guarantees.md#asm-008)). |
+| Where | [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig) |
+| What you see | Restart resumes from the committed record without duplicating its outcome. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb`](../../tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb). |
 
 ### CTL-061
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Each stored ban scope is decoded and checked for its one valid form before a stored owner is used to rebuild enforcement. |
-| Stops | [THR-203](threats.md#thr-203) |
+| What fail2zig does | Validate canonical scopes, enum values, strike ranges and flag bits when reading placement and record rows. |
+| Stops | [THR-203](threats.md#thr-203), [THR-373](threats.md#thr-373) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/firewall/scope.zig`](../../engine/firewall/scope.zig), [`engine/store/effects.zig`](../../engine/store/effects.zig) |
-| What you see | An invalid stored scope fails reconstruction instead of becoming a rule. |
-| Proven by | [`tests/proofs/enforcement-storage/stored-scope-validation.rb`](../../tests/proofs/enforcement-storage/stored-scope-validation.rb): 2 of 2 cases passed, last run 2026-12-02. |
-| Not shown | Malformed values in stored fields other than the scope. |
-| Limits | Stored data is written by the product itself. Corruption of every other stored field was not enumerated. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
+| What you see | An invalid stored scope fails reconstruction. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/stored-scope-validation.rb`](../../tests/proofs/enforcement-storage/stored-scope-validation.rb). |
+| Limits | A privileged state owner can still write internally consistent but false history ([RSK-010](risks.md#rsk-010)). |
 
 ### CTL-096
 
@@ -990,26 +968,64 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Confirmed-history rows are removed once older than `history_retention`, and per-address retry rows stop at the tracking limit plus the 65,536-ban pool (131,072 rows), so state growth under address churn levels off below the 262,144-page capacity. |
-| Stops | [THR-221](threats.md#thr-221) |
+| What fail2zig does | Limit retention of closed ban records and reclaim eligible records in bounded passes. |
+| Stops | [THR-221](threats.md#thr-221), [THR-374](threats.md#thr-374) |
 | Trade | Protects availability; spends confidentiality. |
-| Where | [`engine/store/consumer_retry.zig`](../../engine/store/consumer_retry.zig), [`engine/store/memory_caps.zig`](../../engine/store/memory_caps.zig) |
-| What you see | Used pages in `fail2zig status` level off under steady churn. |
-| Proven by | [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb): 3 of 3 cases passed, last run 2026-12-03. |
-| Not shown | The 131,072-row limit and page stability under sustained churn were not measured; removal of old history passed. |
-| Limits | History grows with the ban rate times `history_retention`, which the operator sets. |
+| Where | [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| What you see | Used pages in fail2zig status level off under steady churn. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb). |
+| Limits | The configured retention is a target. State pressure can shorten it. |
 
-### CTL-113
+### CTL-124
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Each start recounts the live-ban counter from the stored ban owners. A mismatch is corrected and logged as a warning; a repeat on the next start is logged as an error. |
-| Stops | [THR-355](threats.md#thr-355) |
-| Trade | Protects integrity and availability, and spends some availability to do it. |
-| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig) |
-| What you see | The log line `live-owner counter N did not match M live owners; recounted`. |
-| Proven by | [`tests/proofs/enforcement-storage/live-counter-recount.rb`](../../tests/proofs/enforcement-storage/live-counter-recount.rb): 4 of 4 cases passed, last run 2026-12-02. |
-| Limits | Drift that appears while the daemon runs is corrected at the next start, at the cost of one count over the owner rows per start. |
+| What fail2zig does | A move from active to standing runs in a fixed order: the standing claim is made durable, the kernel is confirmed to hold the standing entry, and only then is the active ban retired; a replay after a kill converges on one standing placement with the strike count unchanged. |
+| Stops | [THR-370](threats.md#thr-370) |
+| Trade | Protects integrity. Spends nothing. |
+| Where | [`engine/store/standing_move.zig`](../../engine/store/standing_move.zig), [`engine/runtime/standing_batch.zig`](../../engine/runtime/standing_batch.zig), [`engine/store/standing_work.zig`](../../engine/store/standing_work.zig) |
+| What you see | The move is pending until the standing claim is published. A late publication can leave the gap recorded in [RSK-021](risks.md#rsk-021). |
+| Proven by | [`tests/proofs/enforcement-storage/standing-move-order.rb`](../../tests/proofs/enforcement-storage/standing-move-order.rb): 2 of 5 cases passed on 2026-12-08. |
+| Not shown | The live move collected no traffic samples. Two early crash cases failed their combined checks. |
+| Limits | A promotion can stay pending past the old active deadline ([RSK-021](risks.md#rsk-021)). |
+
+### CTL-129
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The daemon verifies a backup before conversion. Each page commits progress with its rows, including retained admin receipts. The upgrade removes the old history consumer with its tables and publishes carried standing bans before retiring obsolete active rules. |
+| Stops | [THR-372](threats.md#thr-372) |
+| Trade | Protects integrity; spends availability. |
+| Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig), [`engine/runtime/upgrade30.zig`](../../engine/runtime/upgrade30.zig), [`engine/runtime/upgrade30_kernel.zig`](../../engine/runtime/upgrade30_kernel.zig) |
+| What you see | The startup log reports upgrade progress. Later starts resume the durable phase and cursor using the original instant. |
+| Proven by | Isolated runs on 2026-12-08 retained the exact owners and cut instant across nine upgrade interruptions. A kill after the first receipt page preserved all 4,096 receipts and their backup. The obsolete history manifest and checkpoint were gone after restart. |
+| Not shown | `tests/proofs/supply-config-migration/schema29-upgrade.rb` could not finish on the target. Its prepared fixture had different source paths from those recorded in the legacy state. |
+| Limits | The first start needs backup disk space and waits for conversion. During the active chain refill on iptables, temporary bans are absent. |
+
+### CTL-130
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The staged upgrade check loads the new configuration and reads the state without contacting the daemon. It reports the preview and refuses an unsupported state before installation. |
+| Stops | [THR-375](threats.md#thr-375) |
+| Trade | Protects availability and integrity. Spends nothing. |
+| Where | [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`scripts/install.sh`](../../scripts/install.sh) |
+| What you see | The command reports its verdict, class counts and blockers. An installer refusal leaves the running service available. |
+| Proven by | [`tests/proofs/supply-config-migration/upgrade-check.rb`](../../tests/proofs/supply-config-migration/upgrade-check.rb): 4 of 4 cases passed, last run 2026-12-08. |
+| Limits | The counts describe the state at the time of the check and may change before installation. |
+
+### CTL-133
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The check and daemon refuse schema-29 states above 16,384 temporary bans, including removals still owed. The refusal leaves the database and its rules intact and creates no backup. |
+| Stops | [THR-389](threats.md#thr-389) |
+| Trade | Protects integrity; spends availability. |
+| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| What you see | The check and the start report the temporary count, limit and the remedy on 0.4.14. |
+| Proven by | Isolated runs on 2026-12-08 started at 16,384 and refused 16,385 and 57,344 at both preview and start. The two refusals preserved the database and ruleset and created no backup. |
+| Not shown | The indexed target script, `tests/proofs/supply-config-migration/active-cap-refusal.rb`, remains unverified. |
+| Limits | The operator may need to keep running 0.4.14 until the temporary count falls ([RSK-031](risks.md#rsk-031)). |
 
 ## Controls at BND-007 The journal
 
@@ -1055,13 +1071,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Matched log text kept with a ban is returned only to administrators, through the history and ban-detail queries. |
+| What fail2zig does | Restrict matched cause detail to administrative readers. |
 | Stops | [THR-033](threats.md#thr-033) |
 | Trade | Protects confidentiality. Spends nothing. |
-| Where | [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig), [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig), [`engine/daemon/query.zig`](../../engine/daemon/query.zig), [`engine/daemon/query_history.zig`](../../engine/daemon/query_history.zig) |
-| What you see | A monitoring peer is refused before any detail is read. |
-| Proven by | [`tests/proofs/ingestion-detection/matched-text-access.rb`](../../tests/proofs/ingestion-detection/matched-text-access.rb): 5 of 5 cases passed, last run 2026-12-02. |
-| Limits | Administrators see lines the log's own writer chose ([RSK-008](risks.md#rsk-008)). |
+| Where | [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
+| What you see | A monitoring peer is refused before reading detail. An authorized administrator may see a retained matching line. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/ingestion-detection/matched-text-access.rb`](../../tests/proofs/ingestion-detection/matched-text-access.rb). |
 
 ### CTL-042
 
@@ -1183,26 +1198,25 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Migration classifies the fail2ban actions it supports, stages imported bans as typed records, and makes none of them live until an authorized activation of that run. A fail2ban action's program is never carried over. |
+| What fail2zig does | Separate import staging and activation. Activation converts admitted permanent imports to standing and finite imports to active placements. |
 | Stops | [THR-348](threats.md#thr-348), [THR-347](threats.md#thr-347) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/migration/inspect.zig`](../../engine/migration/inspect.zig), [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
-| What you see | A staged ban has no kernel rule until the run is activated. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-activation-gate.rb`](../../tests/proofs/supply-config-migration/migration-activation-gate.rb): 3 of 3 cases passed, last run 2026-12-03. |
-| Not shown | Mappings of actions other than those in the proof. |
-| Limits | Unsupported protection blocks the cutover ([GUAR-047](guarantees.md#guar-047)). |
+| Where | [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
+| What you see | A staged owner has no live effect until the run is activated. |
+| Proven by | Isolated runs on 2026-12-08 confirmed activation of staged imports and refusal of an over-capacity import before any placement or activation was written. |
+| Not shown | The indexed target fixture encountered the source-writer guard. Its full run remains open. |
+| Limits | The separate staging and activation steps use the current destination exclusions and available capacity. |
 
 ### CTL-080
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Rollback releases only the bans its run brought in, after the fail2ban database is restored and the operator confirms fail2ban protects again. A ban another owner has since taken over is kept. |
+| What fail2zig does | Retire the import run's own active and standing claims on rollback, leaving independently owned claims intact. |
 | Stops | [THR-348](threats.md#thr-348) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`engine/cli/migrate_cutover.zig`](../../engine/cli/migrate_cutover.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
-| What you see | Rollback keeps a superseding ban and withdraws the run's own. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-rollback-confirmation.rb`](../../tests/proofs/supply-config-migration/migration-rollback-confirmation.rb): 4 of 4 cases passed, last run 2026-12-03. |
-| Limits | The daemon cannot verify that fail2ban is enforcing; it relies on the operator's confirmation ([RSK-014](risks.md#rsk-014)). |
+| Where | [`engine/store/migration.zig`](../../engine/store/migration.zig) |
+| What you see | Rollback keeps a superseding owner and withdraws an eligible run-owned claim. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/supply-config-migration/migration-rollback-confirmation.rb`](../../tests/proofs/supply-config-migration/migration-rollback-confirmation.rb). |
 
 ### CTL-081
 
@@ -1220,13 +1234,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Migration activation checks every imported ban against the destination jail's effective exclusions, host addresses and `ignoreip` included. An excluded ban is skipped inside the activation transaction, so it never goes live, and every skip is listed with its reason. |
+| What fail2zig does | Apply the destination jail's effective exclusions before activating imported finite or permanent placements. |
 | Stops | [THR-342](threats.md#thr-342) |
 | Trade | Protects availability. Spends nothing. |
-| Where | [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig), [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/migration/journal.zig`](../../engine/migration/journal.zig) |
-| What you see | The activation report and `migrate status` list `skipped_excluded` with each address and reason. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-exclusions.rb`](../../tests/proofs/supply-config-migration/migration-exclusions.rb): 8 of 8 cases passed, last run 2026-12-02. |
-| Limits | While the host's addresses cannot be read, every `ignoreself` jail skips its imported bans. Past 4,096 bytes of detail only the count is listed. |
+| Where | [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
+| What you see | The report and migrate status show skipped_excluded with each address and reason. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/supply-config-migration/migration-exclusions.rb`](../../tests/proofs/supply-config-migration/migration-exclusions.rb). |
 
 ### CTL-103
 
@@ -1422,13 +1435,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Before sending a ban, the client checks the target against loopback, the host's interface addresses and the caller's SSH peer, and refuses it, or a network containing one of them, unless `--force` is given. |
-| Stops | [THR-148](threats.md#thr-148) |
+| What fail2zig does | Apply the client lockout check to permanent bans, promotion and each entry during the first pass of a list load. |
+| Stops | [THR-148](threats.md#thr-148), [THR-363](threats.md#thr-363) |
 | Trade | Protects integrity; spends availability. |
-| Where | [`client/main.zig`](../../client/main.zig), [`client/guard.zig`](../../client/guard.zig) |
-| What you see | The client refuses locally and sends nothing. |
-| Proven by | [`tests/proofs/operator-surfaces/preconnect-ban-protection.rb`](../../tests/proofs/operator-surfaces/preconnect-ban-protection.rb): 5 of 5 cases passed, last run 2026-12-02. |
-| Limits | It is a convenience in the client, not an authorization check ([GUAR-037](guarantees.md#guar-037)). It knows the SSH peer only from a readable `SSH_CONNECTION`. |
+| Where | [`client/blocklist_load.zig`](../../client/blocklist_load.zig), [`client/guard.zig`](../../client/guard.zig) |
+| What you see | A recognized protected address or covering network produces a local refusal. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/preconnect-ban-protection.rb`](../../tests/proofs/operator-surfaces/preconnect-ban-protection.rb). |
 
 ### CTL-055
 
@@ -1471,13 +1483,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The client refuses a guarded ban when it could not read every host address (more than 256, an interrupted read or a failed one) and names the cause, unless the operator passes `--force`. |
-| Stops | [THR-147](threats.md#thr-147) |
+| What fail2zig does | Handle incomplete discovery of local addresses in the client lockout check, including permanent bans, promotion and list loads. |
+| Stops | [THR-147](threats.md#thr-147), [THR-363](threats.md#thr-363) |
 | Trade | Protects availability, and spends some availability to do it. |
-| Where | [`shared/self_addresses.zig`](../../shared/self_addresses.zig), [`client/guard.zig`](../../client/guard.zig), [`client/main.zig`](../../client/main.zig) |
+| Where | [`client/guard.zig`](../../client/guard.zig), [`client/blocklist_load.zig`](../../client/blocklist_load.zig) |
 | What you see | The client prints the refusal with its cause and exits 1. |
-| Proven by | [`tests/proofs/operator-surfaces/client-guard-discovery.rb`](../../tests/proofs/operator-surfaces/client-guard-discovery.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Limits | `--force` skips the whole guard; the daemon's own exclusions still apply. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/client-guard-discovery.rb`](../../tests/proofs/operator-surfaces/client-guard-discovery.rb). |
 
 ### CTL-108
 
@@ -1509,13 +1520,12 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A named support bundle is created with owner-only permissions and never over an existing file. |
-| Stops | [THR-164](threats.md#thr-164) |
+| What fail2zig does | Publish successful bundle and file exports through an owner-only writer that refuses an existing destination and removes partial output. |
+| Stops | [THR-164](threats.md#thr-164), [THR-387](threats.md#thr-387) |
 | Trade | Protects confidentiality; spends availability. |
-| Where | [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
-| What you see | An existing destination is refused; a new file has mode 0600. |
-| Proven by | [`tests/proofs/operator-surfaces/bundle-exclusive-output.rb`](../../tests/proofs/operator-surfaces/bundle-exclusive-output.rb): 3 of 3 cases passed, last run 2026-12-02. |
-| Limits | Standard output and the parent directory are the caller's responsibility. |
+| Where | [`client/blocklist_export.zig`](../../client/blocklist_export.zig), [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
+| What you see | Existing destinations are refused and a newly created file requests mode 0600. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/operator-surfaces/bundle-exclusive-output.rb`](../../tests/proofs/operator-surfaces/bundle-exclusive-output.rb). |
 
 ### CTL-058
 
@@ -1552,3 +1562,54 @@ A proof is a script under [`tests/proofs/`](../../tests/proofs/README.md) that r
 | What you see | A system-call trace shows the drop before the first configuration read and no root read of configuration or state. |
 | Proven by | [`tests/proofs/operator-surfaces/support-bundle-privsep.rb`](../../tests/proofs/operator-surfaces/support-bundle-privsep.rb): 5 of 5 cases passed, last run 2026-12-02. |
 | Limits | `journalctl` itself still runs as root, and the child has only the account's primary group. |
+
+## Controls at BND-015 Blocklist files
+
+### CTL-121
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | One ceiling counts every standing entry (promoted, operator, configured, imported and list entries together): default 1,048,576, settable from 0 to 16,777,216. A request that would pass it is refused whole before anything is written, a fourth strike at the ceiling is held as a 7-day ban, and ipset sets are created at the fixed maximum. |
+| Stops | [THR-367](threats.md#thr-367), [THR-381](threats.md#thr-381) |
+| Trade | Protects availability, and spends some availability to do it. |
+| Where | [`engine/store/standing_move.zig`](../../engine/store/standing_move.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/store/standing_config.zig`](../../engine/store/standing_config.zig), [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/firewall/inspection_tool_change.zig`](../../engine/firewall/inspection_tool_change.zig), [`engine/firewall/inspection_tool_read.zig`](../../engine/firewall/inspection_tool_read.zig) |
+| What you see | A load over the ceiling is refused. A detection at its fourth strike stays active for seven days when standing has no room. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-ceiling.rb`](../../tests/proofs/enforcement-storage/standing-ceiling.rb), 2026-12-08: all 11 ipset standing sets used the fixed maximum. An isolated nftables run refused two imported bans at ceiling one, activated them after a live increase to two, and kept both after the ceiling fell to one. |
+| Not shown | The indexed nftables run failed a global count check and stopped during jail retirement. |
+| Limits | Lowering the ceiling retains existing entries. Upgrading carries permanent bans even when the total exceeds it. |
+
+### CTL-126
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The client validates and hashes the complete regular file and reads it again to send the entries. It commits only when both passes match. |
+| Stops | [THR-364](threats.md#thr-364), [THR-366](threats.md#thr-366), [THR-367](threats.md#thr-367) |
+| Trade | Protects integrity and availability, and spends some availability to do it. |
+| Where | [`client/blocklist_file.zig`](../../client/blocklist_file.zig), [`client/blocklist_load.zig`](../../client/blocklist_load.zig) |
+| What you see | The client reports the first bad input and withholds the commit when the two reads differ. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/list-file-checks.rb`](../../tests/proofs/enforcement-storage/list-file-checks.rb). |
+| Limits | The operator or designated updater must control the file and its path. The lockout guard applies in the calling client. |
+
+### CTL-127
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | Range and ignore sets hold only maximal ranges, built whole in a spare slot and switched in; every claim stays in the state file, and a range is reported not confirmed until the build that covers it is in the kernel. |
+| Stops | [THR-380](threats.md#thr-380) |
+| Trade | Protects integrity; spends availability. |
+| Where | [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig), [`engine/store/standing_build_walk.zig`](../../engine/store/standing_build_walk.zig), [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig) |
+| What you see | Nested claims remain in the store. Only the maximal ranges reach the live slot. |
+| Proven by | Not yet shown. Planned proof: [`tests/proofs/enforcement-storage/standing-range-build.rb`](../../tests/proofs/enforcement-storage/standing-range-build.rb). |
+| Limits | Confirmation follows the set switch. Large range changes require work proportional to the ranges in the family. |
+
+### CTL-132
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | A list entry wider than its family's minimum prefix width is refused by the client and the daemon unless the load explicitly allows wide entries. The lockout guard stays active when wide entries are allowed, and an override that reaches the host or SSH peer needs --force too. |
+| Stops | [THR-365](threats.md#thr-365) |
+| Trade | Protects integrity; spends availability. |
+| Where | [`client/blocklist_load.zig`](../../client/blocklist_load.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| What you see | The loader reports the offending entry and line. The previous edition stays current after refusal. |
+| Proven by | [`tests/proofs/enforcement-storage/list-width-guard.rb`](../../tests/proofs/enforcement-storage/list-width-guard.rb): 22 of 22 cases passed, last run 2026-12-08. |
+| Limits | An explicit width override can admit a broader list entry. The usual lockout guard still applies. |

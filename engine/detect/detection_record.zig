@@ -34,7 +34,6 @@ pub const StagedConsumer = struct {
     void_hold: ?*const fn ([]const u8, ?*anyopaque) void = null,
 };
 const policy = @import("../source/source_time_policy.zig");
-pub const version: u16 = 1;
 // Why: The store compares these values with its schema version, so existing numbers never change.
 pub const Kind = enum(u8) {
     time_excluded = 1,
@@ -86,6 +85,7 @@ pub const Subject = union(enum) {
         }
     }
 };
+pub const max_record_outcomes = 16;
 pub const Outcome = struct {
     kind: Kind,
     generation: [32]u8,

@@ -79,7 +79,6 @@ remain accessible under that service identity.
 firewall = "auto"
 
 [defaults]
-bantime = "10m"
 findtime = "10m"
 maxretry = 5
 
@@ -97,8 +96,26 @@ duration after the address; its period starts when the entry is first applied, i
 stored in the state file, and runs out once, across reloads and restarts. `ignoretime`
 gives undated exclusions a default life. `ignoreself` (on by default) excludes the
 host's own addresses, re-read at start and at every reload.
-`bantime_increment_decay` (default 30 days) resets a returning offender's escalation
-after a long quiet, and `log_format = "json"` writes one JSON object per log line.
+
+fail2zig holds two kinds of ban. An **active ban** is temporary and lasts at
+most seven days. A **standing ban** is permanent: it has no end and stays until
+you release it.
+
+Detection bans follow one strike ladder, counted for an address across jails:
+1 hour, then 1 day, then 7 days. A fourth detection within 30 days of the
+previous ban ending becomes a standing ban. The ban length is not configurable.
+The daemon holds up to 16,384 active bans and, separately, 1,048,576 standing
+entries by default (`standing_ceiling`). See the
+[strike ladder](docs/reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
+Use `sudo fail2zig ban 203.0.113.7 --permanent` to add a standing ban
+manually and `sudo fail2zig release 203.0.113.7` to end it. To see which active
+and standing bans cover an IP, use [`fail2zig lookup`](docs/reference/cli-fail2zig-client.md#look-up-an-ip-address).
+
+`sudo fail2zig blocklist load <file> --name <name>` loads a file of addresses
+and networks as a [standing list](docs/reference/cli-fail2zig-client.md#blocklists).
+`sudo fail2zig activity` shows the bans placed over the last hour, day, week and
+30 days, by jail, and how long they took to reach the kernel; see
+[ban activity](docs/reference/cli-fail2zig-client.md#ban-activity-and-export).
 
 `firewall = "auto"` selects a usable backend on first installation and retains
 the recorded backend thereafter. Changing the backend or its network namespace
@@ -171,8 +188,8 @@ fail2zig legacy binary state file.
 
 ## Filters and integrations
 
-The 16 built-in filters cover SSH, nginx, Apache, mail, DNS, FTP, MySQL,
-PortSentry and repeat offenders (`recidive`). See the
+The built-in filters cover SSH, nginx, Apache, mail, DNS, FTP, MySQL,
+PortSentry. See the
 [filter reference](https://fail2zig.com/docs/reference/filters/) for exact names
 and matching behavior. Native custom rules are bounded; arbitrary runtime regexes
 and shell-script ban actions are not supported.

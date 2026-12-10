@@ -30,7 +30,6 @@ pub const version = build_options.version;
 pub const CliError = error{
     MissingValue,
     UnknownFlag,
-    AllocFailure,
 };
 
 pub const CliAction = enum {
@@ -50,7 +49,7 @@ pub const CliOptions = struct {
     foreground: bool = true,
 };
 
-pub const EntryMode = enum { daemon, operator, migrate, rule_test, repair_source, repair_effect_evidence, support_bundle };
+pub const EntryMode = enum { daemon, operator, migrate, rule_test, repair_source, support_bundle, upgrade_check };
 
 const operator_words = [_][]const u8{ "status", "jails", "list", "ban", "unban", "reload", "version", "help", "completions", "config", "history", "jail", "firewall", "stats", "ignore", "diag" };
 const operator_globals = [_][]const u8{ "--socket", "--output", "--no-color", "--timeout" };
@@ -61,8 +60,8 @@ pub fn classifyEntry(args: []const []const u8) EntryMode {
     if (std.mem.eql(u8, first, "migrate")) return .migrate;
     if (std.mem.eql(u8, first, "rule-test")) return .rule_test;
     if (std.mem.eql(u8, first, "repair-source")) return .repair_source;
-    if (std.mem.eql(u8, first, "repair-effect-evidence")) return .repair_effect_evidence;
     if (std.mem.eql(u8, first, "support-bundle")) return .support_bundle;
+    if (std.mem.eql(u8, first, "upgrade-check")) return .upgrade_check;
     for (operator_words) |w| if (std.mem.eql(u8, first, w)) return .operator;
     if (first.len > 0 and first[0] != '-' and !std.mem.eql(u8, first, "daemon")) return .operator;
     for (operator_globals) |g| {
@@ -145,58 +144,7 @@ pub fn parseArgs(args: []const []const u8) CliError!CliOptions {
 }
 
 fn printHelp(w: *std.Io.Writer) !void {
-    try w.print(
-        \\fail2zig {s} — modern intrusion prevention
-        \\
-        \\USAGE:
-        \\  fail2zig [daemon] [OPTIONS]                 start the daemon (installed service entry)
-        \\  fail2zig [GLOBALS] <command> [args]         administer a running daemon
-        \\
-        \\COMMANDS:
-        \\  status                    Protection, storage and source health (--details)
-        \\  stats                     Retained enforcement statistics snapshot
-        \\  jails                     Configured jails with source health (--details)
-        \\  list                      Active bans (--jail, --origin detection|manual|config)
-        \\  ban <ip> --jail <name>    Manual ban (--duration, --scope net <cidr>, --force)
-        \\  unban <ip> --jail <name>  Manual unban
-        \\  ignore add|remove|list    Per-jail exclusions; ignore add --for <duration> sets an expiry
-        \\  history [reset <ip>]      Confirmed ban history, or reset one address's history
-        \\  firewall show|withdraw    Inspect owned kernel protection, or remove it until restart
-        \\  jail <action> <name>      enable, disable, pause or resume a jail
-        \\  reload                    Apply supported configuration changes live
-        \\  config                    The daemon's effective configuration
-        \\  version                   Client and daemon versions
-        \\  completions <shell>       Shell completion script (bash|zsh|fish)
-        \\  help [command]            Help for a command; <command> --help does the same
-        \\
-        \\OFFLINE TOOLS (no daemon needed):
-        \\  rule-test                 Evaluate a log, one line or the journal against a rule
-        \\  migrate <sub>             Inspect, plan and carry out a fail2ban migration
-        \\  repair-source             Acknowledge a truncated or replaced file source
-        \\  repair-effect-evidence    Inspect or repair invalid absence evidence offline
-        \\  support-bundle            Write a redacted diagnostic bundle for a bug report
-        \\
-        \\GLOBALS (administration): --socket <path> --output table|json|plain --no-color --timeout <ms>
-        \\
-        \\OPTIONS:
-        \\  --config <path>           Config file (default: /etc/fail2zig/config.toml)
-        \\  --foreground              Run in foreground (only mode)
-        \\  --test-config             Alias for --validate-config
-        \\  --validate-config         Load + validate config, print result, exit
-        \\  --import-config [<dir>]   Import fail2ban config (default: /etc/fail2ban)
-        \\  --import-output <path>    Where to write imported config (default: /etc/fail2zig/config.toml)
-        \\  --version, -V             Print version and exit
-        \\  --help, -h                Print this help and exit
-        \\
-        \\EXIT CLASSES:
-        \\  0   success
-        \\  1   valid request rejected by the daemon or local operation (fail-closed startup,
-        \\      zero enabled jails imported)
-        \\  2   usage, argument, config parse/validation or import parse failure
-        \\  3   daemon/transport unavailable
-        \\  4   partial durable effect              5   uncertain durable effect
-        \\
-    , .{version});
+    try w.writeAll(cli.args.help_top);
 }
 
 pub fn runImport(
@@ -247,8 +195,8 @@ pub fn main(init: std.process.Init) !void {
         },
         .rule_test => std.process.exit(@import("cli/rule_test.zig").run(heap, rest[1..], stdout, stderr).code()),
         .repair_source => std.process.exit(@import("cli/repair_source.zig").run(heap, rest[1..], stdout, stderr).code()),
-        .repair_effect_evidence => std.process.exit(@import("cli/repair_effect_evidence.zig").run(heap, rest[1..], stdout, stderr).code()),
         .support_bundle => std.process.exit(@import("cli/support_bundle.zig").run(heap, rest[1..], version, stdout, stderr).code()),
+        .upgrade_check => std.process.exit((try @import("cli/upgrade_check.zig").run(heap, rest[1..], stdout, stderr)).code()),
         .daemon => {},
     }
 
@@ -256,7 +204,6 @@ pub fn main(init: std.process.Init) !void {
         switch (err) {
             error.MissingValue => try stderr.print("error: missing value for flag\n", .{}),
             error.UnknownFlag => try stderr.print("error: unknown flag or command (use --help)\n", .{}),
-            error.AllocFailure => try stderr.print("error: allocation failure\n", .{}),
         }
         std.process.exit(shared.ExitClass.usage.code());
     };
@@ -288,6 +235,18 @@ pub fn main(init: std.process.Init) !void {
     cfg.retained_capacity = cfg_arena.queryCapacity();
 
     if (cfg.legacy_banaction_used) std.log.warn("config: banaction is deprecated; use defaults/jail enforce; global.firewall selects the backend", .{});
+    for (cfg.ignored) |setting| {
+        const section = shared.types.fmtEscapes(setting.section);
+        const key = shared.types.fmtEscapes(setting.key);
+        if (setting.entry) |entry| {
+            const value = shared.types.fmtEscapes(entry);
+            const note = setting.note orelse "";
+            if (std.mem.eql(u8, setting.key, "history_retention"))
+                std.log.warn("config: {f}.{f}={f} {s}", .{ section, key, value, note })
+            else
+                std.log.warn("config: {f}.{f}: '{f}' {s}", .{ section, key, value, note });
+        } else if (setting.note) |note| std.log.warn("config: {f}.{f} is ignored: {s}", .{ section, key, note }) else std.log.warn("config: {f}.{f} is ignored", .{ section, key });
+    }
 
     const is_validate_only = opts.action == .test_config or opts.action == .validate_config;
     var validation_diag: config_mod.ValidationDiagnostic = .{};
@@ -315,7 +274,7 @@ pub fn main(init: std.process.Init) !void {
     try runDaemon(heap, &cfg, opts.config_path);
 }
 
-fn printConfigLoadError(
+pub fn printConfigLoadError(
     w: *std.Io.Writer,
     path: []const u8,
     err: config_mod.Error,

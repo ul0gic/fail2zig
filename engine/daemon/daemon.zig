@@ -13,16 +13,18 @@ const retry = @import("../detect/retry.zig");
 const detection = @import("../detect/detection_record.zig");
 const timezone = @import("../time/timezone.zig");
 const effect = @import("../effect/effect.zig");
+const ban_limits = @import("../ban/limits.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
 pub const firewall_observation = effect_runtime.observation;
 const consumer_runtime = @import("../runtime/consumer_runtime.zig");
 const consumer_plan = @import("../config/consumer_plan.zig");
 const resource = @import("../runtime/resource_budget.zig");
-const history = @import("../effect/effect_history.zig");
 const firewall_backend = @import("../firewall/backend.zig");
 const inspection = @import("../firewall/inspection.zig");
 const path_guard = @import("../config/paths.zig");
 const durable = @import("../store/store.zig");
+const upgrade_count = @import("../store/upgrade30_count.zig");
+const native_banip = @import("../config/banip.zig");
 const sessions = @import("../source/file_session.zig");
 const journal_projection = @import("../config/journal_detection.zig");
 const journal_profile = @import("../config/journal_profile.zig");
@@ -59,39 +61,36 @@ const log_target = @import("../platform/log_target.zig");
 const metrics_mod = @import("../diag/metrics.zig");
 const source_repair = @import("../store/source_repair.zig");
 pub const max_jails = 64;
+// Why: Live owners outside the configured jails are imports or bans of jails a prior configuration held, at most max_jails names.
 pub const max_sources_per_jail = 8;
 pub const max_source_status_per_jail = 2 * max_sources_per_jail + 1;
 pub const recovery_validation_budget_ns = 100 * std.time.ns_per_ms;
+// Why: The wait is the longest an idle worker leaves a written line unread, traded against ten wakes a second when nothing arrives.
 pub const tick_wait_ns = 100 * std.time.ns_per_ms;
 
 const Plan = union(enum) {
     file: projection.Plan,
     journal: *journal_projection.Plan,
-    internal: [32]u8,
     pub fn deinit(self: *Plan, a: std.mem.Allocator) void {
         switch (self.*) {
             .file => |*plan| plan.deinit(a),
             .journal => |plan| plan.destroy(),
-            .internal => {},
         }
     }
 };
 pub const Source = union(enum) {
     file: *sessions.Session,
     journal: *journal_sessions.Session,
-    internal: [32]u8,
     pub fn destroy(self: Source) void {
         switch (self) {
             .file => |source| source.destroy(),
             .journal => |source| source.destroy(),
-            .internal => {},
         }
     }
     pub fn generation(self: Source) [32]u8 {
         return switch (self) {
             .file => |source| source.processor.generation,
             .journal => |source| source.processor.generation,
-            .internal => |value| value,
         };
     }
     const ingest_burst = 4;
@@ -110,7 +109,6 @@ pub const Source = union(enum) {
                     defer if (comptime build_options.diag) diag_mod.leave(diag_span);
                     break :journal_turn try source.pollTurn(1);
                 },
-                .internal => return 0,
             };
             if (delivered == 0) break;
             if (comptime build_options.diag) if (self == .journal) diag_mod.count(.journal_records, delivered);
@@ -123,56 +121,54 @@ pub const Source = union(enum) {
         return switch (self) {
             .file => |source| try source.verifyRecoverySourcesTurn(),
             .journal => |source| try source.verifyRecoverySourcesTurn(),
-            .internal => true,
+        };
+    }
+    pub fn decisions(self: Source) u64 {
+        return switch (self) {
+            .file => |source| source.pipe.decisions,
+            .journal => |source| source.pipe.decisions,
         };
     }
     pub fn healthy(self: Source) bool {
         return switch (self) {
             .file => |source| source.admission_phase == .ready and (source.sources.sources.items.len > 0 or source.awaiting_discovery) and source.repairSnapshot().phase == .healthy and source.blocked_cause == null,
             .journal => |source| source.admission_phase == .ready and source.source_health == .healthy and source.repairSnapshot().phase == .healthy,
-            .internal => true,
         };
     }
     pub fn exportRecovery(self: Source) !SourceSnapshot {
         return switch (self) {
             .file => |value| .{ .file = try value.exportRecovery() },
             .journal => |value| .{ .journal = try value.exportRecovery() },
-            .internal => .internal,
         };
     }
     pub fn importRecovery(self: Source, snapshot: SourceSnapshot) !void {
         switch (self) {
             .file => |value| if (snapshot == .file) try value.importRecovery(snapshot.file) else return error.SourceGenerationMismatch,
             .journal => |value| if (snapshot == .journal) try value.importRecovery(snapshot.journal) else return error.SourceGenerationMismatch,
-            .internal => if (snapshot != .internal) return error.SourceGenerationMismatch,
         }
     }
     pub fn resumeConsumer(self: Source, identity: []const u8) !void {
         switch (self) {
             .file => |value| _ = try value.resumeConsumerSource(identity),
             .journal => |value| _ = try value.resumeConsumerSource(identity),
-            .internal => return error.ConsumerRuntimeNotReady,
         }
     }
 };
 const SourceSnapshot = union(enum) {
     file: *sessions.RecoverySnapshot,
     journal: *journal_sessions.RecoverySnapshot,
-    internal,
     pub fn destroy(self: SourceSnapshot) void {
         switch (self) {
             .file => |value| value.destroy(),
             .journal => |value| value.destroy(),
-            .internal => {},
         }
     }
 };
-pub const MaintenanceMark = struct { committed: u64, epoch: u64, retry_revision: u64 };
+pub const MaintenanceMark = struct { committed: u64, epoch: u64 };
 pub const EffectMark = struct { view_revision: u64, epoch: u64, trusted: bool, enforces: bool };
 const RetirementPass = struct {
     after: ?detection.Subject = null,
     next_us: ?i64 = null,
-    retry_revision: ?u64 = null,
     effect_revision: ?u64 = null,
     generation: ?[32]u8 = null,
     dirty: bool = false,
@@ -181,7 +177,8 @@ const RetirementPass = struct {
 };
 pub const DisableProgress = struct {
     request_id: effect.Hash,
-    after: ?effect.Hash = null,
+    // Does:  The last placement id the retirement of the disabled jail's active placements has read; 0 before the first page.
+    after: i64 = 0,
     phase: enum { releasing, verifying, complete } = .releasing,
     cause: ?anyerror = null,
 };
@@ -193,12 +190,8 @@ pub const Jail = struct {
     source_snapshot: ?SourceSnapshot = null,
     custom_plan: ?*consumer_plan.Prepared = null,
     consumer: ?*consumer_runtime.JailRuntime = null,
-    active: []durable.Store.ActiveDecision = &.{},
-    summary: struct { decisions: u64 = 0 } = .{},
+    summary: struct { decisions: u64 = 0, failures: u64 = 0 } = .{},
     owner_range: OwnerRange = .{},
-    retry_revision: ?u64 = null,
-    published_once: bool = false,
-    next_expiry_us: ?i64 = null,
     revision: u64 = 0,
     healthy: bool = false,
     source_error: ?anyerror = null,
@@ -230,16 +223,40 @@ pub const Jail = struct {
     removal_withdrawal: effect_runtime.JailRetirementWithdrawalCursor = .{},
     removal_max_rows: u8 = 64,
     removal_bans_lifted: u32 = 0,
-    removal_owners_released: u32 = 0,
     failures_carried: u64 = 0,
     ignored_carried: u64 = 0,
+    decisions_carried: u64 = 0,
     manual_bans: u64 = 0,
     config_bans: u64 = 0,
     reservation: ?resource.Token = null,
 };
 
 pub const OwnerRange = struct { start: usize = 0, len: usize = 0 };
-pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true };
+// Does:  One active claim as its jail's owner of a kernel entry, published for the ban queries.
+pub const OperatorOwner = struct {
+    key: [32]u8,
+    jail: detection.Name,
+    scope: effect.Scope,
+    lease: effect.Lease,
+    decision_id: effect.Hash,
+    ordinal: u64,
+    origin: effect.Origin,
+    placement_id: i64,
+    strike: u8,
+    held: ?enum { ceiling, unavailable },
+
+    pub fn jailRange(owners: []const OperatorOwner, name: []const u8) OwnerRange {
+        const first = std.sort.partitionPoint(OperatorOwner, owners, name, beforeJail);
+        return .{ .start = first, .len = std.sort.partitionPoint(OperatorOwner, owners[first..], name, throughJail) };
+    }
+    fn beforeJail(name: []const u8, owner: OperatorOwner) bool {
+        return std.mem.order(u8, owner.jail.slice(), name) == .lt;
+    }
+    pub fn throughJail(name: []const u8, owner: OperatorOwner) bool {
+        return std.mem.order(u8, owner.jail.slice(), name) != .gt;
+    }
+};
+pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true, standing_entries: ?i64 = null };
 
 pub const SourceStatus = struct {
     jail: []const u8,
@@ -300,7 +317,7 @@ fn loadZone(a: std.mem.Allocator, root: []const u8, id: []const u8, ambiguity: t
 
 const BackendAdmission = union(enum) {
     not_needed,
-    selected: struct { installation: effect.Installation, persisted: bool },
+    selected: struct { installation: effect.Installation, persisted: bool, standing: bool, standing_found: bool },
     unavailable: anyerror,
 };
 
@@ -380,7 +397,7 @@ pub fn lockFirewallNamespace(cfg: *const config.Config) !std.Io.File {
     return file;
 }
 // Holds: Only reads the kernel; a saved installation whose selector or backend differs from the configuration is refused as a mismatch.
-pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforcing: bool, persisted: ?effect.Installation) BackendAdmission {
+pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforcing: bool, persisted: ?effect.Installation, limits: inspection.Limits) BackendAdmission {
     if (!enforcing) {
         std.log.info("firewall: every enabled jail is log-only; backend detection skipped", .{});
         return .not_needed;
@@ -390,21 +407,25 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
         if (requestedBackend(cfg.global.firewall)) |requested| if (requested != transportBackend(saved.backend)) return .{ .unavailable = error.InstallationMismatch };
     }
     const selected = (if (persisted) |saved|
-        firewall_backend.detectExact(a, transportBackend(saved.backend))
+        firewall_backend.detectExact(transportBackend(saved.backend))
     else
-        firewall_backend.detect(a, requestedBackend(cfg.global.firewall))) catch |cause| return .{ .unavailable = cause };
+        firewall_backend.detect(requestedBackend(cfg.global.firewall))) catch |cause| return .{ .unavailable = cause };
     var id: [16]u8 = undefined;
     shared.runtime.io().random(&id);
-    const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected.tag()), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
-    var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), .{}) catch |cause| {
+    const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
+    var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), limits) catch |cause| {
         std.log.warn("firewall {s}: admission probe open failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
         return .{ .unavailable = cause };
     };
     defer probe.close();
+    // Why: Standing is decided once per start, so installing ipset while the daemon runs takes effect at the next start.
+    probe.standing_available = firewall_backend.standingAvailable(transportBackend(candidate.backend));
+    if (!probe.standing_available) std.log.warn("standing unavailable: ipset is not installed; fourth strikes are held as 7-day bans and permanent bans are refused", .{});
     var observed = probe.inspect() catch |cause| {
         std.log.warn("firewall {s}: admission readback failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
         return .{ .unavailable = cause };
     };
+    const standing_found = observed.standing != .absent;
     observed.deinit();
     if (persisted == null) {
         // Why: DumpInterrupted means the tables changed during the read, not that the backend is unusable, so it gets up to three attempts.
@@ -418,7 +439,7 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforci
             break;
         }
     }
-    return .{ .selected = .{ .installation = candidate, .persisted = persisted != null } };
+    return .{ .selected = .{ .installation = candidate, .persisted = persisted != null, .standing = probe.standing_available, .standing_found = standing_found } };
 }
 
 const PublishedView = struct {
@@ -468,12 +489,10 @@ pub const Coordinator = struct {
     dns: ?*consumer_runtime.DnsRuntime = null,
     dns_generation: [32]u8 = @as([32]u8, @splat(0)),
     dns_server: ?std.Io.net.IpAddress = null,
-    history_consumer: ?history.Consumer = null,
-    history_page: ?history.PageToken = null,
-    history_commit_pages: u8 = durable.Store.max_history_commit_pages,
     custom_jails: usize = 0,
     published_effects: ?effect_runtime.Health = null,
     published_view: PublishedView = .{},
+    published_standing: ?@import("../runtime/standing_check.zig").View = null,
     published_stats: query_v1.Stats = .{},
     stats_published_ms: ?u64 = null,
     stats_generation: [32]u8 = @as([32]u8, @splat(0)),
@@ -481,22 +500,24 @@ pub const Coordinator = struct {
     startup_backend: ?effect.Backend = null,
     startup_installation: ?effect.Installation = null,
     startup_installation_persisted: bool = false,
+    // Does:  Whether this start holds standing sets: decided with the backend and kept until the next start.
+    startup_standing: bool = false,
     preflight_schema_version: i64 = 0,
     preflight_installation: ?effect.Installation = null,
     backend_failure: ?anyerror = null,
     suppress_enforcement: bool = false,
+    // Does:  Active placements first confirmed in the kernel since the effect runtime was created.
     published_confirmations: u64 = 0,
-    confirmations_epoch: ?u64 = null,
-    confirmations_count: u64 = 0,
-    owner_scratch: []durable.Store.OperatorOwner = &.{},
-    owner_active: []durable.Store.OperatorOwner = &.{},
+    owner_scratch: []OperatorOwner = &.{},
+    owner_active: []OperatorOwner = &.{},
     owner_scratch_confirmed: []bool = &.{},
     owner_confirmed: []bool = &.{},
     owner_count: usize = 0,
+    // Does:  Owner runs no configured jail holds: the import run first, possibly empty, then each other jail name in name order.
     owner_read_epoch: ?u64 = null,
     published_owners_mark: ?EffectMark = null,
     owner_publication_pending: bool = true,
-    owner_rebuild: ?struct { epoch: u64, count: usize = 0, after: ?durable.Store.OperatorOwner = null } = null,
+    owner_rebuild: ?struct { epoch: u64, count: usize = 0, after: ?durable.ban_records.ClaimCursor = null } = null,
     clock: clock_mod.Clock,
     gate: health.Gate,
     published_health: health.Snapshot,
@@ -517,18 +538,17 @@ pub const Coordinator = struct {
     startup_retirement_progress: u64 = 0,
     last_slow_tick_ms: ?u64 = null,
     last_committed_records: u64 = 0,
-    history_caught_up: bool = false,
-    history_wait: ?anyerror = null,
     shed: durable.Store.ShedCounts = .{},
-    shed_logged: durable.Store.ShedCounts = .{},
-    shed_notice_ms: ?u64 = null,
+    records_notice_ms: ?u64 = null,
+    records_logged: u64 = 0,
+    // Does:  When the next retention pass is due; null before the first, which runs on the first healthy turn.
+    retention_due_ms: ?u64 = null,
     reclaim_ms: ?u64 = null,
     maintenance_progress: bool = false,
     maintenance_idle: ?MaintenanceMark = null,
     maintenance_idle_since_ms: u64 = 0,
     records_idle: ?MaintenanceMark = null,
     records_idle_since_ms: u64 = 0,
-    last_history_ms: ?u64 = null,
     retire_batches: u64 = 0,
     retired_total: u64 = 0,
     retire_examined: u64 = 0,
@@ -545,7 +565,7 @@ pub const Coordinator = struct {
     recovery_generation: ?u64 = null,
     restore_jail: usize = 0,
     verify_jail: usize = 0,
-    rebuild_phase: enum { maintenance, capture, drop, resolver, owners, consumers, history, validation, retry_projection, done } = .maintenance,
+    rebuild_phase: enum { maintenance, capture, drop, resolver, owners, consumers, validation, done } = .maintenance,
     validation_phase: enum { sources, begin, resolver, owners, final, done } = .sources,
     validation_jail: usize = 0,
     consumer_cursor: [durable.Limits.source_bytes]u8 = undefined,
@@ -561,6 +581,12 @@ pub const Coordinator = struct {
     reload_request: ?*ReloadRequest = null,
     reload_active: ?*ReloadRequest = null,
     admin_request: ?*AdminRequest = null,
+    // Does:  Each list's last load or removal as blocklists shows it; changed only under mutex.
+    list_table: @import("../runtime/list_table.zig").Table = .{},
+    // Does:  The worker's list state: the open load's session and a retire with no standing set.
+    list_work: @import("admin_list.zig").Work = .{},
+    // Does:  The one load_v1 chunk between the event loop and the worker; changed only under mutex.
+    load_chunk: @import("admin_list.zig").ChunkSlot = .{},
     reply_loop: ?*loop_mod.EventLoop = null,
     reply_server: ?*ipc.IpcServer = null,
     admin_reply_timer: loop_mod.TimerHandle = .invalid,
@@ -573,12 +599,9 @@ pub const Coordinator = struct {
     startup_progress: ?*sd_notify.Progress = null,
     readiness_progress_started_ns: ?i128 = null,
     readiness_progress_done: u64 = 0,
-    readiness_history_pages: u64 = 0,
-    readiness_history_head: ?u64 = null,
     history_reader: ?durable.Store = null,
     admin_serving: ?*const std.atomic.Value(bool) = null,
     published_generation: [32]u8 = @as([32]u8, @splat(0)),
-    published_config_digest: [32]u8 = @as([32]u8, @splat(0)),
     generation_admitted: bool = false,
     jail_storage: []Jail = &.{},
     self_addresses: ?shared.self_addresses.SelfAddresses = null,
@@ -634,9 +657,16 @@ pub const Coordinator = struct {
         enforced: bool = false,
         reason: reload_mod.Reason = .{},
         destination: ?[]const u8 = null,
+        // Does:  The fixed word a rejected or absent reply names its case by; null on other outcomes.
+        refusal: ?[]const u8 = null,
         pub fn withOutcome(self: AdminOutcomeView, outcome: durable.Store.AdminOutcome) AdminOutcomeView {
             var out = self;
             out.outcome = outcome;
+            return out;
+        }
+        pub fn withRefusal(self: AdminOutcomeView, outcome: durable.Store.AdminOutcome, word: []const u8) AdminOutcomeView {
+            var out = self.withOutcome(outcome);
+            out.refusal = word;
             return out;
         }
         pub fn withReason(self: AdminOutcomeView, comptime fmt: []const u8, args: anytype) AdminOutcomeView {
@@ -647,6 +677,7 @@ pub const Coordinator = struct {
         }
     };
     pub const AdminPhase = enum { staged, executing, awaiting, done };
+    pub const StandingWait = union(enum) { publish: i64, retire: @import("../ban/scope.zig").Scope };
     pub const AdminRequest = struct {
         request_id: [32]u8,
         kind: durable.Store.AdminKind,
@@ -685,6 +716,19 @@ pub const Coordinator = struct {
         repair_token_len: usize = 0,
         repair_shape: ?source_repair.Shape = null,
         resumed_offset: ?u64 = null,
+        strikes_cleared: ?bool = null,
+        // Does:  How many live placements still cover an unban's target after it retired its own.
+        remaining_total: u64 = 0,
+        // Does:  The extra keys of an unban, release, permanent ban or list reply, rendered as JSON keys and owned by the request.
+        unban_records: ?[]u8 = null,
+        // Does:  What a standing request waits on before it settles: its placement published, or its scope's released singles closed.
+        standing: ?StandingWait = null,
+        // Does:  Whether a permanent ban changed anything; false when the operator's own standing placement already held the scope.
+        changed: ?bool = null,
+        // Does:  The standing entries held when a standing request met the ceiling, and the ceiling it met.
+        ceiling: ?struct { held: i64, ceiling: u64 } = null,
+        // Does:  A list kind's body and the load its audit line ends.
+        list: @import("admin_list.zig").ListRequest = .{},
         pub fn jailName(self: *const AdminRequest) []const u8 {
             return self.jail[0..self.jail_len];
         }
@@ -699,9 +743,6 @@ pub const Coordinator = struct {
     pub const executeAdmin = AdminMethods.executeAdmin;
     pub const executeAdminInner = AdminMethods.executeAdminInner;
     pub const executeRepairSource = AdminMethods.executeRepairSource;
-    pub const hostSubject = AdminMethods.hostSubject;
-    pub const noteIgnoredTarget = AdminMethods.noteIgnoredTarget;
-    pub const formatAdminTarget = AdminMethods.formatAdminTarget;
     pub const withdrawFirewall = AdminMethods.withdrawFirewall;
     pub const advanceDisabledJails = AdminMethods.advanceDisabledJails;
     pub const settleAdmin = AdminMethods.settleAdmin;
@@ -717,19 +758,21 @@ pub const Coordinator = struct {
     pub const onLoopWake = ReplyMethods.onLoopWake;
     pub const onAdminDeadline = ReplyMethods.onAdminDeadline;
     pub const onReloadDeadline = ReplyMethods.onReloadDeadline;
-    pub const writeIgnoreEntries = AdminMethods.writeIgnoreEntries;
-    pub const writeIgnoreFields = AdminMethods.writeIgnoreFields;
+    const AdminListMethods = @import("admin_list.zig").Methods(@This());
+    pub const executeListAdmin = AdminListMethods.executeListAdmin;
+    pub const auditList = AdminListMethods.auditList;
+    pub const loadSubmit = AdminListMethods.loadSubmit;
+    pub const deliverChunk = AdminListMethods.deliverChunk;
+    pub const listTurn = AdminListMethods.listTurn;
+    pub const startLists = AdminListMethods.startLists;
+    pub const isListKind = @import("admin_list.zig").isListKind;
+    pub const listPending = @import("admin_list.zig").listPending;
+    pub const parseListAdmin = @import("admin_list.zig").parseListAdmin;
     const AdminIgnoreMethods = @import("admin_ignore.zig").Methods(@This());
     pub const ignoreRefusal = AdminIgnoreMethods.ignoreRefusal;
     pub const ignoreUncertain = AdminIgnoreMethods.ignoreUncertain;
-    pub const recordConfiguredCover = AdminIgnoreMethods.recordConfiguredCover;
-    pub const entryLess = AdminIgnoreMethods.entryLess;
-    pub const subjectEntry = AdminIgnoreMethods.subjectEntry;
     pub const banRelation = AdminIgnoreMethods.banRelation;
-    pub const relatedLess = AdminIgnoreMethods.relatedLess;
     pub const collectRelatedBans = AdminIgnoreMethods.collectRelatedBans;
-    pub const leaseDeadline = AdminIgnoreMethods.leaseDeadline;
-    pub const decisionScope = AdminIgnoreMethods.decisionScope;
     pub const liftIgnoredBans = AdminIgnoreMethods.liftIgnoredBans;
     pub const settleIgnoreLifts = AdminIgnoreMethods.settleIgnoreLifts;
     pub const finishIgnoreAdd = AdminIgnoreMethods.finishIgnoreAdd;
@@ -747,7 +790,7 @@ pub const Coordinator = struct {
     pub const IgnoreRelation = enum { inside_entry, contains_entry };
     const IgnoreLift = enum { kept, pending, confirmed, incomplete, unknown, refused };
     const IgnoreBan = struct {
-        canonical: inspection.CanonicalScope,
+        canonical: @import("../ban/scope.zig").Scope,
         key: [32]u8,
         deadline_us: ?i64,
         confirmed: bool,
@@ -775,14 +818,12 @@ pub const Coordinator = struct {
         if (jail.session) |source| switch (source) {
             .file => |value| value.processor.retry_decay = jail.decay,
             .journal => |value| value.processor.retry_decay = jail.decay,
-            .internal => {},
         };
     }
     pub fn setJailPaused(jail: *Jail, paused: bool) void {
         if (jail.session) |source| switch (source) {
             .file => |value| value.processor.paused = paused,
             .journal => |value| value.processor.paused = paused,
-            .internal => {},
         };
     }
     pub fn leaveRealizedEffects(self: *Coordinator) void {
@@ -813,9 +854,7 @@ pub const Coordinator = struct {
         return self.stopping;
     }
     pub fn effectSlice(self: *Coordinator, manager: *effect_runtime.Manager) !bool {
-        var bindings: [max_jails]effect_runtime.Binding = undefined;
-        self.effectBindings(&bindings);
-        const slice = manager.runSlice(bindings[0..self.jails.len], .{}, .{ .context = self, .requested = stopRequested });
+        const slice = manager.runSlice(.{}, .{ .context = self, .requested = stopRequested });
         self.effect_backlog = slice.outcome == .progress;
         if (manager.withdrawn) self.warnWithdrawn(manager);
         return switch (slice.outcome) {
@@ -946,25 +985,21 @@ pub const Coordinator = struct {
         try plan.include(.{ .live = try @import("query.zig").queryCaptureCost().plus(.{ .bytes = max_jails * @sizeOf(JailListRow) }) });
         try plan.include(.{ .live = .{ .bytes = try std.math.add(usize, cfg.retained_capacity, 16 * resource.mib), .allocations = 2, .fds = 2 } });
         var custom: usize = 0;
-        var internal_count: usize = 0;
         var enforcing = false;
         var index: usize = 0;
         for (cfg.jails) |jail| {
             if (!jail.enabled) continue;
             const source = resolvedSource(cfg, &jail);
-            if (source == .internal) {
-                internal_count += 1;
-                if (internal_count > 1 or !config.filterSupportsInternal(jail.filter) or jail.logpath.len != 0 or jail.journal_executables.len != 0 or jail.rule_files.len != 0) return error.NativeInternalEventsRequired;
-            } else if (config.filterSupportsInternal(jail.filter)) return error.NativeInternalEventsRequired;
+            if (config.filterSupportsInternal(jail.filter)) return error.NativeInternalEventsRequired;
             selected[index] = source;
             index += 1;
             if (jail.rule_files.len != 0) custom += 1;
             try includeJail(&plan, &jail, source, environment);
             enforcing = enforcing or jail.effectiveBanaction(cfg.defaults) != .@"log-only";
         }
-        try plan.includeDetached(try resource.publicationCost(retry.max_pool_subjects, @sizeOf(Coordinator) + selected.len * @sizeOf(Jail)));
+        try plan.includeDetached(resource.publicationCost(@sizeOf(Coordinator) + selected.len * @sizeOf(Jail)));
         if (enforcing) try plan.includeDetached(.{
-            .bytes = try std.math.mul(usize, effect.max_live_owners, 2 * (@sizeOf(durable.Store.OperatorOwner) + @sizeOf(bool))),
+            .bytes = try std.math.mul(usize, ban_limits.active_cap, 2 * (@sizeOf(OperatorOwner) + @sizeOf(bool))),
             .allocations = 4,
         });
         const dns_server = if (cfg.global.dns_server) |server| shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat else null;
@@ -993,8 +1028,7 @@ pub const Coordinator = struct {
                     .workspace_kind = .configuration,
                 });
             },
-            .internal => try plan.include(.{ .workspace = .{ .bytes = 16 * 1024, .allocations = 4 }, .workspace_kind = .source }),
-            .auto => return error.NativeInternalEventsRequired,
+            .auto, .internal => return error.NativeInternalEventsRequired,
         }
         const projection_bytes = @sizeOf(Plan) + @sizeOf(journal_projection.Plan) + jail.logpath.len * @sizeOf(sessions.Spec) + 128 * @sizeOf(@import("../detect/cidr.zig").Cidr);
         var input_bytes = jail.name.len;
@@ -1014,15 +1048,12 @@ pub const Coordinator = struct {
         }
     }
     const ReloadMethods = @import("reload.zig").Methods(@This());
-    pub const jailReservationCost = ReloadMethods.jailReservationCost;
     pub const stageReload = ReloadMethods.stageReload;
     pub const applyReload = ReloadMethods.applyReload;
     pub const notifyReloadReady = ReloadMethods.notifyReloadReady;
-    pub const namedIn = ReloadMethods.namedIn;
     pub const applyReloadInner = ReloadMethods.applyReloadInner;
     pub const hasAllowlistFiles = ReloadMethods.hasAllowlistFiles;
     pub const inspectPublicationLocked = ReloadMethods.inspectPublicationLocked;
-    pub const classifyReloadLocked = ReloadMethods.classifyReloadLocked;
     pub const replaceLiveConfigLocked = ReloadMethods.replaceLiveConfigLocked;
     pub const ignoreFilePath = ReloadMethods.ignoreFilePath;
     pub const auditReload = ReloadMethods.auditReload;
@@ -1037,6 +1068,15 @@ pub const Coordinator = struct {
         self.resource_reservation = null;
     }
 
+    pub fn enabledJailCount(cfg: *const config.Config) error{NativeJailLimit}!usize {
+        var count: usize = 0;
+        for (cfg.jails) |jail| if (jail.enabled) {
+            count += 1;
+        };
+        if (count == 0 or count > max_jails) return error.NativeJailLimit;
+        return count;
+    }
+
     // Holds: Locks and the read-only backend probe precede the store open; startup admission commits only once recovery reaches ownership.
     pub fn create(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const u8, progress: ?*sd_notify.Progress) !*Coordinator {
         try config.validate(cfg);
@@ -1048,13 +1088,10 @@ pub const Coordinator = struct {
             if (jail.enabled and jail.ignore_file != null and jail.rule_files.len == 0) return error.NativeConsumerRuntimeNotAdmitted;
         }
         if (cfg.global.compatibility_pending) return error.CompatibilityNotAdmitted;
-        var count: usize = 0;
-        var requested_enforcing = false;
-        for (cfg.jails) |jail| if (jail.enabled) {
-            count += 1;
-            requested_enforcing = requested_enforcing or jail.effectiveBanaction(cfg.defaults) != .@"log-only";
-        };
-        if (count == 0 or count > max_jails) return error.NativeJailLimit;
+        const count = try enabledJailCount(cfg);
+        const requested_enforcing = for (cfg.jails) |jail| {
+            if (jail.enabled and jail.effectiveBanaction(cfg.defaults) != .@"log-only") break true;
+        } else false;
         var namespace_lock: ?std.Io.File = null;
         errdefer if (namespace_lock) |file| file.close(shared.runtime.io());
         if (requested_enforcing) namespace_lock = try lockFirewallNamespace(cfg);
@@ -1068,14 +1105,32 @@ pub const Coordinator = struct {
         };
         errdefer if (authority_lock) |file| file.close(shared.runtime.io());
         var open_diag: durable.OpenDiagnostic = .{};
-        const snapshot: durable.Store.InstallationSnapshot = if (authority_lock != null)
-            durable.Store.installationSnapshotDetailed(a, cfg.global.state_file, &open_diag) catch |err| {
+        var preflight: ?durable.Store = if (authority_lock) |file|
+            durable.Store.openBeforeStart(a, cfg.global.state_file, file, .preflight, &open_diag) catch |err| {
+                logStateOpenFailure("installation snapshot", cfg.global.state_file, err, open_diag);
+                return err;
+            }
+        else
+            null;
+        errdefer if (preflight) |*state| state.close();
+        const snapshot: durable.Store.InstallationSnapshot = if (preflight) |*state|
+            state.installationSnapshotDetailed(&open_diag) catch |err| {
                 logStateOpenFailure("installation snapshot", cfg.global.state_file, err, open_diag);
                 return err;
             }
         else
             .{ .schema_version = 0, .installation = null };
-        const backend_admission = preflightBackend(a, cfg, requested_enforcing, snapshot.installation);
+        if (snapshot.schema_version != 0 and snapshot.schema_version < upgrade_count.source_schema) {
+            std.log.err("refusing to start: this state is older than 0.4.14 (schema {d}); upgrade to 0.4.14 first, then to 0.5.0", .{snapshot.schema_version});
+            return error.UnsupportedSchema;
+        }
+        const temporary = snapshot.counts.temporary();
+        if (temporary > ban_limits.active_cap) {
+            std.log.err("refusing to start: this 0.4.14 state holds {d} temporary bans and 0.5.0 holds at most {d}; start 0.4.14 again, unban {d} of them or let them expire, then upgrade", .{ temporary, ban_limits.active_cap, temporary - ban_limits.active_cap });
+            return error.EffectCapacity;
+        }
+        const inspection_limits = if (snapshot.schema_version == upgrade_count.source_schema or snapshot.upgrade_pending) inspection.upgrade_limits else inspection.Limits{};
+        const backend_admission = preflightBackend(a, cfg, requested_enforcing, snapshot.installation, inspection_limits);
         if (backend_admission == .unavailable) {
             const failure = backend_admission.unavailable;
             const forced = cfg.global.firewall != .auto;
@@ -1101,6 +1156,30 @@ pub const Coordinator = struct {
                 .@"log-only" => false,
             },
         };
+        if (backend_admission != .selected or !backend_admission.selected.standing) {
+            const stored: u64 = if (snapshot.schema_version == durable.latest_schema) blk: {
+                const held = try preflight.?.integer("SELECT coalesce(sum(entries),0) FROM placement WHERE state IN(2,3);");
+                break :blk std.math.cast(u64, held) orelse return error.InvalidEffect;
+            } else snapshot.counts.standing;
+            const permanent = stored + native_banip.permanentCount(cfg);
+            if (permanent != 0) {
+                switch (backend_admission) {
+                    .not_needed => std.log.err("refusing to start: {d} permanent bans need an enforcing jail; every enabled jail is log-only", .{permanent}),
+                    .unavailable => |cause| std.log.err("refusing to start: {d} permanent bans need an enforcing backend ({s})", .{ permanent, backendCauseName(cause) }),
+                    .selected => std.log.err("refusing to start: {d} permanent bans need ipset on the iptables backend; install ipset and start again", .{permanent}),
+                }
+                return error.StandingUnavailable;
+            }
+            if (backend_admission == .selected and backend_admission.selected.standing_found) {
+                std.log.err("refusing to start: the kernel holds this installation's standing chain, which needs ipset on the iptables backend; install ipset and start again", .{});
+                return error.StandingUnavailable;
+            }
+        }
+        if (preflight) |*state| {
+            state.close();
+            preflight = null;
+            try durable.Store.releaseBeforeStart(authority_lock.?);
+        }
         if (!runtime_enforcing and namespace_lock != null) {
             namespace_lock.?.close(shared.runtime.io());
             namespace_lock = null;
@@ -1125,6 +1204,9 @@ pub const Coordinator = struct {
         }, .startup_installation_persisted = switch (backend_admission) {
             .selected => |selected| selected.persisted,
             .not_needed, .unavailable => false,
+        }, .startup_standing = switch (backend_admission) {
+            .selected => |selected| selected.standing,
+            .not_needed, .unavailable => false,
         }, .backend_failure = switch (backend_admission) {
             .unavailable => |failure| failure,
             .not_needed, .selected => null,
@@ -1140,13 +1222,13 @@ pub const Coordinator = struct {
         if (runtime_enforcing) self.initializeObservationCache(observation_admission.admitted, self.startup_installation.?);
         errdefer if (self.firewall_observation_cache) |cache| a.destroy(cache);
         if (runtime_enforcing) {
-            self.owner_scratch = try a.alloc(durable.Store.OperatorOwner, effect.max_live_owners);
+            self.owner_scratch = try a.alloc(OperatorOwner, ban_limits.active_cap);
             errdefer a.free(self.owner_scratch);
-            self.owner_active = try a.alloc(durable.Store.OperatorOwner, effect.max_live_owners);
+            self.owner_active = try a.alloc(OperatorOwner, ban_limits.active_cap);
             errdefer a.free(self.owner_active);
-            self.owner_scratch_confirmed = try a.alloc(bool, effect.max_live_owners);
+            self.owner_scratch_confirmed = try a.alloc(bool, ban_limits.active_cap);
             errdefer a.free(self.owner_scratch_confirmed);
-            self.owner_confirmed = try a.alloc(bool, effect.max_live_owners);
+            self.owner_confirmed = try a.alloc(bool, ban_limits.active_cap);
             errdefer a.free(self.owner_confirmed);
         }
         self.jail_storage = try a.alloc(Jail, max_jails);
@@ -1209,29 +1291,18 @@ pub const Coordinator = struct {
         }
         try self.store.finishMaintenanceValidation(&self.maintenance_validation);
         self.maintenance_validated = true;
-        // Why: The recount commits before startup admission begins, so a start that fails later still keeps the mismatch streak.
-        if (try self.store.reconcileLiveOwners()) |recount| {
-            if (recount.prior_streak == 0)
-                std.log.warn("native storage: live-owner counter {d} did not match {d} live owners; recounted", .{ recount.stored, recount.counted })
-            else
-                std.log.err(
-                    "native storage: live-owner counter {d} did not match {d} live owners again ({d} consecutive startups); recounted, but a writer is bypassing the counter triggers",
-                    .{ recount.stored, recount.counted, recount.prior_streak + 1 },
-                );
-        }
         errdefer self.destroyRuntime();
         if (comptime build_options.diag) diag_mod.startupPhase(.startup_recovery);
         try self.store.beginStartupAdmission();
         errdefer self.store.abortStartupAdmission();
-        var custom_reclaim_completed = false;
         for (self.jails) |*jail| if (jail.custom_plan != null) {
-            if (try custom_rebind.migrate(a, &self.store, jail, if (self.dns_server != null) self.dns_generation else null, try self.plannedGeneration(jail, .planned), &custom_reclaim_completed, .{ .context = self, .report = customRebindProgress, .monotonic_ms = monotonic })) {
+            if (try custom_rebind.migrate(a, &self.store, jail, if (self.dns_server != null) self.dns_generation else null, try self.plannedGeneration(jail, .planned), .{ .context = self, .report = customRebindProgress, .monotonic_ms = monotonic })) {
                 self.maintenance_validation = .{};
                 self.maintenance_validated = false;
             }
         };
         try self.validateAdmission();
-        const admitted_config = try self.admitConfigGeneration();
+        const admitted_generation = try self.admitConfigGeneration();
         try self.readAdminState();
         var recovery_driver = self.driver();
         const recovery_polls = max_jails * (max_sources_per_jail + 7) + 160;
@@ -1256,14 +1327,7 @@ pub const Coordinator = struct {
         }
         try self.store.finishStartupAdmission();
         for (&policies) |*value| if (value.*) |*policy| policy.policy.publish();
-        try self.prepareRetryProjection();
-        var retry_pages: u64 = 0;
-        while (try self.store.retryAdmissionStep(256) == .progressed) {
-            retry_pages += 1;
-            self.reportStartup(.recovery, "retry admission", retry_pages, 0);
-        }
-        self.published_generation = admitted_config.generation;
-        self.published_config_digest = admitted_config.digest;
+        self.published_generation = admitted_generation;
         self.generation_admitted = true;
         self.publishHealth();
         if (comptime build_options.diag) diag_mod.startupPhase(null);
@@ -1358,7 +1422,7 @@ pub const Coordinator = struct {
                 ) };
             },
             .auto => unreachable,
-            .internal => .{ .internal = try internalGeneration(selected.name, policy, .identity) },
+            .internal => return error.NativeInternalEventsRequired,
         };
         errdefer plan.deinit(a);
         const resolved = config.resolveJailFromConfig(jail_cfg, cfg.defaults);
@@ -1402,7 +1466,6 @@ pub const Coordinator = struct {
             return .{ .jail = name, .entries = self.entries, .deadlines = self.stored };
         }
     };
-    pub const ConfigAdmission = struct { generation: [32]u8, digest: [32]u8 };
     fn customRebindProgress(context: ?*anyopaque, completed: u64) void {
         const self: *Coordinator = @ptrCast(@alignCast(context.?));
         self.reportStartup(.recovery, "custom state rebind", completed, 0);
@@ -1439,10 +1502,8 @@ pub const Coordinator = struct {
         return switch (source) {
             .file => |value| &value.processor,
             .journal => |value| &value.processor,
-            .internal => null,
         };
     }
-    pub const HistoryStep = enum { caught_up, behind, waiting };
     pub fn capacityWaiting(jail: *const Jail) bool {
         const cause = jail.source_error orelse return false;
         return cause == error.StorageCapacity;
@@ -1472,42 +1533,31 @@ pub const Coordinator = struct {
     pub const readExpired = QueryMethods.readExpired;
     pub const beginConfigRead = QueryMethods.beginConfigRead;
     pub const unchanged = QueryMethods.unchanged;
-    pub const expiredKey = QueryMethods.expiredKey;
-    pub const expiredIndex = QueryMethods.expiredIndex;
-    pub const expiredScopeItem = QueryMethods.expiredScopeItem;
-    pub const jailNameLess = QueryMethods.jailNameLess;
-    pub const firewallOrigin = QueryMethods.firewallOrigin;
-    pub const firewallRead = QueryMethods.firewallRead;
     pub const queryResponse = QueryMethods.queryResponse;
-    pub const decisionKey = QueryMethods.decisionKey;
     pub const keysetStart = QueryMethods.keysetStart;
     const QueryStatusMethods = @import("query_status.zig").Methods(@This());
     pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
-    pub const ageMs = QueryStatusMethods.ageMs;
     pub const metrics = QueryStatusMethods.metrics;
-    pub const sourceState = QueryStatusMethods.sourceState;
     pub const healthView = QueryStatusMethods.healthView;
     pub const StatusQuery = QueryStatusMethods.StatusQuery;
     pub const statusCallback = QueryStatusMethods.statusCallback;
     pub const healthCallback = QueryStatusMethods.healthCallback;
-    pub const lossJson = QueryStatusMethods.lossJson;
     pub const statusPayload = QueryStatusMethods.statusPayload;
     pub const statusPayloadLimit = QueryStatusMethods.statusPayloadLimit;
     const QueryBansMethods = @import("query_bans.zig").Methods(@This());
     pub const writeBans = QueryBansMethods.writeBans;
-    pub const writeIgnoreJail = QueryBansMethods.writeIgnoreJail;
-    pub const hostnameLess = QueryBansMethods.hostnameLess;
     pub const ignoreRender = QueryBansMethods.ignoreRender;
     const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
     pub const continuityRender = QueryHistoryMethods.continuityRender;
-    pub const HistoryQuery = QueryHistoryMethods.HistoryQuery;
-    pub const historyRead = QueryHistoryMethods.historyRead;
+    pub const recordsRender = QueryHistoryMethods.recordsRender;
+    const QueryListsMethods = @import("query_lists.zig").Methods(@This());
+    pub const listsRender = QueryListsMethods.listsRender;
     pub const quiet_interval_ms: u64 = 1000;
     pub const maintenance_idle_ms: u64 = 30 * quiet_interval_ms;
     pub const verify_interval_ns: u64 = 5 * std.time.ns_per_s;
     pub const audit_interval_ns: u64 = 60 * std.time.ns_per_s;
-    pub const stop_history_budget_ns: u64 = 2 * std.time.ns_per_s;
-    pub const shed_notice_interval_ms: u64 = 60 * quiet_interval_ms;
+    pub const records_notice_interval_ms: u64 = 3_600 * quiet_interval_ms;
+    pub const retention_interval_ms: u64 = 60 * quiet_interval_ms;
     pub fn destroy(self: *Coordinator) void {
         self.stop();
         // Why: reload_request is only ever a request that reload_active also holds, so freeing the active one frees both.
@@ -1559,6 +1609,7 @@ pub const Coordinator = struct {
         source_missing: bool,
         revision: u64,
         decisions: u64,
+        failures: u64,
         cause: ?anyerror,
         diagnostic: ?journal_sessions.FailureDiagnostic,
         stderr: bool,
@@ -1573,6 +1624,7 @@ pub const Coordinator = struct {
     pub const admitConfigGeneration = StartupMethods.admitConfigGeneration;
     pub const validateAdmission = StartupMethods.validateAdmission;
     pub const plannedGeneration = StartupMethods.plannedGeneration;
+    pub const standingBanListRefusal = StartupMethods.standingBanListRefusal;
     const RetirementMethods = @import("retirement.zig").Methods(@This());
     pub const retireUnconfiguredJails = RetirementMethods.retireUnconfiguredJails;
     pub const retireUnusedSharedDns = RetirementMethods.retireUnusedSharedDns;
@@ -1583,7 +1635,6 @@ pub const Coordinator = struct {
     pub const ignoreCell = IgnoreMethods.ignoreCell;
     pub const prepareCustomPolicy = IgnoreMethods.prepareCustomPolicy;
     pub const configuredIgnoreDeadlines = IgnoreMethods.configuredIgnoreDeadlines;
-    pub const prepareIgnoreDeadlines = IgnoreMethods.prepareIgnoreDeadlines;
     pub const selfAddressList = IgnoreMethods.selfAddressList;
     pub const readSelfAddresses = IgnoreMethods.readSelfAddresses;
     pub const effectiveIgnore = IgnoreMethods.effectiveIgnore;
@@ -1593,23 +1644,28 @@ pub const Coordinator = struct {
     pub const applyIgnoreDeadlines = IgnoreMethods.applyIgnoreDeadlines;
     pub const rebuildIgnoreLists = IgnoreMethods.rebuildIgnoreLists;
     pub const ignoreSourceText = IgnoreMethods.ignoreSourceText;
+    pub const publishGlobalIgnore = IgnoreMethods.publishGlobalIgnore;
+    pub const publishGlobalIgnoreTo = IgnoreMethods.publishGlobalIgnoreTo;
+    pub const globalIgnored = IgnoreMethods.globalIgnored;
+    pub fn standingView(self: *Coordinator) ?@import("../runtime/standing_check.zig").View {
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
+        return self.published_standing;
+    }
     pub const expireIgnoreEntries = IgnoreMethods.expireIgnoreEntries;
     pub const retrySelfAddresses = IgnoreMethods.retrySelfAddresses;
     const RecoveryMethods = @import("recovery.zig").Methods(@This());
     pub const driver = RecoveryMethods.driver;
-    pub const effectBindings = RecoveryMethods.effectBindings;
     pub const verifyStateIdentity = RecoveryMethods.verifyStateIdentity;
+    pub const carryUpgrade = RecoveryMethods.carryUpgrade;
     pub const destroyEffects = RecoveryMethods.destroyEffects;
     pub const ensureRetirementEffects = RecoveryMethods.ensureRetirementEffects;
     pub const dropRuntimeJail = RecoveryMethods.dropRuntimeJail;
     pub const destroyRuntime = RecoveryMethods.destroyRuntime;
-    pub const prepareRetryProjection = RecoveryMethods.prepareRetryProjection;
     pub const clearRetryPublication = RecoveryMethods.clearRetryPublication;
-    pub const consumeHistory = RecoveryMethods.consumeHistory;
     const PublishMethods = @import("publish.zig").Methods(@This());
     pub const publishPool = PublishMethods.publishPool;
     pub const publishJail = PublishMethods.publishJail;
-    pub const retryPublicationPending = PublishMethods.retryPublicationPending;
     pub const publishOwners = PublishMethods.publishOwners;
     pub const publishSource = PublishMethods.publishSource;
     pub const publishBlocked = PublishMethods.publishBlocked;

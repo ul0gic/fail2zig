@@ -90,7 +90,6 @@ pub const HttpServer = struct {
     allocator: std.mem.Allocator,
     loop: *EventLoop,
     port: u16,
-    bind_addr: []const u8,
     listen_fd: posix.fd_t = -1,
     started: bool = false,
     metrics_source: MetricsSource = .{},
@@ -134,7 +133,6 @@ pub const HttpServer = struct {
             .allocator = allocator,
             .loop = loop,
             .port = port,
-            .bind_addr = bind_addr,
             .listen_fd = fd,
         };
     }

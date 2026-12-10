@@ -118,7 +118,6 @@ pub const Error = error{
     ConfigInvalid,
     JailNotFound,
     TimestampRequired,
-    TimezoneRequired,
     TimezoneUnavailable,
     InvalidIgnore,
     DnsServerRequired,
@@ -170,7 +169,6 @@ fn describe(err: anyerror) []const u8 {
         error.ConfigInvalid => "config rejected",
         error.JailNotFound => "no jail in config selects this rule",
         error.TimestampRequired => "timestamp format required (--timestamp or --config)",
-        error.TimezoneRequired => "syslog timestamps need --tz-offset, --time-zone or --config",
         error.TimezoneUnavailable => "named time zone could not be loaded",
         error.InvalidIgnore => "invalid ignore entry",
         error.DnsServerRequired => "--identity dns requires --dns-server <ip:port>",
@@ -871,9 +869,7 @@ const Resolver = struct {
 
     fn resolve(self: *Resolver, name: rules.Hostname) Resolution {
         const start_ms = monotonicMs();
-        self.client.begin(.{ .name = name, .family = .both, .generation = self.client.generation }, start_ms) catch |err| {
-            return .{ .failed = if (err == error.InvalidHostname) .invalid else .unavailable };
-        };
+        self.client.begin(.{ .name = name, .family = .both, .generation = self.client.generation }, start_ms) catch return .{ .failed = .unavailable };
         while (true) {
             const now_ms = monotonicMs();
             const result = self.client.poll(now_ms, shared.clock.microTimestamp()) catch return .{ .failed = .unavailable };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Applies kernel element, generation and table structure events to the held inventory between full readbacks.
+// Does:  Applies kernel element, generation and table structure events to the held inventory and hands standing set events to the check.
 // Holds: A generation gap, a lost event or a foreign change to the owned table marks events unhealthy until the next readback.
 
 const build_options = @import("build_options");
@@ -9,6 +9,8 @@ const firewall = @import("../firewall/inspection.zig");
 
 pub fn Methods(comptime Manager: type) type {
     return struct {
+        const StandingCheckMethods = @import("standing_check.zig").Methods(Manager);
+
         pub fn drainEvents(self: *Manager) void {
             if (!self.events_subscribed or self.inventory == null or !self.admitted) return;
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.events) else {};
@@ -35,7 +37,6 @@ pub fn Methods(comptime Manager: type) type {
             };
             self.status.ready = false;
             self.last_verified_ns = null;
-            self.cursor = self.count;
         }
         pub fn discardEvents(self: *Manager) void {
             if (!self.events_subscribed) return;
@@ -59,7 +60,16 @@ pub fn Methods(comptime Manager: type) type {
                 },
                 .elements => |elements| {
                     // Why: Acknowledged batches are applied to the snapshot, so events from this process's netlink ports are skipped.
-                    if (self.inspector.ownPort(elements.pid)) return;
+                    if (self.inspector.ownPort(elements.pid)) {
+                        if (comptime build_options.diag) if (firewall.standing.byNft(elements.set) != null) diag_mod.count(.standing_echo_events, 1);
+                        return;
+                    }
+                    if (self.inspector.ownedTable(elements.family, elements.table)) if (firewall.standing.byNft(elements.set)) |set| {
+                        // Why: An added element is a foreign change the daemon cannot attribute, so the audit runs as for the active sets.
+                        if (!elements.removed) self.loseEvents();
+                        StandingCheckMethods.foreignStandingEvent(self, set, elements);
+                        return;
+                    };
                     const held = &(self.inventory orelse return);
                     const offset_ms = @divTrunc(self.wall(self.wall_context) - held.end_us, 1000);
                     const delta = try self.inspector.applyEvent(&held.snapshot, elements, offset_ms) orelse return;

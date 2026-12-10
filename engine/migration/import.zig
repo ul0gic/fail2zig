@@ -4,9 +4,11 @@
 // Holds: Staging is refused while any blocker exists; a row with a bad address, unknown bantime or overflowing time blocks, never vanishes.
 
 const std = @import("std");
+const shared = @import("shared");
 const db = @import("fail2ban_db.zig");
 const plan = @import("plan.zig");
-const scope = @import("../firewall/scope.zig");
+const ban_scope = @import("../ban/scope.zig");
+const rule_scope = @import("../firewall/scope.zig");
 const lease = @import("../effect/lease.zig");
 
 pub const Error = db.Error || error{ PlanInvalid, TimeOverflow };
@@ -32,8 +34,8 @@ pub const EventKind = enum(u8) { restored_ban = 1 };
 
 pub const StagedOwner = struct {
     jail: []const u8,
-    scope: scope.Scope,
-    encoded: [scope.encoded_bytes]u8,
+    scope: ban_scope.Scope,
+    encoded: [rule_scope.encoded_bytes]u8,
     lease_kind: LeaseKind,
     deadline_us: ?i64,
     source_event_us: i64,
@@ -43,8 +45,8 @@ pub const StagedOwner = struct {
 
 pub const StagedHistory = struct {
     jail: []const u8,
-    scope: scope.Scope,
-    encoded: [scope.encoded_bytes]u8,
+    scope: ban_scope.Scope,
+    encoded: [rule_scope.encoded_bytes]u8,
     event_kind: EventKind = .restored_ban,
     event_us: i64,
     bancount: i64,
@@ -187,30 +189,27 @@ const Converter = struct {
         return g.enabled and g.supported and g.selected;
     }
 
-    fn subjectFor(self: *Converter, jail: []const u8, ip: []const u8, source_row: u64) Error!?scope.Subject {
+    fn scopeOf(self: *Converter, jail: []const u8, ip: []const u8, source_row: u64) Error!?ban_scope.Scope {
         // Why: Both callers reach here only after importable found this jail's group.
         const g = self.group(jail).?;
         if (!std.mem.eql(u8, g.scope_mapping, "host") and !std.mem.eql(u8, g.scope_mapping, "net") and !std.mem.eql(u8, g.scope_mapping, "port")) {
             try self.addBlocker(jail, "import", "scope-mapping-unknown:{s}", .{g.scope_mapping});
             return null;
         }
-        if (std.mem.indexOfScalar(u8, ip, '/') != null) {
-            if (!self.options.backend.supportsNetworks()) {
-                try self.addBlocker(jail, "import", "network-scope-unsupported-by-backend:{s}:row:{d}", .{ @tagName(self.options.backend), source_row });
-                return null;
-            }
-            return scope.Subject.parseNetwork(ip) catch {
-                try self.addBlocker(jail, "import", "network-invalid:row:{d}", .{source_row});
-                return null;
-            };
-        }
-        return scope.Subject.parseHost(ip) catch {
-            try self.addBlocker(jail, "import", "ip-invalid:row:{d}", .{source_row});
+        const network = std.mem.indexOfScalar(u8, ip, '/') != null;
+        if (network and !self.options.backend.supportsNetworks()) {
+            try self.addBlocker(jail, "import", "network-scope-unsupported-by-backend:{s}:row:{d}", .{ @tagName(self.options.backend), source_row });
             return null;
-        };
+        }
+        // Why: An IPv4-mapped IPv6 text parses as its IPv4 address, so a row written that way is refused rather than rewritten.
+        if (shared.types.IgnoreEntry.parseStrict(ip)) |entry| {
+            if (entry.family == .v6 or std.mem.indexOfScalar(u8, ip, ':') == null) return ban_scope.Scope.fromEntry(entry);
+        } else |_| {}
+        if (network) try self.addBlocker(jail, "import", "network-invalid:row:{d}", .{source_row}) else try self.addBlocker(jail, "import", "ip-invalid:row:{d}", .{source_row});
+        return null;
     }
 
-    fn scopeFor(self: *Converter, jail: []const u8, ip: db.Optional([]u8), source_row: u64) Error!?struct { scope: scope.Scope, encoded: [scope.encoded_bytes]u8 } {
+    fn scopeFor(self: *Converter, jail: []const u8, ip: db.Optional([]u8), source_row: u64) Error!?struct { scope: ban_scope.Scope, encoded: [rule_scope.encoded_bytes]u8 } {
         const text = switch (ip) {
             .present => |v| v,
             .absent => {
@@ -218,13 +217,8 @@ const Converter = struct {
                 return null;
             },
         };
-        const subject = (try self.subjectFor(jail, text, source_row)) orelse return null;
-        const value = scope.Scope{ .subject = subject };
-        const encoded = value.encode() catch {
-            try self.addBlocker(jail, "import", "scope-unencodable:row:{d}", .{source_row});
-            return null;
-        };
-        return .{ .scope = value, .encoded = encoded };
+        const value = (try self.scopeOf(jail, text, source_row)) orelse return null;
+        return .{ .scope = value, .encoded = rule_scope.encode(value) };
     }
 
     fn seconds(self: *Converter, jail: []const u8, value: i64, source_row: u64) Error!?i64 {
@@ -346,14 +340,14 @@ const Converter = struct {
         }
     }
 
-    fn hasOwner(self: *Converter, jail: []const u8, encoded: [scope.encoded_bytes]u8) bool {
+    fn hasOwner(self: *Converter, jail: []const u8, encoded: [rule_scope.encoded_bytes]u8) bool {
         return self.index.contains(.{ .jail = jail, .encoded = encoded });
     }
 };
 
 const OwnerKey = struct {
     jail: []const u8,
-    encoded: [scope.encoded_bytes]u8,
+    encoded: [rule_scope.encoded_bytes]u8,
 
     const Context = struct {
         pub fn hash(_: Context, key: OwnerKey) u64 {

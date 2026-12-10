@@ -3,7 +3,6 @@
 // Does:  Maps built-in filter names to their pattern lists and to whether their matcher needs the whole record.
 // Holds: Every name is unique, lowercase and free of `_`, so a lookup that reads `_` as `-` resolves to at most one entry.
 
-const parser = @import("../detect/parser.zig");
 const types = @import("types.zig");
 const sshd = @import("sshd.zig");
 const nginx = @import("nginx.zig");
@@ -56,13 +55,6 @@ pub fn requiresWholeRecord(name: []const u8) bool {
 
 pub const FilterMatcher = struct {
     patterns: []const PatternDef,
-
-    pub fn match(self: FilterMatcher, line: []const u8) ?parser.ParseResult {
-        for (self.patterns) |p| {
-            if (p.match(line)) |r| return r;
-        }
-        return null;
-    }
 };
 
 pub fn matcherForFilter(name: []const u8) ?FilterMatcher {

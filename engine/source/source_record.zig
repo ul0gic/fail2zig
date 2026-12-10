@@ -3,22 +3,6 @@
 // Does:  Defines framed source records and reports committed oversized records.
 // Holds: A Record only borrows its slices; nothing here owns or frees memory, so a caller that keeps a record copies it first.
 
-pub const Predecoded = struct {
-    text: []const u8,
-    codec: []const u8,
-    disposition: []const u8,
-    diagnostic: ?[]const u8,
-    warning_due: bool,
-    codec_context_json: []const u8,
-    profile_hash: []const u8,
-    config_generation: []const u8,
-    configuration_hash: [32]u8,
-    checkpoint_hash: [32]u8,
-    raw_hash: [32]u8,
-};
-pub const Framed = struct { consumed: usize, decoded: Predecoded };
-pub const FrameCallback = *const fn ([]const u8, []const u8, bool, @import("std").mem.Allocator, ?*anyopaque) anyerror!?Framed;
-
 pub const JournalField = struct { name: []const u8, value: []const u8 };
 
 pub const Record = struct {
@@ -30,7 +14,6 @@ pub const Record = struct {
     message: []const u8,
     oversized_bytes: ?u64 = null,
     raw_hash: [32]u8,
-    predecoded: ?Predecoded = null,
     timestamp_us: ?u64 = null,
     receipt_time: ?@import("../time/time.zig").Timestamp = null,
     journal_fields: ?[]const JournalField = null,

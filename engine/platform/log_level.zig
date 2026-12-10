@@ -14,7 +14,3 @@ pub fn set(level: std.log.Level) void {
 pub fn enabled(level: std.log.Level) bool {
     return @backingInt(level) <= runtime_level.load(.monotonic);
 }
-
-pub fn current() std.log.Level {
-    return @fromBackingInt(@intCast(runtime_level.load(.monotonic)));
-}

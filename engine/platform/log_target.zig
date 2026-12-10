@@ -30,29 +30,19 @@ pub const OpenError = error{
 
 pub const PushResult = enum { queued, dropped };
 
-pub const Stats = struct {
-    queued: usize,
-    dropped_total: u64,
-    failed_total: u64,
-    degraded: bool,
-};
-
 pub const Sink = struct {
     allocator: std.mem.Allocator,
     target: Target,
     format: LogFormat,
     fd: posix.fd_t,
     owns_fd: bool,
-    // Holds: Lock order is write_mutex then mutex; push and take take only mutex, so a stalled write never blocks a producer.
+    // Holds: The writer owns the descriptor and failure notice under write_mutex while producers take only the ring mutex.
     write_mutex: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     ring: []u8,
     lens: [ring_capacity]u16 = @as([ring_capacity]u16, @splat(0)),
     head: usize = 0,
     count: usize = 0,
-    dropped_total: u64 = 0,
-    failed_total: u64 = 0,
-    degraded: bool = false,
     fallback_noticed: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, target: Target, format: LogFormat) (OpenError || std.mem.Allocator.Error)!Sink {
@@ -97,10 +87,7 @@ pub const Sink = struct {
     pub fn push(self: *Sink, line: []const u8) PushResult {
         self.mutex.lockUncancelable(shared.runtime.io());
         defer self.mutex.unlock(shared.runtime.io());
-        if (self.count == ring_capacity) {
-            self.dropped_total += 1;
-            return .dropped;
-        }
+        if (self.count == ring_capacity) return .dropped;
         const idx = (self.head + self.count) % ring_capacity;
         const slot = self.ring[idx * max_line_bytes ..][0..max_line_bytes];
         var n = line.len;
@@ -151,41 +138,17 @@ pub const Sink = struct {
             }
             written += n;
         }
-        self.mutex.lockUncancelable(shared.runtime.io());
-        defer self.mutex.unlock(shared.runtime.io());
-        if (self.degraded) {
-            self.degraded = false;
-            self.fallback_noticed = false;
-        }
+        self.fallback_noticed = false;
     }
 
     // Holds: Runs with write_mutex held, so the descriptor check and the stderr notice cannot interleave with reopen.
     fn noteFailure(self: *Sink, err: anyerror) void {
-        const notice_due = blk: {
-            self.mutex.lockUncancelable(shared.runtime.io());
-            defer self.mutex.unlock(shared.runtime.io());
-            self.failed_total += 1;
-            self.degraded = true;
-            if (self.fallback_noticed) break :blk false;
-            self.fallback_noticed = true;
-            break :blk true;
-        };
-        if (!notice_due) return;
+        if (self.fallback_noticed) return;
+        self.fallback_noticed = true;
         if (self.fd == posix.STDERR_FILENO) return;
         var buf: [256]u8 = undefined;
         const notice = std.fmt.bufPrint(&buf, "fail2zig: log destination unavailable ({s}); lines are being dropped\n", .{@errorName(err)}) catch return;
         _ = sys.write(posix.STDERR_FILENO, notice) catch {};
-    }
-
-    pub fn stats(self: *Sink) Stats {
-        self.mutex.lockUncancelable(shared.runtime.io());
-        defer self.mutex.unlock(shared.runtime.io());
-        return .{
-            .queued = self.count,
-            .dropped_total = self.dropped_total,
-            .failed_total = self.failed_total,
-            .degraded = self.degraded,
-        };
     }
 };
 

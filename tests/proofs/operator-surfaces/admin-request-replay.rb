@@ -111,12 +111,13 @@ Proof.run "CTL-117" do
       owners_match = firewall_owners_match?(daemon, expected)
       peers == expected && owners_match
     end
-    last_scope = fixture_sql(state, "SELECT hex(scope_key) FROM effect_owners WHERE jail='live' ORDER BY scope_key DESC LIMIT 1;").strip
-    raise "fixture has no final owner scope" unless last_scope.match?(/\A[0-9A-F]+\z/)
+    # Why: Faulting the live jail's highest placement id leaves the earlier retire pages released and stops the last one.
+    last_id = fixture_sql(state, "SELECT max(id) FROM placement WHERE placer=(SELECT id FROM placer WHERE kind=1 AND name='live');").strip
+    raise "fixture has no final placement of the live jail" unless last_id.match?(/\A\d+\z/)
 
     fixture_sql(state, <<~SQL, readonly: false)
-      CREATE TRIGGER proof_fail_late_release BEFORE UPDATE OF lease_kind ON effect_owners
-      WHEN OLD.jail='live' AND OLD.lease_kind!=0 AND NEW.lease_kind=0 AND OLD.scope_key=X'#{last_scope}'
+      CREATE TRIGGER proof_fail_late_release BEFORE UPDATE OF state ON placement
+      WHEN OLD.id=#{last_id} AND NEW.state=5
       BEGIN SELECT RAISE(FAIL, 'proof later disable page fault'); END;
     SQL
     installed = true

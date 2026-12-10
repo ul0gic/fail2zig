@@ -125,7 +125,7 @@ pub const Coordinator = struct {
     names: [state.max_dependencies]dns.Name = undefined,
     name_count: usize = 0,
     requirements: [max_rules + 2]state.Requirement = undefined,
-    outcomes: [16]detection.Outcome = undefined,
+    outcomes: [detection.max_record_outcomes]detection.Outcome = undefined,
     outcome_count: usize = 0,
     prepared_us: i64 = 0,
     deadline: ?i64 = null,
@@ -143,9 +143,6 @@ pub const Coordinator = struct {
     dns_manifest_source: [260]u8 = undefined,
     dns_requirement: [1]state.Requirement = undefined,
 
-    pub fn init(settings: Settings, incarnation: []const u8, owners: []const *rule.Consumer, ignores: *ignore.Owner, cache: ?*dns.Cache) !Coordinator {
-        return initWithInitial(settings, incarnation, owners, ignores, ignores.live, cache);
-    }
     pub fn initWithInitial(settings: Settings, incarnation: []const u8, owners: []const *rule.Consumer, ignores: *ignore.Owner, initial: *const ignore.Snapshot, cache: ?*dns.Cache) !Coordinator {
         if (!std.mem.eql(u8, &ignores.live.options.parent_generation, &initial.options.parent_generation) or
             !std.mem.eql(u8, &ignores.live.options.resolver_generation, &initial.options.resolver_generation) or

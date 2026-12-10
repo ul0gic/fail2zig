@@ -7,10 +7,11 @@
 require "json"
 require "securerandom"
 require_relative "../proof"
+require_relative "../supply-config-migration/upgrade-fixtures"
 
 Proof.run "CTL-112" do
   address = "198.18.0.1"
-  bantime = 20
+  duration = 20
   # Why: Each backend's own listing tool is the kernel readback; nftables and ipset carry a kernel timeout, iptables does not.
   listing = { "nftables" => %w[nft list ruleset], "ipset" => %w[ipset list], "iptables" => %w[iptables-save] }
   remaining = lambda do |backend, text|
@@ -36,8 +37,6 @@ Proof.run "CTL-112" do
       socket_path = "#{socket}"
       metrics_enabled = false
       firewall = "#{backend}"
-      [defaults]
-      bantime = #{bantime}
       [jails.sshd]
       filter = "sshd"
       source = "file"
@@ -59,7 +58,7 @@ Proof.run "CTL-112" do
 
   daemons.each do |backend, d|
     holds "accepted: #{backend}: a ban is installed in the kernel and listed with its deadline" do
-      d[:client].call "ban", address, "--jail", "sshd"
+      d[:client].call "ban", address, "--jail", "sshd", "--duration", "#{duration}s"
       wait_until(10, "#{backend} kernel element") { d[:kernel].call.include?(address) }
       d[:deadline] = d[:listed].call&.fetch("expiry_us")
       d[:before] = remaining.call(backend, d[:kernel].call)
@@ -94,5 +93,34 @@ Proof.run "CTL-112" do
       listed = d[:listed].call
       [late >= -1 && late <= 5 && (listed.nil? || listed["expired"]), format("removed %.1f s after the deadline; listed %s", late, listed ? "expired" : "absent")]
     end
+  end
+
+  holds "accepted: the upgrade cuts only deadlines over seven days from its recorded instant, once" do
+    fixture = upgrade_fixture("small-0414")
+    unit = "f2z-proof-upgrade-cut-#{Process.pid}.service"
+    on_exit do
+      command "systemctl", "stop", unit
+      command "systemctl", "reset-failed", unit
+    end
+    started = start_daemon unit, fixture.fetch(:config), capabilities: ["CAP_NET_ADMIN"]
+    require_success(started, "start the schema-29 cut-deadline fixture")
+    instant = Integer(fixture_sql(fixture.fetch(:state), "SELECT instant_us FROM upgrade_state WHERE id=1;").strip)
+    backup = "#{fixture.fetch(:state)}.pre30-backup"
+    old = JSON.parse(require_success(command("sqlite3", "-readonly", "-json", backup,
+                                            "SELECT deadline_us FROM effect_owners WHERE deadline_us IS NOT NULL ORDER BY deadline_us;"),
+                                    "read source deadlines from verified backup").output)
+    current = JSON.parse(require_success(command("sqlite3", "-readonly", "-json", fixture.fetch(:state),
+                                                "SELECT deadline_us,cut_from_us FROM placement WHERE deadline_us IS NOT NULL ORDER BY coalesce(cut_from_us,deadline_us);"),
+                                        "read carried deadlines").output)
+    old_deadlines = old.map { |row| row.fetch("deadline_us") }
+    cut_window = instant + 604_800_000_000
+    old_cut = old_deadlines.select { |deadline| deadline > cut_window }.sort
+    old_unchanged = old_deadlines.select { |deadline| deadline <= cut_window }.sort
+    new_cut = current.filter_map { |row| row.fetch("cut_from_us") }.sort
+    new_unchanged = current.select { |row| row.fetch("cut_from_us").nil? }.map { |row| row.fetch("deadline_us") }.sort
+    cut_deadlines = current.select { |row| !row.fetch("cut_from_us").nil? }.map { |row| row.fetch("deadline_us") }.uniq
+    [old_cut.size == 5 && old_unchanged.size == 10 && new_cut == old_cut && new_unchanged == old_unchanged &&
+       cut_deadlines == [cut_window],
+     "instant_us=#{instant}; cut old/new=#{old_cut.size}/#{new_cut.size}; unchanged old/new=#{old_unchanged.size}/#{new_unchanged.size}; cut deadline=#{cut_deadlines.inspect}"]
   end
 end

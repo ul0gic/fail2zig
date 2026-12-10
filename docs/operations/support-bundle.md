@@ -137,6 +137,12 @@ The `memory` section holds the configured `native_memory_ceiling_mb` and
 (`memory_admission_bytes`, the same figure as in `fail2zig status`), and the daemon
 process's `VmRSS_kib`, `VmHWM_kib`, `VmSize_kib` and `Threads`.
 
+## Standing protection in the bundle
+
+The bundle includes the standing and records status, per-set confirmation, and
+each list's state, entry count and load time. It uses a per-bundle list label
+such as `list-1`. List names, hashes and member addresses are omitted.
+
 ## What is redacted
 
 An address becomes `v4-<hash>` or `v6-<hash>`. The hash uses a key drawn for this bundle

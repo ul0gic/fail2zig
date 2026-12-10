@@ -33,6 +33,7 @@ pub const BanEntry = struct {
     origin: ?[]const u8 = null,
     matches: ?[]const []const u8 = null,
     expired: ?bool = null,
+    strike: ?u8 = null,
 };
 
 pub fn formatList(
@@ -120,6 +121,7 @@ fn writeListTable(writer: *std.Io.Writer, entries: []const BanEntry, color: Colo
     const ip_col = colWidth("IP ADDRESS", longestBanText(entries, "ip"));
     const jail_col = colWidth("JAIL", longestBanText(entries, "jail"));
     const origin_col = colWidth("ORIGIN", longestBanText(entries, "origin"));
+    const strike_col = colWidth("STRIKE", 1);
     var time_w: usize = 0;
     var count_w: usize = 0;
     var confirmation_w: usize = 0;
@@ -131,25 +133,27 @@ fn writeListTable(writer: *std.Io.Writer, entries: []const BanEntry, color: Colo
     const time_col = colWidth("TIME LEFT", time_w);
     const count_col = colWidth("BAN COUNT", count_w);
     const confirmation_col = colWidth("CONFIRMATION", confirmation_w);
-    const full_width = ip_col + jail_col + origin_col + time_col + confirmation_col + if (details) count_col else 0;
-    if (full_width <= columns) return writeListColumns(writer, entries, color, now, ip_col, jail_col, origin_col, time_col, confirmation_col, count_col, details, columns, details);
-    // Why: 76 is the sum of the fixed widths passed below (25 + 16 + 10 + 12 + 13).
-    if (columns >= 76) return writeListColumns(writer, entries, color, now, 25, 16, 10, 12, 13, 0, false, columns, details);
+    const full_width = ip_col + jail_col + origin_col + strike_col + time_col + confirmation_col + if (details) count_col else 0;
+    if (full_width <= columns) return writeListColumns(writer, entries, color, now, .{ ip_col, jail_col, origin_col, strike_col, time_col, confirmation_col }, count_col, details, columns, details);
+    // Why: 80 is the sum of the fixed widths passed below (25 + 13 + 10 + 7 + 12 + 13).
+    if (columns >= 80) return writeListColumns(writer, entries, color, now, .{ 25, 13, 10, 7, 12, 13 }, 0, false, columns, details);
     try writeListStacked(writer, entries, color, now, columns, details);
 }
 
-fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, ip_col: usize, jail_col: usize, origin_col: usize, time_col: usize, confirmation_col: usize, count_col: usize, include_count: bool, columns: usize, details: bool) !void {
+fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, widths: [6]usize, count_col: usize, include_count: bool, columns: usize, details: bool) !void {
+    const ip_col, const jail_col, const origin_col, const strike_col, const time_col, const confirmation_col = widths;
     try color.on(writer, Color.bold);
     try padRightPrint(writer, "IP ADDRESS", ip_col);
     try padRightPrint(writer, "JAIL", jail_col);
     try padRightPrint(writer, "ORIGIN", origin_col);
+    try padRightPrint(writer, "STRIKE", strike_col);
     try padRightPrint(writer, "TIME LEFT", time_col);
     try padRightPrint(writer, "CONFIRMATION", confirmation_col);
     if (include_count) try padRightPrint(writer, "BAN COUNT", count_col);
     try color.off(writer);
     try writer.writeAll("\n");
 
-    const total_w = ip_col + jail_col + origin_col + time_col + confirmation_col + if (include_count) count_col else 0;
+    const total_w = ip_col + jail_col + origin_col + strike_col + time_col + confirmation_col + if (include_count) count_col else 0;
     try repeatChar(writer, '-', total_w);
     try writer.writeAll("\n");
 
@@ -162,6 +166,8 @@ fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
         try writeCell(writer, if (e.jail) |jail| renderDiagnostic(&jail_buffer, jail) else "-", jail_col);
         var origin_buffer: [diagnostic_max_bytes]u8 = undefined;
         try writeCell(writer, if (e.origin) |origin| renderDiagnostic(&origin_buffer, origin) else "-", origin_col);
+        var strike_buffer: [4]u8 = undefined;
+        try writeCell(writer, strikeText(&strike_buffer, e), strike_col);
         try writeCell(writer, banExpiryText(e, now), time_col);
         const confirmation = confirmationText(e);
         if (std.mem.eql(u8, confirmation, "confirmed")) try color.on(writer, Color.green);
@@ -173,7 +179,7 @@ fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
         if (details) try writeMatchedLine(writer, e.matches, columns);
     }
 
-    try writer.print("Total: {d} active bans\n", .{entries.len});
+    try writeListTotal(writer, entries.len);
 }
 
 fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
@@ -191,6 +197,9 @@ fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
         var origin_buffer: [diagnostic_max_bytes]u8 = undefined;
         try writer.writeAll("\nORIGIN:     ");
         try writeCell(writer, if (e.origin) |origin| renderDiagnostic(&origin_buffer, origin) else "-", value_width);
+        var strike_buffer: [4]u8 = undefined;
+        try writer.writeAll("\nSTRIKE:     ");
+        try writeCell(writer, strikeText(&strike_buffer, e), value_width);
         try writer.writeAll("\nTIME LEFT:  ");
         try writeCell(writer, banExpiryText(e, now), value_width);
         try writer.writeAll("\nCONFIRMATION: ");
@@ -198,7 +207,11 @@ fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
         try writer.writeAll("\n");
         if (details) try writeMatchedLine(writer, e.matches, columns);
     }
-    try writer.print("Total: {d} active bans\n", .{entries.len});
+    try writeListTotal(writer, entries.len);
+}
+
+fn writeListTotal(writer: *std.Io.Writer, count: usize) !void {
+    try writer.print("Total: {d} active {s}\n", .{ count, if (count == 1) "ban" else "bans" });
 }
 
 fn banExpiryText(entry: BanEntry, now: i64) []const u8 {
@@ -206,6 +219,11 @@ fn banExpiryText(entry: BanEntry, now: i64) []const u8 {
     if (entry.permanent == true) return "permanent";
     if (entry.ban_expiry != null) return formatRemaining(remainingFromExpiry(entry.ban_expiry, now));
     return "unknown";
+}
+
+fn strikeText(buffer: *[4]u8, entry: BanEntry) []const u8 {
+    const strike = entry.strike orelse return "-";
+    return std.fmt.bufPrint(buffer, "{d}", .{strike}) catch "-";
 }
 
 fn confirmationText(entry: BanEntry) []const u8 {

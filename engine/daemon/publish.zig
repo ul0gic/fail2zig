@@ -8,7 +8,12 @@ const shared = @import("shared");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
+const effect_view = @import("../runtime/effect_view.zig");
 const durable = @import("../store/store.zig");
+const ban_records = durable.ban_records;
+const ban_limits = @import("../ban/limits.zig");
+// Why: A rebuild reads a full active pool in four pages, so a commit landing between two pages restarts it rarely.
+const owner_page_rows = ban_limits.active_cap / 4;
 const pipeline = @import("../source/record_pipeline.zig");
 const files = @import("../source/durable_file_source.zig");
 const journal_sessions = @import("../source/journal_session.zig");
@@ -16,7 +21,6 @@ const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
 const sd_notify = @import("../platform/sd_notify.zig");
 const daemon = @import("daemon.zig");
-const max_jails = daemon.max_jails;
 const max_sources_per_jail = daemon.max_sources_per_jail;
 const Source = daemon.Source;
 const EffectMark = daemon.EffectMark;
@@ -41,17 +45,25 @@ pub fn Methods(comptime Coordinator: type) type {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish_state) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             self.last_pool_ms = now_ms;
-            const sample = try self.store.retryPoolOccupancy(self.clock.wallUs());
-            if (sample) |value| self.metrics_state.setPoolOccupancy(value.occupancy.tracked, value.occupancy.banned);
+            const counts = self.store.ban_counts;
+            const sample: durable.Store.RetryPoolSample = .{
+                .occupancy = .{
+                    .tracked = std.math.cast(u32, counts.tracked) orelse return error.DatabaseFailure,
+                    .banned = std.math.cast(u32, counts.active) orelse return error.DatabaseFailure,
+                    .tracking_limit = ban_limits.active_cap,
+                    .ban_limit = ban_limits.active_cap,
+                },
+                .as_of_us = self.clock.wallUs(),
+            };
+            self.metrics_state.setPoolOccupancy(sample.occupancy.tracked, sample.occupancy.banned);
             for (self.jails) |jail| {
                 self.metrics_state.jailSetPoolEvictions(jail.name, self.store.evictionCount(jail.name));
                 const processor = sessionProcessor(&jail);
-                self.metrics_state.jailSetFailuresCounted(jail.name, jail.failures_carried +| if (processor) |value| value.failures_counted else 0);
+                self.metrics_state.jailSetFailuresCounted(jail.name, failuresCounted(&jail));
                 self.metrics_state.jailSetIgnoredDetections(jail.name, jail.ignored_carried +| if (processor) |value| value.ignored_detections else 0);
                 self.metrics_state.jailSetBansTotal(jail.name, jail.summary.decisions +| jail.manual_bans +| jail.config_bans);
             }
             const footprint = try self.store.stateFileFootprint();
-            const confirmations = try confirmedEvents(self);
             self.metrics_state.setStateFile(footprint.bytes, footprint.pages, footprint.used_pages);
             var waiting_sources: u32 = 0;
             for (self.jails) |*jail| waiting_sources += @intFromBool(capacityWaiting(jail));
@@ -64,104 +76,31 @@ pub fn Methods(comptime Coordinator: type) type {
                 } else diag_mod.limitUnavailable(.state_pages);
             }
             self.mutex.lockUncancelable(shared.runtime.io());
-            if (sample) |value| self.published_pool.sample = value;
-            self.published_pool.pending = sample == null;
-            if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, @intFromBool(sample == null));
-            self.metrics_state.setPoolSample(self.published_pool.sample != null, self.published_pool.pending, if (self.published_pool.sample) |value| value.as_of_us else null);
+            self.published_pool = .{ .sample = sample, .pending = false, .standing_entries = counts.standing };
+            if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, 0);
+            self.metrics_state.setPoolSample(true, false, sample.as_of_us);
             self.published_footprint = footprint;
             self.published_intake_waiting = self.store.intake_closed;
-            self.published_confirmations = confirmations;
             self.mutex.unlock(shared.runtime.io());
         }
 
         pub fn publishJail(self: *Coordinator, jail: *Jail) !void {
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-            const now = self.clock.wallUs();
-            const summary = self.store.retryJailSummary(jail.name) catch |failure| {
-                if (failure == error.RetryEligibilityPending) {
-                    self.retryPublicationPending(jail);
-                    return;
-                }
-                return failure;
-            };
             const revision = try self.store.revision(jail.name);
-            const expired = if (jail.next_expiry_us) |deadline| now >= deadline else false;
-            const enforces = self.jailEnforces(jail);
             const healthy = jail.session.?.healthy();
-            if (jail.published_once and !expired and jail.retry_revision == summary.revision) {
-                self.mutex.lockUncancelable(shared.runtime.io());
-                jail.revision = revision;
-                jail.healthy = healthy;
-                self.mutex.unlock(shared.runtime.io());
-                return;
-            }
-            const active: []durable.Store.ActiveDecision = if (enforces) &.{} else if (jail.retry_revision == summary.revision)
-                try unexpiredDecisions(self.allocator, jail.active, now)
-            else
-                self.store.retryLiveDecisions(jail.name, now, self.allocator) catch |failure| {
-                    if (failure == error.RetryEligibilityPending) {
-                        self.retryPublicationPending(jail);
-                        return;
-                    }
-                    return failure;
-                };
-            var next_expiry: ?i64 = null;
-            var prior: usize = 0;
-            for (active) |decision| {
-                if (decision.lease == .finite) next_expiry = if (next_expiry) |deadline| @min(deadline, decision.lease.finite) else decision.lease.finite;
-                while (prior < jail.active.len and subjectOrder(jail.active[prior].subject, decision.subject) == .lt) prior += 1;
-                const already_published = prior < jail.active.len and std.meta.eql(jail.active[prior].subject, decision.subject) and jail.active[prior].ordinal == decision.ordinal;
-                if (jail.published_once and !already_published) {
-                    const address: shared.IpAddress = switch (decision.subject) {
-                        .v4 => |v| .{ .ipv4 = std.mem.readInt(u32, &v, .big) },
-                        .v6 => |v| .{ .ipv6 = std.mem.readInt(u128, &v, .big) },
-                    };
-                    std.log.info("would-ban: jail='{s}' ip={f}", .{ jail.name, address });
-                }
-            }
+            const decisions = jail.decisions_carried +| jail.session.?.decisions();
+            const failures = failuresCounted(jail);
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            self.allocator.free(jail.active);
-            jail.active = active;
-            jail.summary = .{ .decisions = summary.decisions };
-            jail.retry_revision = summary.revision;
-            jail.published_once = true;
-            jail.next_expiry_us = next_expiry;
             jail.revision = revision;
             jail.healthy = healthy;
+            jail.summary = .{ .decisions = decisions, .failures = failures };
         }
 
-        fn unexpiredDecisions(allocator: std.mem.Allocator, previous: []const durable.Store.ActiveDecision, now: i64) ![]durable.Store.ActiveDecision {
-            var count: usize = 0;
-            for (previous) |decision| count += @intFromBool(decision.lease.live(now));
-            if (count == 0) return &.{};
-            const active = try allocator.alloc(durable.Store.ActiveDecision, count);
-            var i: usize = 0;
-            for (previous) |decision| if (decision.lease.live(now)) {
-                active[i] = decision;
-                i += 1;
-            };
-            return active;
-        }
-
-        pub fn retryPublicationPending(self: *Coordinator, jail: ?*Jail) void {
-            self.effect_backlog = true;
-            self.mutex.lockUncancelable(shared.runtime.io());
-            defer self.mutex.unlock(shared.runtime.io());
-            if (jail) |value| value.retry_revision = null;
-            self.published_pool.pending = true;
-            if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, 1);
-            self.metrics_state.setPoolSample(self.published_pool.sample != null, true, if (self.published_pool.sample) |value| value.as_of_us else null);
-        }
-
-        fn subjectOrder(a: detection.Subject, b: detection.Subject) std.math.Order {
-            const tag = std.math.order(@backingInt(std.meta.activeTag(a)), @backingInt(std.meta.activeTag(b)));
-            if (tag != .eq) return tag;
-            return switch (a) {
-                .v4 => |left| std.mem.order(u8, &left, &b.v4),
-                .v6 => |left| std.mem.order(u8, &left, &b.v6),
-            };
+        // Does:  The lines of a jail counted toward a ban since the daemon started, over every session it has had.
+        fn failuresCounted(jail: *const Jail) u64 {
+            return jail.failures_carried +| if (sessionProcessor(jail)) |processor| processor.failures_counted else 0;
         }
 
         fn effectMark(self: *const Coordinator, enforces: bool) EffectMark {
@@ -171,115 +110,82 @@ pub fn Methods(comptime Coordinator: type) type {
             return .{ .view_revision = manager.view_revision, .epoch = epoch, .trusted = trusted, .enforces = enforces };
         }
 
-        fn confirmedEvents(self: *Coordinator) !u64 {
-            if (self.effects == null) return 0;
-            const epoch = self.store.effect_publication_epoch;
-            if (self.confirmations_epoch == epoch) return self.confirmations_count;
-            self.confirmations_count = try self.store.confirmedEffectEvents();
-            self.confirmations_epoch = epoch;
-            return self.confirmations_count;
-        }
-
-        fn ownerConfirmed(self: *const Coordinator, owner: durable.Store.OperatorOwner, now: i64) bool {
+        fn ownerConfirmed(self: *const Coordinator, owner: daemon.OperatorOwner, now: i64) bool {
             const manager = self.effects orelse return false;
             if (manager.cached_epoch == null or manager.cached_epoch.? != self.store.effect_publication_epoch) return false;
-            return owner.lease.live(now) and manager.confirmedKey(owner.key, now);
+            return owner.lease.live(now) and manager.confirmedScope(owner.scope.canonical, now);
         }
 
-        fn ownerLess(_: void, left: durable.Store.OperatorOwner, right: durable.Store.OperatorOwner) bool {
-            const jail = std.mem.order(u8, left.jail.slice(), right.jail.slice());
-            return if (jail == .eq) std.mem.order(u8, &left.key, &right.key) == .lt else jail == .lt;
+        // Does:  Shows an active claim as its jail's owner of its kernel entry, an import with no jail; null for a list's claim.
+        fn ownerOf(manager: *const effect_runtime.Manager, claim: ban_records.ActiveClaim) !?daemon.OperatorOwner {
+            const origin: shared.types.Origin = switch (claim.origin) {
+                .detection => .detection,
+                .operator => .manual,
+                .config => .config,
+                .import => .import,
+                .list => return null,
+            };
+            // Why: An import run is no jail, so its claims carry an empty name, sort before every jail's range and belong to none.
+            const jail = claim.jail orelse if (origin == .import) detection.Name{ .len = 0 } else return null;
+            const scope = try effect_runtime.kernelScope(claim.scope);
+            var id: [8]u8 = undefined;
+            std.mem.writeInt(i64, &id, claim.id, .big);
+            return .{
+                .key = try scope.key(manager.installation),
+                .jail = jail,
+                .scope = scope,
+                .lease = if (claim.deadline_us) |at| .{ .finite = at } else .permanent,
+                .decision_id = effect.hashParts("fail2zig-placement-v1", &.{&id}),
+                .ordinal = @max(1, claim.strike),
+                .origin = origin,
+                .placement_id = claim.id,
+                .strike = claim.strike,
+                .held = if (claim.flags.held_ceiling) .ceiling else if (claim.flags.held_unavailable) .unavailable else null,
+            };
         }
 
-        fn ownerKeyLess(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.order(u8, &left, &right) == .lt;
+        fn ownerLess(_: void, a: daemon.OperatorOwner, b: daemon.OperatorOwner) bool {
+            return switch (std.mem.order(u8, a.jail.slice(), b.jail.slice())) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.order(u8, &a.key, &b.key) == .lt,
+            };
         }
 
-        fn changedOwner(keys: []const [32]u8, key: [32]u8) bool {
-            var first: usize = 0;
-            var end = keys.len;
-            while (first < end) {
-                const middle = first + (end - first) / 2;
-                switch (std.mem.order(u8, &keys[middle], &key)) {
-                    .lt => first = middle + 1,
-                    .gt => end = middle,
-                    .eq => return true,
-                }
-            }
-            return false;
-        }
-
-        fn changedOwnerKeys(self: *Coordinator, epoch: u64, keys: [][32]u8) ?usize {
-            const previous = self.owner_read_epoch orelse return null;
-            if (epoch == std.math.maxInt(u64) or epoch <= previous or epoch - previous > durable.Store.attribution_ring) return null;
+        // Holds: All changed scopes are read at one epoch; a missing attribution or a full page falls back to the paged rebuild.
+        fn changedOwners(self: *Coordinator, manager: *effect_runtime.Manager, epoch: u64, now: i64) !?usize {
+            var scopes: [effect_runtime.sync_rows]ban_records.Scope = undefined;
+            const changed = effect_view.changedScopes(&self.store, self.owner_read_epoch, epoch, &scopes) orelse return null;
             var count: usize = 0;
-            var next = previous + 1;
-            while (next <= epoch) : (next += 1) {
-                const change = self.store.attributedChange(next) orelse return null;
-                if (change.count > keys.len - count) return null;
-                @memcpy(keys[count..][0..change.count], change.slice());
-                count += change.count;
+            for (self.owner_active[0..self.owner_count]) |owner| {
+                if (!owner.lease.live(now) or std.sort.binarySearch(ban_records.Scope, changed, owner.scope.canonical, effect_runtime.scopeOrder) != null) continue;
+                self.owner_scratch[count] = owner;
+                count += 1;
             }
-            std.sort.pdq([32]u8, keys[0..count], {}, ownerKeyLess);
-            var unique: usize = 0;
-            for (keys[0..count]) |key| {
-                if (unique != 0 and std.mem.eql(u8, &keys[unique - 1], &key)) continue;
-                keys[unique] = key;
-                unique += 1;
-            }
-            return unique;
-        }
-
-        fn replaceChangedOwners(self: *Coordinator, keys: []const [32]u8, now: i64) !usize {
-            var replacements: usize = 0;
-            for (keys) |key| {
-                const available = @min(effect.max_page, self.owner_scratch.len - replacements);
-                replacements += try self.store.operatorOwnersForScope(key, now, self.owner_scratch[replacements..][0..available]);
-            }
-            std.sort.pdq(durable.Store.OperatorOwner, self.owner_scratch[0..replacements], {}, ownerLess);
-            var retained: usize = 0;
-            for (self.owner_active[0..self.owner_count]) |owner| if (owner.lease.live(now) and !changedOwner(keys, owner.key)) {
-                retained += 1;
-            };
-            if (retained > self.owner_scratch.len - replacements) return error.EffectCapacity;
-            const count = retained + replacements;
-            var old = self.owner_count;
-            var incoming = replacements;
-            var write = count;
-            while (write != 0) {
-                while (old != 0 and (!self.owner_active[old - 1].lease.live(now) or changedOwner(keys, self.owner_active[old - 1].key))) old -= 1;
-                write -= 1;
-                if (incoming != 0 and (old == 0 or ownerLess({}, self.owner_active[old - 1], self.owner_scratch[incoming - 1]))) {
-                    incoming -= 1;
-                    self.owner_scratch[write] = self.owner_scratch[incoming];
-                } else {
-                    old -= 1;
-                    self.owner_scratch[write] = self.owner_active[old];
+            const kept = count;
+            var claims: [owner_page_rows]ban_records.ActiveClaim = undefined;
+            var read: usize = 0;
+            try self.store.beginRead();
+            {
+                errdefer self.store.rollback();
+                for (changed) |scope| {
+                    const size = try self.store.activeClaimsForScope(scope, claims[read..]) orelse {
+                        self.store.rollback();
+                        return null;
+                    };
+                    read += size;
                 }
+                try self.store.commitTransaction();
             }
+            for (claims[0..read]) |claim| {
+                const owner = try ownerOf(manager, claim) orelse continue;
+                if (!owner.lease.live(now)) continue;
+                if (count == self.owner_scratch.len) return error.EffectCapacity;
+                self.owner_scratch[count] = owner;
+                count += 1;
+            }
+            if (count != kept) std.sort.pdq(daemon.OperatorOwner, self.owner_scratch[0..count], {}, ownerLess);
             return count;
-        }
-
-        fn publishOwnerRanges(self: *Coordinator, count: usize) void {
-            var slots: [max_jails]usize = undefined;
-            for (self.jails, 0..) |*jail, i| {
-                jail.owner_range = .{};
-                slots[i] = i;
-            }
-            const Order = struct {
-                fn less(jails: []const Jail, left: usize, right: usize) bool {
-                    return std.mem.order(u8, jails[left].name, jails[right].name) == .lt;
-                }
-            };
-            std.sort.pdq(usize, slots[0..self.jails.len], @as([]const Jail, self.jails), Order.less);
-            var cursor: usize = 0;
-            for (slots[0..self.jails.len]) |slot| {
-                const jail = &self.jails[slot];
-                while (cursor < count and std.mem.order(u8, self.owner_scratch[cursor].jail.slice(), jail.name) == .lt) cursor += 1;
-                const first = cursor;
-                while (cursor < count and std.mem.eql(u8, self.owner_scratch[cursor].jail.slice(), jail.name)) cursor += 1;
-                jail.owner_range = .{ .start = first, .len = cursor - first };
-            }
         }
 
         // Holds: Owners are published only if the manager's cached epoch still equals the store's after the read; otherwise StaleEffect.
@@ -308,9 +214,8 @@ pub fn Methods(comptime Coordinator: type) type {
                 if (state.epoch != expected_epoch) self.owner_rebuild = null;
             }
             if (self.owner_rebuild == null and reread) {
-                var keys: [durable.Store.attribution_ring * durable.Store.attribution_batch][32]u8 = undefined;
-                if (changedOwnerKeys(self, expected_epoch, &keys)) |changed| {
-                    count = try replaceChangedOwners(self, keys[0..changed], now);
+                if (try changedOwners(self, manager, expected_epoch, now)) |updated| {
+                    count = updated;
                 } else {
                     self.owner_rebuild = .{ .epoch = expected_epoch };
                     self.mutex.lockUncancelable(shared.runtime.io());
@@ -322,20 +227,21 @@ pub fn Methods(comptime Coordinator: type) type {
                 count += 1;
             };
             if (self.owner_rebuild) |*state| {
-                const remaining = self.owner_scratch.len - state.count;
-                if (remaining == 0) {
-                    var probe: [1]durable.Store.OperatorOwner = undefined;
-                    if (try self.store.operatorOwnerPage(now, &probe, state.after) != 0) return error.EffectCapacity;
-                } else {
-                    const want = @min(durable.Store.owner_page_rows, remaining);
-                    const got = try self.store.operatorOwnerPage(now, self.owner_scratch[state.count..][0..want], state.after);
-                    state.count += got;
-                    if (got == want) {
-                        state.after = self.owner_scratch[state.count - 1];
-                        self.effect_backlog = true;
-                        return;
-                    }
+                var claims: [owner_page_rows]ban_records.ActiveClaim = undefined;
+                const page = try self.store.activeClaimPage(state.after, &claims);
+                for (claims[0..page.count]) |claim| {
+                    const owner = try ownerOf(manager, claim) orelse continue;
+                    if (state.count == self.owner_scratch.len) return error.EffectCapacity;
+                    self.owner_scratch[state.count] = owner;
+                    state.count += 1;
                 }
+                if (page.next) |next| {
+                    state.after = next;
+                    self.effect_backlog = true;
+                    return;
+                }
+                // Why: Each jail's range and the key search inside it rely on owners sorted by jail name, then by kernel key.
+                std.sort.pdq(daemon.OperatorOwner, self.owner_scratch[0..state.count], {}, ownerLess);
                 for (self.owner_scratch[0..state.count]) |owner| if (owner.lease.live(now)) {
                     self.owner_scratch[count] = owner;
                     count += 1;
@@ -346,7 +252,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (expected_epoch != self.store.effect_publication_epoch or manager.cached_epoch == null or manager.cached_epoch.? != expected_epoch) return error.StaleEffect;
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            publishOwnerRanges(self, count);
+            for (self.jails) |*jail| jail.owner_range = daemon.OperatorOwner.jailRange(self.owner_scratch[0..count], jail.name);
             @memcpy(self.owner_active[0..count], self.owner_scratch[0..count]);
             @memcpy(self.owner_confirmed[0..count], self.owner_scratch_confirmed[0..count]);
             self.owner_count = count;
@@ -360,9 +266,8 @@ pub fn Methods(comptime Coordinator: type) type {
             const cause: ?anyerror = switch (source) {
                 .file => |value| value.repairSnapshot().last_cause orelse value.blocked_cause,
                 .journal => |value| value.repairSnapshot().last_cause orelse value.blockedCause(),
-                .internal => self.history_wait,
             };
-            const healthy = source.healthy() and !(source == .internal and cause != null);
+            const healthy = source.healthy();
             const missing = source == .file and source.file.awaitingPath();
             const diagnostic = switch (source) {
                 .journal => |value| if (value.failureDiagnostic()) |detail|
@@ -468,7 +373,6 @@ pub fn Methods(comptime Coordinator: type) type {
             const snapshot = switch (jail.session.?) {
                 .file => |session| session.repairSnapshot(),
                 .journal => |session| session.repairSnapshot(),
-                .internal => return,
             };
             std.log.warn(
                 "native: jail={f} source={s} paused at startup: {s}" ++ tail_unrepairable,
@@ -506,7 +410,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     if (snapshot.phase == .intervention) signature.causes[max_sources_per_jail] = snapshot.last_cause orelse error.SourceInterventionRequired;
                     signature.journal_has_rejections = session.oversizedRejections() != 0;
                 },
-                .internal => {},
             }
             return signature;
         }
@@ -521,7 +424,7 @@ pub fn Methods(comptime Coordinator: type) type {
         pub fn refreshSourceStatus(self: *Coordinator, jail: *Jail) !void {
             const source = jail.session orelse return;
             var signature = sourceSignature(source);
-            if (!jail.healthy and source != .internal and std.mem.allEqual(?anyerror, &signature.causes, null)) signature.stuck = jail.source_error;
+            if (!jail.healthy and std.mem.allEqual(?anyerror, &signature.causes, null)) signature.stuck = jail.source_error;
             if (sameSignature(jail.source_signature, signature)) return refreshSourceProgress(self, jail, source);
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
@@ -555,7 +458,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 .journal => |session| for (jail.source_status) |*entry| {
                     entry.oversized_rejections = session.oversizedRejections();
                 },
-                .internal => {},
             }
         }
 
@@ -679,7 +581,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     entry.oversized_rejections = rejected;
                     try list.append(arena, entry);
                 },
-                .internal => {},
             }
             std.sort.pdq(SourceStatus, list.items, {}, sourceStatusLess);
             return list.toOwnedSlice(arena);
@@ -838,8 +739,10 @@ pub fn Methods(comptime Coordinator: type) type {
             if (wall_floor) |floor| self.worker_observation.wall_floor_us = if (self.worker_observation.wall_floor_us) |prior| @max(prior, floor) else floor;
             self.worker_observation.publication(observationMs(), self.observationWall(), next_expiry, expiry_current);
             self.published_health = snapshot;
+            self.published_standing = if (self.effects) |manager| manager.standingView() else null;
             if (self.effects) |manager| {
                 self.published_effects = manager.status;
+                self.published_confirmations = manager.counters.bans_confirmed;
                 if (manager.cached_epoch == null or manager.cached_epoch.? != self.store.effect_publication_epoch) self.published_effects.?.ready = false;
                 self.published_backend = @tagName(manager.installation.backend);
                 self.published_view = .{

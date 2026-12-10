@@ -49,6 +49,7 @@ pub const Classification = struct {
     kind: Kind = .noop,
     log_level: ?config.LogLevel = null,
     retention_changed: bool = false,
+    standing_ceiling_changed: bool = false,
     policies: [64]PolicyChange = undefined,
     policy_count: u8 = 0,
     ignore_jails: [max_jails][]const u8 = undefined,
@@ -83,9 +84,6 @@ pub const Classification = struct {
     fn live(self: *Classification) void {
         if (self.kind == .noop) self.kind = .live;
     }
-    pub fn reasonSlice(self: *const Classification) []const Reason {
-        return self.reasons[0..self.reason_count];
-    }
     pub fn ignoreSlice(self: *const Classification) []const []const u8 {
         return self.ignore_jails[0..self.ignore_count];
     }
@@ -112,8 +110,9 @@ pub const Classification = struct {
 
 fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, out: *Classification) void {
     inline for (@typeInfo(config.GlobalConfig).@"struct".field_names, @typeInfo(config.GlobalConfig).@"struct".field_types) |field_name, field_type| {
-        // Why: These two are applied live below; any other global field change needs a restart.
-        if (comptime std.mem.eql(u8, field_name, "log_level") or std.mem.eql(u8, field_name, "history_max_matches")) continue;
+        // Why: These four are applied live below; any other global field change needs a restart.
+        if (comptime std.mem.eql(u8, field_name, "log_level") or std.mem.eql(u8, field_name, "history_max_matches") or
+            std.mem.eql(u8, field_name, "history_retention") or std.mem.eql(u8, field_name, "standing_ceiling")) continue;
         const left = @field(a, field_name);
         const right = @field(b, field_name);
         if (!valuesEqual(field_type, left, right)) out.restart("global.{s}", .{field_name});
@@ -122,8 +121,13 @@ fn globalsEqual(a: *const config.GlobalConfig, b: *const config.GlobalConfig, ou
         out.log_level = b.log_level;
         out.live();
     }
-    if (a.history_max_matches != b.history_max_matches) {
+    if (a.history_max_matches != b.history_max_matches or a.history_retention != b.history_retention) {
         out.retention_changed = true;
+        out.live();
+    }
+    // Why: The ceiling is read where a standing entry is admitted, so a new value needs no work beyond the swap of the configuration.
+    if (a.standing_ceiling != b.standing_ceiling) {
+        out.standing_ceiling_changed = true;
         out.live();
     }
 }
@@ -236,11 +240,6 @@ pub fn classifyWithRuntime(current: *const config.Config, proposed: *const confi
         if (!policy_changed) continue;
         if (!jail.enabled) {
             out.restart("jails.{s}: policy edit on a disabled jail applies at restart", .{jail.name});
-            continue;
-        }
-        const source = if (next.source == .auto) proposed.defaults.source else next.source;
-        if (source == .internal) {
-            out.restart("jails.{s}: retry policy is bound to the internal source generation", .{jail.name});
             continue;
         }
         const policy = retry_config.fromJail(next, proposed.defaults, max_subjects) catch |err| {

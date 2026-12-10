@@ -8,8 +8,7 @@ require_relative "../proof"
 Proof.run "CTL-014" do
   daemon = firewall_fixture("nftables")
   config = daemon.fetch(:config)
-  original = File.read(config).sub('bantime = "12s"', 'bantime = "10m"')
-  File.write config, original
+  original = File.read(config)
   require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start retirement fixture")
   client = daemon.fetch(:client)
   shared = "192.0.2.14"

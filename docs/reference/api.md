@@ -131,8 +131,8 @@ These carry no labels and are all gauges.
 | `fail2zig_pool_sample_as_of_seconds`      | Time of the sample, in seconds since the Unix epoch.          |
 | `fail2zig_pool_tracked`                   | Addresses tracked in the shared pool.                         |
 | `fail2zig_pool_banned`                    | Banned addresses in the shared pool.                          |
-| `fail2zig_pool_tracking_limit`            | Tracking capacity, 65,536.                                    |
-| `fail2zig_pool_ban_limit`                 | Ban capacity, 65,536.                                         |
+| `fail2zig_pool_tracking_limit`            | Tracking capacity, 16,384.                                    |
+| `fail2zig_pool_ban_limit`                 | Active ban capacity, 16,384.                                         |
 
 The four pool occupancy and limit gauges and `fail2zig_pool_sample_as_of_seconds`
 appear only once a sample is available. Alert on
@@ -173,6 +173,18 @@ Every administrative command accepts `--output json`. Use it for automation and
 branch on the exit class, not on table text. The commands and their fields are in
 the [administration reference](cli-fail2zig-client.md).
 
+### What may change between releases
+
+A script that reads this JSON can rely on one rule:
+
+- A release may add a key to a reply, or to the items of an array in it, without
+  changing `schema_version`. Read the keys you know and ignore the rest.
+- A key is removed or renamed, or changes its type or meaning, only together with
+  a new `schema_version`.
+
+`schema_version` is 1. `jails` and `list` print an array and `version` an object
+without it; the rule covers their keys too.
+
 ### Who may ask what
 
 The socket is mode `0660` and identifies the caller by peer credentials.
@@ -201,6 +213,64 @@ to 64. A response with more rows carries `next_cursor`; pass it back with
 
 A response is at most 1 MiB. A page that would exceed it returns code 413,
 `response exceeds 1 MiB`; lower `--limit`.
+
+### Protection status
+
+The socket `status` reply includes these objects:
+
+| Object | Fields |
+| --- | --- |
+| `active` | `held` and `cap`, the observed live count and fixed active cap. |
+| `standing` | `available`, `unavailable_cause`, `entries`, `ceiling`, `ceiling_setting`, `promotions_waiting`, `pending`, `sets`, and `load`. Each set reports `name`, `family`, `entries`, `confirmed`, `confirmed_us`, `loaded_us` and nullable `reload` with `percent`. A running list change reports `state` and `percent`, with its `name` redacted for monitoring peers. |
+| `records` | `retention_asked_s`, `retention_held_s`, and `records_since_us`. |
+
+`firewall show` carries the same set view as `standing_sets`. The count in each
+set is from the state file; standing entries are excluded from the active kernel
+sample.
+
+### Ban records
+
+One record describes one placement. Find it in `lookup.placements`,
+`standing.items`, `history.items`, or an `export` record line. Timestamps are
+microseconds since the Unix epoch.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `id` | string | The placement's number in decimal; unique for the life of the state file |
+| `state` | string | `active`, `standing` or `closed` |
+| `pending` | boolean | The daemon still owes kernel work for it. A `standing` record with `pending` true is recorded and not yet in its kernel set |
+| `origin` | string | `detection`, `manual`, `config`, `import` or `list`. |
+| `jail` | string or null | The jail that decided it: detection, a temporary operator ban, a configured entry |
+| `list` | string or null | The list's name, for origin `list` |
+| `uid` | integer or null | The administrator who placed it, or promoted it by hand |
+| `entry` | string or null | The canonical address or range this placement holds. In `lookup` it is the entry that covers the address asked. Null on a list's own record, where `entries` is the count |
+| `entries` | integer or null | Origin `list` only: distinct entries in the edition |
+| `sha256` | string or null | Origin `list` only: the SHA-256 the loader computed for the file, 64 hex digits. A label; the daemon does not check it |
+| `strike` | integer or null | 1 to 4 for origin `detection`, else null. 4 is the fourth strike. With `origin` and `jail` it is the record's compact cause |
+| `held` | string or null | `ceiling` or `unavailable`: a fourth strike kept as a 7-day ban |
+| `forgiven` | boolean | Its strike no longer counts |
+| `term_s` | integer or null | The term in seconds; null when permanent |
+| `permanent` | boolean | True when there is no end |
+| `placed_us` | integer | When the decision was made |
+| `confirmed_us` | integer or null | First kernel confirmation of this address. **Always null while `state` is `standing`** |
+| `deadline_us` | integer or null | When the active ban ends; null when it was placed permanent. A promoted record keeps it: it is when the old active entry ends |
+| `set` | object or null | `standing` only: `{"name": string or null, "confirmed": boolean, "confirmed_us": integer or null}`, the kernel set that holds the entry and when that set was last confirmed loaded. `name` is `hosts4`, `hosts6`, `ranges4` or `ranges6`, and null for a list, which spans several sets |
+| `promoted` | object or null | A promotion by hand: `{"at_us": integer, "uid": integer}`. `term_s` and `strike` keep the original active ban's values |
+| `adjusted` | object or null | A deadline the product changed: `{"reason": "upgrade" \| "config" \| "import", "at_us": integer, "original_deadline_us": integer or null}` |
+| `end` | string or null | `closed` only: `expired`, `unban`, `release`, `list_replaced`, `list_removed`, `load_abandoned`, `config_removed`, `jail_removed`, `jail_disabled`, `import_rollback`, `log_only` or `before_upgrade` (the release that placed it kept no end, and `ended_us` equals `placed_us`). A word the client does not know is printed as it is, escaped |
+| `ended_us` | integer or null | When the end was decided: the deadline, or the operator's request |
+| `removed_us` | integer or null | When the kernel was seen without the address; null when that was not observed or another placement kept the entry |
+| `seq` | integer or null | `closed` only: the history cursor |
+| `match` | string or null | The matched log text, when it is kept and an administrator asks with `--details` |
+
+`export` writes a `type: "header"` object with `schema_version`, `product`,
+`version`, `since_us`, `until_us`, `exported_us` and `records_since_us`.
+Each placement has `type: "record"`. An export closes with
+`{"type":"end","records":1904}`, where `records` counts the record lines.
+The closed scan includes bans ended in `[since, until)`. The open scan includes
+placements open at the export's start and placed before `until`. If a placement
+ends during the export, its closed record can follow the open record under the
+same ID. Use the last record for each ID. A failed stream has no end line.
 
 ### Errors
 

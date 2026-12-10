@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks that built-in and custom exclusions bypass retry admission.
-# Holds: Both jails use only fixture addresses and enforce in a private network namespace.
+# Does:  Checks that exclusions bypass retry admission and that an address every jail ignores passes a standing entry covering it.
+# Holds: Every jail uses only fixture addresses and enforces in a private network namespace.
 
 require_relative "../proof"
 
@@ -68,12 +68,106 @@ Proof.run "CTL-034" do
       before_threshold = inventory.call
       File.write log, line.call(excluded) * 2 + line.call(marker), mode: "a"
       wait_until(12, "#{name} progress marker confirmed") do
-        inventory.call.include?(marker) && status.call.fetch("total_bans") > confirmed
+        sample = status.call
+        inventory.call.include?(marker) && sample.fetch("total_bans") > confirmed && sample.fetch("pool_tracked") == initial
       end
       final = tracked.call
       installed = inventory.call
       [after_first == initial + 1 && before_threshold == before && final == initial && installed == (before + [marker]).sort,
        "tracked=#{initial}/#{after_first}/#{final}; kernel peers=#{installed.inspect}"]
     end
+  end
+
+  cover = firewall_fixture("nftables", name: "cover")
+  base = File.read(cover.fetch(:config))
+  everyone = "198.51.100.10"
+  covered = "198.51.100.140"
+  one_jail = "198.51.100.150"
+  ignores = lambda do |short|
+    File.write cover.fetch(:config), base.sub("[jails.live]\n", "[jails.live]\nignoreip = [\"#{everyone}\", \"198.51.100.128/25\"]\n")
+                                         .sub("[jails.short]\n", "[jails.short]\nignoreip = #{JSON.generate(short)}\n")
+  end
+  # Why: The jails cover the first two addresses with different entries, a /32 against a /28 or a /25, and the third only in one jail.
+  ignores.call(["198.51.100.0/28", covered])
+  network = traffic_peer(cover, hosts: ["198.51.100.1/24"], peers: [everyone, covered, one_jail].map { |address| "#{address}/24" })
+  reach = ->(source) { network.fetch(:reach).call(source, "198.51.100.1") }
+  require_success(cover.fetch(:launch).call(cover.fetch(:unit)), "start the ignore cover fixture")
+  place_standing(cover, "198.51.100.0/24", "198.51.100.20")
+
+  holds "accepted: under a permanent range an address every jail ignores, by equal or wider entries, connects and looks up as ignored" do
+    seen = [everyone, covered].map { |address| reach.call(address) }
+    ignored = [everyone, covered].map { |address| standing_lookup(cover, address)["ignored"] }
+    [seen == %w[open open] && ignored == [{ "source" => "config" }] * 2, "connects #{seen.inspect}; ignored #{ignored.inspect}"]
+  end
+
+  holds "refused: under a permanent range an address only one jail ignores connects" do
+    seen = reach.call(one_jail)
+    ignored = standing_lookup(cover, one_jail)["ignored"]
+    [seen == "blocked" && ignored.nil?, "#{one_jail} #{seen}; ignored #{ignored.inspect}"]
+  end
+
+  holds "accepted: the live ignore slot holds the narrowest entry every jail covers and no entry only one jail holds" do
+    kernel = standing_kernel(cover)
+    slots = [kernel.fetch("ignore4_a"), kernel.fetch("ignore4_b")]
+    live = slots.max_by(&:size)
+    partial = %w[198.51.100.128/25 198.51.100.0/28] << one_jail
+    [slots.min_by(&:size).empty? && live.include?(everyone) && live.include?(covered) && (live & partial).empty?, "live slot #{live.inspect}"]
+  end
+
+  holds "accepted: a reload that makes every jail ignore an address lets it connect within 60 s of the reply" do
+    ignores.call(["198.51.100.0/28", covered, one_jail])
+    require_success(cover.fetch(:client).call("reload"), "reload with the added ignore entry")
+    replied = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    wait_until(60, "#{one_jail} let through after the reload") { reach.call(one_jail) == "open" }
+    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - replied
+    ignored = standing_lookup(cover, one_jail)["ignored"]
+    [took <= 60 && ignored == { "source" => "config" }, format("connects %.1f s after the reply (target 5 s); ignored %s", took, ignored.inspect)]
+  end
+
+  shared_custom = "198.51.100.60"
+  shared_mixed = "198.51.100.80"
+  builtin_only = "198.51.100.70"
+  probe_exclusions = lambda do |fixture, live_custom:, live_ignore:, short_ignore:|
+    configuration = File.read(fixture.fetch(:config))
+    [["live", live_custom, live_ignore], ["short", true, short_ignore]].each do |name, custom, entries|
+      section = "[jails.#{name}]\n"
+      filter = custom ? "filter = \"app\"\nrule_files = [\"#{rules}/app.json\"]" : 'filter = "sshd"'
+      configuration = configuration.sub(section + 'filter = "sshd"', "#{section}ignoreip = #{JSON.generate(entries)}\n#{filter}")
+    end
+    File.write fixture.fetch(:config), configuration
+    peers = (live_ignore + short_ignore).uniq.map { |address| "#{address}/24" }
+    network = traffic_peer(fixture, hosts: ["198.51.100.1/24"], peers: peers)
+    require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start the exclusion fixture")
+    place_standing(fixture, "198.51.100.0/24", "198.51.100.20")
+    network.fetch(:reach)
+  end
+  ignore_slots = ->(fixture) { standing_kernel(fixture).values_at("ignore4_a", "ignore4_b") }
+
+  holds "accepted: all custom jails publish their shared exclusion and allow it under the permanent range" do
+    fixture = firewall_fixture("nftables", name: "all-custom")
+    connect = probe_exclusions.call(fixture, live_custom: true, live_ignore: [shared_custom], short_ignore: [shared_custom])
+    wait_until(15, "the custom jails' shared exclusion in the live slot") do
+      slots = ignore_slots.call(fixture)
+      slots.min_by(&:size).empty? && slots.flatten.count(shared_custom) == 1
+    end
+    seen = connect.call(shared_custom, "198.51.100.1")
+    ignored = standing_lookup(fixture, shared_custom)["ignored"]
+    [ignore_slots.call(fixture).flatten.count(shared_custom) == 1 && seen == "open" && ignored == { "source" => "config" },
+     "shared exclusion appears once in the live slot; permanent range traffic=#{seen}; ignored=#{ignored.inspect}"]
+  end
+
+  holds "refused: a built-in-only exclusion is omitted from the mixed jail slot and the permanent range still blocks it" do
+    fixture = firewall_fixture("nftables", name: "mixed")
+    connect = probe_exclusions.call(fixture, live_custom: false, live_ignore: [builtin_only, shared_mixed], short_ignore: [shared_mixed])
+    wait_until(15, "the mixed common exclusion to publish without the built-in-only address") do
+      slots = ignore_slots.call(fixture)
+      slots.min_by(&:size).empty? && slots.flatten.count(shared_mixed) == 1 && !slots.flatten.include?(builtin_only)
+    end
+    allowed = connect.call(shared_mixed, "198.51.100.1")
+    seen = connect.call(builtin_only, "198.51.100.1")
+    lookup = standing_lookup(fixture, builtin_only)
+    [allowed == "open" && !ignore_slots.call(fixture).flatten.include?(builtin_only) && seen == "blocked" &&
+       lookup.fetch("state") == "standing" && lookup["ignored"].nil?,
+     "common address #{allowed}; built-in-only exclusion omitted; range state=#{lookup.fetch('state')}; traffic=#{seen}; ignored=#{lookup['ignored'].inspect}"]
   end
 end

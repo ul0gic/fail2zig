@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Validates, encodes and evaluates the policy that lengthens ban time for sources with prior confirmed bans.
-// Holds: With prior confirmed bans the duration never exceeds max_duration_us; overflow and non-finite results clamp to it.
+// Does:  Encodes and decodes the stored escalation policy.
+// Holds: Decoded policies must have the expected version, valid numeric tags and bounded duration settings.
 
 const std = @import("std");
 const lease = @import("lease.zig");
@@ -56,45 +56,6 @@ pub const Policy = struct {
         try result.validate();
         return result;
     }
-
-    pub fn duration(self: Policy, base: lease.Duration, prior_confirmed: u64, sampled_jitter_us: i64) Error!lease.Duration {
-        try self.validate();
-        if (!self.enabled) {
-            if (sampled_jitter_us != 0) return error.InvalidEscalationInput;
-            return base;
-        }
-        const base_us = switch (base) {
-            .finite_us => |value| value,
-            .permanent => return error.InvalidEscalationPolicy,
-        };
-        if (base_us <= 0 or @mod(base_us, lease.micros_per_second) != 0 or sampled_jitter_us < 0 or sampled_jitter_us > self.jitter_us or @mod(
-            sampled_jitter_us,
-            lease.micros_per_second,
-        ) != 0) return error.InvalidEscalationInput;
-        if (prior_confirmed == 0) {
-            if (sampled_jitter_us != 0) return error.InvalidEscalationInput;
-            return .{ .finite_us = base_us };
-        }
-        const base_seconds: f64 = @floatFromInt(@divExact(base_us, lease.micros_per_second));
-        const n: f64 = @floatFromInt(prior_confirmed);
-        const evaluated = switch (self.formula) {
-            .linear => base_seconds * self.multiplier * (1.0 + self.factor * n),
-            .exponential => base_seconds * self.multiplier * std.math.pow(f64, self.factor, n),
-        };
-        const cap_seconds: f64 = @floatFromInt(@divExact(self.max_duration_us, lease.micros_per_second));
-        var formula_us: i64 = undefined;
-        if (!std.math.isFinite(evaluated) or evaluated >= cap_seconds) {
-            formula_us = self.max_duration_us;
-        } else {
-            // Why: A zero factor can evaluate to 0 seconds, and a finite duration must be positive.
-            const floored = @max(@as(f64, 1.0), @floor(evaluated));
-            const seconds = std.math.lossyCast(i64, floored);
-            formula_us = std.math.mul(i64, seconds, lease.micros_per_second) catch self.max_duration_us;
-        }
-        const with_jitter = std.math.add(i64, formula_us, sampled_jitter_us) catch self.max_duration_us;
-        return .{ .finite_us = @min(with_jitter, self.max_duration_us) };
-    }
 };
 
 pub const EscalationDecay = struct { window_us: i64 = 0 };
-pub const HistoryInput = struct { prior_confirmed: u64 = 0, latest_confirmed_us: ?i64 = null };

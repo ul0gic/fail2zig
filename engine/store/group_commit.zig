@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Commits up to 64 intake records in one write transaction, each record under its own savepoint.
-// Holds: A dropped record rolls back to its savepoint and restores the noted counters; a batch whose savepoint failed never commits.
+// Holds: A dropped record rolls back to its savepoint and restores the noted and ban counts; a batch whose savepoint failed never commits.
 
 const store = @import("store.zig");
 const budget = @import("budget.zig");
@@ -12,11 +12,11 @@ pub const max_batch_records = 64;
 pub const RecordSavepoint = struct {
     noted_count: u8,
     noted_ambiguous: bool,
-    detail_releases: @import("retry_details.zig").Releases.Mark,
+    ban_delta: store.ban_records.Counts,
 
     pub fn begin(db: *store.Store) Error!RecordSavepoint {
         try db.exec("SAVEPOINT batch_record;");
-        return .{ .noted_count = db.noted_count, .noted_ambiguous = db.noted_ambiguous, .detail_releases = db.retry_detail_releases.mark() };
+        return .{ .noted_count = db.noted_count, .noted_ambiguous = db.noted_ambiguous, .ban_delta = db.ban_delta };
     }
 
     pub fn release(db: *store.Store) Error!void {
@@ -24,10 +24,9 @@ pub const RecordSavepoint = struct {
     }
 
     pub fn rollback(saved: RecordSavepoint, db: *store.Store) Error!void {
-        db.row_tallies = .{};
         db.noted_count = saved.noted_count;
         db.noted_ambiguous = saved.noted_ambiguous;
-        db.retry_detail_releases.restore(saved.detail_releases);
+        db.ban_delta = saved.ban_delta;
         try db.exec("ROLLBACK TO batch_record;");
         try release(db);
     }

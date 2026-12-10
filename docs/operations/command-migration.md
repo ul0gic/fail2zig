@@ -84,7 +84,7 @@ is required and must not substitute fabricated zero values.
 | fail2ban-client | fail2zig | Exit | JSON |
 |---|---|---|---|
 | `status` | `fail2zig status [--details]` | 0 / 3 | object: `version`, `protection`, `active_bans`, `total_bans` (retained confirmed effect events, not lifetime bans), `storage`, `backend`, `generation`, worker and clock flags |
-| `status <jail>` | `fail2zig jails [--details]` (all jails) or `fail2zig list --jail <jail> [--details]` (bans) | 0 / 3 | `jails`: array of `name`, `enabled`, `paused`, `healthy`, `active_bans`, `maxretry`, `findtime`, `bantime`, `action`, `enforce_configured`, `enforcing`, `source`, `revision` |
+| `status <jail>` | `fail2zig jails [--details]` (all jails) or `fail2zig list --jail <jail> [--details]` (bans) | 0 / 3 | `jails`: array of `name`, `enabled`, `paused`, `healthy`, `active_bans`, `maxretry`, `findtime`, `action`, `enforce_configured`, `enforcing`, `source`, `revision` |
 | `get <jail> banip` / `banned` | `fail2zig list [--jail <jail>] [--details] [--sort]` | 0 / 3 | array of active bans; `--sort` orders rows numerically by IP, IPv4 before IPv6, then prefix, host/network form and jail name; without it order is unchanged |
 | (no equivalent) | `fail2zig stats [--details] [--output table\|plain\|json]` | 0 / 3 | query-v1 `kind: "stats"`; one retained worker snapshot with explicit nullable fields, separate snapshot/readback ages and daemon-start counters |
 | `set <jail> banip <ip>` | `fail2zig ban <ip> --jail <jail> [--duration <seconds or duration>] [--scope host\|net <cidr>]` | 0 / 1 / 4 / 5 | `schema_version` 1, `kind` `ban`, `outcome` `applied\|rejected\|…`, `generation`, `mutation_revision`, `enforced`, `reasons[]` |
@@ -92,7 +92,7 @@ is required and must not substitute fabricated zero values.
 | `unban --all` | not supported; loop `fail2zig list --output json` and `unban` per address and jail | | |
 | `set <jail> banip <ip>` without a jail | not supported; exactly one `--jail` is required | 2 | |
 | `reload` / `reload <jail>` | `fail2zig reload` (whole configuration generation) | 0 / 1 / 3 | `schema_version` 1, `outcome` `noop\|applied\|rejected\|restart_required`, `generation`, `reasons[]` |
-| `set <jail> maxretry\|bantime\|findtime …` | not supported at runtime by design; edit the file, then `fail2zig reload` | | |
+| `set <jail> maxretry\|findtime …` | not supported at runtime by design; edit the file, then `fail2zig reload` | | |
 | `start <jail>` / `stop <jail>` | `fail2zig jail enable <jail>` / `fail2zig jail disable <jail>` | 0 / 1 / 4 / 5 | `kind` `group_enable\|group_disable`, `outcome`, `mutation_revision` |
 | (no equivalent) | `fail2zig jail pause <jail>` / `fail2zig jail resume <jail>` | 0 / 1 | `kind` `group_pause\|group_resume` |
 | (no equivalent) | `fail2zig firewall show [--limit 1..256] [--cursor <token>] [--details]` | 0 / 3 | retained fail2zig-owned observation with bounded `items[]`, optional `structure`, per-item `placement` and `next_cursor` |
@@ -113,7 +113,7 @@ is required and must not substitute fabricated zero values.
 | `set <jail> delignoreip <ip>` | `fail2zig ignore remove <ip> --jail <jail>`; refuses an entry set in the configuration, which is edited in `ignoreip` and applied with `fail2zig reload` | 0 / 1 / 2 / 3 / 5 | `kind` `ignore_remove`, `outcome`, `entry` `removed\|config_only\|absent\|not_removed`, `source`, `still_ignored_by[]`, `reasons[]` |
 | `get <jail> ignoreip` | `fail2zig ignore list [--jail <jail>]`; fail2zig shows the SOURCE (`config`, `runtime` or `config+runtime`) of each entry | 0 / 1 / 2 / 3 | `schema_version` 1, `generation`, `redacted`, `limit`, `jails[]` of `jail`, `enabled`, `count`, `ignore_file`, `entries[]` of `address` and `source`, `unconfigured[]`; addresses are redacted for non-administrators |
 | `set <jail> addignoreip` / `delignoreip` on a custom-rule jail (`rule_files`) | not supported by `ignore add` or `ignore remove`, which refuse it naming `ignore_file`; edit the jail's `ignore_file` and run `fail2zig reload` | 1 | |
-| `set dbpurgeage`, `set dbmaxmatches` | no runtime command; set `history_retention` (restart) and `history_max_matches` (applies on `reload`) in the configuration | | |
+| `set dbpurgeage`, `set dbmaxmatches` | Set `history_retention` and `history_max_matches` in the configuration and apply them with `reload` | | |
 
 ### Jail disable completion
 
@@ -139,10 +139,10 @@ An invalid proposal is `rejected` and the running generation is untouched.
 
 These apply live:
 
-- per-jail `maxretry`, `bantime`, the `bantime_increment_*` keys including
-  `bantime_increment_decay`, `ignoreip`, `ignoreself`, `ignoretime`, `banip` and
+- per-jail `maxretry`, `ignoreip`, `ignoreself`, `ignoretime`, `banip` and
   `history_max_matches`;
-- the global `log_level` and `history_max_matches`;
+- the global `log_level`, `history_max_matches`, `history_retention` and
+  `standing_ceiling`;
 - adding or removing a jail;
 - the contents of a custom jail's `ignore_file`.
 
@@ -158,10 +158,10 @@ offending keys in `reasons`:
   `journal_executables`, `rule_files`);
 - policy edits on a disabled or `internal`-source jail.
 
-Native `bantime`, `findtime`, `bantime_increment_max_bantime` and `bantime_increment_jitter`
-accept integer seconds or quoted durations such as `"1h30m"`. This does not change the reload
-boundary above. On the command line `ban --duration` and `ignore add --for` accept seconds or
-a duration such as `2m` or `1h30m`; `--timeout` and migration window arguments are integers.
+The loader ignores old ban-length settings. The strike ladder sets detection ban
+lengths. The plan reports `permanent-ban-becomes-standing`,
+`ban-over-7-days-cut-to-7-days` and `ban-length-replaced-by-strike-system`
+for the applicable groups.
 
 fail2zig commands with no fail2ban equivalent: `fail2zig firewall withdraw` removes every
 installed rule and holds enforcement off until the next start, `ban --force` overrides the
@@ -257,6 +257,15 @@ The disclosed protection gap is the interval between stopping fail2ban and the d
 activation. Start the destination service explicitly after offline staging, then use the
 printed resume command against its socket to complete activation. The installer does not
 perform this handoff.
+
+Activation is refused whole when a staged ban's destination jail is disabled, log-only
+(`enforce = false`) or not configured. The daemon answers `rejected` with
+`destination jail is disabled, log-only or unconfigured`, no ban from the run reaches the
+firewall, the run stays staged, and `migrate status` lists the step as `incompatible`.
+For an enforcing jail disabled through the admin command, run `fail2zig jail enable <jail>`.
+Once the destination jail is enforcing, rerun `migrate cutover --run-id` with the original
+run ID to repeat activation. The plan does not show this
+refusal, so check every destination jail before you stop the old service.
 
 ### Rollback
 

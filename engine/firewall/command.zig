@@ -6,7 +6,6 @@
 const std = @import("std");
 const shared = @import("shared");
 const sys = @import("shared").sys;
-const backend = @import("backend.zig");
 
 pub const Result = struct {
     code: u8,
@@ -19,14 +18,7 @@ pub const Result = struct {
     }
 };
 
-pub fn run(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) backend.BackendError!Result {
-    return runBounded(allocator, argv, timeout_ms, 1024 * 1024, 4096) catch |err| switch (err) {
-        error.Timeout, error.OutputLimit, error.SpawnFailed => error.SystemError,
-        else => |e| e,
-    };
-}
-
-pub const BoundedError = backend.BackendError || error{ Timeout, OutputLimit, SpawnFailed };
+pub const BoundedError = error{ SystemError, PermissionDenied, OutOfMemory, Timeout, OutputLimit, SpawnFailed };
 
 pub const max_stdout_bytes: usize = 8 * 1024 * 1024;
 

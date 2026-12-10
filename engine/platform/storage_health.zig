@@ -96,7 +96,7 @@ pub const Clock = struct {
     read: *const fn (?*anyopaque) u64,
 };
 
-pub const MaintenanceOperation = enum { history_rebuild, history_details, history_prefix, retry_details, spent_scopes, obsolete_rows };
+pub const MaintenanceOperation = enum { history_prefix };
 pub const MaintenanceOutcome = union(enum) {
     progress: MaintenanceOperation,
     wait: MaintenanceOperation,
@@ -299,7 +299,6 @@ pub fn retryable(cause: anyerror) bool {
         error.OutOfMemory,
         error.ReopenRequired,
         error.StaleCheckpoint,
-        error.StaleSharedCheckpoint,
         error.StaleConsumerCheckpoint,
         error.StaleMaintenance,
         error.RestoreRequired,
@@ -312,7 +311,6 @@ pub fn retryable(cause: anyerror) bool {
         // Why: Backpressure and capacity causes must stay listed, or failAt would latch them into intervention instead of a retry.
         error.ReserveBackpressure,
         error.RetryCapacity,
-        error.RetryEligibilityPending,
         error.StorageCapacity,
         => true,
         else => false,

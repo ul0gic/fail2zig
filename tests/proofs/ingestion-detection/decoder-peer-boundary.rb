@@ -64,7 +64,7 @@ Proof.run "CTL-035" do
     [inventory == %w[192.0.2.30 192.0.2.33 192.0.2.34], "kernel peers=#{inventory.inspect}"]
   end
 
-  holds "accepted: a damaged user token leaves three shared-source peers and checkpoints intact across restart" do
+  holds "accepted: a damaged user token leaves one shared-source ban and three checkpoints intact across restart" do
     shared_log = "#{logs}/shared.log"
     File.write shared_log, ""
     names = %w[shared-a shared-b shared-c]
@@ -85,29 +85,31 @@ Proof.run "CTL-035" do
       snapshot.fetch("unhealthy_sources").zero? && rows.map { |row| row.fetch("jail") }.sort == names &&
         rows.all? { |row| row.fetch("committed_offset") == File.size(shared_log) && row.fetch("oversized_rejections") == 1 }
     end
-    owners = -> { query.call("list").map { |row| row.values_at("jail", "ip") }.sort }
+    owners = -> { query.call("list").map { |row| row.values_at("ip", "id", "jail") }.sort }
+    # Why: A detection while a live ban covers the address places nothing, so three jails reading one line make one ban.
+    placed = lambda do |peers|
+      rows = owners.call
+      rows.map(&:first) == peers && rows.all? { |row| names.include?(row.last) }
+    end
     damaged = "192.0.2.35"
     recovered = "192.0.2.36"
     input = "Failed password for r\xFFot from #{damaged} port 43210 ssh2\n".b
     File.write shared_log, input + ("x" * 2048) + "\n", mode: "a"
-    expected = names.product([damaged]).sort
-    wait_until(15, "one owner and end-of-file checkpoint per jail") do
-      checkpoints.call && owners.call == expected && isolated_nft_addresses(shared_unit).uniq == [damaged]
+    wait_until(15, "one ban and an end-of-file checkpoint per jail") do
+      checkpoints.call && placed.call([damaged]) && isolated_nft_addresses(shared_unit).uniq == [damaged]
     end
-    before = query.call("history", "--limit", "20").fetch("items").size
+    before = owners.call
     require_success(command("systemctl", "stop", shared_unit), "stop shared-source daemon")
     resumed = shared_unit.sub(/\.service\z/, "-restart.service")
     require_success(start_daemon(resumed, File.join(File.dirname(state), "config.toml"), capabilities: ["CAP_NET_ADMIN"]),
                     "reopen shared source")
-    wait_until(15, "restored owners and checkpoints") { checkpoints.call && owners.call == expected }
-    kept = query.call("history", "--limit", "20").fetch("items").size
+    wait_until(15, "the restored ban and checkpoints") { checkpoints.call && owners.call == before }
     firewall_failures shared_log, [recovered]
-    wait_until(15, "one new confirmation per jail after restart") do
-      checkpoints.call && owners.call == names.product([damaged, recovered]).sort &&
-        isolated_nft_addresses(resumed).uniq == [damaged, recovered]
+    wait_until(15, "one new ban after restart") do
+      checkpoints.call && placed.call([damaged, recovered]) && isolated_nft_addresses(resumed).uniq == [damaged, recovered]
     end
-    after = query.call("history", "--limit", "20").fetch("items").size
-    [before == names.size && kept == before && after == before + names.size,
-     "history #{before}->#{kept}->#{after}; all three checkpoints at byte #{File.size(shared_log)}"]
+    after = owners.call
+    [before.size == 1 && after.first == before.first && after.size == 2,
+     "bans #{before.inspect} -> #{after.inspect}; all three checkpoints at byte #{File.size(shared_log)}"]
   end
 end

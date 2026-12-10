@@ -3,17 +3,101 @@
 # Does:  Runs one control's proof cases, manages their fixtures and reports their observations and waits.
 # Holds: Everything a proof creates or starts is removed or stopped before the script exits, whatever its cases did.
 
+require "digest"
 require "etc"
+require "ipaddr"
 require "json"
 require "fileutils"
 require "open3"
+require "securerandom"
 require "socket"
+require "timeout"
 require "tmpdir"
 
 class Proof
   F2Z = ENV.fetch("FAIL2ZIG_BIN", "/usr/local/bin/fail2zig")
+  F2Z_DIAG = ENV["FAIL2ZIG_DIAG_BIN"]
   EVENT_ENV = "FAIL2ZIG_PROOF_EVENTS"
   EVENT_PREFIX = "proof-event\t"
+  PROBE_PORT = 47_123
+  # Why: The kernel object names of each standing set, on nftables and as the ipset suffix after the installation name.
+  STANDING_SLOTS = {
+    "hosts4" => %w[standing_ipv4 h4], "hosts6" => %w[standing_ipv6 h6],
+    "ranges4_a" => %w[standing_net4_a a4], "ranges4_b" => %w[standing_net4_b b4],
+    "ranges6_a" => %w[standing_net6_a a6], "ranges6_b" => %w[standing_net6_b b6],
+    "ignore4_a" => %w[ignore4_a x4], "ignore4_b" => %w[ignore4_b y4],
+    "ignore6_a" => %w[ignore6_a x6], "ignore6_b" => %w[ignore6_b y6],
+    "marker" => %w[standing_marker m6]
+  }.freeze
+  STANDING_NFT_SETS = STANDING_SLOTS.values.map(&:first).freeze
+  # Why: An ipset standing set is the 28-character installation name, an underscore and its two-character suffix.
+  STANDING_IPSET = /\A.{28}_(?:#{STANDING_SLOTS.values.map(&:last).join('|')})\z/
+  LISTENER = <<~'RUBY'
+    port = Integer(ARGV.shift)
+    servers = ARGV.map { |address| TCPServer.new(address, port) }
+    loop { IO.select(servers).first.each { |server| server.accept.close } }
+  RUBY
+  PROBE = <<~'RUBY'
+    source, target, port, seconds = ARGV
+    socket = Socket.new(target.include?(":") ? :INET6 : :INET, :STREAM)
+    socket.bind(Addrinfo.ip(source))
+    address = Addrinfo.tcp(target, port.to_i)
+    begin
+      socket.connect_nonblock(address)
+      puts "open"
+    rescue IO::WaitWritable
+      if IO.select(nil, [socket], nil, seconds.to_f)
+        begin
+          socket.connect_nonblock(address)
+          puts "open"
+        rescue Errno::EISCONN
+          puts "open"
+        rescue SystemCallError => e
+          puts "refused #{e.class.name.split("::").last}"
+        end
+      else
+        puts "blocked"
+      end
+    rescue SystemCallError => e
+      puts "refused #{e.class.name.split("::").last}"
+    end
+  RUBY
+  SERIES = <<~'RUBY'
+    source, target, port, out, stop = ARGV
+    address = Addrinfo.tcp(target, port.to_i)
+    File.open(out, "a") do |file|
+      until File.exist?(stop)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        socket = Socket.new(target.include?(":") ? :INET6 : :INET, :STREAM)
+        socket.bind(Addrinfo.ip(source))
+        outcome = begin
+          socket.connect_nonblock(address)
+          "open"
+        rescue IO::WaitWritable
+          if IO.select(nil, [socket], nil, 0.1)
+            begin
+              socket.connect_nonblock(address)
+              "open"
+            rescue Errno::EISCONN
+              "open"
+            rescue SystemCallError => e
+              "refused #{e.class.name.split("::").last}"
+            end
+          else
+            "blocked"
+          end
+        rescue SystemCallError => e
+          "refused #{e.class.name.split("::").last}"
+        ensure
+          socket.close
+        end
+        file.puts outcome
+        file.flush
+        rest = 0.1 - (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+        sleep rest if rest.positive?
+      end
+    end
+  RUBY
 
   Result = Struct.new(:output, :status) do
     def success? = status.success?
@@ -70,6 +154,12 @@ class Proof
   end
 
   def executable = F2Z
+
+  # Does:  Gives the -Ddiag build of the candidate, whose stop points and compressed clock reach crash seams and long deadlines.
+  def diag_executable
+    refuse_to_run("set FAIL2ZIG_DIAG_BIN to the -Ddiag build of the candidate") unless F2Z_DIAG && File.executable?(F2Z_DIAG)
+    F2Z_DIAG
+  end
 
   # Does:  Starts a daemon as a transient systemd unit under the service account in its own network namespace, stopped when the proof ends.
   def start_daemon(unit, config, capabilities: [], network: "PrivateNetwork=yes", binary: F2Z, extra: [])
@@ -184,7 +274,7 @@ class Proof
     JSON.parse(require_success(result, operation))
   end
 
-  def isolated_file_daemon(jails, maxretry: 1, global: "", run_name: "run")
+  def isolated_file_daemon(jails, maxretry: 1, global: "", history_max_matches: 1, run_name: "run")
     dir = scratch_dir run_name, owner: "fail2zig", mode: 0o750
     FileUtils.chown "fail2zig", "fail2zig", dir
     socket = "#{dir}/fail2zig.sock"
@@ -199,16 +289,15 @@ class Proof
       socket_path = "#{socket}"
       metrics_enabled = false
       firewall = "nftables"
-      history_max_matches = 1
+      history_max_matches = #{history_max_matches}
       #{global}
       [defaults]
       maxretry = #{maxretry}
       findtime = "10m"
-      bantime = "10m"
       #{jails}
     TOML
     require_success(start_daemon(unit, config, capabilities: ["CAP_NET_ADMIN"]), "start #{unit}")
-    [socket, state, unit]
+    [socket, state, unit, config]
   end
 
   def isolated_nft_addresses(unit)
@@ -218,7 +307,7 @@ class Proof
     rules = proof_json(command("nsenter", "--net=/proc/#{pid}/ns/net", "nft", "-j", "list", "ruleset"), "read kernel ruleset")
     rules.fetch("nftables").flat_map do |object|
       set = object["set"]
-      next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type"))
+      next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type")) && !STANDING_NFT_SETS.include?(set.fetch("name"))
 
       set.fetch("elem", []).map { |entry| entry.is_a?(Hash) ? entry.fetch("elem").fetch("val") : entry }
     end.sort
@@ -336,6 +425,7 @@ class Proof
     namespace = "f2z-proof-#{token}-#{name}"
     config = "#{run}/config.toml"
     socket = "#{run}/fail2zig.sock"
+    # Why: A detection ban lasts an hour at least, so a case that must see an expiry places an operator ban of this length.
     short_seconds = 12
     File.write config, <<~TOML
       [global]
@@ -347,7 +437,6 @@ class Proof
       on_no_backend = "fail-closed"
       [defaults]
       maxretry = 1
-      bantime = "10m"
       [jails.live]
       filter = "sshd"
       source = "file"
@@ -358,14 +447,14 @@ class Proof
       source = "file"
       timestamp = "undated"
       logpath = ["#{short_log}"]
-      bantime = "#{short_seconds}s"
     TOML
     require_success(command("ip", "netns", "add", namespace), "create private firewall namespace")
     on_exit { require_success(command("ip", "netns", "delete", namespace), "delete private firewall namespace") }
     require_success(command("ip", "-n", namespace, "link", "set", "lo", "up"), "enable private loopback")
-    launch = lambda do |unit, selected_config = config|
+    launch = lambda do |unit, selected_config = config, binary: executable, environment: []|
       start_daemon unit, selected_config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH],
-                   network: "NetworkNamespacePath=/run/netns/#{namespace}", extra: extra
+                   network: "NetworkNamespacePath=/run/netns/#{namespace}", binary: binary,
+                   extra: extra + environment.map { |pair| "Environment=#{pair}" }
     end
     {
       unit: "#{namespace}-first.service", unit_prefix: namespace, launch: launch, backend: backend,
@@ -395,19 +484,20 @@ class Proof
     require_success(fixture.fetch(:kernel).call(*args), "kernel #{args.join(' ')}")
   end
 
+  # Does:  Lists the addresses the fixture's active sets or rules hold; standing sets are read by standing_kernel.
   def firewall_peers(fixture)
     case fixture.fetch(:backend)
     when "nftables"
       JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "ruleset")).fetch("nftables").flat_map do |object|
         set = object["set"]
-        next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type"))
+        next [] unless set && %w[ipv4_addr ipv6_addr].include?(set.fetch("type")) && !STANDING_NFT_SETS.include?(set.fetch("name"))
 
         set.fetch("elem", []).map { |entry| entry.is_a?(Hash) ? entry.fetch("elem").fetch("val") : entry }
       end.sort
     when "ipset"
       firewall_kernel(fixture, "ipset", "save").lines.filter_map do |line|
         fields = line.split
-        fields.fetch(2) if fields.first == "add"
+        fields.fetch(2) if fields.first == "add" && !fields.fetch(1).match?(STANDING_IPSET)
       end.sort
     when "iptables"
       firewall_kernel(fixture, "iptables", "-S").scan(/^-A \S+ -s (\d+\.\d+\.\d+\.\d+)\/32 .*?-j DROP(?:\s|$)/).flatten.sort
@@ -426,6 +516,273 @@ class Proof
     raise "fixture peer has no nftables set" unless set
 
     set.values_at("family", "table", "name")
+  end
+
+  def nft_table(fixture)
+    tables = JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "tables")).fetch("nftables").filter_map { |object| object["table"] }
+    table = tables.find { |row| row.fetch("family") == "inet" }
+    raise "the fixture installed no inet table" unless table
+
+    table.fetch("name")
+  end
+
+  # Does:  Names the kernel object of each standing set on the fixture's backend, keyed by slot (hosts4, ranges4_a, marker and the rest).
+  def standing_names(fixture)
+    return STANDING_SLOTS.transform_values(&:first) if fixture.fetch(:backend) == "nftables"
+
+    installation = firewall_kernel(fixture, "ipset", "list", "-n").lines.filter_map { |name| name.strip[/\A(.{28})_m6\z/, 1] }
+    raise "expected one standing marker set, found #{installation.size}" unless installation.size == 1
+
+    STANDING_SLOTS.transform_values { |(_, suffix)| "#{installation.first}_#{suffix}" }
+  end
+
+  # Does:  Reads the standing sets the kernel holds as slot and sorted elements, a range as address/length; an absent set is left out.
+  def standing_kernel(fixture)
+    if fixture.fetch(:backend) == "nftables"
+      sets = JSON.parse(firewall_kernel(fixture, "nft", "-j", "list", "ruleset")).fetch("nftables").filter_map { |object| object["set"] }
+      STANDING_SLOTS.each_with_object({}) do |(slot, (name, _)), held|
+        set = sets.find { |row| row.fetch("family") == "inet" && row.fetch("name") == name }
+        held[slot] = set.fetch("elem", []).map { |entry| standing_element(entry) }.sort if set
+      end
+    else
+      saved = firewall_kernel(fixture, "ipset", "save").lines.map(&:split)
+      names = saved.select { |fields| fields[0] == "create" && fields[1].match?(STANDING_IPSET) }.map { |fields| fields[1] }
+      STANDING_SLOTS.each_with_object({}) do |(slot, (_, suffix)), held|
+        name = names.find { |candidate| candidate.end_with?("_#{suffix}") }
+        held[slot] = saved.select { |fields| fields[0] == "add" && fields[1] == name }.map { |fields| standing_element(fields[2]) }.sort if name
+      end
+    end
+  end
+
+  def standing_element(entry)
+    entry = entry.fetch("elem").fetch("val") if entry.is_a?(Hash) && entry.key?("elem")
+    text = entry.is_a?(Hash) ? "#{entry.fetch('prefix').fetch('addr')}/#{entry.fetch('prefix').fetch('len')}" : entry.to_s
+    address = IPAddr.new(text)
+    address.prefix == (address.ipv4? ? 32 : 128) ? address.to_s : "#{address}/#{address.prefix}"
+  end
+
+  def standing_lookup(fixture, address)
+    proof_json(fixture.fetch(:client).call("lookup", address), "look up #{address}")
+  end
+
+  # Does:  Waits until a standing placement covers the address and every one covering it is published in a confirmed set.
+  def wait_standing(fixture, address, seconds = 15)
+    wait_until(seconds, "the standing entry covering #{address}") do
+      reply = standing_lookup(fixture, address)
+      standing = reply.fetch("placements").select { |row| row.fetch("state") == "standing" }
+      reply.fetch("state") == "standing" && standing.any? && standing.none? { |row| row.fetch("pending") } &&
+        standing.all? { |row| row.dig("set", "confirmed") }
+    end
+  end
+
+  # Does:  Places an operator's standing entry past the lockout guard and waits until it is published in a confirmed set.
+  def place_standing(fixture, target, inside = target.split("/").first)
+    result = fixture.fetch(:client).call("ban", target, "--permanent", "--force")
+    raise "ban #{target} --permanent: exit #{result.status.exitstatus}: #{result.first_line}" unless [0, 4].include?(result.status.exitstatus)
+
+    wait_standing(fixture, inside)
+    result
+  end
+
+  # Does:  Releases the standing entries equal to target and waits until the lookup of an address inside it no longer shows them.
+  def release_standing(fixture, target, inside = target.split("/").first)
+    result = fixture.fetch(:client).call("release", target)
+    raise "release #{target}: exit #{result.status.exitstatus}: #{result.first_line}" unless [0, 4].include?(result.status.exitstatus)
+
+    wait_until(15, "the release of #{target}") do
+      standing_lookup(fixture, inside).fetch("placements").none? { |row| row.fetch("state") == "standing" && row.fetch("entry") == target }
+    end
+    result
+  end
+
+  Frame = Struct.new(:code, :body, :request) do
+    def refusal = body.is_a?(Hash) ? body["refusal"] : nil
+    def outcome = body.is_a?(Hash) ? body["outcome"] : nil
+    # Why: A commit or a removal is answered `pending` in an error frame of code 508, because the work goes on after the reply.
+    def pending? = code == 508 && outcome == "pending"
+    def text = body.is_a?(Hash) ? JSON.generate(body) : body.to_s
+  end
+
+  # Does:  Gives the control socket of a fixture daemon.
+  def fixture_socket(fixture) = fixture[:socket] || File.join(File.dirname(fixture.fetch(:config)), "fail2zig.sock")
+
+  # Does:  Sends one frame to a control socket and returns the protocol status with the reply body as an object, or as text when it is not JSON.
+  def socket_frame(socket, tag, body, id: nil, seconds: 10)
+    raw = body.is_a?(String) ? body.b : JSON.generate(body).b
+    # Why: The frame is the protocol's: tag, then for a request that carries one the 32-byte request id, then the little-endian body length and body.
+    frame = [tag].pack("C") + (id ? id.b : "".b) + [raw.bytesize].pack("V") + raw
+    UNIXSocket.open(socket) do |connection|
+      reply = Timeout.timeout(seconds) do
+        connection.write([frame.bytesize].pack("V") + frame)
+        header = connection.read(4)
+        raise "no reply frame" unless header&.bytesize == 4
+
+        length = header.unpack1("V")
+        raise "invalid reply frame length #{length}" unless length.between?(1, 1_048_576)
+
+        connection.read(length)
+      end
+      code = reply.getbyte(0).zero? ? 0 : reply.byteslice(1, 2).unpack1("v")
+      text = reply.byteslice((code.zero? ? 5 : 7)..).to_s
+      parsed = begin
+        JSON.parse(text)
+      rescue JSON::ParserError
+        text
+      end
+      Frame.new(code, parsed, id&.unpack1("H*"))
+    end
+  end
+
+  # Does:  Sends an administrative request with fresh expected revisions and a fresh request id, as an administrator would.
+  def admin_request(fixture, kind, **fields)
+    status = firewall_status(fixture)
+    body = { schema_version: 1, kind: kind.to_s, expected_generation: status.fetch("generation"),
+             expected_mutation_revision: status.fetch("mutation_revision") }.merge(fields)
+    socket_frame(fixture_socket(fixture), 8, body, id: SecureRandom.random_bytes(32))
+  end
+
+  def query_request(fixture, kind, **fields)
+    socket_frame(fixture_socket(fixture), 7, { schema_version: 1, kind: kind.to_s }.merge(fields))
+  end
+
+  # Does:  Sends one list chunk by the load frame; entries is the chunk's list of canonical entry texts.
+  def chunk_request(fixture, load_id, chunk, entries)
+    socket_frame(fixture_socket(fixture), 11, { schema_version: 1, load_id: load_id, chunk: chunk, entries: entries })
+  end
+
+  def list_rows(fixture)
+    query_request(fixture, "blocklists").body
+  end
+
+  def list_row(fixture, name)
+    list_rows(fixture).fetch("items").find { |row| row.fetch("name") == name }
+  end
+
+  # Does:  Starts a load and returns the reply; the SHA-256 label is the digest of the entries given, as a client would send.
+  def load_begin(fixture, name, count, entries: [], allow_wide: nil)
+    fields = { name: name, entries: count, sha256: Digest::SHA256.hexdigest(entries.join("\n")) }
+    fields[:allow_wide] = allow_wide unless allow_wide.nil?
+    admin_request(fixture, "blocklist_load_begin", **fields)
+  end
+
+  def load_commit(fixture, load_id, sent)
+    admin_request(fixture, "blocklist_load_commit", load_id: load_id, entries_sent: sent)
+  end
+
+  def load_abort(fixture, load_id)
+    admin_request(fixture, "blocklist_load_abort", load_id: load_id)
+  end
+
+  # Does:  Waits until the list's row shows the edition of one load published and its load object empty.
+  def wait_list(fixture, name, load_id, seconds = 60)
+    wait_until(seconds, "list #{name} to publish load #{load_id}") do
+      row = list_row(fixture, name)
+      row && row["state"] == "loaded" && row["load_id"] == load_id && row["load"].nil?
+    end
+  end
+
+  # Does:  Loads a whole list by raw frames in chunks of at most size entries and waits until it is published; returns the commit reply.
+  def load_list(fixture, name, entries, allow_wide: false, size: 512)
+    began = load_begin(fixture, name, entries.size, entries: entries, allow_wide: allow_wide ? true : nil)
+    raise "begin of #{name}: #{began.code} #{began.text}" unless began.code.zero?
+
+    id = began.body.fetch("load_id")
+    entries.each_slice(size).with_index do |slice, index|
+      sent = chunk_request(fixture, id, index, slice)
+      raise "chunk #{index} of #{name}: #{sent.code} #{sent.text}" unless sent.code.zero?
+    end
+    committed = load_commit(fixture, id, entries.size)
+    raise "commit of #{name}: #{committed.code} #{committed.text}" unless committed.pending?
+
+    wait_list(fixture, name, id)
+    committed
+  end
+
+  # Does:  Reads every page of one list's entries in the order the daemon returns them.
+  def list_entries(fixture, name)
+    items = []
+    cursor = nil
+    loop do
+      fields = { name: name, limit: 16_384 }
+      fields[:cursor] = cursor if cursor
+      page = query_request(fixture, "blocklist_entries", **fields)
+      raise "blocklist_entries #{name}: #{page.code} #{page.text}" unless page.code.zero?
+
+      items.concat(page.body.fetch("items").map { |item| item.is_a?(Hash) ? item.fetch("entry") : item })
+      cursor = page.body["next_cursor"]
+      return items unless cursor
+    end
+  end
+
+  # Does:  Orders canonical entries as the daemon lists them: IPv4 hosts, IPv6 hosts, IPv4 ranges, IPv6 ranges, each by address then prefix.
+  def list_order(entries)
+    entries.sort_by do |entry|
+      address = IPAddr.new(entry)
+      host = address.prefix == (address.ipv4? ? 32 : 128)
+      [(host ? 0 : 2) + (address.ipv4? ? 0 : 1), address.to_i, address.prefix]
+    end
+  end
+
+  # Does:  Writes a deterministic list file with tests/tools/list_fixture.rb into dir and returns its path and the tool's printed facts.
+  def list_fixture_file(dir, name, **counts)
+    path = File.join(dir, name)
+    tool = File.expand_path("../tools/list_fixture.rb", __dir__)
+    result = command("ruby", tool, path, *counts.map { |key, value| "#{key}=#{value}" }, seconds: 120)
+    facts = require_success(result, "write list file #{name}").split.filter_map { |pair| pair.split("=", 2) if pair.include?("=") }.to_h
+    [path, facts]
+  end
+
+  # Does:  Runs a host command inside a fixture's network namespace within a time limit.
+  def netns_command(fixture, *args, seconds: 10)
+    command("ip", "netns", "exec", fixture.fetch(:unit_prefix), *args, seconds: seconds)
+  end
+
+  # Does:  Runs the client in a fixture's namespace with table output, optionally with extra environment assignments.
+  def list_cli(fixture, *args, env: [], seconds: 30)
+    prefix = env.empty? ? [] : ["env", *env]
+    netns_command(fixture, *prefix, executable, "--socket", fixture_socket(fixture), *args, seconds: seconds)
+  end
+
+  # Does:  Links a peer namespace to the fixture's by a veth pair, listens on the fixture side and returns connect probes from both sides.
+  def traffic_peer(fixture, hosts:, peers:)
+    namespace = fixture.fetch(:unit_prefix)
+    peer = "#{namespace}-peer"
+    require_success(command("ip", "netns", "add", peer), "create the peer namespace")
+    on_exit { require_success(command("ip", "netns", "delete", peer), "delete the peer namespace") }
+    require_success(command("ip", "-n", namespace, "link", "add", "f2z-host", "type", "veth", "peer", "name", "f2z-peer", "netns", peer),
+                    "link the fixture and peer namespaces")
+    { namespace => [hosts, "f2z-host"], peer => [peers, "f2z-peer"] }.each do |space, (addresses, link)|
+      addresses.each do |address|
+        require_success(command("ip", "-n", space, "address", "add", address, "dev", link, "nodad"), "address #{link} with #{address}")
+      end
+    end
+    [[namespace, "f2z-host"], [peer, "f2z-peer"], [peer, "lo"]].each do |space, link|
+      require_success(command("ip", "-n", space, "link", "set", link, "up"), "bring up #{link}")
+    end
+    listening = hosts.map { |address| address.split("/").first }
+    background "ip", "netns", "exec", namespace, "ruby", "-rsocket", "-e", LISTENER, PROBE_PORT.to_s, *listening, out: File::NULL, err: File::NULL
+    probe = ->(space, source, target) { command("ip", "netns", "exec", space, "ruby", "-rsocket", "-e", PROBE, source, target, PROBE_PORT, 1.5).output.strip }
+    local = ->(source, target) { probe.call(namespace, source, target) }
+    wait_until(10, "the fixture listener") { listening.all? { |address| local.call(address, address) == "open" } }
+    { peer: peer, reach: ->(source, target) { probe.call(peer, source, target) }, local: local }
+  end
+
+  # Does:  Starts one connect attempt from source to target every 100 ms in the peer namespace; the lambda returned stops it and gives each outcome.
+  def probe_series(network, source, target)
+    @series = (@series || 0) + 1
+    dir = scratch_dir "series-#{@series}"
+    out = "#{dir}/outcomes"
+    stop = "#{dir}/stop"
+    File.write out, ""
+    pid = background("ip", "netns", "exec", network.fetch(:peer), "ruby", "-rsocket", "-e", SERIES, source, target, PROBE_PORT.to_s, out, stop)
+    wait_until(5, "the peer to complete a traffic sample") { !File.zero?(out) }
+    lambda do
+      bytes = File.size(out)
+      wait_until(5, "the peer to complete a final traffic sample") { File.size(out) > bytes }
+      File.write stop, ""
+      Process.wait(pid)
+      File.readlines(out, chomp: true)
+    end
   end
 
   def operator_fixture(metrics: false, log: false, ignore: nil, missing: false, log_only_short: false)
@@ -460,10 +817,25 @@ class Proof
     require_success(command("sqlite3", "-batch", "-bail", *flags, state, statement), "read or prepare scratch SQLite state")
   end
 
-  def fixture_history_sequence(state)
-    bytes = [fixture_sql(state, "SELECT hex(payload) FROM consumer_checkpoints WHERE jail='@history' AND source='confirmed-effects';").strip].pack("H*")
-    raise "unexpected history checkpoint format" unless bytes.bytesize == 112 && bytes.start_with?("F2ZHIST1")
-    bytes.unpack1("@56Q<")
+  def fixture_file_committed?(state, jail, path)
+    name = jail.gsub("'", "''")
+    file = path.gsub("'", "''")
+    # Why: The status source view reports continuity and rejection evidence, so ordinary input is observed in its committed cursor.
+    offset = fixture_sql(state, <<~SQL).strip
+      SELECT json_extract(CAST(cursor AS TEXT), '$.offset')
+      FROM source_cursors WHERE jail='#{name}' AND path='#{file}';
+    SQL
+    offset == File.size(path).to_s
+  end
+
+  # Does:  Changes a stopped daemon's scratch state as the service account, so any file SQLite creates beside it stays the daemon's.
+  def fixture_write(state, statement)
+    require_success(command("sqlite3", "-batch", "-bail", state, statement, as: "fail2zig"), "change stopped scratch SQLite state")
+  end
+
+  # Does:  Gives the stored scope of one IPv4 host as an SQL blob literal: the set byte 1, then the address in network order.
+  def fixture_host_scope(address)
+    "x'01#{address.split('.').map { |octet| format('%02X', Integer(octet, 10)) }.join}'"
   end
 
   def assert_fixture_start_refused(fixture, suffix)
@@ -521,7 +893,7 @@ class Proof
     SQL
   end
 
-  def migration_run_fixture(backend: "nftables", name: backend, log_only: false)
+  def migration_run_fixture(backend: "nftables", name: backend, log_only: false, permanent: false, permanent_count: nil, legacy_stage: false)
     daemon = firewall_fixture(backend, name: name)
     directory = name == "nftables" ? "migration" : "migration-#{name}"
     paths = scratch_dir directory, owner: "fail2zig", mode: 0o700
@@ -534,11 +906,14 @@ class Proof
     protected_peer = "192.0.2.180"
     migration_source_database(source, "live")
     now = Time.now.to_i
+    permanent_count = permanent_count || (permanent ? 1 : 0)
+    peer_term = permanent_count >= 1 ? -1 : 600
+    protected_term = permanent_count >= 2 ? -1 : 600
     fixture_sql(source, <<~SQL, readonly: false)
-      INSERT INTO bans VALUES('live','#{peer}',#{now},600,1,'{}');
-      INSERT INTO bans VALUES('live','#{protected_peer}',#{now},600,1,'{}');
-      INSERT INTO bips VALUES('#{peer}','live',#{now},600,1,'{}');
-      INSERT INTO bips VALUES('#{protected_peer}','live',#{now},600,1,'{}');
+      INSERT INTO bans VALUES('live','#{peer}',#{now},#{peer_term},1,'{}');
+      INSERT INTO bans VALUES('live','#{protected_peer}',#{now},#{protected_term},1,'{}');
+      INSERT INTO bips VALUES('#{peer}','live',#{now},#{peer_term},1,'{}');
+      INSERT INTO bips VALUES('#{protected_peer}','live',#{now},#{protected_term},1,'{}');
     SQL
     FileUtils.chown "fail2zig", "fail2zig", source
     File.write "#{paths}/jail.conf", <<~INI
@@ -549,8 +924,17 @@ class Proof
       logpath = #{daemon.fetch(:live)}
       banaction = #{backend}-multiport
     INI
-    migrate = ->(*args) { fail2zig "migrate", *args, as: "fail2zig" }
-    require_success(migrate.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
+    # Why: This fixture has no source service; hide unrelated host fail2ban processes from cutover's source-writer guard.
+    run_migrate = lambda do |binary, *args|
+      command "unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL",
+              "setpriv", "--reuid=#{uid("fail2zig")}", "--regid=#{Etc.getgrnam("fail2zig").gid}", "--clear-groups",
+              binary, "migrate", *args, seconds: 60
+    end
+    migrate = ->(*args) { run_migrate.call(executable, *args) }
+    old_binary = ENV.fetch("FAIL2ZIG_OLD_BIN") if legacy_stage
+    old_migrate = ->(*args) { run_migrate.call(old_binary, *args) } if legacy_stage
+    prepare_migration = legacy_stage ? old_migrate : migrate
+    require_success(prepare_migration.call("plan", "--source-dir", paths, "--source-db", source, "--staging-dir", paths,
                                  "--runtime-socket", runtime, "--out", plan, "--continuity", "reset-replay",
                                  "--replay-window", "60"), "plan fixture cutover")
     invoke = lambda do |verb, *args|
@@ -562,19 +946,34 @@ class Proof
       File.write config, File.read(config).sub("[defaults]\n", "[defaults]\nenforce = false\n")
     end
     initialized = "#{daemon.fetch(:unit_prefix)}-init.service"
-    require_success(daemon.fetch(:launch).call(initialized), "initialize destination native state")
+    if legacy_stage
+      require_success(daemon.fetch(:launch).call(initialized, daemon.fetch(:config), binary: old_binary), "initialize schema-29 destination with 0.4.14")
+    else
+      require_success(daemon.fetch(:launch).call(initialized), "initialize destination native state")
+    end
     stopped_fixture daemon, initialized
+    staged_run_id = nil
+    if legacy_stage
+      staged = old_migrate.call("cutover", "--plan", plan, "--state-file", destination, "--staging-dir", paths,
+                                "--backend", backend, "--socket", socket)
+      line = staged.output.lines.find { |entry| entry.start_with?("{") }
+      raise "0.4.14 cutover did not stage fixture run: exit=#{staged.status.exitstatus}; #{staged.output.lines.first(3).join}" unless staged.status.exitstatus == 3 && line
+      report = JSON.parse(line)
+      raise "0.4.14 cutover report was not staged: #{report.inspect}" unless report.fetch("state") == "staged"
+      staged_run_id = report.fetch("run_id")
+    end
     { daemon: daemon, invoke: invoke, peer: peer, protected_peer: protected_peer, socket: socket, runtime: runtime, source: source,
-      paths: paths, plan: plan, destination: destination, migrate: migrate }
+      paths: paths, plan: plan, destination: destination, migrate: migrate, staged_run_id: staged_run_id }
   end
 
-  def local_installer_dry_run(configs, target)
+  def local_installer(configs, target, dry_run: true)
     install = File.expand_path("../../scripts/install.sh", __dir__)
     payload = scratch_dir "installer-binary"
     FileUtils.cp executable, "#{payload}/fail2zig", preserve: true
+    mode = dry_run ? ["--dry-run"] : []
     lambda do
       command "env", "FAIL2ZIG_PREFIX=#{target}/prefix", "FAIL2ZIG_SYSTEMD_DIR=#{target}/units",
-              "FAIL2ZIG_CONFIG_DIR=#{configs}", "bash", install, "--dry-run", "--local-bin", payload, seconds: 30
+              "FAIL2ZIG_CONFIG_DIR=#{configs}", "bash", install, *mode, "--local-bin", payload, seconds: 30
     end
   end
 

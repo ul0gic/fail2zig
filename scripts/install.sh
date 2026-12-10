@@ -427,6 +427,7 @@ if [ -f "$CONFIG_DIR/config.toml" ]; then
   log "running the staged executable with --test-config to read state and socket paths from ${CONFIG_DIR}/config.toml"
   effective="$("$DAEMON_STAGED" --config "$CONFIG_DIR/config.toml" --test-config)" ||
     die "staged fail2zig could not check ${CONFIG_DIR}/config.toml (exit $?)"
+  "$DAEMON_STAGED" upgrade-check --config "$CONFIG_DIR/config.toml" || exit $?
   STATE_FILE="$(printf '%s\n' "$effective" | sed -n 's/^config: state_file=//p')"
   SOCKET_PATH="$(printf '%s\n' "$effective" | sed -n 's/^config: socket_path=//p')"
   for path in "$STATE_FILE" "$SOCKET_PATH"; do

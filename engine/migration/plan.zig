@@ -184,7 +184,9 @@ const Builder = struct {
             } else if (!std.mem.eql(u8, g.backend, "auto")) {
                 try self.addChange(g.name, try std.fmt.allocPrint(self.a, "backend-substitution:{s}->file", .{g.backend}));
             }
-            if (std.mem.eql(u8, g.mapping.duration, "permanent")) try self.addChange(g.name, "permanent-ban-retained-without-increment");
+            if (std.mem.eql(u8, g.mapping.duration, "permanent")) try self.addChange(g.name, "permanent-ban-becomes-standing");
+            try self.addChange(g.name, "ban-over-7-days-cut-to-7-days");
+            try self.addChange(g.name, "ban-length-replaced-by-strike-system");
         }
     }
 

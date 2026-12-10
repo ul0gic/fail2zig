@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Parses the native configuration file into typed global, default and jail settings.
-// Holds: An unknown section or key, a repeated key, or a value of the wrong type fails the parse with its line; none is ignored.
+// Holds: An unknown section or key, a repeated key, or a mistyped value fails the parse with its line; only a ban-length key is ignored.
 
 const std = @import("std");
 const shared = @import("shared");
 const native_duration = @import("duration.zig");
+const ban_limits = @import("../ban/limits.zig");
 const Error = @import("config.zig").Error;
 const Diagnostic = @import("config.zig").Diagnostic;
 const Config = @import("config.zig").Config;
+const IgnoredSetting = @import("config.zig").IgnoredSetting;
 const GlobalConfig = @import("config.zig").GlobalConfig;
 const JailDefaults = @import("config.zig").JailDefaults;
 const JailConfig = @import("config.zig").JailConfig;
@@ -41,6 +43,7 @@ pub const Parser = struct {
     seen_keys: std.StringHashMap(void),
     jail_source_origin: std.array_list.Managed(SourceOrigin),
     jail_truncation_key: std.array_list.Managed(?TruncationKey),
+    ignored: std.array_list.Managed(IgnoredSetting),
     defaults_source_origin: SourceOrigin = .unset,
     legacy_banaction_used: bool = false,
 
@@ -73,6 +76,7 @@ pub const Parser = struct {
             .seen_keys = std.StringHashMap(void).init(arena),
             .jail_source_origin = std.array_list.Managed(SourceOrigin).init(arena),
             .jail_truncation_key = std.array_list.Managed(?TruncationKey).init(arena),
+            .ignored = std.array_list.Managed(IgnoredSetting).init(arena),
         };
     }
 
@@ -210,11 +214,32 @@ pub const Parser = struct {
             self.hint = hint;
             return error.TruncationPolicyNotFileSource;
         }
+        // Why: A jail fed by the daemon's own ban history counts repeat offenders, which the strike system now does, so it never starts.
+        var kept: usize = 0;
+        for (self.jails.items) |j| {
+            // Why: The daemon reads an explicit auto as the [defaults] source, so auto under an internal default is that history too.
+            if (j.source == .internal or (j.source == .auto and self.defaults.source == .internal)) {
+                try self.ignored.append(.{ .section = TOP_JAILS, .key = j.name, .note = "repeat offenders are handled by the strike system" });
+                continue;
+            }
+            self.jails.items[kept] = j;
+            kept += 1;
+        }
+        self.jails.shrinkRetainingCapacity(kept);
+        for (self.jails.items) |j| for (j.banip orelse self.defaults.banip) |literal| {
+            // Why: A malformed entry is refused by validation with its own line, so only a well-formed one can earn this warning.
+            const timed = shared.types.TimedEntry.parse(literal, null) catch continue;
+            const seconds = timed.duration_s orelse continue;
+            if (seconds <= shared.types.max_active_term_s) continue;
+            const section = try std.fmt.allocPrint(self.ignored.allocator, TOP_JAILS ++ ".{s}", .{j.name});
+            try self.ignored.append(.{ .section = section, .key = "banip", .note = "runs for 7 days: an active ban lasts at most 7 days", .entry = literal });
+        };
 
         return .{
             .global = self.global,
             .defaults = self.defaults,
             .jails = try self.jails.toOwnedSlice(),
+            .ignored = try self.ignored.toOwnedSlice(),
             .diag = .{ .line = self.line, .col = self.col },
             .legacy_banaction_used = self.legacy_banaction_used,
         };
@@ -379,20 +404,6 @@ pub const Parser = struct {
         return error.InvalidBool;
     }
 
-    fn parseInt(self: *Parser) Error!i64 {
-        const start = self.pos;
-        if (self.peek() == '-') self.advance();
-        const digit_start = self.pos;
-        while (!self.eof()) {
-            const c = self.peek();
-            if (c < '0' or c > '9') break;
-            self.advance();
-        }
-        if (self.pos == digit_start) return error.InvalidInteger;
-        const slice = self.src[start..self.pos];
-        return std.fmt.parseInt(i64, slice, 10) catch return error.InvalidInteger;
-    }
-
     fn parseNumber(self: *Parser) Error!Value {
         const start = self.pos;
         if (self.peek() == '-') self.advance();
@@ -549,9 +560,20 @@ pub const Parser = struct {
             std.log.warn("config: websocket_max_clients is a deprecated compatibility key with no effect; remove it", .{});
         } else if (std.mem.eql(u8, key, "history_retention")) {
             const n = try asInt(v);
-            // Why: History pruning multiplies retention into i64 microseconds, so a larger value would overflow there.
-            if (n < 0 or n > @divTrunc(std.math.maxInt(i64), 1_000_000)) return error.InvalidValue;
-            self.global.history_retention = @intCast(n);
+            const held = std.math.clamp(n, ban_limits.retention_min_s, ban_limits.retention_max_s);
+            self.global.history_retention = @intCast(held);
+            if (held != n) {
+                const allocator = self.ignored.allocator;
+                const note = try std.fmt.allocPrint(allocator, "is outside {d}..{d}; using {d}", .{ ban_limits.retention_min_s, ban_limits.retention_max_s, held });
+                try self.ignored.append(.{ .section = TOP_GLOBAL, .key = key, .note = note, .entry = try std.fmt.allocPrint(allocator, "{d}", .{n}) });
+            }
+        } else if (std.mem.eql(u8, key, "standing_ceiling")) {
+            const n = try asInt(v);
+            if (n < 0 or n > ban_limits.standing_ceiling_max) {
+                self.hint = standing_ceiling_hint;
+                return error.InvalidValue;
+            }
+            self.global.standing_ceiling = @intCast(n);
         } else if (std.mem.eql(u8, key, "history_max_matches")) {
             const n = try asInt(v);
             if (n < 0 or n > 1024) return error.InvalidValue;
@@ -573,14 +595,8 @@ pub const Parser = struct {
 
     fn applyDefaultsKey(self: *Parser, key: []const u8) Error!void {
         const v = try self.parseValue();
-        if (std.mem.eql(u8, key, "bantime")) {
-            if (v == .string and std.mem.eql(u8, v.string, "permanent")) {
-                self.defaults.bantime_kind = .permanent;
-            } else {
-                self.defaults.bantime = try asDuration(v, max_ban_duration);
-                self.defaults.bantime_kind = .finite;
-            }
-        } else if (std.mem.eql(u8, key, "findtime")) {
+        if (ignoredNote(key)) |note| return self.ignored.append(.{ .section = self.cur_section, .key = key, .note = note });
+        if (std.mem.eql(u8, key, "findtime")) {
             self.defaults.findtime = try asDuration(v, std.math.maxInt(i64));
         } else if (std.mem.eql(u8, key, "maxretry")) {
             const n = try asInt(v);
@@ -605,8 +621,6 @@ pub const Parser = struct {
             self.defaults.banip = try asStringArray(v);
         } else if (std.mem.eql(u8, key, "ignoreself")) {
             self.defaults.ignoreself = try asBool(v);
-        } else if (std.mem.eql(u8, key, "bantime_increment_decay")) {
-            self.defaults.bantime_increment_decay = try self.hintedDuration(v);
         } else if (std.mem.eql(u8, key, "ignoretime")) {
             self.defaults.ignoretime = try self.hintedDuration(v);
         } else if (std.mem.eql(u8, key, "source")) {
@@ -617,30 +631,6 @@ pub const Parser = struct {
             if (self.defaults_source_origin == .source) return error.InvalidValue;
             self.defaults.source = try backendAlias(self.cur_section, try asString(v));
             self.defaults_source_origin = .backend;
-        } else if (std.mem.eql(u8, key, "bantime_increment_enabled")) {
-            self.defaults.bantime_increment.enabled = try asBool(v);
-        } else if (std.mem.eql(u8, key, "bantime_increment_multiplier")) {
-            self.defaults.bantime_increment.multiplier = try asFloat(v);
-        } else if (std.mem.eql(u8, key, "bantime_increment_factor")) {
-            self.defaults.bantime_increment.factor = try asFloat(v);
-        } else if (std.mem.eql(u8, key, "bantime_increment_formula")) {
-            const s = try asString(v);
-            if (std.mem.eql(u8, s, "linear")) {
-                self.defaults.bantime_increment.formula = .linear;
-            } else if (std.mem.eql(u8, s, "exponential")) {
-                self.defaults.bantime_increment.formula = .exponential;
-            } else return error.InvalidValue;
-        } else if (std.mem.eql(u8, key, "bantime_increment_scope")) {
-            const s = try asString(v);
-            if (std.mem.eql(u8, s, "per-jail")) {
-                self.defaults.bantime_increment.scope = .per_jail;
-            } else if (std.mem.eql(u8, s, "overall")) {
-                self.defaults.bantime_increment.scope = .overall;
-            } else return error.InvalidValue;
-        } else if (std.mem.eql(u8, key, "bantime_increment_max_bantime")) {
-            self.defaults.bantime_increment.max_bantime = try asDuration(v, max_ban_duration);
-        } else if (std.mem.eql(u8, key, "bantime_increment_jitter")) {
-            self.defaults.bantime_increment.jitter = try asDuration(v, max_ban_duration);
         } else return error.UnknownKey;
     }
 
@@ -650,6 +640,7 @@ pub const Parser = struct {
         const j = &self.jails.items[idx];
         const origin = &self.jail_source_origin.items[idx];
 
+        if (ignoredNote(key)) |note| return self.ignored.append(.{ .section = self.cur_section, .key = key, .note = note });
         if (std.mem.eql(u8, key, "timestamp")) {
             j.timestamp = std.meta.stringToEnum(@typeInfo(@TypeOf(j.timestamp)).optional.child, try asString(v)) orelse return error.InvalidValue;
         } else if (std.mem.eql(u8, key, "timezone_offset_minutes")) {
@@ -698,14 +689,6 @@ pub const Parser = struct {
             j.maxretry = @intCast(n);
         } else if (std.mem.eql(u8, key, "findtime")) {
             j.findtime = try asDuration(v, std.math.maxInt(i64));
-        } else if (std.mem.eql(u8, key, "bantime")) {
-            if (v == .string and std.mem.eql(u8, v.string, "permanent")) {
-                j.bantime = null;
-                j.bantime_kind = .permanent;
-            } else {
-                j.bantime = try asDuration(v, max_ban_duration);
-                j.bantime_kind = .finite;
-            }
         } else if (std.mem.eql(u8, key, "enforce")) {
             try self.policySpelling(key);
             j.banaction = if (try asBool(v)) .nftables else .@"log-only";
@@ -722,48 +705,8 @@ pub const Parser = struct {
             j.banip = try asStringArray(v);
         } else if (std.mem.eql(u8, key, "ignoreself")) {
             j.ignoreself = try asBool(v);
-        } else if (std.mem.eql(u8, key, "bantime_increment_decay")) {
-            j.bantime_increment_decay = try self.hintedDuration(v);
         } else if (std.mem.eql(u8, key, "ignoretime")) {
             j.ignoretime = try self.hintedDuration(v);
-        } else if (std.mem.eql(u8, key, "bantime_increment_enabled")) {
-            j.bantime_increment.enabled = try asBool(v);
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 1;
-        } else if (std.mem.eql(u8, key, "bantime_increment_multiplier")) {
-            j.bantime_increment.multiplier = try asFloat(v);
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 2;
-        } else if (std.mem.eql(u8, key, "bantime_increment_factor")) {
-            j.bantime_increment.factor = try asFloat(v);
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 4;
-        } else if (std.mem.eql(u8, key, "bantime_increment_formula")) {
-            const s = try asString(v);
-            if (std.mem.eql(u8, s, "linear")) {
-                j.bantime_increment.formula = .linear;
-            } else if (std.mem.eql(u8, s, "exponential")) {
-                j.bantime_increment.formula = .exponential;
-            } else return error.InvalidValue;
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 8;
-        } else if (std.mem.eql(u8, key, "bantime_increment_scope")) {
-            const s = try asString(v);
-            if (std.mem.eql(u8, s, "per-jail")) {
-                j.bantime_increment.scope = .per_jail;
-            } else if (std.mem.eql(u8, s, "overall")) {
-                j.bantime_increment.scope = .overall;
-            } else return error.InvalidValue;
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 32;
-        } else if (std.mem.eql(u8, key, "bantime_increment_max_bantime")) {
-            j.bantime_increment.max_bantime = try asDuration(v, max_ban_duration);
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 16;
-        } else if (std.mem.eql(u8, key, "bantime_increment_jitter")) {
-            j.bantime_increment.jitter = try asDuration(v, max_ban_duration);
-            j.bantime_increment_explicit = true;
-            j.bantime_increment_fields |= 64;
         } else return error.UnknownKey;
     }
 
@@ -826,14 +769,6 @@ fn asDuration(v: Parser.Value, maximum: u64) Error!shared.Duration {
     return seconds;
 }
 
-fn asFloat(v: Parser.Value) Error!f64 {
-    return switch (v) {
-        .int => |n| @floatFromInt(n),
-        .float => |f| f,
-        else => error.InvalidValue,
-    };
-}
-
 fn asBool(v: Parser.Value) Error!bool {
     return switch (v) {
         .boolean => |b| b,
@@ -858,6 +793,24 @@ fn parseLogLevel(s: []const u8) Error!LogLevel {
 
 const truncation_not_file_hint = "on_truncation applies only to a jail whose source is file; this jail's source is ";
 
+const increment_keys = [_][]const u8{
+    "bantime_increment_enabled",
+    "bantime_increment_multiplier",
+    "bantime_increment_factor",
+    "bantime_increment_formula",
+    "bantime_increment_scope",
+    "bantime_increment_max_bantime",
+    "bantime_increment_jitter",
+    "bantime_increment_decay",
+};
+
+// Does:  Gives the warning note of a ban-length key the strike system replaces, or null for any other key.
+fn ignoredNote(key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "bantime")) return "ban length is set by the strike system (1h, 1d, 7d, then permanent)";
+    for (increment_keys) |name| if (std.mem.eql(u8, key, name)) return "ban length is set by the strike system";
+    return null;
+}
+
 fn resolvedSource(j: *const JailConfig) enum { file, journald, internal } {
     return switch (j.source) {
         .auto => if (!anyLogpathExists(j.logpath) and filterSupportsJournald(j.filter) and journalctlPresent()) .journald else .file,
@@ -875,6 +828,7 @@ fn parseBanAction(s: []const u8) Error!BanAction {
     return error.InvalidValue;
 }
 
+const standing_ceiling_hint = std.fmt.comptimePrint("global.standing_ceiling: must be between 0 and {d}", .{ban_limits.standing_ceiling_max});
 pub const metrics_port_zero_hint: []const u8 = "metrics_port = 0 does not disable the endpoint; set metrics_enabled = false";
 
 fn parseFirewallSelection(s: []const u8) Error!FirewallSelection {

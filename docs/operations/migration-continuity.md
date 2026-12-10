@@ -11,15 +11,17 @@ The filename `state.bin` does not identify its format. Keep these two cases dist
 
 For an existing **native SQLite** installation using `/var/lib/fail2zig/state.bin`:
 
-1. Stop fail2zig and every other state writer. Record the executable/configuration and preserve
+1. Run the new executable's `upgrade-check` with the service configuration.
+   Follow the [upgrade guide](../guides/upgrading.md) if the state needs an intermediate release.
+2. Stop fail2zig and every other state writer. Record the executable/configuration and preserve
    a coherent offline backup of the database and any WAL/SHM siblings. Keep all writers stopped
    throughout installation; a process check alone cannot prevent a later writer from starting.
-2. Run the installer. It creates the non-login `fail2zig` account, preserves operator config,
+3. Run the installer. It creates the non-login `fail2zig` account, preserves operator config,
    checks the configured `state_file` and its parent and refuses an active writer. Only that
    parent directory, the state file and its `-wal` and `-shm` siblings receive automatic state
    ownership changes.
-   It neither converts database contents nor resets original finite expiry/history.
-3. Review and validate configuration, then explicitly start fail2zig. Check `status`, `list`
+   State conversion runs on the first start.
+4. Review and validate configuration, then explicitly start fail2zig. Check `status`, `list`, `standing`
    and `history` for the expected protection and continuity. The installer never starts or
    restarts services. Keep rollback backups until the new installation has been checked.
 
