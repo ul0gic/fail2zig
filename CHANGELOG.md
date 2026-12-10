@@ -13,6 +13,87 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.5.0 — 2026-12-10
+
+**Active and standing bans, a fixed strike ladder, blocklists and ban analytics**
+
+A feature release that changes how bans are held. A temporary ban is an active
+ban with a deadline of at most seven days; a permanent ban is a standing ban
+held in kernel sets, outside the pool that temporary bans use. Detection bans
+follow one fixed ladder of 1 hour, 1 day, 7 days and then standing, so the ban
+length settings and the repeat-offender jail are no longer used. The state
+moves to schema 30 on the first start: run `fail2zig upgrade-check` first and
+follow the [upgrade guide](docs/guides/upgrading.md).
+
+### Changed {feat}
+
+- `bans` **Detection bans follow a fixed strike ladder.** An address's first
+  three detection bans run for 1 hour, 1 day and 7 days, counted across jails.
+  The fourth becomes a standing ban. A strike lapses 30 days after the previous
+  detection ban ends. `bantime` and the `bantime_increment_*` settings are
+  ignored, and so is a jail that read the internal repeat-offender feed. Start,
+  `--test-config` and `upgrade-check` name each ignored setting.
+- `bans` **A temporary ban lasts at most seven days.** A timed `banip` entry
+  longer than that runs for seven days with a warning, and `ban --duration`
+  refuses a longer one. Use a standing ban for anything longer.
+- `bans` **The active pool holds 16,384 bans.** It held 65,536 bans of both
+  kinds. Standing bans have their own limit, `standing_ceiling`, 1,048,576
+  entries by default.
+- `client` **`list` shows active bans only.** Standing bans are in `standing`,
+  and `lookup <address>` shows both for one address. In `list --output json`,
+  `strike` replaces `ban_count` and `permanent` is always false.
+- `config` **Closed ban records are kept for 90 days by default.**
+  `history_retention` was one day by default. It now takes 30 to 365 days, and
+  a value outside that range uses the nearest bound with a warning.
+- `iptables` **Standing bans on the iptables backend need ipset.**
+  `upgrade-check` refuses an upgrade that carries permanent bans without it.
+
+### Added {feat}
+
+- `standing` **Standing bans.** `ban <address> --permanent` adds one, `promote`
+  moves an active ban to standing, `release` ends one, and `standing` lists
+  them. The kernel holds them in sets, so a large number of them costs the
+  daemon little memory.
+- `blocklist` **Blocklists.** `blocklist load` reads a file of addresses and
+  networks, or a JSON array, into a named standing list. A new edition of a
+  name replaces the previous one, and entries in both stay in force during the
+  replacement. `--dry-run` shows the count, coverage and capacity result first.
+- `lookup` **`lookup <address>` shows every ban that covers an address:** active
+  and standing, with the jail, strike, deadline and whether the kernel has
+  confirmed it.
+- `activity` **Ban analytics.** `activity` shows the bans placed in the last
+  hour, 24 hours, 7 days and 30 days with the change against the span before,
+  the same counts by jail, and the time from a ban decision to the kernel:
+  count, average and slowest. `activity offenders` and `activity candidates`
+  list the addresses nearest a standing ban. Administrator only.
+- `jails` **`jails` shows failures per jail.** The FAILURES column counts the
+  matched lines a jail has counted toward a ban since the daemon started, the
+  same number as the metric `fail2zig_jail_failures_counted_total`. JSON
+  carries it as `failures`, and it is the eleventh column of plain output,
+  which was always 0.
+- `export` **`export` writes closed ban records as JSON Lines** for a date
+  range, to a new mode-0600 file or to stdout.
+- `upgrade` **`fail2zig upgrade-check` reports whether a state can upgrade**
+  before anything is changed, and names the settings the new release ignores.
+  The installer runs it before it replaces the executable.
+- `api` **A stated rule for JSON output.** A release may add keys to a reply
+  without changing `schema_version`; a key is removed, renamed or changed in
+  meaning only with a new one. See the
+  [API reference](docs/reference/api.md#what-may-change-between-releases).
+
+### Fixed {fix}
+
+- `client` **`NO_COLOR` is honored, and a total of one ban reads "1 ban".**
+
+### Performance {perf}
+
+- `startup` **A start with a full active pool is faster.** On the lab host a
+  state with 16,384 active bans started in 6.9 seconds, the median of three
+  starts; 0.4.14 took 51.0 seconds.
+- `memory` **Standing bans cost the daemon little memory.** On the lab host the
+  idle daemon used 32,036 KiB with 1,048,576 standing entries and 28,896 KiB
+  with none.
+
 ## 0.4.14 — 2026-12-06
 
 **Lower memory and CPU use, a recidive fix, and JSON rule records of up to 16 fields**

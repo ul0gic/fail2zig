@@ -104,6 +104,12 @@ Use `sudo fail2zig ban 203.0.113.7 --permanent` to add a standing ban
 manually and `sudo fail2zig release 203.0.113.7` to end it. To see which active
 and standing bans cover an IP, use [`fail2zig lookup`](docs/reference/cli-fail2zig-client.md#look-up-an-ip-address).
 
+`sudo fail2zig blocklist load <file> --name <name>` loads a file of addresses
+and networks as a [standing list](docs/reference/cli-fail2zig-client.md#blocklists).
+`sudo fail2zig activity` shows the bans placed over the last hour, day, week and
+30 days, by jail, and how long they took to reach the kernel; see
+[ban activity](docs/reference/cli-fail2zig-client.md#ban-activity-and-export).
+
 `firewall = "auto"` selects a usable backend on first installation and retains
 the recorded backend thereafter. Changing the backend or its network namespace
 selector does not migrate existing ownership. Do not delete the state database to
