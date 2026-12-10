@@ -59,7 +59,7 @@ pub fn Methods(comptime Coordinator: type) type {
             for (self.jails) |jail| {
                 self.metrics_state.jailSetPoolEvictions(jail.name, self.store.evictionCount(jail.name));
                 const processor = sessionProcessor(&jail);
-                self.metrics_state.jailSetFailuresCounted(jail.name, jail.failures_carried +| if (processor) |value| value.failures_counted else 0);
+                self.metrics_state.jailSetFailuresCounted(jail.name, failuresCounted(&jail));
                 self.metrics_state.jailSetIgnoredDetections(jail.name, jail.ignored_carried +| if (processor) |value| value.ignored_detections else 0);
                 self.metrics_state.jailSetBansTotal(jail.name, jail.summary.decisions +| jail.manual_bans +| jail.config_bans);
             }
@@ -90,11 +90,17 @@ pub fn Methods(comptime Coordinator: type) type {
             const revision = try self.store.revision(jail.name);
             const healthy = jail.session.?.healthy();
             const decisions = jail.decisions_carried +| jail.session.?.decisions();
+            const failures = failuresCounted(jail);
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
             jail.revision = revision;
             jail.healthy = healthy;
-            jail.summary.decisions = decisions;
+            jail.summary = .{ .decisions = decisions, .failures = failures };
+        }
+
+        // Does:  The lines of a jail counted toward a ban since the daemon started, over every session it has had.
+        fn failuresCounted(jail: *const Jail) u64 {
+            return jail.failures_carried +| if (sessionProcessor(jail)) |processor| processor.failures_counted else 0;
         }
 
         fn effectMark(self: *const Coordinator, enforces: bool) EffectMark {
