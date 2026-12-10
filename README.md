@@ -97,9 +97,16 @@ stored in the state file, and runs out once, across reloads and restarts. `ignor
 gives undated exclusions a default life. `ignoreself` (on by default) excludes the
 host's own addresses, re-read at start and at every reload.
 
-Detection bans follow one strike ladder across jails: 1 hour, 1 day and 7 days.
-A new qualifying detection after the third ban can create a standing ban.
-See the [strike ladder](docs/reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
+fail2zig holds two kinds of ban. An **active ban** is temporary and lasts at
+most seven days. A **standing ban** is permanent: it has no end and stays until
+you release it.
+
+Detection bans follow one strike ladder, counted for an address across jails:
+1 hour, then 1 day, then 7 days. A fourth detection within 30 days of the
+previous ban ending becomes a standing ban. The ban length is not configurable.
+The daemon holds up to 16,384 active bans and, separately, 1,048,576 standing
+entries by default (`standing_ceiling`). See the
+[strike ladder](docs/reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
 Use `sudo fail2zig ban 203.0.113.7 --permanent` to add a standing ban
 manually and `sudo fail2zig release 203.0.113.7` to end it. To see which active
 and standing bans cover an IP, use [`fail2zig lookup`](docs/reference/cli-fail2zig-client.md#look-up-an-ip-address).
