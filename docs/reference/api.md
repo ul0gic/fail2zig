@@ -173,6 +173,18 @@ Every administrative command accepts `--output json`. Use it for automation and
 branch on the exit class, not on table text. The commands and their fields are in
 the [administration reference](cli-fail2zig-client.md).
 
+### What may change between releases
+
+A script that reads this JSON can rely on one rule:
+
+- A release may add a key to a reply, or to the items of an array in it, without
+  changing `schema_version`. Read the keys you know and ignore the rest.
+- A key is removed or renamed, or changes its type or meaning, only together with
+  a new `schema_version`.
+
+`schema_version` is 1. `jails` and `list` print an array and `version` an object
+without it; the rule covers their keys too.
+
 ### Who may ask what
 
 The socket is mode `0660` and identifies the caller by peer credentials.

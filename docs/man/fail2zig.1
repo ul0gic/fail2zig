@@ -608,7 +608,10 @@ While the jail holds a log line until a DNS lookup is answered, table output sho
 \fBdns_cause\fR and \fBdns_held_ms\fR; only an exclusion lookup holds a line, and the hold
 clears on the resolver's first definite or unusable answer.
 Plain output retains its 11 columns and enforcing Boolean position; an unknown ban
-count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement and bans; add
+count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement, bans and
+FAILURES, the log lines the jail has matched and counted toward a ban since the daemon started; the count
+stays cumulative across a reload, equals the metric \fBfail2zig_jail_failures_counted_total\fR, and is the
+additive JSON key \fBfailures\fR and the eleventh column of plain output. Add
 .B --details
 for thresholds and effective action. When the detailed table does not fit the
 terminal width, all detail fields are shown in stacked rows per jail.
@@ -833,9 +836,16 @@ Write the edition in force as a list file. A named file is created with mode
 0600 without replacing an existing file. A dash writes to stdout.
 .TP
 .B "activity"
-Show bans placed in the last hour, day, seven days and thirty days. When a
+Show bans placed in the last hour, day, seven days and thirty days, in three
+tables: the count for each window with its change against the span of the same
+length before it; the same counts for each jail that placed a ban in the last
+60 days, with \fB(other)\fR for bans no jail placed; and, for the bans placed
+in each window, how many the kernel confirmed with the average and slowest time
+from decision to first confirmation in milliseconds. The change is \fB-\fR for
+the hour window and where the counts do not reach back over the earlier span.
+A ban placed straight into a standing set is counted and not timed. When a
 window exceeds available history it reports the coverage. Shows the first
-page of repeat offenders and promotion candidates.
+page of repeat offenders and promotion candidates. Administrator only.
 .TP
 .BI "activity offenders" " [--limit n] [--cursor token]"
 Page through addresses at strike two or higher with an open strike window.

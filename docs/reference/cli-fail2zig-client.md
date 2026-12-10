@@ -127,7 +127,7 @@ fail2zig version
 | Command                                                                          | What it reports                                                                                               |
 | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `status [--details]`                                                             | Version, protection, storage, backend, state file and tracking pool, paused sources, loss events, counters.   |
-| `jails [--details]`                                                              | Enabled/paused state, source health, configured mode, observed protection and bans per jail.                  |
+| `jails [--details]`                                                              | Enabled/paused state, source health, configured mode, observed protection, bans and counted failures per jail. |
 | `list [--jail <name>] [--origin detection\|manual\|config] [--details] [--sort]` | Active bans with their origin, optionally restricted to one jail or origin and sorted numerically by address. `--details` adds ban counts and the matched line. |
 | [`lookup <address>`](#look-up-an-ip-address)                                       | Ban status, strikes and the active or standing placements that cover one IP address.                          |
 | `stats [--details]`                                                              | Published worker snapshot, snapshot/readback ages and daemon-start counters.                                  |
@@ -248,6 +248,28 @@ error stays `ok` with `source_stderr_present` `true`; the text itself is never s
 enforcement and PROTECTION is observed protection. A plain-output ban count of `-` is
 unknown; `0` means known empty. See the [log file lifecycle](../guides/log-lifecycle.md)
 for the source states.
+
+### Failures in `jails`
+
+FAILURES is the number of log lines a jail has matched and counted toward a ban.
+A line from an excluded address is not counted. The count starts at zero when the
+daemon starts and stays cumulative across a reload. It is the value of the metric
+[`fail2zig_jail_failures_counted_total`](api.md#per-jail), and the table says so
+under its last row:
+
+```text
+JAIL  STATE    SOURCE SOURCE HEALTH MODE     PROTECTION  BANS       FAILURES
+-----------------------------------------------------------------------------
+sshd  enabled  file   ok            enforce  active      4          5
+mail  enabled  file   ok            enforce  active      1          3
+quiet enabled  file   ok            enforce  active      0          0
+Total: 3 jails
+FAILURES counts matched lines since the daemon started.
+```
+
+JSON carries the count as `failures` in each jail, and it is the eleventh column
+of plain output, `-` when the daemon sends none. The daemon keeps no history of
+failures: for a rate, read the metric over time.
 
 ### Storage
 
@@ -635,11 +657,73 @@ fail2zig activity candidates [--limit <n>] [--cursor <token>]
 fail2zig export --out <path|-> [--since <time>] [--until <time>]
 ```
 
-`activity` reports bans placed in the last hour, day, 7 days and 30 days. It
-shows the available history when a window reaches past retention, plus the
-first page of offenders and candidates. Offenders have two or more strikes
-and an open strike window. Candidates are at strike three or held at strike
-four as a 7-day active ban.
+`activity` prints three tables for the last hour, 24 hours, 7 days and 30 days,
+then the first page of offenders and candidates. It needs an administrator
+([who may ask what](api.md#who-may-ask-what)).
+
+```text
+Bans placed
+WINDOW     BANS  CHANGE    RECORDS COVER
+1 hour        4       -    the whole window
+24 hours     21     -34    the whole window
+7 days      271    -503    the whole window
+30 days   4,117  -8,171    the whole window
+
+By jail
+JAIL     1 HOUR  +/-  24 HOURS  +/-  7 DAYS   +/-  30 DAYS     +/-
+sshd          3    -        15  -33     255  -513    4,095  -8,193
+mail          0    -         5   -2      12   +12       12     +12
+(other)       1    -         1   +1       4    -2       10     +10
+
+Time from decision to kernel
+WINDOW    CONFIRMED  AVERAGE  SLOWEST
+1 hour            1    30 ms    30 ms
+24 hours          6    22 ms    40 ms
+7 days           22    79 ms   900 ms
+30 days          22    79 ms   900 ms
+```
+
+| Table | Columns |
+| --- | --- |
+| Bans placed | BANS counts the single bans placed in the window: detection bans, operator bans, configured entries and imported bans. The entries of a blocklist and the decisions of a log-only jail are not counted. CHANGE is BANS less the count for the span of the same length just before the window. RECORDS COVER is how much of the window the counts reach over: `the whole window`, or a span such as `1d 6h of it` when the counts start later than the window does, as on a new state file. |
+| By jail | One row for each jail that placed a ban in the last 60 days, the jail with the most bans in 30 days first. The jail is the one that decided a detection ban, the one a temporary operator ban named, or the one a configured entry belongs to. `(other)` holds the bans no jail placed, such as a permanent operator ban or an imported ban, so the rows of a window add up to its BANS. Each `+/-` is the change for the window on its left. |
+| Time from decision to kernel | For the bans placed in the window: CONFIRMED is how many the kernel has confirmed, and AVERAGE and SLOWEST are the time from the decision to the first confirmation, in milliseconds. |
+
+The limits of these figures:
+
+- Counts are kept by the hour, so a window starts at the top of an hour: the
+  1 hour window covers the current hour and the one before it.
+- CHANGE is `-` for the 1 hour window, which is too coarse to compare, and for a
+  window whose earlier span the counts do not reach back over.
+- A jail that placed no ban in 60 days has no row; `jails` lists every jail.
+- The reply names at most 128 jails. Where 60 days of counts hold more jail
+  names than that, the bans of the rest are counted in `(other)`.
+- A ban placed straight into a standing set, such as a permanent ban, is counted
+  in BANS and not timed. So is a ban that a release before 0.5.0 placed and
+  confirmed.
+- A ban decided before the daemon stops and confirmed after it starts again
+  counts the whole stop in its time.
+
+`activity --output json` returns `windows` and `jails` beside `schema_version`,
+`generation`, `kind`, `redacted` and `records_since_us`:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `windows[].seconds` | integer | The window's length: 3600, 86400, 604800 or 2592000 |
+| `windows[].placed` | integer | BANS |
+| `windows[].previous` | integer or null | The count for the span before the window; null where CHANGE is `-` |
+| `windows[].covered_s` | integer | The seconds of the window the counts reach over |
+| `windows[].confirmed` | integer | CONFIRMED |
+| `windows[].confirm_ms` | integer | The total time of the confirmed bans in milliseconds; the average is `confirm_ms / confirmed` |
+| `windows[].slowest_ms` | integer | SLOWEST; 0 when `confirmed` is 0 |
+| `jails[].jail` | string or null | The jail's name; null for `(other)`, which is last and present only when it counted a ban |
+| `jails[].windows[]` | array | `seconds`, `placed` and `previous` for each window, with the same meaning |
+
+`--output plain` prints the same values one to a line as a key path and the
+value, separated by a tab: `jails.0.windows.1.placed`, with `-` for null.
+
+Offenders have two or more strikes and an open strike window. Candidates are at
+strike three or held at strike four as a 7-day active ban.
 
 `export` writes JSON Lines to a new mode-0600 file, or to stdout with
 `--out -`. Supply UTC dates (`YYYY-MM-DD`) or UTC timestamps
