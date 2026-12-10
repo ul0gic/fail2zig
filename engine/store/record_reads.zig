@@ -68,9 +68,18 @@ pub const HistoryPage = struct { count: usize, next: ?i64 };
 pub const ExportCursor = struct { part: u8, seq0: i64, id0: i64, seq1: i64 = 0, pos: i64 };
 pub const ExportPage = struct { count: usize, next: ?ExportCursor, incomplete: bool, records_since_us: ?i64 };
 
-pub const Window = struct { seconds: i64, placed: i64, covered_s: i64 };
+// Does:  The single bans placed in a window and in the span of the same length before it.
+pub const Span = struct { placed: i64 = 0, previous: i64 = 0 };
+// Does:  One window of the host: its bans, what the hour rows reach over, and how the bans placed in it reached the kernel.
+pub const Window = struct { seconds: i64, bans: Span = .{}, covered_s: i64 = 0, previous_covered: bool = false, confirmed: i64 = 0, confirm_ms: i64 = 0, slowest_ms: i64 = 0 };
+// Why: The windows ascend, so the hour rows of the last one and of the span before it are every row any window counts.
 pub const activity_windows = [_]i64{ 3_600, 86_400, 604_800, 2_592_000 };
-pub const Activity = struct { windows: [activity_windows.len]Window, records_since_us: ?i64 };
+// Why: An hour row places a ban only within its hour, which is too coarse to set a span under a day beside the one before it.
+const compared_from_s = 86_400;
+// Does:  One placer's bans in each window; jail is null on the entry that gathers the bans no named jail placed.
+pub const JailActivity = struct { placer: i64, jail: ?detection.Name = null, spans: [activity_windows.len]Span = @splat(.{}) };
+// Does:  The activity windows and how many entries of the caller's jails hold a jail, busiest first, the unnamed entry last.
+pub const Activity = struct { windows: [activity_windows.len]Window, jails: usize, records_since_us: ?i64 };
 
 pub const UnbanCounts = struct { released: usize = 0, remaining: usize = 0, total: u64 = 0 };
 
@@ -373,25 +382,99 @@ pub fn Methods(comptime Store: type) type {
             return ended;
         }
 
-        // Does:  Counts the single bans placed in each activity window from the hour rows, and how much of the window they reach over.
-        pub fn activity(self: *Store, now_us: i64) Error!Activity {
-            try self.beginRead();
+        // Does:  Sums the hour rows into each activity window and the span before it, for the host and for each jail, into jails.
+        // Holds: Every row read is added to the host and to one entry of jails, so the entries of a window sum to the host's.
+        pub fn activity(self: *Store, now_us: i64, jails: []JailActivity) Error!Activity {
+            if (jails.len < 2 or now_us < 0) return error.InvalidEffect;
             errdefer self.rollback();
-            var result: Activity = .{ .windows = undefined, .records_since_us = try recordsSince(self) };
-            const oldest = try self.integer("SELECT coalesce(min(hour),-1) FROM ban_hours;");
+            var result: Activity = .{ .windows = undefined, .jails = 0, .records_since_us = null };
+            // Why: Hour rows are whole hours, so a span takes the hour its start falls in and never misses a ban inside it.
+            var starts: [activity_windows.len][2]i64 = undefined;
+            for (activity_windows, &result.windows, &starts) |seconds, *window, *start| {
+                window.* = .{ .seconds = seconds };
+                start.* = .{ @divFloor(now_us - seconds * us_per_s, us_per_hour), @divFloor(now_us - 2 * seconds * us_per_s, us_per_hour) };
+            }
+            const named = jails[0 .. jails.len - 1];
+            const other = &jails[named.len];
+            other.* = .{ .placer = 0 };
+            var count: usize = 0;
+            var after = [2]i64{ starts[starts.len - 1][1] - 1, std.math.maxInt(i64) };
+            // Why: A host's rows can pass what one read transaction may examine, so each page of examine_rows is a transaction of its own.
+            while (true) {
+                try self.beginRead();
+                var read: usize = 0;
+                {
+                    var row = try self.statement("SELECT hour,placer,placed,confirmed,confirm_ms,slowest_ms FROM ban_hours WHERE (hour,placer)>(?1,?2) ORDER BY hour,placer LIMIT ?3;");
+                    defer row.deinit();
+                    try row.int(1, after[0]);
+                    try row.int(2, after[1]);
+                    try row.int(3, limits.examine_rows);
+                    while (try row.row()) : (read += 1) {
+                        const hour = try row.signed(0);
+                        const placer = try row.signed(1);
+                        const placed = try row.signed(2);
+                        const confirmed = try row.signed(3);
+                        const confirm_ms = try row.signed(4);
+                        const slowest_ms = try row.signed(5);
+                        if (placer < 0 or placed < 0 or confirmed < 0 or confirm_ms < 0 or slowest_ms < 0) return error.InvalidEffect;
+                        after = .{ hour, placer };
+                        const entry = for (named[0..count]) |*known| {
+                            if (known.placer == placer) break known;
+                        } else if (count == named.len) other else new: {
+                            named[count] = .{ .placer = placer };
+                            count += 1;
+                            break :new &named[count - 1];
+                        };
+                        for (starts, &result.windows, &entry.spans) |start, *window, *span| {
+                            if (hour >= start[0]) {
+                                window.bans.placed +|= placed;
+                                span.placed +|= placed;
+                                window.confirmed +|= confirmed;
+                                window.confirm_ms +|= confirm_ms;
+                                window.slowest_ms = @max(window.slowest_ms, slowest_ms);
+                            } else if (hour >= start[1]) {
+                                window.bans.previous +|= placed;
+                                span.previous +|= placed;
+                            }
+                        }
+                    }
+                }
+                try self.commitTransaction();
+                if (read < limits.examine_rows) break;
+            }
+            try self.beginRead();
+            result.records_since_us = try recordsSince(self);
+            // Why: Read after the rows, so a retention pass between two pages leaves a span before a window uncovered, never short.
+            const oldest = try self.integer("SELECT coalesce(min(hour),-1) FROM (SELECT min(hour) AS hour FROM ban_hours UNION ALL SELECT min(hour) FROM record_hours);");
+            const covered = if (oldest < 0 or oldest > @divFloor(now_us, us_per_hour)) 0 else @divFloor(now_us - oldest * us_per_hour, us_per_s);
+            for (&result.windows) |*window| {
+                window.covered_s = @min(covered, window.seconds);
+                window.previous_covered = window.seconds >= compared_from_s and covered >= 2 * window.seconds;
+            }
             {
-                var row = try self.statement("SELECT coalesce(sum(placed),0) FROM ban_hours WHERE hour>=?1;");
+                var row = try self.statement("SELECT name FROM placer WHERE id=?1 AND kind=?2;");
                 defer row.deinit();
-                for (activity_windows, &result.windows) |seconds, *window| {
-                    // Why: Hour rows are whole hours, so the window takes the hour its start falls in and never misses a ban inside it.
-                    try row.int(1, @divFloor(now_us - seconds * us_per_s, us_per_hour));
-                    if (!try row.row()) return error.DatabaseFailure;
-                    const covered = if (oldest < 0) 0 else @divFloor(now_us - oldest * us_per_hour, us_per_s);
-                    window.* = .{ .seconds = seconds, .placed = try row.signed(0), .covered_s = std.math.clamp(covered, 0, seconds) };
+                for (named[0..count]) |entry| {
+                    try row.int(1, entry.placer);
+                    try row.int(2, @backingInt(placement.PlacerKind.jail));
+                    if (try row.row()) {
+                        named[result.jails] = entry;
+                        named[result.jails].jail = detection.Name.init(try row.bytes(0)) catch return error.InvalidEffect;
+                        result.jails += 1;
+                    } else for (&other.spans, entry.spans) |*sum, span| {
+                        sum.placed +|= span.placed;
+                        sum.previous +|= span.previous;
+                    }
                     try row.reset();
                 }
             }
             try self.commitTransaction();
+            std.mem.sort(JailActivity, named[0..result.jails], {}, busierJail);
+            const widest = other.spans[other.spans.len - 1];
+            if (widest.placed != 0 or widest.previous != 0) {
+                jails[result.jails] = other.*;
+                result.jails += 1;
+            }
             return result;
         }
 
@@ -481,7 +564,7 @@ pub fn Methods(comptime Store: type) type {
 
         // Does:  Returns the first seq closed in or after the hour of the instant, or one past bound when none was.
         fn firstSeqFrom(self: *Store, at_us: i64, bound: i64) Error!i64 {
-            var row = try self.statement("SELECT first_seq FROM ban_hours WHERE hour>=?1 AND first_seq IS NOT NULL ORDER BY hour LIMIT 1;");
+            var row = try self.statement("SELECT first_seq FROM record_hours WHERE hour>=?1 ORDER BY hour LIMIT 1;");
             defer row.deinit();
             try row.int(1, @divFloor(at_us, us_per_hour));
             if (!try row.row()) return bound +| 1;
@@ -597,6 +680,13 @@ fn causeOf(list: RepeatList, strike: u8, flags: placement.Flags) ?RepeatCause {
     if (strike == 4 and flags.held_ceiling) return .ceiling;
     if (strike == 4 and flags.held_unavailable) return .unavailable;
     return null;
+}
+
+// Does:  Orders jails by the bans placed in the widest window, most first, and equal ones by name.
+fn busierJail(_: void, a: JailActivity, b: JailActivity) bool {
+    const widest = activity_windows.len - 1;
+    if (a.spans[widest].placed != b.spans[widest].placed) return a.spans[widest].placed > b.spans[widest].placed;
+    return std.mem.lessThan(u8, if (a.jail) |*name| name.slice() else "", if (b.jail) |*name| name.slice() else "");
 }
 
 fn jailOf(row: *store.Stmt, column: c_int) Error!?detection.Name {

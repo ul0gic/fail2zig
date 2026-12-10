@@ -160,14 +160,7 @@ fn carryPlacement(self: *Store, owner: Owner, scope: []const u8) Error!void {
         try self.raiseWantedGen(if (owner.scope.ipv4()) .ranges4 else .ranges6);
     }
     if (owner.origin == .detection and owner.details.len != 0) try @import("history_retention.zig").writeMatch(self, id, scope, placer_id orelse return error.InvalidEffect, owner.details);
-    try notePlacementHour(self, owner.placed_us);
-}
-
-pub fn notePlacementHour(self: *Store, placed_us: i64) Error!void {
-    var hour = try self.statement("INSERT INTO ban_hours(hour,placed) VALUES(?1,1) ON CONFLICT(hour) DO UPDATE SET placed=placed+1;");
-    defer hour.deinit();
-    try hour.int(1, @divFloor(placed_us, std.time.us_per_hour));
-    try hour.done();
+    try self.notePlacementHour(owner.placed_us, placer_id);
 }
 
 fn carryEvidence(self: *Store, owner: Owner, scope: []const u8) Error!void {

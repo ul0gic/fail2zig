@@ -33,8 +33,8 @@ const fill_divisor: u64 = 3;
 const min_fanout: u64 = 4;
 // Why: balance_nonroot turns at most three siblings into five (sqlite3.c:81492); balance_deeper adds the root's page.
 const pages_per_level: u64 = 2;
-// Why: Schema version 30 creates 70 b-trees, the sqlite_schema rows with a root page: 46 tables with sqlite_sequence and 24 indexes.
-const schema_trees: u64 = 70;
+// Why: Schema version 30 creates 71 b-trees, the sqlite_schema rows with a root page: 47 tables with sqlite_sequence and 24 indexes.
+const schema_trees: u64 = 71;
 // Why: Covers the payload-size, rowid and header-size varints and the 2-byte cell pointer.
 const cell_overhead: u64 = 20;
 // Why: Serial types up to 2 x 16 MiB + 13 fit a 4-byte varint.
@@ -97,7 +97,8 @@ const placer = entry(4, 3 * int + owner_jail).plus(index(2, int + owner_jail));
 const placement_row = entry(18, scope_key + hash + 16 * int).plus(index(1, int).times(3));
 const membership = entry(2, scope_key + int);
 const active_evidence = entry(6, scope_key + 5 * int);
-const ban_hour = entry(3, 3 * int);
+const ban_hour = entry(6, 6 * int);
+const record_hour = entry(2, 2 * int);
 const cause = entry(4, 2 * int + scope_key + ban_records.max_match_bytes).plus(index(1, scope_key));
 const record_row = entry(18, scope_key + hash + 16 * int);
 const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts).plus(index(3, record_jail + int + subject));
@@ -105,15 +106,15 @@ const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts).
 // Does:  Placing one active ban, an intake write: its placer, placement, membership, evidence claim, hour count and matched text.
 const active_ban = placer.plus(placement_row).plus(membership).plus(active_evidence).plus(ban_hour).plus(cause);
 // Does:  A log-only decision's record, which neither record index takes, with its hour row and matched text.
-const log_only = placer.plus(record_row).plus(ban_hour).plus(cause);
+const log_only = placer.plus(record_row).plus(record_hour).plus(cause);
 // Why: A detection either tracks the address, places a ban or appends a log-only record; the bound covers all three.
 const detection = detection_evidence.plus(active_ban).plus(log_only);
-// Why: Confirming fills confirmed_us on the placement and two confirmed columns on the evidence row, each a null growing to an integer.
-const confirm = Cost{ .cell_bytes = 3 * int };
+// Why: Confirming fills confirmed_us on the placement and two columns on the evidence row and raises three counts on the hour row.
+const confirm = Cost{ .cell_bytes = 6 * int };
 // Why: Retiring fills ended_us and end_reason on the placement.
 const retire = Cost{ .cell_bytes = 2 * int };
 // Does:  Closing one placement: the record with its two index entries and its hour row; the open rows it deletes free space.
-const close = record_row.plus(index(1, scope_key)).plus(index(1, int)).plus(ban_hour).plus(.{ .cell_bytes = int });
+const close = record_row.plus(index(1, scope_key)).plus(index(1, int)).plus(record_hour).plus(.{ .cell_bytes = int });
 // Does:  The obligations one held active ban carries until it is a record: its confirmation, its retirement and its close.
 const held_ban = confirm.plus(retire).plus(close);
 const record = entry(20, record_jail + source + occurrence + 4 * hash + cursor + 10 * int + timestamp_text + disposition)

@@ -215,12 +215,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.blob(1, scope);
                 try row.done();
             }
-            {
-                var row = try self.statement("INSERT INTO ban_hours(hour,placed) VALUES(?1,1) ON CONFLICT(hour) DO UPDATE SET placed=placed+1;");
-                defer row.deinit();
-                try row.int(1, @divFloor(now_us, us_per_hour));
-                try row.done();
-            }
+            try notePlacementHour(self, now_us, ban.placer);
             if (ban.match) |text| try history.writeMatch(self, id, scope, ban.placer orelse return error.InvalidEffect, text);
             self.noteScope(ban.scope);
             self.ban_delta.active += 1;
@@ -255,12 +250,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
             }
             if (rangeSet(ban.scope)) |set| try raiseWantedGen(self, set);
-            {
-                var row = try self.statement("INSERT INTO ban_hours(hour,placed) VALUES(?1,1) ON CONFLICT(hour) DO UPDATE SET placed=placed+1;");
-                defer row.deinit();
-                try row.int(1, @divFloor(now_us, us_per_hour));
-                try row.done();
-            }
+            try notePlacementHour(self, now_us, ban.placer);
             if (ban.match) |text| try history.writeMatch(self, id, scope, ban.placer orelse return error.InvalidEffect, text);
             self.ban_delta.addSingles(ban.scope, 1, 1);
             return id;
@@ -339,8 +329,19 @@ pub fn Methods(comptime Store: type) type {
             return id;
         }
 
+        // Does:  Counts one single ban in the row of the hour it was placed in and of its placer.
+        pub fn notePlacementHour(self: *Store, placed_us: i64, placer: ?i64) Error!void {
+            var row = try self.statement("INSERT INTO ban_hours(hour,placer,placed,confirmed,confirm_ms,slowest_ms) VALUES(?1,?2,1,0,0,0) ON CONFLICT(hour,placer) DO UPDATE SET placed=placed+1;");
+            defer row.deinit();
+            try row.int(1, @divFloor(placed_us, us_per_hour));
+            // Why: An AUTOINCREMENT id is at least 1, so 0 is the row of the bans no placer placed (autoinc.html).
+            try row.int(2, placer orelse 0);
+            try row.done();
+        }
+
+        // Does:  Keeps the first seq closed in each hour, the index a time takes into the journal.
         pub fn noteRecordHour(self: *Store, seq: i64, now_us: i64) Error!void {
-            var row = try self.statement("INSERT INTO ban_hours(hour,placed,first_seq) VALUES(?1,0,?2) ON CONFLICT(hour) DO UPDATE SET first_seq=coalesce(first_seq,excluded.first_seq);");
+            var row = try self.statement("INSERT INTO record_hours(hour,first_seq) VALUES(?1,?2) ON CONFLICT(hour) DO NOTHING;");
             defer row.deinit();
             try row.int(1, @divFloor(now_us, us_per_hour));
             try row.int(2, seq);
@@ -578,12 +579,24 @@ pub fn Methods(comptime Store: type) type {
                 if (self.api.changes(self.db) != 1) return error.InvalidEffect;
                 return true;
             }
-            var row = try self.statement("UPDATE placement SET confirmed_us=?2 WHERE confirmed_us IS NULL AND state=1 AND id IN (SELECT placement FROM membership WHERE scope=?1);");
+            var row = try self.statement("UPDATE placement SET confirmed_us=?2 WHERE confirmed_us IS NULL AND state=1 AND id IN (SELECT placement FROM membership WHERE scope=?1) " ++
+                "RETURNING placed_us,coalesce(placer,0);");
             defer row.deinit();
             try row.blob(1, key);
             try row.int(2, now_us);
-            try row.done();
-            self.ban_delta.confirmed +|= std.math.cast(u64, self.api.changes(self.db)) orelse return error.DatabaseFailure;
+            // Why: The row is the one that counted the ban, so a confirmation adds no row and counts nowhere once retention took it.
+            var hour = try self.statement("UPDATE ban_hours SET confirmed=confirmed+1,confirm_ms=confirm_ms+?3,slowest_ms=max(slowest_ms,?3) WHERE hour=?1 AND placer=?2;");
+            defer hour.deinit();
+            while (try row.row()) {
+                const placed_us = try row.signed(0);
+                try hour.int(1, @divFloor(placed_us, us_per_hour));
+                try hour.int(2, try row.signed(1));
+                // Why: The wall clock can step back after the decision, and a time under zero would lower the hour's total.
+                try hour.int(3, @max(0, @divFloor(now_us -| placed_us, 1_000)));
+                try hour.done();
+                try hour.reset();
+                self.ban_delta.confirmed +|= 1;
+            }
             return true;
         }
 

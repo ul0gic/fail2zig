@@ -9,7 +9,6 @@ const Store = store.Store;
 const Error = store.Error;
 const upgrade = @import("upgrade30.zig");
 const count = @import("upgrade30_count.zig");
-const owners = @import("upgrade30_owners.zig");
 const records = @import("ban_records.zig");
 const methods = records.Methods(Store);
 const ban_decision = @import("ban_decision.zig").Methods(Store);
@@ -113,7 +112,7 @@ pub fn historyPage(self: *Store, cursor: i64) Error!upgrade.Page {
         };
         const details = try rows.boundedBytes(6, records.max_match_bytes);
         if (details.len != 0) try @import("history_retention.zig").writeMatch(self, id, scope.encode(&encoded), placer_id, details);
-        try owners.notePlacementHour(self, placed);
+        try self.notePlacementHour(placed, placer_id);
         try self.noteRecordHour(seq, confirmed);
         if (result.resumeAfterWork(self.work_remaining)) break;
     }

@@ -255,8 +255,8 @@ pub fn Methods(comptime Store: type) type {
             }
             self.schema_version = schema;
             if (schema == latest_schema) {
-                // Why: Earlier development layouts used the same user_version and lack the scope-ordered retention cursor.
-                const current_layout = self.integer("SELECT EXISTS(SELECT 1 FROM pragma_table_info('retention_policy') WHERE name='sweep_after');") catch |failure|
+                // Why: Earlier development layouts used the same user_version and count a ban's hour without its placer.
+                const current_layout = self.integer("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ban_hours') WHERE name='placer');") catch |failure|
                     return openFailure(diagnostic, .schema_inspection, failure, null, self.last_error_code);
                 if (current_layout == 0) return openFailure(diagnostic, .schema_validation, error.IncompatibleDevelopmentSchema, null, null);
             }

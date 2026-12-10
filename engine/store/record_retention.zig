@@ -14,7 +14,7 @@ const Error = store.Error;
 const us_per_s: i64 = 1_000_000;
 const us_per_hour: i64 = 3_600 * us_per_s;
 
-// Does:  How many records a pass removed and whether record or matched-text cleanup needs a further pass.
+// Does:  How many records a pass removed and whether record, hour-row or matched-text cleanup needs a further pass.
 pub const Pass = struct { removed: u32, more: bool };
 // Does:  One page shed for room: the records removed and the end of the newest of them, which shed_through_us now holds.
 pub const Shed = struct { removed: u32, through_us: i64 };
@@ -32,10 +32,20 @@ pub fn Methods(comptime Store: type) type {
             errdefer self.rollback();
             const head = try readHead(self, cutoff_us);
             if (head.count != 0) try dropHead(self, head.through);
-            {
-                var row = try self.statement("DELETE FROM ban_hours WHERE hour<?1;");
+            const cutoff_hour = @divFloor(cutoff_us, us_per_hour);
+            const hour_rows = hour_rows: {
+                // Why: An hour holds a row per placer, so a lowered retention leaves more rows than one transaction's work limit removes.
+                var row = try self.statement("DELETE FROM ban_hours WHERE (hour,placer) IN (SELECT hour,placer FROM ban_hours WHERE hour<?1 ORDER BY hour,placer LIMIT ?2);");
                 defer row.deinit();
-                try row.int(1, @divFloor(cutoff_us, us_per_hour));
+                try row.int(1, cutoff_hour);
+                try row.int(2, limits.retention_pass_rows);
+                try row.done();
+                break :hour_rows self.api.changes(self.db);
+            };
+            {
+                var row = try self.statement("DELETE FROM record_hours WHERE hour<?1;");
+                defer row.deinit();
+                try row.int(1, cutoff_hour);
                 try row.done();
             }
             try self.exec("DELETE FROM placer WHERE retired_seq IS NOT NULL " ++
@@ -48,7 +58,7 @@ pub fn Methods(comptime Store: type) type {
                 diag.count(.record_retention_rows, head.count);
                 if (head.count != 0) diag.event(.records_removed, .{ .subject = "retention", .value = head.count });
             }
-            return .{ .removed = head.count, .more = head.more or more_matches };
+            return .{ .removed = head.count, .more = head.more or more_matches or hour_rows == limits.retention_pass_rows };
         }
 
         // Does:  Sheds the oldest page of records whatever their age, while intake is closed and a record frame would still be refused.

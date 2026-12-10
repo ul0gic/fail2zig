@@ -635,6 +635,7 @@ pub const Store = struct {
     pub const retireActive = BanRecordsMethods.retireActive;
     pub const placeStanding = BanRecordsMethods.placeStanding;
     pub const raiseWantedGen = BanRecordsMethods.raiseWantedGen;
+    pub const notePlacementHour = BanRecordsMethods.notePlacementHour;
     pub const noteRecordHour = BanRecordsMethods.noteRecordHour;
     pub const noteRecordPlacer = BanRecordsMethods.noteRecordPlacer;
     pub const confirmActive = BanRecordsMethods.confirmActive;

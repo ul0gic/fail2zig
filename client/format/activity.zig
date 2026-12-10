@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Renders the activity replies: bans placed per window with the span the records cover, repeat offenders and promotion candidates.
+// Does:  Renders the activity replies: bans placed per window and per jail, their time to kernel, repeat offenders and candidates.
 // Holds: JSON output is the daemon's reply unchanged, and every daemon string in a table passes through renderDiagnostic or writeEscaped.
 
 const std = @import("std");
@@ -22,8 +22,19 @@ const Forwarding = @import("shared.zig").Forwarding;
 // Why: The bare command shows the first 10 rows of each list; a list with more names the command that pages it.
 pub const activity_section_rows: u32 = 10;
 
-const Window = struct { seconds: ?u64 = null, placed: ?u64 = null, covered_s: ?u64 = null };
-const WindowsPayload = struct { records_since_us: ?i64 = null, windows: []const Window = &.{} };
+// Does:  One window as the host's entry or a jail's sends it; a jail's carries only seconds, placed and previous.
+const Window = struct {
+    seconds: ?u64 = null,
+    placed: ?u64 = null,
+    previous: ?u64 = null,
+    covered_s: ?u64 = null,
+    confirmed: ?u64 = null,
+    confirm_ms: ?u64 = null,
+    slowest_ms: ?u64 = null,
+};
+// Does:  One jail's windows in the order of the host's; jail is null on the entry of the bans no named jail placed.
+const JailWindows = struct { jail: ?[]const u8 = null, windows: []const Window = &.{} };
+const WindowsPayload = struct { records_since_us: ?i64 = null, windows: []const Window = &.{}, jails: []const JailWindows = &.{} };
 
 const Offender = struct {
     address: ?[]const u8 = null,
@@ -61,7 +72,7 @@ pub fn formatActivityWindows(allocator: std.mem.Allocator, writer: *std.Io.Write
     const out = &forwarding.interface;
     const parsed = try std.json.parseFromSlice(WindowsPayload, allocator, payload_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     defer parsed.deinit();
-    try writeWindows(out, parsed.value, color);
+    try writeWindows(allocator, out, parsed.value, color);
     try out.flush();
 }
 
@@ -85,7 +96,7 @@ pub fn formatActivity(allocator: std.mem.Allocator, writer: *std.Io.Writer, payl
     defer offenders.deinit();
     const candidates = try std.json.parseFromSlice(Page(Candidate), allocator, payloads[2], options);
     defer candidates.deinit();
-    try writeWindows(out, windows.value, color);
+    try writeWindows(allocator, out, windows.value, color);
     try out.writeAll("\n");
     try writeSection(Offender, allocator, out, offenders.value, color);
     if (offenders.value.next_cursor != null) try out.writeAll("More: fail2zig activity offenders\n");
@@ -130,34 +141,129 @@ fn formatList(comptime Item: type, allocator: std.mem.Allocator, writer: *std.Io
     try out.flush();
 }
 
-fn writeWindows(writer: *std.Io.Writer, payload: WindowsPayload, color: Color) !void {
-    var label_buffers: [4][32]u8 = undefined;
-    var bans_buffers: [4][32]u8 = undefined;
-    const shown = payload.windows[0..@min(payload.windows.len, label_buffers.len)];
-    var label_width: usize = "WINDOW".len;
-    var bans_width: usize = "BANS".len;
-    var labels: [4][]const u8 = undefined;
-    var bans: [4][]const u8 = undefined;
-    for (shown, 0..) |window, index| {
-        labels[index] = windowLabel(&label_buffers[index], window.seconds);
-        bans[index] = if (window.placed) |placed| formatGrouped(&bans_buffers[index], placed) else "-";
-        label_width = @max(label_width, labels[index].len);
-        bans_width = @max(bans_width, bans[index].len);
+// Does:  Draws the tables of the windows reply: bans placed with their change and coverage, bans by jail, and time to kernel.
+fn writeWindows(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: WindowsPayload, color: Color) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = try arena.alloc([3][]const u8, payload.windows.len);
+    var widths = [3]usize{ "WINDOW".len, "BANS".len, "CHANGE".len };
+    for (payload.windows, rows) |window, *row| {
+        var buffer: [32]u8 = undefined;
+        row.* = .{ try arena.dupe(u8, windowLabel(&buffer, window.seconds)), try countText(arena, window.placed), try changeText(arena, window) };
+        for (row.*, &widths) |cell, *width| width.* = @max(width.*, cell.len);
     }
     try color.on(writer, Color.bold);
     try writer.writeAll("Bans placed\n");
-    try padRightPrint(writer, "WINDOW", label_width + 2);
-    try padLeftPrint(writer, "BANS", bans_width);
+    try padRightPrint(writer, "WINDOW", widths[0] + 2);
+    try padLeftPrint(writer, "BANS", widths[1]);
+    try writer.writeAll("  ");
+    try padLeftPrint(writer, "CHANGE", widths[2]);
     try writer.writeAll("    RECORDS COVER");
     try color.off(writer);
     try writer.writeAll("\n");
-    for (shown, 0..) |window, index| {
-        try padRightPrint(writer, labels[index], label_width + 2);
-        try padLeftPrint(writer, bans[index], bans_width);
+    for (payload.windows, rows) |window, row| {
+        try padRightPrint(writer, row[0], widths[0] + 2);
+        try padLeftPrint(writer, row[1], widths[1]);
+        try writer.writeAll("  ");
+        try padLeftPrint(writer, row[2], widths[2]);
         try writer.writeAll("    ");
         try writeCoverage(writer, window, payload.records_since_us, color);
         try writer.writeAll("\n");
     }
+    try writer.writeAll("\n");
+    try writeJails(arena, writer, payload, color);
+    try writer.writeAll("\n");
+    try writeKernelTimes(arena, writer, payload.windows, color);
+}
+
+// Does:  Draws a row per jail: under each window its bans, then their change against the span of the same length before.
+fn writeJails(arena: std.mem.Allocator, writer: *std.Io.Writer, payload: WindowsPayload, color: Color) !void {
+    const headers = try arena.alloc([]const u8, 1 + 2 * payload.windows.len);
+    headers[0] = "JAIL";
+    for (payload.windows, 0..) |window, index| {
+        var buffer: [32]u8 = undefined;
+        headers[1 + 2 * index] = try std.ascii.allocUpperString(arena, windowLabel(&buffer, window.seconds));
+        headers[2 + 2 * index] = "+/-";
+    }
+    const rows = try arena.alloc([]const []const u8, payload.jails.len);
+    for (payload.jails, rows) |jail, *row| {
+        var name: [diagnostic_max_bytes]u8 = undefined;
+        const line = try arena.alloc([]const u8, headers.len);
+        line[0] = if (jail.jail) |value| try arena.dupe(u8, renderDiagnostic(&name, value)) else "(other)";
+        for (0..payload.windows.len) |index| {
+            const window: Window = if (index < jail.windows.len) jail.windows[index] else .{};
+            line[1 + 2 * index] = try countText(arena, window.placed);
+            line[2 + 2 * index] = try changeText(arena, window);
+        }
+        row.* = line;
+    }
+    try writeGrid(arena, writer, "By jail", headers, rows, color);
+}
+
+// Does:  Draws, for the bans placed in each window, how many the kernel confirmed and the average and slowest time that took.
+fn writeKernelTimes(arena: std.mem.Allocator, writer: *std.Io.Writer, windows: []const Window, color: Color) !void {
+    const headers = [_][]const u8{ "WINDOW", "CONFIRMED", "AVERAGE", "SLOWEST" };
+    const rows = try arena.alloc([]const []const u8, windows.len);
+    for (windows, rows) |window, *row| {
+        var buffer: [32]u8 = undefined;
+        const confirmed = window.confirmed orelse 0;
+        const line = try arena.alloc([]const u8, headers.len);
+        line[0] = try arena.dupe(u8, windowLabel(&buffer, window.seconds));
+        line[1] = try countText(arena, window.confirmed);
+        line[2] = if (confirmed == 0) "-" else try msText(arena, if (window.confirm_ms) |total| (total +| confirmed / 2) / confirmed else null);
+        line[3] = if (confirmed == 0) "-" else try msText(arena, window.slowest_ms);
+        row.* = line;
+    }
+    try writeGrid(arena, writer, "Time from decision to kernel", &headers, rows, color);
+}
+
+// Does:  Draws a titled table of cells, the first column left-aligned and the others right-aligned, or none when it has no row.
+fn writeGrid(arena: std.mem.Allocator, writer: *std.Io.Writer, title: []const u8, headers: []const []const u8, rows: []const []const []const u8, color: Color) !void {
+    const widths = try arena.alloc(usize, headers.len);
+    for (headers, widths) |header, *width| width.* = header.len;
+    for (rows) |row| for (row, widths) |cell, *width| {
+        width.* = @max(width.*, cell.len);
+    };
+    try color.on(writer, Color.bold);
+    try writer.writeAll(title);
+    try writer.writeAll("\n");
+    if (rows.len != 0) try writeGridRow(writer, headers, widths);
+    try color.off(writer);
+    if (rows.len == 0) return writer.writeAll("none\n");
+    for (rows) |row| try writeGridRow(writer, row, widths);
+}
+
+fn writeGridRow(writer: *std.Io.Writer, line: []const []const u8, widths: []const usize) !void {
+    for (line, widths, 0..) |cell, width, index| {
+        if (index == 0) {
+            try padRightPrint(writer, cell, width);
+            continue;
+        }
+        try writer.writeAll("  ");
+        try padLeftPrint(writer, cell, width);
+    }
+    try writer.writeAll("\n");
+}
+
+fn countText(arena: std.mem.Allocator, count: ?u64) ![]const u8 {
+    var buffer: [32]u8 = undefined;
+    return if (count) |value| arena.dupe(u8, formatGrouped(&buffer, value)) else "-";
+}
+
+fn msText(arena: std.mem.Allocator, ms: ?u64) ![]const u8 {
+    var buffer: [32]u8 = undefined;
+    return if (ms) |value| std.fmt.allocPrint(arena, "{s} ms", .{formatGrouped(&buffer, value)}) else "-";
+}
+
+// Does:  A window's bans against the span before it as +N, -N or 0, and - when the reply carries no earlier count.
+fn changeText(arena: std.mem.Allocator, window: Window) ![]const u8 {
+    const placed = window.placed orelse return "-";
+    const previous = window.previous orelse return "-";
+    if (placed == previous) return "0";
+    var buffer: [32]u8 = undefined;
+    const sign: u8 = if (placed > previous) '+' else '-';
+    return std.fmt.allocPrint(arena, "{c}{s}", .{ sign, formatGrouped(&buffer, @max(placed, previous) - @min(placed, previous)) });
 }
 
 fn padLeftPrint(writer: *std.Io.Writer, s: []const u8, width: usize) !void {

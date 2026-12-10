@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const daemon = @import("daemon.zig");
 const durable = @import("../store/store.zig");
 const placement = @import("../ban/placement.zig");
 const limits = @import("../ban/limits.zig");
@@ -106,7 +107,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     } else try out.write(null);
                 },
                 .activity => {
-                    const result = try reader.activity(now_us);
+                    // Why: Hour rows also name jails of earlier configurations; a jail past twice the limit counts in the unnamed entry.
+                    const jails = try arena.alloc(reads.JailActivity, 2 * daemon.max_jails + 1);
+                    const result = try reader.activity(now_us, jails);
                     try out.objectField("records_since_us");
                     try out.write(result.records_since_us);
                     try out.objectField("windows");
@@ -116,9 +119,39 @@ pub fn Methods(comptime Coordinator: type) type {
                         try out.objectField("seconds");
                         try out.write(window.seconds);
                         try out.objectField("placed");
-                        try out.write(window.placed);
+                        try out.write(window.bans.placed);
                         try out.objectField("covered_s");
                         try out.write(window.covered_s);
+                        try out.objectField("previous");
+                        try out.write(if (window.previous_covered) @as(?i64, window.bans.previous) else null);
+                        try out.objectField("confirmed");
+                        try out.write(window.confirmed);
+                        try out.objectField("confirm_ms");
+                        try out.write(window.confirm_ms);
+                        try out.objectField("slowest_ms");
+                        try out.write(window.slowest_ms);
+                        try out.endObject();
+                    }
+                    try out.endArray();
+                    try out.objectField("jails");
+                    try out.beginArray();
+                    for (jails[0..result.jails]) |*entry| {
+                        try out.beginObject();
+                        try out.objectField("jail");
+                        try out.write(if (entry.jail) |*name| @as(?[]const u8, name.slice()) else null);
+                        try out.objectField("windows");
+                        try out.beginArray();
+                        for (result.windows, entry.spans) |window, span| {
+                            try out.beginObject();
+                            try out.objectField("seconds");
+                            try out.write(window.seconds);
+                            try out.objectField("placed");
+                            try out.write(span.placed);
+                            try out.objectField("previous");
+                            try out.write(if (window.previous_covered) @as(?i64, span.previous) else null);
+                            try out.endObject();
+                        }
+                        try out.endArray();
                         try out.endObject();
                     }
                     try out.endArray();
