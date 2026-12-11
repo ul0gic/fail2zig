@@ -19,7 +19,7 @@ This page lists what the [threat model](threat-model.md) leaves open on purpose.
 
 | Field | Detail |
 |---|---|
-| In short | One kind of database count costs more than its budget shows |
+| In short | Some database row counts can delay bans on a large, long-lived state file |
 | What can happen | The state file's work guard counts database instructions, and one kind of row count does more page work than its instruction count shows. On a large, long-lived state such a count can delay bans past their usual pace. The remaining cost has no measured bound. |
 | Threats | [THR-214](threats.md#thr-214) |
 | Why it is accepted | The counts on the busy paths are already kept inside the writing transaction ([CTL-007](control-register.md#ctl-007)). |
@@ -129,8 +129,8 @@ This page lists what the [threat model](threat-model.md) leaves open on purpose.
 
 | Field | Detail |
 |---|---|
-| In short | Repeated firewall tool start failures can leave resources charged |
-| What can happen | On the iptables and ipset backends, if starting a firewall tool keeps failing after the daemon's access check passed, resources can stay charged to the daemon. |
+| In short | Repeated firewall tool start failures can leave resources counted against the daemon |
+| What can happen | On the iptables and ipset backends, if starting a firewall tool keeps failing after the daemon's access check passed, resources can stay counted against the daemon. |
 | Threats | [THR-273](threats.md#thr-273) |
 | Why it is accepted | The access check covers the ordinary case of a missing tool. |
 | What you can do | Restore the packaged tool, and check service health after repeated start errors. |
@@ -338,7 +338,7 @@ This page lists what the [threat model](threat-model.md) leaves open on purpose.
 
 | Field | Detail |
 |---|---|
-| In short | An upgrade from 0.4.14 waits while over 16,384 temporary bans |
+| In short | An upgrade from 0.4.14 must wait while it holds more than 16,384 temporary bans |
 | What can happen | A 0.4.14 installation over 16,384 temporary bans must wait to upgrade. |
 | Threats | [THR-392](threats.md#thr-392) |
 | Why it is accepted | The fixed active pool bounds memory while retaining the existing bans on the earlier version. |
@@ -384,4 +384,6 @@ These controls were considered and not built. The list holds the ones a reader w
 
 ## Open limits
 
-3 controls were shown once and have no repeatable script, and 12 have a script with no recorded run; [Controls](control-register.md#reading-a-proof) names them. Fuzzing of the log record decoder, the DNS reply parser, the control-socket frames and the client's reply reader is planned and not in place ([CTL-035](control-register.md#ctl-035), [CTL-044](control-register.md#ctl-044), [CTL-049](control-register.md#ctl-049), [CTL-055](control-register.md#ctl-055)).
+The control register lists the evidence for each control, including the 4 shown once. [Proof coverage](control-register.md#reading-a-proof).
+
+Fuzzing of the log record decoder, the DNS reply parser, the control-socket frames and the client's reply reader is planned and not in place ([CTL-035](control-register.md#ctl-035), [CTL-044](control-register.md#ctl-044), [CTL-049](control-register.md#ctl-049), [CTL-055](control-register.md#ctl-055)).

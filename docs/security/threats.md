@@ -14,17 +14,17 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 |---|---|---|---|---|---|
 | BND-001 | Log records written by remote clients | 18 | 14 | 2 | 2 |
 | BND-002 | The admin socket | 19 | 16 | 3 | 0 |
-| BND-006 | Kernel firewall state shared with other tools | 26 | 17 | 7 | 2 |
-| BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 |
+| BND-003 | The HTTP monitoring listener | 7 | 6 | 0 | 1 |
 | BND-004 | The configuration and the files it names | 17 | 15 | 2 | 0 |
 | BND-005 | The state file read back from disk | 32 | 22 | 7 | 3 |
+| BND-006 | Kernel firewall state shared with other tools | 26 | 17 | 7 | 2 |
 | BND-007 | The journal | 5 | 5 | 0 | 0 |
 | BND-008 | Watched log paths | 9 | 7 | 2 | 0 |
-| BND-003 | The HTTP monitoring listener | 7 | 6 | 0 | 1 |
-| BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 |
 | BND-009 | DNS answers | 7 | 4 | 2 | 1 |
-| BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 |
 | BND-010 | The client and the operator's terminal | 9 | 8 | 0 | 1 |
+| BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 |
+| BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 |
+| BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 |
 | BND-014 | The support bundle | 10 | 9 | 1 | 0 |
 | BND-015 | Blocklist files | 7 | 6 | 1 | 0 |
 | Total |  | 209 | 165 | 33 | 11 |
@@ -51,7 +51,7 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | None | Information disclosure | No threat. A remote client supplies log data and receives no daemon response on this path. Local evidence readers cross separate file and operator boundaries. |  |  |
 | <span id="thr-007"></span>THR-007 | Denial of service | When a service can write an oversized record to a log file, later valid records in that source can stop being read. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-115](control-register.md#ctl-115) |
 | <span id="thr-008"></span>THR-008 | Denial of service | A client using many addresses can delay new decisions by filling the tracking pool and adding work to each admission. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-013](control-register.md#ctl-013) |
-| <span id="thr-009"></span>THR-009 | Denial of service | Many distinct addresses can grow the per-address memory tables beyond the ceiling stated to operators. | [ADV-001](threat-model.md#adv-001) | Outside the promise: [GUAR-050](guarantees.md#guar-050) |
+| <span id="thr-009"></span>THR-009 | Denial of service | Many distinct addresses can grow the per-address memory tables beyond the ceiling stated to operators. | [ADV-001](threat-model.md#adv-001) | Outside the promise: [GUAR-022](guarantees.md#guar-022) |
 | <span id="thr-012"></span>THR-012 | Denial of service | A busy, growing log can strand a record that was refused earlier if that record's stored identity changes when it is retried. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-019](control-register.md#ctl-019) |
 | <span id="thr-014"></span>THR-014 | Denial of service | A busy source can consume the time the worker needs to read another jail's records. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-036](control-register.md#ctl-036) |
 | <span id="thr-015"></span>THR-015 | Denial of service | A continuing stream of new addresses can consume storage needed for future decisions. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-024](control-register.md#ctl-024), [CTL-025](control-register.md#ctl-025) |
@@ -88,68 +88,24 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | <span id="thr-369"></span>THR-369 | Denial of service | An administrator's client opens a list load and stalls, is killed or declares more than it sends, holding the one load slot, staged rows and the writer. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-125](control-register.md#ctl-125) |
 | <span id="thr-108"></span>THR-108 | Elevation of privilege | A connected monitoring user requests a protected mutation through the administrative protocol. | [ADV-003](threat-model.md#adv-003) | Controlled by [CTL-045](control-register.md#ctl-045) |
 
-## BND-006 Kernel firewall state shared with other tools
+## BND-003 The HTTP monitoring listener
 
-- **On the untrusted side:** Other firewall administrators and tools in the same network namespace ([ADV-005](threat-model.md#adv-005)).
-- **What crosses:** What the kernel reports back: netlink replies, dumps and change events for nftables; the output and exit status of `iptables`, `ip6tables` and `ipset`; the presence, order and content of tables, chains, sets, rules and elements.
-- **Worst credible outcome:** Protection is absent while status reports it. A ruleset flush by another firewall manager is routine, not exotic.
-- **Properties, most important first:** availability, then integrity.
-
-| Id | Category | What can go wrong | Adversary | Treatment |
-|---|---|---|---|---|
-| <span id="thr-230"></span>THR-230 | Spoofing | Another firewall administrator places an object under a reserved name and the daemon could mistake it for its own installation. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-062](control-register.md#ctl-062) |
-| <span id="thr-231"></span>THR-231 | Spoofing | An event for an unrelated nftables address family can be applied to the daemon's own picture of its sets. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-087](control-register.md#ctl-087) |
-| <span id="thr-397"></span>THR-397 | Tampering | A privileged change on ipset or iptables adds a foreign ignore entry and bypasses standing protection until a rebuild. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-026](risks.md#rsk-026) |
-| <span id="thr-394"></span>THR-394 | Tampering | Saving ipset during a load and restoring the torn copy can leave content inconsistent with the marker. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-033](risks.md#rsk-033) |
-| <span id="thr-393"></span>THR-393 | Tampering | Restoring one content set while preserving the current marker can leave obsolete or missing standing members indefinitely. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-032](risks.md#rsk-032) |
-| <span id="thr-232"></span>THR-232 | Tampering | A change overlapping an installation could cause an unconfirmed kernel result to be recorded as an applied ban. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-001](control-register.md#ctl-001), [CTL-005](control-register.md#ctl-005) |
-| <span id="thr-233"></span>THR-233 | Tampering | A foreign removal of a live host element could remain absent without event reconciliation or a subsequent audit. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-002](control-register.md#ctl-002), [CTL-003](control-register.md#ctl-003) |
-| <span id="thr-234"></span>THR-234 | Tampering | A structural firewall change can leave status reporting fresh protection until another observation reveals the change. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-102](control-register.md#ctl-102) |
-| <span id="thr-235"></span>THR-235 | Tampering | Echoes of the daemon's own acknowledged batches could be mistaken for independent changes during other firewall activity. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-004](control-register.md#ctl-004) |
-| <span id="thr-236"></span>THR-236 | Tampering | A foreign addition inside an owned set could be silently adopted or removed as though the daemon owned it. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-063](control-register.md#ctl-063) |
-| <span id="thr-237"></span>THR-237 | Tampering | An expired ban could stay in the daemon's picture of the kernel, or expiry work could crowd out new bans, if preparation, removal and settlement lose their turn. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-006](control-register.md#ctl-006), [CTL-010](control-register.md#ctl-010) |
-| <span id="thr-238"></span>THR-238 | Tampering | A finite rule requiring daemon-driven deletion can keep blocking after its deadline while the service is stopped. | [ADV-010](threat-model.md#adv-010) | Accepted as [RSK-018](risks.md#rsk-018) |
-| <span id="thr-354"></span>THR-354 | Tampering | A restart or reconciliation could re-install a finite ban with a fresh kernel timeout or a new deadline, extending enforcement past the deadline the operator was shown. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-112](control-register.md#ctl-112) |
-| <span id="thr-239"></span>THR-239 | Tampering | An operator could infer from the architecture guide that one kernel batch corresponds to one commit in the state file. | [ADV-010](threat-model.md#adv-010) | Outside the promise: [GUAR-011](guarantees.md#guar-011) |
-| <span id="thr-357"></span>THR-357 | Tampering | A backend the operator named in the configuration, or with auto the backend recorded for the installation, could be replaced by another one when it is unusable, so bans land in firewall objects the operator did not choose and the recorded ones go unmanaged. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-116](control-register.md#ctl-116) |
-| <span id="thr-362"></span>THR-362 | Tampering | A ban acknowledged by the kernel or read back could sit in a table, chain, hook or address family the banned peer's packets never pass, so the address keeps connecting while status reports it banned. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-120](control-register.md#ctl-120) |
-| <span id="thr-376"></span>THR-376 | Tampering | Another tool deletes or empties a standing set, removes the jump or reorders the standing chain while status reports the set loaded. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-102](control-register.md#ctl-102), [CTL-002](control-register.md#ctl-002), [CTL-003](control-register.md#ctl-003) |
-| <span id="thr-377"></span>THR-377 | Tampering | Another tool removes one member of a standing set that otherwise stays intact, and the entry is reported as blocking. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-022](risks.md#rsk-022) |
-| <span id="thr-378"></span>THR-378 | Tampering | Restoring saved standing firewall state can leave protection out of date. Let fail2zig rebuild its standing sets from its SQLite state. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-131](control-register.md#ctl-131) |
-| <span id="thr-379"></span>THR-379 | Tampering | Another tool adds an address to an ignore set, which bypasses every standing ban, or to a standing set, which blocks an address nobody banned. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-063](control-register.md#ctl-063) |
-| None | Repudiation | No threat. The product records what the kernel acknowledged or what a readback showed. It does not promise to identify which external administrator made a change. |  |  |
-| None | Information disclosure | No threat. That party already administers this network namespace and can inspect its firewall state. Private API readers are assessed under [BND-002](threat-model.md#bnd-002) and [BND-003](threat-model.md#bnd-003). |  |  |
-| <span id="thr-240"></span>THR-240 | Denial of service | A change after event loss can remain unnoticed until a complete audit finishes. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-001](risks.md#rsk-001) |
-| <span id="thr-241"></span>THR-241 | Denial of service | Repeated ruleset changes can interrupt readbacks and postpone confirmation or redispatch. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-003](control-register.md#ctl-003) |
-| <span id="thr-242"></span>THR-242 | Denial of service | An operator restoring many active bans into an empty kernel can have a long interval before enforcement is complete. | [ADV-010](threat-model.md#adv-010) | Accepted as [RSK-019](risks.md#rsk-019) |
-| <span id="thr-356"></span>THR-356 | Denial of service | A host missing its firewall tools, kernel support or capability could run enforcing jails that ban nothing while the operator believes it is protected. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-116](control-register.md#ctl-116) |
-| <span id="thr-382"></span>THR-382 | Denial of service | A large list load, a set reload or tens of thousands of bans ending together makes the daemon change its sets in bulk, holding the one writer or overflowing its own event buffer, so new bans are delayed and audits forced. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-128](control-register.md#ctl-128) |
-| <span id="thr-243"></span>THR-243 | Elevation of privilege | The host's owner might treat confirmation of the daemon's own objects as proof that every packet path is protected. | [ADV-005](threat-model.md#adv-005) | Outside the promise: [GUAR-070](guarantees.md#guar-070) |
-
-## BND-012 The release channel and the installer
-
-- **On the untrusted side:** Whoever can alter what the installer downloads or what the build compiles ([ADV-008](threat-model.md#adv-008)), and local users on the installing host ([ADV-002](threat-model.md#adv-002)).
-- **What crosses:** The release tag name, the checksum manifest, the executable, the unit, the example configuration, manual pages and notices; and the `FAIL2ZIG_*` and `TMPDIR` environment variables.
-- **Worst credible outcome:** Code runs as root on every host that installs or upgrades.
-- **Properties, most important first:** integrity, then availability, then confidentiality.
+- **On the untrusted side:** Any caller that can reach the port ([ADV-004](threat-model.md#adv-004)): every local user on the default loopback address, and remote parties when the operator binds it wider.
+- **What crosses:** One HTTP/1.1 request of at most 8 KiB (method, target and headers) and the connection's timing.
+- **Worst credible outcome:** Host and protection detail is shown to every local user, or to the network when bound wider, and connection slots or event-loop time are taken from the daemon.
+- **Properties, most important first:** confidentiality, then availability, then integrity.
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
-| <span id="thr-300"></span>THR-300 | Spoofing | An installer can accept an untrusted release when the identity of the package is inferred only from the channel it was downloaded from. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-031](control-register.md#ctl-031) |
-| <span id="thr-301"></span>THR-301 | Tampering | An unrelated CI result or an altered package could pass as a release that differs from the source the build checks tested. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-031](control-register.md#ctl-031) |
-| <span id="thr-302"></span>THR-302 | Tampering | An altered release file could reach installation although the authentic manifest lists a different digest. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-069](control-register.md#ctl-069) |
-| <span id="thr-303"></span>THR-303 | Tampering | An ambiguous tag or manifest entry can undermine the correspondence between the requested artifact and its checked filename. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-092](control-register.md#ctl-092) |
-| <span id="thr-307"></span>THR-307 | Tampering | An upgrade could modify a live state file while another process is writing it. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-070](control-register.md#ctl-070) |
-| <span id="thr-311"></span>THR-311 | Tampering | A compromised build runner or toolchain, or a malicious change to the reviewed workflow, can publish a package that passes the workflow's own checks. | [ADV-008](threat-model.md#adv-008) | Accepted as [RSK-013](risks.md#rsk-013) |
-| <span id="thr-304"></span>THR-304 | Repudiation | A published release could lack evidence linking the package to the source and build that were checked. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-031](control-register.md#ctl-031) |
-| <span id="thr-314"></span>THR-314 | Repudiation | An operator can authorize a dry run believing it will only print actions while the installer executes a staged tool for an existing configuration. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-109](control-register.md#ctl-109) |
-| <span id="thr-305"></span>THR-305 | Information disclosure | An install could leave the private state readable outside the service identity because of unsafe file or account permissions. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-071](control-register.md#ctl-071) |
-| <span id="thr-306"></span>THR-306 | Denial of service | An unrelated visible process name can cause an otherwise safe upgrade to refuse. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-085](control-register.md#ctl-085) |
-| <span id="thr-310"></span>THR-310 | Denial of service | A slow or oversized distribution response can hold the installer or exhaust space before verification. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-092](control-register.md#ctl-092) |
-| <span id="thr-312"></span>THR-312 | Denial of service | An operator could install an executable for an unsupported architecture and lose startup availability. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-072](control-register.md#ctl-072) |
-| <span id="thr-313"></span>THR-313 | Denial of service | An operator using a custom state or socket path could lose service after installation without the required unit permission or a diagnostic. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-018](control-register.md#ctl-018) |
-| <span id="thr-308"></span>THR-308 | Elevation of privilege | A party controlling a custom staging parent can invalidate the identity of a previously checked installer input. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-086](control-register.md#ctl-086) |
-| <span id="thr-309"></span>THR-309 | Elevation of privilege | A less-trusted writer with access to an installation destination can change which object receives a privileged metadata update. | [ADV-009](threat-model.md#adv-009) | Controlled by [CTL-086](control-register.md#ctl-086) |
+| None | Spoofing | No threat. The HTTP interface assigns the same read-only authority to every connection. It accepts no asserted operator identity. |  |  |
+| <span id="thr-121"></span>THR-121 | Tampering | An operator could act on a status report that hides a failed source or presents allocated pages as used space. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-020](control-register.md#ctl-020) |
+| None | Repudiation | No threat. Requests perform no mutation and the service makes no promise to attribute monitoring reads to individual people. |  |  |
+| <span id="thr-120"></span>THR-120 | Information disclosure | A remote reader obtains monitoring metadata after the operator makes the unauthenticated listener reachable beyond loopback. | [ADV-004](threat-model.md#adv-004) | Outside the promise: [GUAR-036](guarantees.md#guar-036) |
+| <span id="thr-122"></span>THR-122 | Information disclosure | A monitoring caller asks HTTP for ban details or private source paths that belong to the administrative view. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-051](control-register.md#ctl-051) |
+| <span id="thr-123"></span>THR-123 | Denial of service | A caller occupies connection slots or sends more request data than a bounded monitoring service should retain. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-052](control-register.md#ctl-052) |
+| <span id="thr-124"></span>THR-124 | Denial of service | A burst of connection attempts consumes event-loop time after the connection cap is reached, while silent connections can outlive the stated read deadline. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-097](control-register.md#ctl-097) |
+| <span id="thr-126"></span>THR-126 | Denial of service | An operator relying on the advertised HTTP events interface could miss a change because that interface does not exist. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-097](control-register.md#ctl-097) |
+| <span id="thr-125"></span>THR-125 | Elevation of privilege | A monitoring caller tries to invoke an administrative operation through the privileged daemon's HTTP listener. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-051](control-register.md#ctl-051) |
 
 ## BND-004 The configuration and the files it names
 
@@ -221,6 +177,44 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | <span id="thr-375"></span>THR-375 | Denial of service | The upgrade check's read of the live state file delays the running daemon's checkpoint, or its preview shows counts the upgrade will not match. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-130](control-register.md#ctl-130) |
 | <span id="thr-222"></span>THR-222 | Elevation of privilege | A process already running as the service account can use that account's existing privileges on the host. | [ADV-009](threat-model.md#adv-009) | Outside the promise: [GUAR-038](guarantees.md#guar-038) |
 
+## BND-006 Kernel firewall state shared with other tools
+
+- **On the untrusted side:** Other firewall administrators and tools in the same network namespace ([ADV-005](threat-model.md#adv-005)).
+- **What crosses:** What the kernel reports back: netlink replies, dumps and change events for nftables; the output and exit status of `iptables`, `ip6tables` and `ipset`; the presence, order and content of tables, chains, sets, rules and elements.
+- **Worst credible outcome:** Protection is absent while status reports it. Other firewall managers flush the ruleset as routine work.
+- **Properties, most important first:** availability, then integrity.
+
+| Id | Category | What can go wrong | Adversary | Treatment |
+|---|---|---|---|---|
+| <span id="thr-230"></span>THR-230 | Spoofing | Another firewall administrator places an object under a reserved name and the daemon could mistake it for its own installation. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-062](control-register.md#ctl-062) |
+| <span id="thr-231"></span>THR-231 | Spoofing | An event for an unrelated nftables address family can be applied to the daemon's own picture of its sets. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-087](control-register.md#ctl-087) |
+| <span id="thr-397"></span>THR-397 | Tampering | A privileged change on ipset or iptables adds a foreign ignore entry and bypasses standing protection until a rebuild. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-026](risks.md#rsk-026) |
+| <span id="thr-394"></span>THR-394 | Tampering | Saving ipset during a load and restoring the torn copy can leave content inconsistent with the marker. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-033](risks.md#rsk-033) |
+| <span id="thr-393"></span>THR-393 | Tampering | Restoring one content set while preserving the current marker can leave obsolete or missing standing members indefinitely. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-032](risks.md#rsk-032) |
+| <span id="thr-232"></span>THR-232 | Tampering | A change overlapping an installation could cause an unconfirmed kernel result to be recorded as an applied ban. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-001](control-register.md#ctl-001), [CTL-005](control-register.md#ctl-005) |
+| <span id="thr-233"></span>THR-233 | Tampering | A foreign removal of a live host element could remain absent without event reconciliation or a subsequent audit. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-002](control-register.md#ctl-002), [CTL-003](control-register.md#ctl-003) |
+| <span id="thr-234"></span>THR-234 | Tampering | A structural firewall change can leave status reporting fresh protection until another observation reveals the change. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-102](control-register.md#ctl-102) |
+| <span id="thr-235"></span>THR-235 | Tampering | Echoes of the daemon's own acknowledged batches could be mistaken for independent changes during other firewall activity. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-004](control-register.md#ctl-004) |
+| <span id="thr-236"></span>THR-236 | Tampering | A foreign addition inside an owned set could be silently adopted or removed as though the daemon owned it. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-063](control-register.md#ctl-063) |
+| <span id="thr-237"></span>THR-237 | Tampering | An expired ban could stay in the daemon's picture of the kernel, or expiry work could crowd out new bans, if preparation, removal and settlement lose their turn. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-006](control-register.md#ctl-006), [CTL-010](control-register.md#ctl-010) |
+| <span id="thr-238"></span>THR-238 | Tampering | A finite rule requiring daemon-driven deletion can keep blocking after its deadline while the service is stopped. | [ADV-010](threat-model.md#adv-010) | Accepted as [RSK-018](risks.md#rsk-018) |
+| <span id="thr-354"></span>THR-354 | Tampering | A restart or reconciliation could re-install a finite ban with a fresh kernel timeout or a new deadline, extending enforcement past the deadline the operator was shown. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-112](control-register.md#ctl-112) |
+| <span id="thr-239"></span>THR-239 | Tampering | An operator could infer from the architecture guide that one kernel batch corresponds to one commit in the state file. | [ADV-010](threat-model.md#adv-010) | Outside the promise: [GUAR-011](guarantees.md#guar-011) |
+| <span id="thr-357"></span>THR-357 | Tampering | A backend the operator named in the configuration, or with auto the backend recorded for the installation, could be replaced by another one when it is unusable, so bans land in firewall objects the operator did not choose and the recorded ones go unmanaged. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-116](control-register.md#ctl-116) |
+| <span id="thr-362"></span>THR-362 | Tampering | A ban acknowledged by the kernel or read back could sit in a table, chain, hook or address family the banned peer's packets never pass, so the address keeps connecting while status reports it banned. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-120](control-register.md#ctl-120) |
+| <span id="thr-376"></span>THR-376 | Tampering | Another tool deletes or empties a standing set, removes the jump or reorders the standing chain while status reports the set loaded. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-102](control-register.md#ctl-102), [CTL-002](control-register.md#ctl-002), [CTL-003](control-register.md#ctl-003) |
+| <span id="thr-377"></span>THR-377 | Tampering | Another tool removes one member of a standing set that otherwise stays intact, and the entry is reported as blocking. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-022](risks.md#rsk-022) |
+| <span id="thr-378"></span>THR-378 | Tampering | Restoring saved standing firewall state can leave protection out of date. Let fail2zig rebuild its standing sets from its SQLite state. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-131](control-register.md#ctl-131) |
+| <span id="thr-379"></span>THR-379 | Tampering | Another tool adds an address to an ignore set, which bypasses every standing ban, or to a standing set, which blocks an address nobody banned. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-063](control-register.md#ctl-063) |
+| None | Repudiation | No threat. The product records what the kernel acknowledged or what a readback showed. It does not promise to identify which external administrator made a change. |  |  |
+| None | Information disclosure | No threat. That party already administers this network namespace and can inspect its firewall state. Private API readers are assessed under [BND-002](threat-model.md#bnd-002) and [BND-003](threat-model.md#bnd-003). |  |  |
+| <span id="thr-240"></span>THR-240 | Denial of service | A change after event loss can remain unnoticed until a complete audit finishes. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-001](risks.md#rsk-001) |
+| <span id="thr-241"></span>THR-241 | Denial of service | Repeated ruleset changes can interrupt readbacks and postpone confirmation or redispatch. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-003](control-register.md#ctl-003) |
+| <span id="thr-242"></span>THR-242 | Denial of service | An operator restoring many active bans into an empty kernel can have a long interval before enforcement is complete. | [ADV-010](threat-model.md#adv-010) | Accepted as [RSK-019](risks.md#rsk-019) |
+| <span id="thr-356"></span>THR-356 | Denial of service | A host missing its firewall tools, kernel support or capability could run enforcing jails that ban nothing while the operator believes it is protected. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-116](control-register.md#ctl-116) |
+| <span id="thr-382"></span>THR-382 | Denial of service | A large list load, a set reload or tens of thousands of bans ending together makes the daemon change its sets in bulk, holding the one writer or overflowing its own event buffer, so new bans are delayed and audits forced. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-128](control-register.md#ctl-128) |
+| <span id="thr-243"></span>THR-243 | Elevation of privilege | The host's owner might treat confirmation of the daemon's own objects as proof that every packet path is protected. | [ADV-005](threat-model.md#adv-005) | Outside the promise: [GUAR-070](guarantees.md#guar-070) |
+
 ## BND-007 The journal
 
 - **On the untrusted side:** Any local process that can write to the journal ([ADV-002](threat-model.md#adv-002)).
@@ -257,24 +251,44 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | <span id="thr-036"></span>THR-036 | Denial of service | A recreated file can leave an operator's restart-policy jail paused when the filesystem reuses its inode. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-101](control-register.md#ctl-101) |
 | <span id="thr-034"></span>THR-034 | Elevation of privilege | A writer controlling the watched path can cause the daemon to read a different regular file using its service permissions. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-084](control-register.md#ctl-084) |
 
-## BND-003 The HTTP monitoring listener
+## BND-009 DNS answers
 
-- **On the untrusted side:** Any caller that can reach the port ([ADV-004](threat-model.md#adv-004)): every local user on the default loopback address, and remote parties when the operator binds it wider.
-- **What crosses:** One HTTP/1.1 request of at most 8 KiB (method, target and headers) and the connection's timing.
-- **Worst credible outcome:** Host and protection detail is shown to every local user, or to the network when bound wider, and connection slots or event-loop time are taken from the daemon.
-- **Properties, most important first:** confidentiality, then availability, then integrity.
+- **On the untrusted side:** The configured DNS server and the network path to it ([ADV-007](threat-model.md#adv-007)). Where a custom rule has a host-name subject, the remote client who writes the log line chooses the name looked up ([ADV-001](threat-model.md#adv-001)).
+- **What crosses:** Outbound host-name questions and inbound UDP or TCP answers: aliases, addresses, TTLs and response status.
+- **Worst credible outcome:** A ban lands on the wrong address, an exclusion covers the wrong address, or a jail waits on a resolver.
+- **Properties, most important first:** integrity, then availability, then confidentiality.
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
-| None | Spoofing | No threat. The HTTP interface assigns the same read-only authority to every connection. It accepts no asserted operator identity. |  |  |
-| <span id="thr-121"></span>THR-121 | Tampering | An operator could act on a status report that hides a failed source or presents allocated pages as used space. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-020](control-register.md#ctl-020) |
-| None | Repudiation | No threat. Requests perform no mutation and the service makes no promise to attribute monitoring reads to individual people. |  |  |
-| <span id="thr-120"></span>THR-120 | Information disclosure | A remote reader obtains monitoring metadata after the operator makes the unauthenticated listener reachable beyond loopback. | [ADV-004](threat-model.md#adv-004) | Outside the promise: [GUAR-036](guarantees.md#guar-036) |
-| <span id="thr-122"></span>THR-122 | Information disclosure | A monitoring caller asks HTTP for ban details or private source paths that belong to the administrative view. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-051](control-register.md#ctl-051) |
-| <span id="thr-123"></span>THR-123 | Denial of service | A caller occupies connection slots or sends more request data than a bounded monitoring service should retain. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-052](control-register.md#ctl-052) |
-| <span id="thr-124"></span>THR-124 | Denial of service | A burst of connection attempts consumes event-loop time after the connection cap is reached, while silent connections can outlive the stated read deadline. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-097](control-register.md#ctl-097) |
-| <span id="thr-126"></span>THR-126 | Denial of service | An operator relying on the advertised HTTP events interface could miss a change because that interface does not exist. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-097](control-register.md#ctl-097) |
-| <span id="thr-125"></span>THR-125 | Elevation of privilege | A monitoring caller tries to invoke an administrative operation through the privileged daemon's HTTP listener. | [ADV-004](threat-model.md#adv-004) | Controlled by [CTL-051](control-register.md#ctl-051) |
+| <span id="thr-040"></span>THR-040 | Spoofing | A reply from outside the configured DNS endpoint could impersonate the resolver and alter a decision. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-043](control-register.md#ctl-043) |
+| <span id="thr-041"></span>THR-041 | Tampering | The configured resolver or network path can supply incorrect addresses for a hostname exclusion. | [ADV-007](threat-model.md#adv-007) | Outside the promise: [GUAR-042](guarantees.md#guar-042) |
+| <span id="thr-042"></span>THR-042 | Tampering | A resolver's answer for a custom rule's host-name subject can select an unrelated address as the ban target. | [ADV-007](threat-model.md#adv-007) | Accepted as [RSK-017](risks.md#rsk-017) |
+| None | Repudiation | No threat. The daemon consumes answers for a policy decision. It offers no independent record proving which authority originated an unsigned answer. |  |  |
+| <span id="thr-044"></span>THR-044 | Information disclosure | A resolver can learn hostnames used by the configured rule or exclusion from the DNS questions it receives. | [ADV-007](threat-model.md#adv-007) | Accepted as [RSK-017](risks.md#rsk-017) |
+| <span id="thr-043"></span>THR-043 | Denial of service | A silent resolver can hold a dependent record across retries and delay unrelated log paths in the same file jail. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-105](control-register.md#ctl-105) |
+| <span id="thr-045"></span>THR-045 | Denial of service | A resolver can send a complex reply that consumes parser work and delays the worker. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-044](control-register.md#ctl-044) |
+| <span id="thr-360"></span>THR-360 | Denial of service | A remote client who writes a log line can name a host that never resolves, or resolves to an unusable answer, and stop detection in a jail with a host-name subject. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-105](control-register.md#ctl-105), [CTL-044](control-register.md#ctl-044) |
+| None | Elevation of privilege | No threat. DNS data becomes typed addresses or an unresolved lookup. It cannot select a privileged command, change jail configuration or open a local file. Wrong address decisions are covered under tampering. |  |  |
+
+## BND-010 The client and the operator's terminal
+
+- **On the untrusted side:** The daemon's replies, which carry text from log lines an attacker wrote ([ADV-001](threat-model.md#adv-001)); whoever sets the client's environment or can place a socket at the path it connects to ([ADV-002](threat-model.md#adv-002)).
+- **What crosses:** Reply frames of at most 1 MiB with JSON payloads (jail names, matched lines, reasons, addresses); the `SSH_CONNECTION` variable and the socket path.
+- **Worst credible outcome:** The terminal shows the operator something false, or the lockout guard misses the operator's address.
+- **Properties, most important first:** integrity, then availability, then confidentiality.
+
+| Id | Category | What can go wrong | Adversary | Treatment |
+|---|---|---|---|---|
+| <span id="thr-140"></span>THR-140 | Spoofing | A substitute listener at a caller-selected socket path can present a fabricated administrative result. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-082](control-register.md#ctl-082) |
+| <span id="thr-141"></span>THR-141 | Tampering | A configured string or daemon error can alter the operator's terminal display or invalidate a machine-readable error. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-089](control-register.md#ctl-089) |
+| <span id="thr-142"></span>THR-142 | Tampering | A remote client who gets text into a log could change the apparent meaning of a displayed matched line by supplying control characters. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-053](control-register.md#ctl-053) |
+| <span id="thr-147"></span>THR-147 | Tampering | An operator can unintentionally ban a local interface address omitted from an incomplete host-address list. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-104](control-register.md#ctl-104) |
+| <span id="thr-148"></span>THR-148 | Tampering | An operator asks the client to ban a network containing a recognized loopback, host or SSH address. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-054](control-register.md#ctl-054) |
+| None | Repudiation | No threat. The client provides a view of the response. The daemon owns mutation attribution under [BND-002](threat-model.md#bnd-002). |  |  |
+| <span id="thr-144"></span>THR-144 | Information disclosure | A substitute listener can receive private administrative arguments before the client verifies who received them. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-082](control-register.md#ctl-082) |
+| <span id="thr-145"></span>THR-145 | Denial of service | A slow peer can keep one CLI invocation pending beyond the advertised command timeout. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-108](control-register.md#ctl-108) |
+| <span id="thr-149"></span>THR-149 | Denial of service | A substitute peer supplies an oversized response length to consume client memory. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-055](control-register.md#ctl-055) |
+| <span id="thr-146"></span>THR-146 | Elevation of privilege | An authorized operator bypasses the client lockout guard by forcing the operation or using the privileged protocol directly. | [ADV-010](threat-model.md#adv-010) | Outside the promise: [GUAR-037](guarantees.md#guar-037) |
 
 ## BND-011 A fail2ban installation read by the migration tools
 
@@ -300,24 +314,30 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | <span id="thr-352"></span>THR-352 | Denial of service | Reading or hashing a nonregular source during migration can outlast the planned handoff window. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-103](control-register.md#ctl-103) |
 | <span id="thr-347"></span>THR-347 | Elevation of privilege | A fail2ban action definition could gain the power to run a program if migration translated its command into live daemon policy. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-079](control-register.md#ctl-079) |
 
-## BND-009 DNS answers
+## BND-012 The release channel and the installer
 
-- **On the untrusted side:** The configured DNS server and the network path to it ([ADV-007](threat-model.md#adv-007)). Where a custom rule has a host-name subject, the remote client who writes the log line chooses the name looked up ([ADV-001](threat-model.md#adv-001)).
-- **What crosses:** Outbound host-name questions and inbound UDP or TCP answers: aliases, addresses, TTLs and response status.
-- **Worst credible outcome:** A ban lands on the wrong address, an exclusion covers the wrong address, or a jail waits on a resolver.
+- **On the untrusted side:** Whoever can alter what the installer downloads or what the build compiles ([ADV-008](threat-model.md#adv-008)), and local users on the installing host ([ADV-002](threat-model.md#adv-002)).
+- **What crosses:** The release tag name, the checksum manifest, the executable, the unit, the example configuration, manual pages and notices; and the `FAIL2ZIG_*` and `TMPDIR` environment variables.
+- **Worst credible outcome:** Code runs as root on every host that installs or upgrades.
 - **Properties, most important first:** integrity, then availability, then confidentiality.
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
-| <span id="thr-040"></span>THR-040 | Spoofing | A reply from outside the configured DNS endpoint could impersonate the resolver and alter a decision. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-043](control-register.md#ctl-043) |
-| <span id="thr-041"></span>THR-041 | Tampering | The configured resolver or network path can supply incorrect addresses for a hostname exclusion. | [ADV-007](threat-model.md#adv-007) | Outside the promise: [GUAR-042](guarantees.md#guar-042) |
-| <span id="thr-042"></span>THR-042 | Tampering | A resolver's answer for a custom rule's host-name subject can select an unrelated address as the ban target. | [ADV-007](threat-model.md#adv-007) | Accepted as [RSK-017](risks.md#rsk-017) |
-| None | Repudiation | No threat. The daemon consumes answers for a policy decision. It offers no independent record proving which authority originated an unsigned answer. |  |  |
-| <span id="thr-044"></span>THR-044 | Information disclosure | A resolver can learn hostnames used by the configured rule or exclusion from the DNS questions it receives. | [ADV-007](threat-model.md#adv-007) | Accepted as [RSK-017](risks.md#rsk-017) |
-| <span id="thr-043"></span>THR-043 | Denial of service | A silent resolver can hold a dependent record across retries and delay unrelated log paths in the same file jail. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-105](control-register.md#ctl-105) |
-| <span id="thr-045"></span>THR-045 | Denial of service | A resolver can send a complex reply that consumes parser work and delays the worker. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-044](control-register.md#ctl-044) |
-| <span id="thr-360"></span>THR-360 | Denial of service | A remote client who writes a log line can name a host that never resolves, or resolves to an unusable answer, and stop detection in a jail with a host-name subject. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-105](control-register.md#ctl-105), [CTL-044](control-register.md#ctl-044) |
-| None | Elevation of privilege | No threat. DNS data becomes typed addresses or an unresolved lookup. It cannot select a privileged command, change jail configuration or open a local file. Wrong address decisions are covered under tampering. |  |  |
+| <span id="thr-300"></span>THR-300 | Spoofing | An installer can accept an untrusted release when the identity of the package is inferred only from the channel it was downloaded from. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-031](control-register.md#ctl-031) |
+| <span id="thr-301"></span>THR-301 | Tampering | An unrelated CI result or an altered package could pass as a release that differs from the source the build checks tested. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-031](control-register.md#ctl-031) |
+| <span id="thr-302"></span>THR-302 | Tampering | An altered release file could reach installation although the authentic manifest lists a different digest. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-069](control-register.md#ctl-069) |
+| <span id="thr-303"></span>THR-303 | Tampering | An ambiguous tag or manifest entry can undermine the correspondence between the requested artifact and its checked filename. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-092](control-register.md#ctl-092) |
+| <span id="thr-307"></span>THR-307 | Tampering | An upgrade could modify a live state file while another process is writing it. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-070](control-register.md#ctl-070) |
+| <span id="thr-311"></span>THR-311 | Tampering | A compromised build runner or toolchain, or a malicious change to the reviewed workflow, can publish a package that passes the workflow's own checks. | [ADV-008](threat-model.md#adv-008) | Accepted as [RSK-013](risks.md#rsk-013) |
+| <span id="thr-304"></span>THR-304 | Repudiation | A published release could lack evidence linking the package to the source and build that were checked. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-031](control-register.md#ctl-031) |
+| <span id="thr-314"></span>THR-314 | Repudiation | An operator can authorize a dry run believing it will only print actions while the installer executes a staged tool for an existing configuration. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-109](control-register.md#ctl-109) |
+| <span id="thr-305"></span>THR-305 | Information disclosure | An install could leave the private state readable outside the service identity because of unsafe file or account permissions. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-071](control-register.md#ctl-071) |
+| <span id="thr-306"></span>THR-306 | Denial of service | An unrelated visible process name can cause an otherwise safe upgrade to refuse. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-085](control-register.md#ctl-085) |
+| <span id="thr-310"></span>THR-310 | Denial of service | A slow or oversized distribution response can hold the installer or exhaust space before verification. | [ADV-008](threat-model.md#adv-008) | Controlled by [CTL-092](control-register.md#ctl-092) |
+| <span id="thr-312"></span>THR-312 | Denial of service | An operator could install an executable for an unsupported architecture and lose startup availability. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-072](control-register.md#ctl-072) |
+| <span id="thr-313"></span>THR-313 | Denial of service | An operator using a custom state or socket path could lose service after installation without the required unit permission or a diagnostic. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-018](control-register.md#ctl-018) |
+| <span id="thr-308"></span>THR-308 | Elevation of privilege | A party controlling a custom staging parent can invalidate the identity of a previously checked installer input. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-086](control-register.md#ctl-086) |
+| <span id="thr-309"></span>THR-309 | Elevation of privilege | A less-trusted writer with access to an installation destination can change which object receives a privileged metadata update. | [ADV-009](threat-model.md#adv-009) | Controlled by [CTL-086](control-register.md#ctl-086) |
 
 ## BND-013 The service manager and host environment
 
@@ -342,26 +362,6 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | <span id="thr-273"></span>THR-273 | Denial of service | Repeated firewall helper startup failures after the access check can leave resources charged to the daemon. | [ADV-010](threat-model.md#adv-010) | Accepted as [RSK-012](risks.md#rsk-012) |
 | <span id="thr-271"></span>THR-271 | Elevation of privilege | A manually started daemon inherits the caller's privilege and lacks the installed unit's restrictions. | [ADV-010](threat-model.md#adv-010) | Outside the promise: [GUAR-046](guarantees.md#guar-046) |
 | <span id="thr-272"></span>THR-272 | Elevation of privilege | Code running under the daemon identity could obtain privileges beyond the shipped service's capability and sandbox settings. | [ADV-009](threat-model.md#adv-009) | Controlled by [CTL-068](control-register.md#ctl-068) |
-
-## BND-010 The client and the operator's terminal
-
-- **On the untrusted side:** The daemon's replies, which carry text from log lines an attacker wrote ([ADV-001](threat-model.md#adv-001)); whoever sets the client's environment or can place a socket at the path it connects to ([ADV-002](threat-model.md#adv-002)).
-- **What crosses:** Reply frames of at most 1 MiB with JSON payloads (jail names, matched lines, reasons, addresses); the `SSH_CONNECTION` variable and the socket path.
-- **Worst credible outcome:** The terminal shows the operator something false, or the lockout guard misses the operator's address.
-- **Properties, most important first:** integrity, then availability, then confidentiality.
-
-| Id | Category | What can go wrong | Adversary | Treatment |
-|---|---|---|---|---|
-| <span id="thr-140"></span>THR-140 | Spoofing | A substitute listener at a caller-selected socket path can present a fabricated administrative result. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-082](control-register.md#ctl-082) |
-| <span id="thr-141"></span>THR-141 | Tampering | A configured string or daemon error can alter the operator's terminal display or invalidate a machine-readable error. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-089](control-register.md#ctl-089) |
-| <span id="thr-142"></span>THR-142 | Tampering | A remote client who gets text into a log could change the apparent meaning of a displayed matched line by supplying control characters. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-053](control-register.md#ctl-053) |
-| <span id="thr-147"></span>THR-147 | Tampering | An operator can unintentionally ban a local interface address omitted from an incomplete host-address list. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-104](control-register.md#ctl-104) |
-| <span id="thr-148"></span>THR-148 | Tampering | An operator asks the client to ban a network containing a recognized loopback, host or SSH address. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-054](control-register.md#ctl-054) |
-| None | Repudiation | No threat. The client provides a view of the response. The daemon owns mutation attribution under [BND-002](threat-model.md#bnd-002). |  |  |
-| <span id="thr-144"></span>THR-144 | Information disclosure | A substitute listener can receive private administrative arguments before the client verifies who received them. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-082](control-register.md#ctl-082) |
-| <span id="thr-145"></span>THR-145 | Denial of service | A slow peer can keep one CLI invocation pending beyond the advertised command timeout. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-108](control-register.md#ctl-108) |
-| <span id="thr-149"></span>THR-149 | Denial of service | A substitute peer supplies an oversized response length to consume client memory. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-055](control-register.md#ctl-055) |
-| <span id="thr-146"></span>THR-146 | Elevation of privilege | An authorized operator bypasses the client lockout guard by forcing the operation or using the privileged protocol directly. | [ADV-010](threat-model.md#adv-010) | Outside the promise: [GUAR-037](guarantees.md#guar-037) |
 
 ## BND-014 The support bundle
 
