@@ -7,28 +7,27 @@ Each row names the [adversary](threat-model.md#adversaries) who can mount the th
 - **Controlled by** a [control](control-register.md). The control's entry says what fail2zig does, what you see when it acts, how it was proven and what it leaves open.
 - **Accepted as** a [risk](risks.md). The entry says what can happen and what you can do.
 - **Outside the promise.** The linked [guarantee or non-guarantee](guarantees.md) states a limit.
-- **Qualification pending.** This case awaits evidence from the candidate.
 
 A row that reads "No threat" records why a STRIDE category does not apply at that boundary.
 
-| Boundary | Crossing | Threats | Controlled | Accepted | Outside the promise | Pending |
-|---|---|---|---|---|---|---|
-| BND-001 | Log records written by remote clients | 18 | 14 | 2 | 2 | 0 |
-| BND-002 | The admin socket | 19 | 16 | 3 | 0 | 0 |
-| BND-006 | Kernel firewall state shared with other tools | 26 | 16 | 7 | 2 | 1 |
-| BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 | 0 |
-| BND-004 | The configuration and the files it names | 17 | 15 | 2 | 0 | 0 |
-| BND-005 | The state file read back from disk | 32 | 22 | 7 | 3 | 0 |
-| BND-007 | The journal | 5 | 5 | 0 | 0 | 0 |
-| BND-008 | Watched log paths | 9 | 7 | 2 | 0 | 0 |
-| BND-003 | The HTTP monitoring listener | 7 | 6 | 0 | 1 | 0 |
-| BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 | 0 |
-| BND-009 | DNS answers | 7 | 4 | 2 | 1 | 0 |
-| BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 | 0 |
-| BND-010 | The client and the operator's terminal | 9 | 8 | 0 | 1 | 0 |
-| BND-014 | The support bundle | 10 | 9 | 1 | 0 | 0 |
-| BND-015 | Blocklist files | 7 | 6 | 1 | 0 | 0 |
-| Total |  | 209 | 164 | 33 | 11 | 1 |
+| Boundary | Crossing | Threats | Controlled | Accepted | Outside the promise |
+|---|---|---|---|---|---|
+| BND-001 | Log records written by remote clients | 18 | 14 | 2 | 2 |
+| BND-002 | The admin socket | 19 | 16 | 3 | 0 |
+| BND-006 | Kernel firewall state shared with other tools | 26 | 17 | 7 | 2 |
+| BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 |
+| BND-004 | The configuration and the files it names | 17 | 15 | 2 | 0 |
+| BND-005 | The state file read back from disk | 32 | 22 | 7 | 3 |
+| BND-007 | The journal | 5 | 5 | 0 | 0 |
+| BND-008 | Watched log paths | 9 | 7 | 2 | 0 |
+| BND-003 | The HTTP monitoring listener | 7 | 6 | 0 | 1 |
+| BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 |
+| BND-009 | DNS answers | 7 | 4 | 2 | 1 |
+| BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 |
+| BND-010 | The client and the operator's terminal | 9 | 8 | 0 | 1 |
+| BND-014 | The support bundle | 10 | 9 | 1 | 0 |
+| BND-015 | Blocklist files | 7 | 6 | 1 | 0 |
+| Total |  | 209 | 165 | 33 | 11 |
 
 ## BND-001 Log records written by remote clients
 
@@ -116,7 +115,7 @@ A row that reads "No threat" records why a STRIDE category does not apply at tha
 | <span id="thr-362"></span>THR-362 | Tampering | A ban acknowledged by the kernel or read back could sit in a table, chain, hook or address family the banned peer's packets never pass, so the address keeps connecting while status reports it banned. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-120](control-register.md#ctl-120) |
 | <span id="thr-376"></span>THR-376 | Tampering | Another tool deletes or empties a standing set, removes the jump or reorders the standing chain while status reports the set loaded. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-102](control-register.md#ctl-102), [CTL-002](control-register.md#ctl-002), [CTL-003](control-register.md#ctl-003) |
 | <span id="thr-377"></span>THR-377 | Tampering | Another tool removes one member of a standing set that otherwise stays intact, and the entry is reported as blocking. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-022](risks.md#rsk-022) |
-| <span id="thr-378"></span>THR-378 | Tampering | Restoring saved standing firewall state can leave protection out of date. Let fail2zig rebuild its standing sets from its SQLite state. | [ADV-005](threat-model.md#adv-005) | Qualification pending |
+| <span id="thr-378"></span>THR-378 | Tampering | Restoring saved standing firewall state can leave protection out of date. Let fail2zig rebuild its standing sets from its SQLite state. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-131](control-register.md#ctl-131) |
 | <span id="thr-379"></span>THR-379 | Tampering | Another tool adds an address to an ignore set, which bypasses every standing ban, or to a standing set, which blocks an address nobody banned. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-063](control-register.md#ctl-063) |
 | None | Repudiation | No threat. The product records what the kernel acknowledged or what a readback showed. It does not promise to identify which external administrator made a change. |  |  |
 | None | Information disclosure | No threat. That party already administers this network namespace and can inspect its firewall state. Private API readers are assessed under [BND-002](threat-model.md#bnd-002) and [BND-003](threat-model.md#bnd-003). |  |  |
