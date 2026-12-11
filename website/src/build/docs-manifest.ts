@@ -59,7 +59,37 @@ const security = [
   ['SECURITY.md', 'policy', 'Security policy'],
 ] as const;
 
-const docsPages: DocDefinition[] = groups.flatMap(([group, entries]) =>
+// Why: These files open with a heading on GitHub or are generated, so their one-line description is kept here.
+const descriptions: Readonly<Record<string, string>> = {
+  'docs/README.md':
+    'Where to start: installing, migrating from fail2ban, daily operation, the reference pages and how fail2zig works.',
+  'docs/operations/installation.md':
+    'Install with the installer or by hand, use a custom state directory, upgrade existing state, rotate the log and uninstall.',
+  'docs/operations/command-migration.md':
+    'The fail2ban-client commands used in scripts and runbooks, each with its fail2zig command, exit class and JSON output.',
+  'docs/operations/migration-continuity.md':
+    'What carries over when you upgrade fail2zig or move from fail2ban, what does not, and where each log is read from afterwards.',
+  'docs/operations/support-bundle.md':
+    'What fail2zig support-bundle collects, what it redacts and what to check before attaching it to a GitHub issue.',
+  'docs/architecture.md':
+    'How the daemon works: sources and detection, stored state, firewall enforcement, administration, privileges and resource limits.',
+  'docs/security/threat-model.md':
+    'What fail2zig protects, who might attack it, where untrusted input reaches it and how many threats sit at each point.',
+  'docs/security/guarantees.md':
+    'What fail2zig promises, what it does not promise and what the deployment must provide.',
+  'docs/security/threats.md':
+    'Every threat in the threat model, grouped by trust boundary, with the control that answers it or the risk that accepts it.',
+  'docs/security/control-register.md':
+    'Every control: what fail2zig does, the proof script that shows it and the number of cases that passed.',
+  'docs/security/risks.md':
+    'The risks left open on purpose: why each is accepted, what you can do and what would reopen it. Also the declined controls.',
+  'SECURITY.md':
+    'How to report a vulnerability privately, what to include, what the maintainers commit to and what is in scope.',
+  'CHANGELOG.md':
+    'What changed in each fail2zig release, newest first, and what each change means for someone running the daemon.',
+};
+
+const docsPagesBare: DocDefinition[] = groups.flatMap(([group, entries]) =>
   entries.map(([path, label]) => ({
     source: `docs/${path}.md`,
     url: path === 'README' ? '/docs/' : `/docs/${path}/`,
@@ -69,7 +99,7 @@ const docsPages: DocDefinition[] = groups.flatMap(([group, entries]) =>
   })),
 );
 
-const securityPages: DocDefinition[] = security.map(([source, path, label]) => ({
+const securityPagesBare: DocDefinition[] = security.map(([source, path, label]) => ({
   source,
   url: `/security/${path}/`,
   label,
@@ -77,7 +107,7 @@ const securityPages: DocDefinition[] = security.map(([source, path, label]) => (
   section: 'security' as const,
 }));
 
-const standalonePages: DocDefinition[] = [
+const standalonePagesBare: DocDefinition[] = [
   {
     source: 'CHANGELOG.md',
     url: '/changelog/',
@@ -96,7 +126,17 @@ const standalonePages: DocDefinition[] = [
   { source: 'website/src/pages/legal/terms.md', url: '/terms/', label: 'Terms', group: 'Project', section: 'page' },
 ];
 
-export const docDefinitions: DocDefinition[] = [...docsPages, ...securityPages, ...standalonePages];
+function described(pages: DocDefinition[]): DocDefinition[] {
+  return pages.map((page) => {
+    const description = descriptions[page.source];
+    return description === undefined ? page : { ...page, description };
+  });
+}
+
+const docsPages = described(docsPagesBare);
+const securityPages = described(securityPagesBare);
+
+export const docDefinitions: DocDefinition[] = [...docsPages, ...securityPages, ...described(standalonePagesBare)];
 
 export const securityOverviewUrl = '/security/';
 

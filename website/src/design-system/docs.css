@@ -45,8 +45,13 @@
     border-color var(--duration-quick) ease;
 }
 
-.docs-contents a {
+.docs-contents a[aria-current="location"] {
   border-left-color: var(--accent);
+  color: var(--fg);
+}
+
+.docs-contents a[data-holds-current] {
+  color: var(--fg);
 }
 
 .docs-contents a.docs-contents-sub {

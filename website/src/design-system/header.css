@@ -26,6 +26,13 @@
   padding-inline: var(--gutter);
 }
 
+/* Why: The version shares the wordmark's baseline; centring its box left its text above the line the logo sits on. */
+.brand-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-6);
+}
+
 .brand {
   display: inline-flex;
   align-items: center;

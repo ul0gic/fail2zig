@@ -7,7 +7,7 @@ import { Marked, Renderer, type Tokens } from 'marked';
 import type { DocHeading, DocPage } from '../pages/docs/model.ts';
 import { colourCode } from './docs-code.ts';
 import { renderDiagram } from './docs-diagrams.ts';
-import { renderEntries } from './docs-entries.ts';
+import { groupCards, isCardHeading, renderCard, renderEntries } from './docs-entries.ts';
 import { createLinkResolver, escapeHtml } from './docs-links.ts';
 import { docDefinitions } from './docs-manifest.ts';
 import { markdownUrl, publicMarkdown } from './docs-markdown.ts';
@@ -48,11 +48,6 @@ function frontmatter(markdown: string): { body: string; fields: Map<string, stri
   return { body: match === null ? markdown : markdown.slice(match[0].length), fields };
 }
 
-function summary(text: string): string {
-  const flat = text.replace(/\s+/g, ' ');
-  return flat.length <= 160 ? flat : `${flat.slice(0, 160).replace(/\s+\S*$/, '')}…`;
-}
-
 const anchorSpan = /^<span id="([\w-]+)">$/;
 
 export function buildDocumentation(): DocPage[] {
@@ -65,8 +60,14 @@ export function buildDocumentation(): DocPage[] {
     const ids = new Set<string>();
     const counts = new Map<string, number>();
     let title = fields.get('title') ?? '';
-    let description = fields.get('description') ?? '';
+    const written = fields.get('description');
+    // Why: A description cut from the first paragraph ends mid-sentence in search results and in llms.txt, so one is required.
+    if ((written === undefined) === (definition.description === undefined)) {
+      throw new Error(`${definition.source}: give one description, in its front matter or in the docs manifest`);
+    }
+    const description = written ?? definition.description ?? '';
     let openSpans = 0;
+    let control: { id: string; label: string } | undefined;
     const unique = (text: string) => {
       const base = slug(text);
       const count = counts.get(base) ?? 0;
@@ -113,6 +114,12 @@ export function buildDocumentation(): DocPage[] {
       }
       const id = unique(label);
       headings.push({ id, label, depth });
+      // Why: A register entry's heading becomes the id line of the card its field table is drawn as, so it is not also a heading.
+      if (depth === 3 && isCardHeading(label)) {
+        control = { id, label };
+        return '';
+      }
+      control = undefined;
       const content = inline.includes('<a ') ? inline : `<a class="docs-heading-link" href="#${id}">${inline}</a>`;
       const marker = kind === undefined ? '' : ` data-kind="${kind}"`;
       return `<h${depth} id="${id}"${marker}>${content}</h${depth}>\n`;
@@ -121,9 +128,6 @@ export function buildDocumentation(): DocPage[] {
       const inline = this.parser.parseInline(tokens);
       if (/^(?:\s*<span id="[\w-]+"><\/span>)+\s*$/.test(text)) {
         return inline;
-      }
-      if (description === '') {
-        description = summary(textOf(inline));
       }
       return `<p>${inline}</p>\n`;
     };
@@ -143,19 +147,27 @@ export function buildDocumentation(): DocPage[] {
       return `<div class="command-block docs-code"><div class="command-head"><span>${escapeHtml(language)}</span><button type="button" class="docs-copy" data-copy-code hidden>Copy</button></div><pre tabindex="0" aria-label="${escapeHtml(language)} example"><code>${colourCode(text, language)}</code></pre></div>\n`;
     };
     renderer.table = function (table: Tokens.Table) {
-      const entries = renderEntries(
-        table.header.map((cell) => cell.text),
-        table.rows.map((row) => ({
-          html: row.map((cell) => this.parser.parseInline(cell.tokens)),
-          text: row.map((cell) => cell.text),
-        })),
-      );
+      const rows = table.rows.map((row) => ({
+        html: row.map((cell) => this.parser.parseInline(cell.tokens)),
+        text: row.map((cell) => cell.text),
+      }));
+      const card = control === undefined ? undefined : renderCard(control.id, control.label, rows);
+      if (control !== undefined && card === undefined) {
+        throw new Error(`${definition.source}: ${control.label} has no field table to draw as a card`);
+      }
+      control = undefined;
+      const entries =
+        card ??
+        renderEntries(
+          table.header.map((cell) => cell.text),
+          rows,
+        );
       if (entries !== undefined) {
         return entries;
       }
       return `<div class="docs-table" tabindex="0" role="region" aria-label="Table">${Renderer.prototype.table.call(this, table)}</div>\n`;
     };
-    const html = new Marked({ renderer, gfm: true }).parse(body, { async: false });
+    const html = groupCards(new Marked({ renderer, gfm: true }).parse(body, { async: false }));
     if (title === '') {
       throw new Error(`${definition.source} has no title`);
     }
