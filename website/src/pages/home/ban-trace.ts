@@ -17,12 +17,18 @@ const failures = [
 
 // Why: Column widths follow the client: the widest of header and value, plus one space; 59m 58s is two seconds after the ban.
 const table = {
-  columns: 'IP ADDRESS  JAIL ORIGIN    TIME LEFT CONFIRMATION',
-  rule: '-'.repeat(50),
-  row: `${address} sshd detection 59m 58s   `,
+  columns: 'IP ADDRESS  JAIL ORIGIN    STRIKE TIME LEFT CONFIRMATION',
+  rule: '-'.repeat(57),
+  row: `${address} sshd detection 1      59m 58s   `,
 } as const;
 
-const stacked = [`IP ADDRESS: ${address}`, 'JAIL:       sshd', 'ORIGIN:     detection', 'TIME LEFT:  59m 58s'] as const;
+const stacked = [
+  `IP ADDRESS: ${address}`,
+  'JAIL:       sshd',
+  'ORIGIN:     detection',
+  'STRIKE:     1',
+  'TIME LEFT:  59m 58s',
+] as const;
 
 export function banTrace() {
   const confirmed = html`<span class="trace-confirmed">confirmed</span>`;

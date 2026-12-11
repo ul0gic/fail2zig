@@ -8,7 +8,7 @@ import { renderToString } from '@lightstart/light/markup/core';
 import type { Plugin } from 'vite';
 import type { DocPage } from '../pages/docs/model.ts';
 import { docsPage } from '../pages/docs/page.ts';
-import { overviewArticle, overviewHeadings } from '../pages/security/overview.ts';
+import { overviewArticle } from '../pages/security/overview.ts';
 import { type ArticleSection, articlePage } from '../pages/article/page.ts';
 import { buildDocumentation, docsRoot } from './docs-content.ts';
 import { escapeHtml } from './docs-links.ts';
@@ -66,7 +66,7 @@ const overview: Rendered = {
           title: 'Security',
           titleId: 'security',
           article: overviewArticle(modelCounts()),
-          headings: overviewHeadings,
+          headings: [],
         },
         securityOverviewUrl,
         security,

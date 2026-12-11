@@ -4,21 +4,35 @@
 import { html } from '@lightstart/light/html/core';
 import type { ModelCounts } from '../../build/security-model.ts';
 import { site } from '../../site.ts';
-import type { DocHeading } from '../docs/model.ts';
 
-export const overviewHeadings: DocHeading[] = [
-  { id: 'what-the-model-covers', label: 'What the model covers', depth: 2 },
-  { id: 'how-it-was-assessed', label: 'How it was assessed', depth: 2 },
-  { id: 'report-a-vulnerability', label: 'Report a vulnerability', depth: 2 },
-];
+const sections = [
+  { id: 'what-the-model-covers', label: 'What the model covers' },
+  { id: 'how-it-was-assessed', label: 'How it was assessed' },
+  { id: 'report-a-vulnerability', label: 'Report a vulnerability' },
+] as const;
 
 function heading(index: number) {
-  const entry = overviewHeadings[index];
+  const entry = sections[index];
   if (entry === undefined) {
     throw new Error(`The Security overview has no heading ${index}`);
   }
   return html`<h2 id=${entry.id}><a class="docs-heading-link" href=${`#${entry.id}`}>${entry.label}</a></h2>`;
 }
+
+const assessed = [
+  {
+    label: 'Built from the source',
+    text: 'The maintainers built the model from the code and checked every trust boundary against STRIDE. Each threat is controlled, accepted as a risk, or outside what fail2zig promises.',
+  },
+  {
+    label: 'Proven by script',
+    text: 'Each control has a Ruby proof that runs against an installed fail2zig: first the accepted case, then the attacks the control must refuse. The control lists its script and how many cases passed.',
+  },
+  {
+    label: 'Run it yourself',
+    text: 'The proof scripts are public in the repository. Run the proof for one control, or all of them, on a host of your own.',
+  },
+] as const;
 
 export function overviewArticle(counts: ModelCounts) {
   const pages = [
@@ -27,7 +41,7 @@ export function overviewArticle(counts: ModelCounts) {
       count: counts.boundaries,
       unit: 'trust boundaries',
       label: 'Threat model',
-      text: 'Scope, assets, adversaries and the boundaries where untrusted input reaches fail2zig.',
+      text: 'Scope, assets, adversaries and where untrusted input reaches fail2zig.',
     },
     {
       href: '/security/guarantees/',
@@ -58,6 +72,7 @@ export function overviewArticle(counts: ModelCounts) {
       text: 'What is left open on purpose, and what would reopen each decision.',
     },
   ];
+
   return html`
     <p class="security-lede">
       fail2zig changes your firewall based on text an attacker can write. These pages set out what it promises, where
@@ -78,35 +93,31 @@ export function overviewArticle(counts: ModelCounts) {
         `,
       )}
     </ul>
-    ${heading(1)}
-    <p>
-      The maintainers built the model from the source and walked STRIDE over every trust boundary. Each threat is
-      controlled, accepted as a risk, or outside a stated limit of what fail2zig promises.
-    </p>
-    <p>
-      Each control names its proof: a script that runs against an installed fail2zig on a disposable Debian 13 host,
-      first the accepted case, then the attacks the control must refuse. A proof shows the cases it runs, on the day it
-      ran.
-    </p>
-    <p>
-      This is the maintainers' own assessment, not a third-party audit, and it claims no certification. Where the model
-      and the code disagree, the code is right and the model has a bug; please report it.
-    </p>
-    ${heading(2)}
-    <p>
-      Report a vulnerability through GitHub's private security advisory form, which only the maintainers can read. Do
-      not open a public issue for a vulnerability.
-    </p>
-    <ul>
-      <li>Acknowledgement within 48 hours of a valid report.</li>
-      <li>An initial assessment, best-effort within 14 days: severity, affected versions and whether a fix path is clear.</li>
-      <li>A fix before public disclosure for high-severity issues, or a coordinated 90-day timeline agreed with you.</li>
-      <li>Credit in the advisory and the release notes, unless you ask otherwise.</li>
-      <li>No legal action against anyone reporting in good faith within the policy's scope.</li>
-    </ul>
-    <div class="cta-actions">
-      <a class="btn btn-primary" href=${`${site.repository}/security/advisories/new`}>Report privately <span aria-hidden="true">↗</span></a>
-      <a class="btn" href="/security/policy/">Read the security policy</a>
-    </div>
+    <section class="security-split">
+      ${heading(1)}
+      <dl class="security-points">
+        ${assessed.map((point) => html`<div><dt>${point.label}</dt><dd>${point.text}</dd></div>`)}
+      </dl>
+    </section>
+    <section class="security-split">
+      ${heading(2)}
+      <div>
+        <p>
+          Report a vulnerability through GitHub's private security advisory form, which only the maintainers can read.
+          Do not open a public issue for a vulnerability.
+        </p>
+        <ul>
+          <li>Acknowledgement within 48 hours of a valid report.</li>
+          <li>An initial assessment, best-effort within 14 days: severity, affected versions and whether a fix path is clear.</li>
+          <li>A fix before public disclosure for high-severity issues, or a coordinated 90-day timeline agreed with you.</li>
+          <li>Credit in the advisory and the release notes, unless you ask otherwise.</li>
+          <li>No legal action against anyone reporting in good faith within the policy's scope.</li>
+        </ul>
+        <div class="cta-actions">
+          <a class="btn btn-primary" href=${`${site.repository}/security/advisories/new`}>Report privately <span aria-hidden="true">↗</span></a>
+          <a class="btn" href="/security/policy/">Read the security policy</a>
+        </div>
+      </div>
+    </section>
   `;
 }

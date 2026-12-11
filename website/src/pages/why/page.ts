@@ -5,7 +5,7 @@ import { html } from '@lightstart/light/html/core';
 import { getStarted } from '../../components/get-started.ts';
 import { pageShell } from '../../components/page-shell.ts';
 
-const kept = ['jails', 'maxretry', 'findtime', 'bantime', 'ignoreip', 'recidive'] as const;
+const kept = ['jails', 'maxretry', 'findtime', 'ignoreip'] as const;
 
 const rebuilt = [
   'written in Zig as one static binary',
@@ -17,7 +17,7 @@ const rebuilt = [
 const claims = [
   {
     title: 'One file',
-    text: 'A static executable with no interpreter and no shared libraries, checked against SHA256SUMS by the installer. Journal input runs journalctl; ipset and iptables run their host tools.',
+    text: 'A static executable with no interpreter and no shared libraries, checked against SHA256SUMS by the installer. It does call journalctl to read the journal, and the ipset and iptables tools if you use those backends.',
   },
   {
     title: 'No root',
@@ -63,19 +63,19 @@ const session = [
 const decisions = [
   {
     title: 'A ban is a claim about the kernel.',
-    text: 'fail2zig writes each ban to SQLite, applies it, and counts it as installed only when the kernel confirms it. A result it cannot confirm stays marked uncertain and is never reported as installed.',
+    text: 'fail2zig saves each ban, applies it, and calls it installed only when the kernel confirms it. One it cannot confirm is listed as pending, never as installed.',
   },
   {
     title: 'A crash or power loss is not a reset.',
-    text: 'Log positions, failure counts and ban intent commit together and are synced to disk before a line counts as read. After a crash or power loss, it resumes from its last commit and restores unexpired bans.',
+    text: 'A log line counts as read only once its position, its failure count and any ban it caused are on disk together. After a crash or power loss it resumes from there and puts its bans back.',
   },
   {
     title: 'Attackers write the input.',
-    text: 'Rules produce typed addresses, never commands, and log text is never run as code. A journal entry counts only when it comes from this machine, from root and from an exact list of root-owned executables.',
+    text: 'A rule can only yield an address, never a command, and log text is never run as code. A journal entry counts only when it comes from this machine, from root and from an exact list of root-owned executables.',
   },
   {
     title: 'Every limit is fixed in advance.',
-    text: 'Parsers have input and memory limits, live bans stop at 65,536, and the memory plan is checked before the daemon starts. At a limit, fail2zig reports which one and never evicts a ban to make room.',
+    text: 'Parsers have input and memory limits, temporary bans stop at 16,384 and permanent bans at a ceiling you set, and its memory limit is set before it starts. At a limit, fail2zig reports which one and never evicts a ban to make room.',
   },
 ] as const;
 
@@ -91,6 +91,7 @@ const fit = {
     'Floods that fill the link',
     'Inspecting request bodies',
     'Running scripts on a ban',
+    'Setting ban lengths per jail',
   ],
 } as const;
 
@@ -163,7 +164,7 @@ export function whyPage() {
             <figure class="trace">
               <div class="command-block">
                 <div class="command-head">
-                  <span>fail2zig 0.4.12 · Debian 13</span>
+                  <span>fail2zig · Debian 13</span>
                   <span>Recorded</span>
                 </div>
                 <pre class="session"><code>${session.map(
@@ -171,7 +172,7 @@ export function whyPage() {
                     html`<span class="session-note"># ${note}</span><span class="session-command"><span class="command-prompt" aria-hidden="true">$ </span>${command}</span>${output.map((line) => html`<span class="session-output">${line}</span>`)}`,
                 )}</code></pre>
               </div>
-              <figcaption>Output from an installed v0.4.12 daemon. The socket list is what it held when recorded.</figcaption>
+              <figcaption>Output from an installed daemon. The socket list is what it held when recorded.</figcaption>
             </figure>
           </div>
           <p class="section-links">

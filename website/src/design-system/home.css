@@ -1,4 +1,4 @@
-/* Does:  Styles the home page: the hero and its ban example, coverage, the stages, security facts and questions. */
+/* Does:  Styles the home page: the hero and its ban example, coverage, the stages, the strike ladder, the reasons, facts and questions. */
 /* Holds: Sections share the page width, the section rhythm and the section-head grid; hover styles apply only where the pointer can hover. */
 
 .hero {
@@ -117,8 +117,8 @@
   display: none;
 }
 
-/* Why: fail2zig list prints the stacked form when the terminal is narrower than its 50-column table. */
-@container (width < 50ch) {
+/* Why: fail2zig list prints the stacked form when the terminal is narrower than its 57-column table. */
+@container (width < 57ch) {
   .trace-table {
     display: none;
   }
@@ -128,7 +128,8 @@
   }
 }
 
-.trace figcaption {
+.trace figcaption,
+.after-ban-figure figcaption {
   max-width: 60ch;
   margin-top: var(--space-4);
   color: var(--fg-dim);
@@ -198,6 +199,89 @@
   flex: 1;
   color: var(--fg-body);
   line-height: 1.6;
+}
+
+.after-ban {
+  display: grid;
+  gap: var(--space-16);
+}
+
+.after-ban-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  align-items: start;
+  gap: var(--space-16);
+}
+
+.after-ban-text {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+  color: var(--fg-body);
+  line-height: 1.6;
+}
+
+.after-ban-figure {
+  min-width: 0;
+}
+
+.ladder {
+  width: 100%;
+  margin-bottom: var(--space-4);
+  border-top: 1px solid var(--accent);
+}
+
+.ladder li {
+  display: grid;
+  grid-template-columns: var(--space-8) 10ch minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-4);
+  padding-block: var(--space-4);
+  border-bottom: 1px solid var(--line-hairline);
+}
+
+.ladder-term {
+  color: var(--fg);
+  font-size: var(--text-lg);
+  font-weight: var(--heading-weight);
+}
+
+.reasons {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-10) var(--space-10);
+}
+
+.reason {
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  gap: var(--space-3);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--accent);
+}
+
+.reason-index {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.12em;
+}
+
+.reason h3 {
+  font-size: var(--text-xl);
+  font-weight: var(--heading-weight);
+  letter-spacing: -0.01em;
+}
+
+.reason p {
+  color: var(--fg-body);
+  line-height: 1.6;
+}
+
+.reason .text-link {
+  justify-self: start;
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
 }
 
 .facts {
@@ -279,8 +363,14 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .stages {
+  .stages,
+  .reasons {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .after-ban-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-8);
   }
 }
 
@@ -306,6 +396,7 @@
   }
 
   .stages,
+  .reasons,
   .facts {
     grid-template-columns: minmax(0, 1fr);
   }

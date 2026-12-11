@@ -25,19 +25,19 @@ export const questionEntries = [
   {
     question: 'What happens during a large attack?',
     answer:
-      'It holds up to 65,536 live bans across all jails and never evicts one to make room. A jail that reaches the limit reports waiting (RetryCapacity) and resumes when room frees. Memory is planned at startup against native_memory_ceiling_mb, 512 MiB by default, and fail2zig refuses to start if the plan does not fit.',
+      'It holds up to 16,384 temporary bans and more than a million permanent ones, and never drops a ban to make room. When it is full it says so, keeps its place in the logs and carries on when room frees. Its memory limit is set at startup, and it does not grow past it.',
     link: { href: '/docs/architecture/memory-model/', label: 'Memory model' },
   },
   {
     question: 'Which systems does it run on?',
     answer:
-      'Releases are static executables for x86_64 and AArch64 Linux. Live qualification runs on Debian 13 x86_64. The AArch64 executable is cross-built and checked to be static, but never run, so it has no live kernel enforcement qualification.',
+      'Releases are static executables for x86_64 and AArch64 Linux. We test on Debian 13 x86_64. The AArch64 build is not run before release.',
     link: { href: '/docs/operations/installation/', label: 'Installation and release targets' },
   },
   {
     question: 'Why Zig and not Rust?',
     answer:
-      'Most of fail2zig’s work crosses C interfaces: netlink to the kernel and SQLite for storage. Zig speaks the C ABI natively, so the firewall code builds netlink messages from the kernel’s own struct layouts and makes the system calls itself, and the Zig build compiles SQLite’s C source and calls it directly. In Rust the same calls go through bindings marked unsafe, a build script for the C code and usually a wrapper crate. The only third-party code in the executable is SQLite.',
+      'Most of its work is talking to the kernel and to SQLite, both C interfaces. Zig calls C directly, so there are no bindings or wrapper libraries in between. SQLite is the only third-party code in the executable.',
     link: undefined,
   },
 ] as const;

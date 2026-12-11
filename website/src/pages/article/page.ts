@@ -47,7 +47,7 @@ export function articlePage(view: ArticleView, path: string, section?: ArticleSe
     <a class="skip" href="#main">Skip to content</a>
     <div id="docs-header" data-path=${path}>${unsafeHTML(header)}</div>
     ${section === undefined ? '' : tabRow(view, section)}
-    <div class="security-layout wrap">
+    <div class=${sections.length === 0 ? 'security-layout security-layout-wide wrap' : 'security-layout wrap'}>
       <main class="docs-main" id="main" tabindex="-1">
         <header class="docs-heading">
           <h1 id=${view.titleId}>${view.title}</h1>
@@ -65,13 +65,13 @@ export function articlePage(view: ArticleView, path: string, section?: ArticleSe
         <article class="docs-prose" aria-labelledby=${view.titleId}>${view.article}</article>
         <p class="docs-status" data-copy-status role="status"></p>
       </main>
-      <aside class="docs-contents">
-        ${
-          sections.length === 0
-            ? ''
-            : html`<nav aria-label="On this page"><p class="docs-topic-label">On this page</p><ul role="list">${sections}</ul></nav>`
-        }
-      </aside>
+      ${
+        sections.length === 0
+          ? ''
+          : html`<aside class="docs-contents">
+              <nav aria-label="On this page"><p class="docs-topic-label">On this page</p><ul role="list">${sections}</ul></nav>
+            </aside>`
+      }
     </div>
     ${siteFooter()}
   `;
