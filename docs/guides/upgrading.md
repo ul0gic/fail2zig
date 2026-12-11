@@ -1,6 +1,6 @@
 ---
 title: 'Upgrading fail2zig'
-description: 'Check the native database before upgrading to 0.5.0 and recover or roll back the first start.'
+description: 'Check the state database before an upgrade, and recover or roll back if the first start fails.'
 sidebar_position: 3
 category: Getting Started
 audience: operator

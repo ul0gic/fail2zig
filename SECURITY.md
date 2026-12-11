@@ -3,66 +3,38 @@
 fail2zig parses attacker-controlled input and manages kernel firewall state.
 If you have found a vulnerability, please report it privately.
 
-## Privileges and trust boundaries
-
-The shipped [systemd unit](deploy/fail2zig.service) runs as the dedicated
-`fail2zig` user and group, not root. It retains `CAP_NET_ADMIN` for firewall
-management, `CAP_NET_RAW` for the iptables ipset extension, and
-`CAP_DAC_READ_SEARCH` for protected log and journal access. These are significant
-privileges: the service account is not an unprivileged sandbox. HTTP monitoring
-runs in the same process and shares those capabilities.
-
-The unit also restricts filesystem access, syscalls and address families.
-The [installer](scripts/install.sh) requires root to install files, create the
-service account and prepare state ownership. It does not start or restart the
-service. Configuration and executable files remain administrator-owned;
-the native state directory and database belong to the daemon account.
-
-Manual invocation runs with the caller's identity and privileges. It does not
-acquire the systemd unit's capabilities or hardening automatically. All-log-only
-configurations can run without firewall capability when their source and state
-permissions allow it.
-
-Local administrative commands use the Unix socket. Peer credentials authorize
-mutations for root or the daemon UID; other users with socket access have
-read-only monitoring access. Attacker-controlled logs are data, not configuration
-or executable actions. See the [runtime architecture](docs/architecture.md) for
-source validation, durable state and enforcement boundaries.
-
 ## Reporting a vulnerability
 
-**Use GitHub's private security advisory form:**
+Use GitHub's private security advisory form:
 
 <https://github.com/ul0gic/fail2zig/security/advisories/new>
 
-This creates a private report visible only to the fail2zig maintainers. Do
-not open a public issue for a security vulnerability. Public issues are
-indexed immediately and give attackers a fix window before we have one.
+The report is visible only to the fail2zig maintainers. Do not open a public
+issue for a vulnerability: public issues are indexed at once, before a fix
+exists.
 
-If GitHub is unavailable, or you need an out-of-band channel, contact the
-maintainer via the address listed on the GitHub profile.
+If GitHub is unavailable, write to the address on the maintainer's GitHub
+profile, <https://github.com/ul0gic>.
 
 ## What to include
 
-- A description of the vulnerability and the component affected (parser,
-  firewall backend, IPC, state persistence, metrics endpoint, config
-  importer).
+- The vulnerability and the component affected (parser, firewall backend, IPC,
+  state persistence, metrics endpoint, config importer).
 - A minimal reproduction: config, input, commands, observed behavior,
   expected behavior.
 - The fail2zig version (`fail2zig --version`) and the kernel version
   (`uname -r`).
-- Any working exploit or proof-of-concept, if you have one. We will not
-  ask you for one you do not already have.
+- A working exploit or proof-of-concept, if you have one. We will not ask you
+  for one you do not already have.
 
 ## What we commit to
 
 - **Acknowledgement within 48 hours** of a valid report.
-- **An initial assessment, best-effort within 14 days**, covering severity,
-  affected versions, whether a fix path is clear.
-- **A fix before public disclosure** for high-severity issues, or a
-  coordinated 90-day disclosure timeline agreed with the reporter.
-- **Credit** in the advisory and the release notes, unless you request
-  otherwise.
+- **An initial assessment within 14 days**: severity, affected versions and
+  whether the fix is clear.
+- **A fix released before the details are published**, on a disclosure date
+  agreed with you, at most 90 days after the report.
+- **Credit** in the advisory and the release notes, unless you ask otherwise.
 - **No legal action** against anyone reporting in good faith and staying
   within the scope below.
 
@@ -72,11 +44,11 @@ We do not run a bug bounty program.
 
 In scope:
 
-- The unified `fail2zig` executable, including the daemon and administrative CLI.
+- The `fail2zig` executable, including the daemon and the administrative CLI.
 - The filter definitions shipped in the repository.
 - Embedded dependencies as used by fail2zig, including the vendored SQLite code.
 - The installer, service unit, release packaging and published release artifacts.
-- The fail2zig.com marketing and documentation site.
+- The fail2zig.com website.
 
 Out of scope:
 
@@ -85,27 +57,40 @@ Out of scope:
 - Vulnerabilities in the services being protected (`sshd`, `nginx`,
   `postfix`, etc.).
 - Social engineering of maintainers or project contributors.
-- Host-wide exhaustion caused independently of fail2zig. Resource exhaustion
-  triggered through fail2zig's own input handling, state growth or administrative
-  interfaces is in scope. Internal budgets are not a promise to bound all host
-  memory or resources.
+- Exhaustion of host resources that fail2zig did not cause. Exhaustion
+  triggered through fail2zig's own input handling, state growth or
+  administrative interfaces is in scope. fail2zig limits its own use; it does
+  not limit what the rest of the host uses.
 
-## Non-vulnerability bugs
+## Privileges
 
-Operational bugs and feature requests without security impact belong in the
+The shipped [systemd unit](deploy/fail2zig.service) runs the daemon as the
+`fail2zig` user, not root, with three capabilities: `CAP_NET_ADMIN` to manage
+the firewall, `CAP_NET_RAW` for the iptables ipset extension and
+`CAP_DAC_READ_SEARCH` to read protected logs and the journal. These are
+significant privileges, and the HTTP monitoring listener runs in the same
+process with them. A daemon started by hand runs with the caller's privileges
+and without the unit's restrictions.
+
+On the local socket, root and the daemon's own user can change state. Other
+users with access to the socket can only read. Log text is handled as data: it
+is never run and never changes the configuration.
+
+The [threat model](docs/security/threat-model.md) lists every trust boundary,
+the threats at each and the control that answers them.
+
+## Bugs that are not vulnerabilities
+
+Operational bugs and feature requests with no security impact belong in the
 public issue tracker:
 
 <https://github.com/ul0gic/fail2zig/issues>
 
-Use the private advisory channel for crashes, regressions or resource exhaustion
-that could affect security, including bypassed detection, unauthorized operations
-or loss of installed protection. If you are unsure whether a report is security
-sensitive, send it privately first.
+Report privately any crash, regression or resource exhaustion that could
+bypass detection, allow an unauthorized operation or remove installed
+protection. If you are unsure whether a report is security sensitive, send it
+privately first.
 
-## Audit and disclosure log
-
-Published advisories, audit reports, and disclosure timelines live at:
+## Published advisories
 
 <https://github.com/ul0gic/fail2zig/security/advisories>
-
-This policy is derived from the [threat model](docs/security/threat-model.md).
