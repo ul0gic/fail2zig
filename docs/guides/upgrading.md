@@ -9,10 +9,12 @@ last_verified: 2026-11-16
 
 ## Which releases can upgrade
 
-0.5.0 converts schema 29 to schema 30. Use 0.4.14 as the intermediate release
-for an older database. Install and start 0.4.14, check that it has restored
-protection, then check and install 0.5.0. Follow 0.4.14's own upgrade procedure
-to reach it from an earlier release.
+0.5.0 and 0.5.1 both use schema 30, so moving between them needs no upgrade
+step. Either converts a 0.4.14 state from schema 29 at its first start. Use
+0.4.14 as the intermediate release for an older database: install and start
+0.4.14, check that it has restored protection, then check and install the new
+release. Follow 0.4.14's own upgrade procedure to reach it from an earlier
+release.
 
 ## Check before you install
 

@@ -13,6 +13,45 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.5.1 — 2026-12-11
+
+**A source check before a migration is staged, and stricter reads of stored ban records**
+
+A maintenance release with two fixes. A migration cutover now compares the
+stopped fail2ban database with its plan before it stages anything, and the
+daemon refuses an inconsistent stored ban record where it used to leave it out
+of a reply. The state format is unchanged from 0.5.0.
+
+### Fixed {fix}
+
+- `migrate` **Cutover checks the stopped fail2ban database against the plan.**
+  On 0.5.0, a ban that fail2ban placed or removed between the snapshot and its
+  shutdown was not in the import, and a resumed cutover staged the earlier
+  copy. Cutover now compares the stopped database with the plan just before
+  staging. When they differ it stages nothing and reports `the stopped source
+  database differs from the plan; plan again`. Take a fresh snapshot, plan
+  again and start a new run.
+  ([#143](https://github.com/ul0gic/fail2zig/issues/143))
+- `state` **An inconsistent ban record is refused when it is read.**
+  `activity offenders` and `activity candidates` left out a stored record whose
+  strike count and end reason contradicted each other, so the reply looked
+  complete. The command now fails and the record is left as it is. A record
+  with an unknown end reason is refused in the same way.
+  ([#144](https://github.com/ul0gic/fail2zig/issues/144))
+
+### Documentation {feat}
+
+- `migrate` **The migration guide says when the destination daemon must run.**
+  An import that carries permanent bans needs fail2zig running, so cutover can
+  check standing capacity before it asks you to stop fail2ban. An import with
+  only timed bans can still be staged with the daemon stopped.
+- `security` **The security policy puts reporting first.** It now commits to an
+  initial assessment within 14 days, and to a fix released before the details
+  are published for every report, on a date agreed with the reporter.
+- `security` **Three control proofs were added and others corrected.** The
+  [control register](docs/security/control-register.md) lists each proof with
+  the number of cases that passed.
+
 ## 0.5.0 — 2026-12-10
 
 **Active and standing bans, a fixed strike ladder, blocklists and ban analytics**

@@ -138,7 +138,7 @@ stages an initialized destination database and activates it through the daemon.
 A permanent import needs a running destination daemon to check standing capacity
 before fail2ban stops and again when resuming that step. A finite-only import
 can stage offline. On 0.5.0, prepare a fresh plan after stopping the source and
-start a new cutover. Starting with 0.5.1-dev, resuming checks the stopped source
+start a new cutover. Starting with 0.5.1, resuming checks the stopped source
 against the plan before staging. `status` reports a run. `rollback` reverses an activated run in two
 phases. Every subcommand takes `--output json|table`, default `json`.
 `--continuity` defaults to `reset-replay`, which needs `--replay-window`.

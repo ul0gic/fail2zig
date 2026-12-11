@@ -142,7 +142,7 @@ fail2zig migrate status  --plan plan.json --state-file <db> --staging-dir <dir> 
 When cutover asks you to stop the source writer, stop fail2ban. **On 0.5.0, take a
 fresh snapshot and plan from the stopped source, then start a new cutover.** A 0.5.0
 resume uses the earlier recovery copy even if a ban changed before shutdown.
-Starting with 0.5.1-dev, resume with the printed `--run-id`. Cutover compares the
+Starting with 0.5.1, resume with the printed `--run-id`. Cutover compares the
 stopped database with the plan just before staging. If it reports a difference,
 take a fresh snapshot, plan again and start a new run.
 
