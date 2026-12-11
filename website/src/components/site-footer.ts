@@ -51,7 +51,7 @@ export function siteFooter() {
         <div class="footer-main">
           <div class="footer-identity">
             <a class="footer-brand" href="/" aria-label="fail2zig home">fail<span class="brand-two-footer">2</span>zig</a>
-            <p class="footer-tagline">A fail2ban replacement for Linux.<br />One static executable. Kernel-enforced bans.</p>
+            <p class="footer-tagline">One executable. No runtime.<br />Every ban on record.</p>
             <a class="footer-release" href=${releaseUrl}>${releaseLabel} · v${version.number} <span class="footer-release-mark" aria-hidden="true">↗</span></a>
           </div>
           <nav class="footer-navigation" aria-label="Footer">

@@ -5,7 +5,7 @@ export const site = {
   origin: 'https://fail2zig.com',
   name: 'fail2zig',
   description:
-    'A fail2ban replacement for Linux. One static executable, durable SQLite state, bounded native processing and verified firewall enforcement.',
+    'fail2zig reads your Linux service logs and bans addresses that keep failing. One static executable, with every ban confirmed in the kernel and kept on record.',
   repository: 'https://github.com/ul0gic/fail2zig',
   language: 'en',
 } as const;

@@ -1,6 +1,6 @@
 ---
 title: 'Frequently asked questions'
-description: 'Short answers to the questions operators ask most: capacity, large address lists, permanent bans, restarts and reboots, firewall backends, permissions and what the daemon does while idle.'
+description: 'Short answers on capacity, large address lists, permanent bans, restarts and reboots, firewall backends, permissions and what the daemon does while idle.'
 sidebar_position: 8
 category: Getting Started
 audience: operator
