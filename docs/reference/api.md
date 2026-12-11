@@ -81,8 +81,8 @@ for presence before reading a value.
 | Group              | Fields                                                                                                                                         |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | Identity           | `version`, `runtime` (`"native"`), `generation` (64 hex digits), `mutation_revision`, `schema_version` (`1`).                                   |
-| Protection         | `state` and `protection` (the same value: `active`, `degraded`, `log-only` or `unknown`), `cause` (`"none"` when clear; an unhealthy, unpaused source's error when nothing else explains it), `protection_cause`. |
-| Bans               | `active_bans` (omitted when kernel knowledge is `none`), `total_bans`, `decisions_total`.                                                       |
+| Protection         | `state` and `protection` share a value of `active`, `degraded`, `log-only` or `unknown`. `cause` reports the overall cause, including a storage error or, when nothing else explains it, an unhealthy unpaused source's error. It is `"none"` when clear. `protection_cause` identifies a firewall backend failure. |
+| Bans               | `active_bans` (omitted when kernel knowledge is `none`), `total_bans` (first kernel confirmations of active placements since daemon start), `decisions_total`. |
 | Firewall knowledge | `knowledge` (`fresh`, `stale` or `none`), `confirmed_at_us`, `knowledge_age_ms`, `pending_bans`, `oldest_pending_ms`, `overdue_removals`, `oldest_overdue_ms`, `overdue_bookkeeping`, `dump_interrupted`. |
 | Storage            | `storage` (the phase, `healthy` in normal operation), `sqlite_code`, `next_retry_ms`, `committed_records`.                                      |
 | Sources            | `jails_active`, `unhealthy_sources`, `missing_sources`, `paused_sources`, and the `sources` array.                                             |

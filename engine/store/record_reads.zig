@@ -517,7 +517,7 @@ pub fn Methods(comptime Store: type) type {
                 2 => {
                     const window_us = limits.strike_window_s * us_per_s;
                     const floor = try firstSeqFrom(self, now_us - window_us, std.math.maxInt(i64));
-                    var row = try self.statement("SELECT r.seq,r.scope,r.strike,r.flags,r.placed_us,r.end_s,r.end_reason,c.kind,c.name FROM record r INDEXED BY record_repeat " ++
+                    var row = try self.statement("SELECT r.seq,r.scope,r.strike,r.flags,r.placed_us,r.end_s,r.end_reason,c.kind,c.name,r.origin FROM record r INDEXED BY record_repeat " ++
                         "LEFT JOIN placer c ON c.id=r.placer WHERE r.strike>=2 AND r.seq<?1 AND r.seq>=?2 ORDER BY r.seq DESC LIMIT ?3;");
                     defer row.deinit();
                     try row.int(1, next.pos);
@@ -528,8 +528,8 @@ pub fn Methods(comptime Store: type) type {
                         examined += 1;
                         const seq = try row.signed(0);
                         next.pos = seq;
-                        if (try row.signed(6) == @backingInt(placement.EndReason.log_only)) continue;
-                        const strike = try decodeStrike(try row.signed(2), .detection);
+                        if (try decodeEnum(placement.EndReason, try row.signed(6)) == .log_only) return error.InvalidEffect;
+                        const strike = try decodeStrike(try row.signed(2), try decodeEnum(placement.Origin, try row.signed(9)));
                         const flags = try decodeFlags(try row.signed(3), true);
                         const ended_us = try offset(try row.signed(4), try row.signed(5), us_per_s) orelse return error.InvalidEffect;
                         if (flags.forgiven or now_us -| ended_us > window_us or strike == 4) continue;
