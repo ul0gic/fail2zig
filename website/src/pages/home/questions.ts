@@ -13,7 +13,7 @@ export const questionEntries = [
   {
     question: 'Can I try it beside fail2ban first?',
     answer:
-      'Yes. With enforce = false a jail logs what it would ban without touching the firewall. Run it with its own state while fail2ban keeps protecting the host, and compare decisions over a representative period.',
+      'Yes. With enforce = false a jail logs what it would ban without touching the firewall. Run it with its own state while fail2ban keeps protecting the host, and compare what each one bans. Give it long enough to see your usual traffic.',
     link: { href: '/docs/reference/config/#enforce', label: 'The enforce setting' },
   },
   {

@@ -26,10 +26,16 @@ function topics(page: DocPage, entries: DocTopic[]) {
   );
 }
 
-export function contents(page: { headings: DocPage['headings'] }) {
+// Does:  Lists a page's sections, with their subsections indented when the page has no more than subsectionLimit of them.
+export function contents(page: { headings: DocPage['headings'] }, subsectionLimit = 0) {
+  const subsections = page.headings.filter((heading) => heading.depth === 3).length;
+  const deepest = subsections > 0 && subsections <= subsectionLimit ? 3 : 2;
   return page.headings
-    .filter((heading) => heading.depth === 2)
-    .map((heading) => html`<li><a href=${`#${heading.id}`}>${heading.label}</a></li>`);
+    .filter((heading) => heading.depth >= 2 && heading.depth <= deepest)
+    .map(
+      (heading) =>
+        html`<li><a class=${heading.depth === 3 ? 'docs-contents-sub' : ''} href=${`#${heading.id}`}>${heading.label}</a></li>`,
+    );
 }
 
 export function docsPage(page: DocPage, definitions: DocDefinition[], sidebar: DocTopic[]) {

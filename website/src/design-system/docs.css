@@ -49,6 +49,12 @@
   border-left-color: var(--accent);
 }
 
+.docs-contents a.docs-contents-sub {
+  padding-block: var(--space-1);
+  padding-left: var(--space-6);
+  font-size: var(--text-xs);
+}
+
 .docs-topic-group a[aria-current="page"] {
   border-left-color: var(--accent);
   color: var(--fg);

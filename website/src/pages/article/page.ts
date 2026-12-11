@@ -40,7 +40,8 @@ function tabRow(view: ArticleView, section: ArticleSection) {
 }
 
 export function articlePage(view: ArticleView, path: string, section?: ArticleSection) {
-  const sections = contents(view);
+  // Why: A page with a dozen subsections or fewer lists them, and one with a heading per entry would bury its sections.
+  const sections = contents(view, 12);
   // Why: The browser adopts only the header, so its markup carries its own adoption markers.
   const header = renderToString(siteHeader(path));
   return html`

@@ -1,7 +1,7 @@
 // Does:  Writes the Security overview: what the threat model covers with its live counts, how it was assessed and how to report.
 // Holds: Every statement repeats the threat model or the security policy, and every number is counted from the published pages.
 
-import { html } from '@lightstart/light/html/core';
+import { html, nothing } from '@lightstart/light/html/core';
 import type { ModelCounts } from '../../build/security-model.ts';
 import { site } from '../../site.ts';
 
@@ -23,14 +23,17 @@ const assessed = [
   {
     label: 'Built from the source',
     text: 'The maintainers built the model from the code and checked every trust boundary against STRIDE. Each threat is controlled, accepted as a risk, or outside what fail2zig promises.',
+    link: undefined,
   },
   {
     label: 'Proven by script',
-    text: 'Each control has a Ruby proof that runs against an installed fail2zig: first the accepted case, then the attacks the control must refuse. The control lists its script and how many cases passed.',
+    text: 'Most controls have a Ruby proof that runs against an installed fail2zig: first the accepted case, then the attacks the control must refuse. The control register lists each script with the number of cases that passed, and says which controls are shown another way.',
+    link: undefined,
   },
   {
     label: 'Run it yourself',
-    text: 'The proof scripts are public in the repository. Run the proof for one control, or all of them, on a host of your own.',
+    text: 'The proof scripts are in the public repository. Run the proof for one control, or all of them, as root on a disposable machine with fail2zig installed.',
+    link: { href: `${site.repository}/tree/main/tests/proofs`, label: 'Proof scripts and setup' },
   },
 ] as const;
 
@@ -75,9 +78,9 @@ export function overviewArticle(counts: ModelCounts) {
 
   return html`
     <p class="security-lede">
-      fail2zig changes your firewall based on text an attacker can write. These pages set out what it promises, where
-      untrusted input reaches it, what can go wrong there, what stands against each threat and how each control was
-      shown to work.
+      fail2zig changes your firewall based on text an attacker can write. These pages list what it promises, where
+      untrusted input reaches it and the threats at each of those points. Each control lists the evidence that it
+      works.
     </p>
     ${heading(0)}
     <ul class="security-cards" role="list">
@@ -96,7 +99,7 @@ export function overviewArticle(counts: ModelCounts) {
     <section class="security-split">
       ${heading(1)}
       <dl class="security-points">
-        ${assessed.map((point) => html`<div><dt>${point.label}</dt><dd>${point.text}</dd></div>`)}
+        ${assessed.map((point) => html`<div><dt>${point.label}</dt><dd>${point.text}${point.link === undefined ? nothing : html` <a class="text-link" href=${point.link.href}>${point.link.label} <span aria-hidden="true">↗</span></a>`}</dd></div>`)}
       </dl>
     </section>
     <section class="security-split">

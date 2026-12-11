@@ -21,7 +21,7 @@ const stages = [
   },
   {
     name: 'Ban',
-    text: 'Each ban is saved to disk, applied by the firewall, then checked in the kernel. Until the kernel confirms it, fail2zig lists it as pending.',
+    text: 'Each ban is saved to disk, applied by the firewall, then checked in the kernel. If another tool removes it, fail2zig puts it back.',
     link: { href: '/docs/architecture/netlink-interop/', label: 'Firewall enforcement' },
   },
 ] as const;

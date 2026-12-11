@@ -97,6 +97,11 @@
   border-top: 1px solid var(--accent);
 }
 
+/* Why: An odd last decision spans both columns so the grid never ends on a half-empty row. */
+.decision:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 .decision-number {
   color: var(--fg-dim);
   font-family: var(--mono);

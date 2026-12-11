@@ -1,4 +1,4 @@
-/* Does:  Styles the article pages: the Security tab row, the article beside its contents, the overview list and changelog groups. */
+/* Does:  Styles the article pages: the Security tab row, the article beside its contents, the overview, register entries and changelog groups. */
 /* Holds: The tab row and the page share the docs width, so the tabs, the article and the contents start on one edge. */
 
 .security-bar {
@@ -228,5 +228,132 @@
   .security-tabs a,
   .security-card {
     transition: none;
+  }
+}
+
+.docs-prose .entries-count {
+  margin-top: var(--space-2);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.docs-prose .entries {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  padding-left: 0;
+  list-style: none;
+}
+
+/* Why: The left rule carries the entry's status colour, so a reader scanning the page sees the kinds before reading a word. */
+.docs-prose .entry {
+  margin-top: 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--line-hairline);
+  border-left: 2px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-soft);
+}
+
+.docs-prose .entry[data-tone="safe"] {
+  border-left-color: var(--safe-dim);
+}
+
+.docs-prose .entry[data-tone="accent"] {
+  border-left-color: var(--accent-dim);
+}
+
+.entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-4);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+}
+
+.entry-id {
+  color: var(--fg-strong);
+  font-size: var(--text-xs);
+  letter-spacing: 0;
+}
+
+.entry-status {
+  color: var(--fg-dim);
+  text-transform: uppercase;
+}
+
+.entry[data-tone="safe"] .entry-status {
+  color: var(--safe);
+}
+
+.entry[data-tone="accent"] .entry-status {
+  color: var(--accent);
+}
+
+.docs-prose .entry-lead {
+  max-width: 82ch;
+  margin-top: var(--space-2);
+  color: var(--fg);
+  line-height: 1.6;
+}
+
+.entry-notes {
+  display: grid;
+  gap: var(--space-2);
+  max-width: 82ch;
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+
+.entry-note {
+  display: grid;
+  gap: var(--space-0-5);
+}
+
+.entry-notes dt {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.entry-links {
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.entry-links summary {
+  width: fit-content;
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.docs-prose .entry-links p {
+  max-width: 82ch;
+  margin-top: var(--space-2);
+}
+
+@media (hover: hover) {
+  .entry-links summary:hover {
+    color: var(--fg);
+  }
+}
+
+/* Why: Under this width a half-width entry holds too few words per line to read comfortably. */
+@media (max-width: 900px) {
+  .docs-prose .entries {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

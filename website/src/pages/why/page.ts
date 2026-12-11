@@ -1,4 +1,4 @@
-// Does:  Explains why fail2zig exists: the jail model it shares, how it runs, the four decisions behind it and where it fits.
+// Does:  Explains why fail2zig exists: the jail model it shares, how it runs, the five decisions behind it and where it fits.
 // Holds: Every claim matches fail2zig's docs, shipped unit or code; no statement describes another product's internals.
 
 import { html } from '@lightstart/light/html/core';
@@ -71,11 +71,15 @@ const decisions = [
   },
   {
     title: 'Attackers write the input.',
-    text: 'A rule can only yield an address, never a command, and log text is never run as code. A journal entry counts only when it comes from this machine, from root and from an exact list of root-owned executables.',
+    text: 'There is no interpreter in fail2zig, so log text is never run as code. A rule can only yield an address, never a command. A journal entry counts only when it comes from this machine, from root and from an exact list of root-owned executables.',
   },
   {
     title: 'Every limit is fixed in advance.',
     text: 'Parsers have input and memory limits, temporary bans stop at 16,384 and permanent bans at a ceiling you set, and its memory limit is set before it starts. At a limit, fail2zig reports which one and never evicts a ban to make room.',
+  },
+  {
+    title: 'A ban leaves a record.',
+    text: 'fail2zig keeps what it banned, why and how often, for 90 days by default. Look up one address, read the totals or export them. When someone asks what the firewall did last month, you have the answer.',
   },
 ] as const;
 
@@ -85,6 +89,7 @@ const fit = {
     'SSH, web, mail, DNS, FTP and database services',
     'Enforcement through nftables, ipset or iptables',
     'Trying it in log-only mode beside fail2ban first',
+    'Keeping bans through a reboot, with a record of each one',
   ],
   notBuilt: [
     'Traffic forwarded to containers or virtual machines',
@@ -164,8 +169,8 @@ export function whyPage() {
             <figure class="trace">
               <div class="command-block">
                 <div class="command-head">
-                  <span>fail2zig · Debian 13</span>
-                  <span>Recorded</span>
+                  <span>fail2zig</span>
+                  <span>Installed</span>
                 </div>
                 <pre class="session"><code>${session.map(
                   ({ note, command, output }) =>
@@ -185,7 +190,13 @@ export function whyPage() {
         <div class="wrap">
           <div class="section-head">
             <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Design</p>
-            <h2 id="decisions-title">Four decisions behind it.</h2>
+            <div>
+              <h2 id="decisions-title">Five decisions behind it.</h2>
+              <p class="lede">
+                Banning from logs is a twenty-year-old idea that still works. These are the five things we decided a
+                ban daemon written today has to get right.
+              </p>
+            </div>
           </div>
           <ol class="decisions" role="list">
             ${decisions.map(

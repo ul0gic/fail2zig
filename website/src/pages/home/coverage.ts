@@ -21,7 +21,7 @@ const groups = [
   { service: 'DNS', products: 'BIND', filters: ['named-refused'] },
   { service: 'FTP', products: 'vsftpd and ProFTPD', filters: ['vsftpd', 'proftpd'] },
   { service: 'Database', products: 'MySQL and MariaDB', filters: ['mysqld-auth'] },
-  { service: 'Port scans', products: 'PortSentry 2.0.7 history', filters: ['portsentry'] },
+  { service: 'Port scans', products: 'PortSentry', filters: ['portsentry'] },
 ] as const;
 
 const count = groups.reduce((total, group) => total + group.filters.length, 0);

@@ -7,6 +7,7 @@ import { Marked, Renderer, type Tokens } from 'marked';
 import type { DocHeading, DocPage } from '../pages/docs/model.ts';
 import { colourCode } from './docs-code.ts';
 import { renderDiagram } from './docs-diagrams.ts';
+import { renderEntries } from './docs-entries.ts';
 import { createLinkResolver, escapeHtml } from './docs-links.ts';
 import { docDefinitions } from './docs-manifest.ts';
 import { markdownUrl, publicMarkdown } from './docs-markdown.ts';
@@ -142,6 +143,16 @@ export function buildDocumentation(): DocPage[] {
       return `<div class="command-block docs-code"><div class="command-head"><span>${escapeHtml(language)}</span><button type="button" class="docs-copy" data-copy-code hidden>Copy</button></div><pre tabindex="0" aria-label="${escapeHtml(language)} example"><code>${colourCode(text, language)}</code></pre></div>\n`;
     };
     renderer.table = function (table: Tokens.Table) {
+      const entries = renderEntries(
+        table.header.map((cell) => cell.text),
+        table.rows.map((row) => ({
+          html: row.map((cell) => this.parser.parseInline(cell.tokens)),
+          text: row.map((cell) => cell.text),
+        })),
+      );
+      if (entries !== undefined) {
+        return entries;
+      }
       return `<div class="docs-table" tabindex="0" role="region" aria-label="Table">${Renderer.prototype.table.call(this, table)}</div>\n`;
     };
     const html = new Marked({ renderer, gfm: true }).parse(body, { async: false });

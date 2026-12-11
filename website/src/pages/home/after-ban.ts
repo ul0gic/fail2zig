@@ -79,7 +79,7 @@ export function afterBan() {
                   `,
                 )}
               </ol>
-              <p>It holds more than a million permanent bans, and they add almost nothing to its memory use.</p>
+              <p>It holds more than a million permanent bans. In our measurement, 1,048,576 of them added about 3 MiB of memory.</p>
               <a class="text-link" href="/docs/reference/cli-fail2zig-client/#active-bans-standing-bans-and-strikes">
                 The strike ladder <span aria-hidden="true">→</span>
               </a>
@@ -88,7 +88,7 @@ export function afterBan() {
               'one address',
               'sudo fail2zig lookup 203.0.113.7',
               lookup,
-              'lookup lists every ban that covers an address, with its strike, its deadline and whether the kernel has confirmed it.',
+              'lookup lists every ban that covers an address, with its strike, its deadline and whether the kernel has confirmed it. A temporary ban shows as ACTIVE and a permanent one as STANDING.',
             )}
           </div>
           <div class="after-ban-row">
