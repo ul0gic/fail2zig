@@ -73,10 +73,20 @@ Proof.run "CTL-054" do
   end
 
   holds "refused: eleven entries covering the host are named up to eight, with the count of the rest" do
-    covering = (22..32).to_a.reverse.map { |prefix| "#{IPAddr.new("192.0.2.154/#{prefix}").to_s}/#{prefix}" }
+    covering = (22..32).to_a.reverse.map do |prefix|
+      network = IPAddr.new("192.0.2.154/#{prefix}").to_s
+      "#{network}/#{prefix}"
+    end
     result = load_list_file.call(write.call("guard-many", covering), "guard-many")
-    named = covering.first(8).each_with_index.all? { |entry, i| result.output.include?("line #{i + 1}: #{entry} covers") }
-    [result.status.exitstatus == 1 && named && !result.output.include?("line 9:") && result.output.include?("and 3 more entries") && list_row(daemon, "guard-many").nil?,
-     "exit #{result.status.exitstatus}; eight named=#{named}; '3 more'=#{result.output.include?('and 3 more entries')}"]
+    rows = result.output.lines.filter_map do |line|
+      match = line.strip.match(/\A(?:Not loaded:\s*)?line (\d+): (\S+) covers\b/)
+      [match[1].to_i, match[2]] if match
+    end
+    expected_rows = covering.first(8).each_with_index.map { |entry, index| [index + 1, entry.delete_suffix("/32")] }
+    named = rows == expected_rows
+    more = result.output.include?("and 3 more entries")
+    unchanged = list_row(daemon, "guard-many").nil?
+    [result.status.exitstatus == 1 && named && rows.size == 8 && !result.output.include?("line 9:") && more && unchanged,
+     "exit #{result.status.exitstatus}; rows=#{rows.inspect}; exact first eight=#{named}; '3 more'=#{more}; list absent=#{unchanged}"]
   end
 end

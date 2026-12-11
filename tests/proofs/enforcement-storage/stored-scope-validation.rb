@@ -35,10 +35,16 @@ Proof.run "CTL-061" do
 
   serial = 0
   unit = nil
+  drop_peer = lambda do |peer|
+    firewall_kernel(daemon, "nft", "delete", "element", *set, "{ #{peer} }") if firewall_peers(daemon).include?(peer)
+  end
   restore = lambda do |change|
     command "systemctl", "stop", unit if unit
+    # Why: Restoring the database alone leaves a previous case's kernel ban outside the restored ownership ledger.
+    drop_peer.call(closed)
     %w[-wal -shm].each { |suffix| FileUtils.rm_f("#{state}#{suffix}") }
     require_success(command("cp", "-a", unaltered, state), "restore the unaltered state")
+    File.write daemon.fetch(:live), ""
     next unless change
 
     changed = fixture_write(state, "#{change} SELECT changes();").strip
@@ -49,7 +55,12 @@ Proof.run "CTL-061" do
     unit = "#{daemon.fetch(:unit_prefix)}-case-#{serial}.service"
     daemon.fetch(:launch).call(unit)
   end
-  drop_held = -> { firewall_kernel(daemon, "nft", "delete", "element", *set, "{ #{held} }") if firewall_peers(daemon).include?(held) }
+  start_clean = lambda do |context|
+    started = launch.call
+    return started if started.success?
+
+    raise "#{context}: exit #{started.status.exitstatus}: #{started.output.lines.first.to_s.strip}; journal: #{journal(unit).lines.last(8).join.strip}"
+  end
   # Why: A refused row places nothing, so the case watches a fixed window for a placement instead of waiting for one.
   unplaced = lambda do |address|
     deadline = clock.call + 10
@@ -63,8 +74,8 @@ Proof.run "CTL-061" do
 
   holds "accepted: a valid stored placement reconstructs its absent kernel element" do
     restore.call(nil)
-    drop_held.call
-    require_success(launch.call, "start on the unaltered state")
+    drop_peer.call(held)
+    start_clean.call("start on the unaltered state")
     wait_until(15, "kernel protection rebuilt from the stored placement") do
       firewall_peers(daemon) == [held] && firewall_owners_match?(daemon, [held])
     end
@@ -81,7 +92,7 @@ Proof.run "CTL-061" do
   }.each do |name, change|
     holds "refused: a placement with #{name} reconstructs kernel protection" do
       restore.call("UPDATE placement SET #{change} WHERE id=#{held_id};")
-      drop_held.call
+      drop_peer.call(held)
       altered = row.call
       started = launch.call
       refused, code = fixture_refused_exit(unit, started)
@@ -98,20 +109,21 @@ Proof.run "CTL-061" do
     [altered_start.success?, altered_start.success? ? "started" : "exit #{altered_start.status.exitstatus}: #{altered_start.first_line}"]
   end
 
-  # Why: A row refused while running leaves the daemon up with its storage gate in intervention, which status reports with exit 0.
-  intervention = lambda do
+  storage_refusal = lambda do
     result = client.call("status")
     reply = result.success? ? JSON.parse(result.output) : {}
-    [result.success? && reply.values_at("protection", "protection_cause") == %w[degraded InvalidEffect],
-     "status exit #{result.status.exitstatus}, protection #{reply['protection'].inspect}, cause #{reply['protection_cause'].inspect}"]
+    expected = result.success? && reply.values_at("protection", "storage", "cause") == %w[degraded intervention InvalidEffect]
+    [expected, "status exit #{result.status.exitstatus}, protection #{reply['protection'].inspect}, storage #{reply['storage'].inspect}, cause #{reply['cause'].inspect}"]
   end
 
   holds "refused: a record whose strike was altered sets the length of the next ban" do
     altered = record_row.call
     firewall_failures daemon.fetch(:live), [closed]
-    kept = altered_start&.success? && unplaced.call(closed) && record_row.call == altered
-    reported, observed = intervention.call
-    [kept && reported, "#{closed} unplaced for 10 s; record #{altered} unchanged; #{observed}"]
+    observed_unplaced = altered_start&.success? && unplaced.call(closed)
+    record_preserved = record_row.call == altered
+    reported, observed = storage_refusal.call
+    [observed_unplaced && record_preserved && reported,
+     "#{closed} unplaced=#{observed_unplaced}; record preserved=#{record_preserved}; #{observed}"]
   end
 
   holds "refused: a record whose end reason is outside its value list is read for the next ban" do
@@ -119,15 +131,29 @@ Proof.run "CTL-061" do
     altered = record_row.call
     started = launch.call
     firewall_failures daemon.fetch(:live), [closed]
-    kept = started.success? && unplaced.call(closed) && record_row.call == altered
-    reported, observed = intervention.call
-    [kept && reported, "#{closed} unplaced for 10 s; record #{altered} unchanged; #{observed}"]
+    observed_unplaced = started.success? && unplaced.call(closed)
+    record_preserved = record_row.call == altered
+    reported, observed = storage_refusal.call
+    [observed_unplaced && record_preserved && reported,
+     "#{closed} unplaced=#{observed_unplaced}; record preserved=#{record_preserved}; #{observed}"]
+  end
+
+  holds "refused: activity offenders reads a repeat record marked log-only" do
+    restore.call("UPDATE record SET strike=2,end_reason=11,flags=flags|64 WHERE scope=#{fixture_host_scope(closed)};")
+    altered = record_row.call
+    started = launch.call
+    require_success(started, "start before reading malformed repeat record")
+    result = client.call("activity", "offenders")
+    error = result.success? ? {} : JSON.parse(result.output).fetch("error", {})
+    unchanged = record_row.call == altered
+    [result.status.exitstatus == 1 && !error.empty? && unchanged,
+     "exit=#{result.status.exitstatus}; query error=#{!error.empty?}; malformed record preserved=#{unchanged}"]
   end
 
   holds "accepted: the unaltered record sets the next ban to the second strike" do
     restore.call(nil)
     issued = Time.now.to_r
-    require_success(launch.call, "start on the unaltered state")
+    start_clean.call("start on the unaltered state")
     firewall_failures daemon.fetch(:live), [closed]
     item = nil
     wait_until(15, "the second-strike ban") do

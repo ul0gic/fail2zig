@@ -318,10 +318,9 @@ proofs:
     needs: ["root", "ruby", "sqlite3", "iproute2", "nft", "systemd", "util-linux", "fail2zig service account"]
     cases:
       - "accepted: a plan is made from the fail2ban configuration and database"
-      - "accepted: cutover stages the destination while its daemon is stopped"
+      - "accepted: offline permanent-ban preflight records a recovery point and resumable run"
       - "accepted: the resumed cutover activates the imported bans on the running daemon"
       - "accepted: the ordinary imported ban is live in the kernel"
-      - "refused: an imported ban on an ignoreip address reaching the kernel"
       - "refused: an imported permanent ban on an ignoreip address reaching the kernel"
       - "refused: an imported ban on the host's own address reaching the kernel"
       - "accepted: migrate status lists both skips with their reasons"
@@ -346,7 +345,7 @@ proofs:
     area: "operator-surfaces"
     boundaries: ["BND-002"]
     threats: ["THR-100", "THR-108"]
-    needs: ["root", "ruby", "setpriv", "installed and running fail2zig service with a jail named sshd"]
+    needs: ["root", "ruby", "setpriv", "systemd", "iproute2", "nft", "fail2zig service account"]
     cases:
       - "accepted: a monitor peer's status query answers"
       - "refused: a monitor peer's ban"
@@ -355,8 +354,15 @@ proofs:
       - "refused: a monitor peer's permanent ban"
       - "refused: a monitor peer's promotion"
       - "refused: a monitor peer's release"
+      - "refused: a monitor peer's list removal"
       - "refused: a monitor peer's administrative frame is parsed before it is refused"
-      - "refused: a monitor peer's JSON-mode reload printing a non-JSON reply on stdout"
+      - "refused: a monitor peer's a list chunk, the load frame is answered 403 before its body is parsed"
+      - "refused: a monitor peer's a list load begin is answered 403 before its body is parsed"
+      - "refused: a monitor peer's a list load commit is answered 403 before its body is parsed"
+      - "refused: a monitor peer's a list load abort is answered 403 before its body is parsed"
+      - "refused: a monitor peer's a list removal is answered 403 before its body is parsed"
+      - "accepted: the lists, lookup and standing count are unchanged after the monitor's list mutations"
+      - "refused: a monitor's JSON-mode reload emits empty stdout and a 403 JSON error on stderr"
       - "accepted: the daemon logged each refusal and its policy is unchanged"
     also_proven_by: null
 
@@ -609,7 +615,7 @@ proofs:
       - "accepted: <backend>: a stop leaves the ban in the kernel"
       - "refused: <backend>: a restart resetting the ban's deadline or kernel timeout"
       - "accepted: <backend>: the ban leaves the kernel at its original deadline"
-      - "accepted: the upgrade cuts only deadlines over seven days from its recorded instant, once"
+      - "accepted: the upgrade cuts five deadlines once and preserves all fifteen per-owner deadlines across restart"
     also_proven_by: "enforcement-storage/receipt-checkpoint-restart.rb (confirmed deadline across SIGKILL)"
 
   - id: "CTL-033"
@@ -947,7 +953,7 @@ proofs:
       - "accepted: a complete owned installation enforces"
       - "accepted: the owned installation holds the standing chain's ten rules in order, its jump after the active drops and eleven sets"
       - "refused: a restart rebuilds or alters the complete standing structure"
-      - "accepted: a start over the standing objects without their jump completes them"
+      - "refused: a start over the standing objects without their jump leaves the partial installation unchanged"
       - "refused: a start over a damaged standing chain runs or repairs it"
       - "refused: a second state directory claims the complete installation"
       - "refused: the running daemon repairs incomplete structure as its own"
@@ -1089,11 +1095,11 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-054"
-    control: "Check a proposed ban against loopback, collected interface addresses and the available SSH peer before sending it."
+    control: "Check a proposed ban or list load for protected addresses before sending the mutation."
     script: "operator-surfaces/preconnect-ban-protection.rb"
     area: "operator-surfaces"
-    boundaries: ["BND-010"]
-    threats: ["THR-148"]
+    boundaries: ["BND-010", "BND-015"]
+    threats: ["THR-148", "THR-363"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
     cases:
       - "accepted: the client sends an unprotected ban"
@@ -1110,6 +1116,11 @@ proofs:
       - "refused: a promotion of SSH peer reaches the daemon"
       - "refused: a permanent ban of network covering the SSH peer reaches the daemon"
       - "refused: a promotion of network covering the SSH peer reaches the daemon"
+      - "accepted: a list that covers no address of the host and not the SSH peer is loaded"
+      - "refused: a list load with an entry covering loopback is not begun, and --force loads it"
+      - "refused: a list load with an entry covering an interface address is not begun, and --force loads it"
+      - "refused: a list load with an entry covering the SSH peer is not begun, and --force loads it"
+      - "refused: eleven entries covering the host are named up to eight, with the count of the rest"
     also_proven_by: null
 
   - id: "CTL-056"
@@ -1200,7 +1211,7 @@ proofs:
     script: "enforcement-storage/stored-scope-validation.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
-    threats: ["THR-203"]
+    threats: ["THR-203", "THR-373"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
       - "accepted: a valid stored placement reconstructs its absent kernel element"
@@ -1212,18 +1223,19 @@ proofs:
       - "accepted: a state holding a record with an invalid strike starts, since rows are validated where they are read"
       - "refused: a record whose strike was altered sets the length of the next ban"
       - "refused: a record whose end reason is outside its value list is read for the next ban"
+      - "refused: activity offenders reads a repeat record marked log-only"
       - "accepted: the unaltered record sets the next ban to the second strike"
   - id: "CTL-028"
-    control: "Release the old owner binding before reacquisition and advance revision so an older ownership transition cannot settle the new one."
+    control: "Advance the wanted revision as ownership changes and confirm only a matching kernel answer. Delete the evidence after confirmed final release and establish fresh evidence on reacquisition."
     script: "enforcement-storage/released-owner-reacquisition.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-207"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "sqlite3"]
     cases:
-      - "refused: nftables an answer for an older revision settles the address after release and detection churn"
-      - "refused: ipset an answer for an older revision settles the address after release and detection churn"
-      - "refused: iptables an answer for an older revision settles the address after release and detection churn"
+      - "accepted: nftables commits file input and settles the final release after detection churn"
+      - "accepted: ipset commits file input and settles the final release after detection churn"
+      - "accepted: iptables commits file input and settles the final release after detection churn"
       - "accepted: nftables releases and then reacquires the same owner"
       - "accepted: ipset releases and then reacquires the same owner"
       - "accepted: iptables releases and then reacquires the same owner"
@@ -1246,7 +1258,7 @@ proofs:
     area: "enforcement-storage"
     boundaries: ["BND-005"]
     threats: ["THR-221"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "candidate f2z-load-fixture"]
     cases:
       - "accepted: a retention below 30 days is applied as 30 days and reported"
       - "accepted: records past the retention leave history while a young record and a live ban stay"
@@ -1285,6 +1297,41 @@ proofs:
       - "accepted: at the capacity line a new detection ban is admitted and confirmed while records are shed"
       - "refused: a newer record is shed while an older one is kept, or matched text outlives its record"
       - "refused: shedding takes a live ban or a tracked address's failure count while records remain"
+  - id: "CTL-015"
+    control: "Reconstruct the active placement list before publishing it. Standing placements stay outside the active list."
+    script: "operator-surfaces/reconstructed-owner-ceiling.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002"]
+    threats: ["THR-111"]
+    needs: ["root", "ruby", "systemd", "iproute2", "nft", "fail2zig service account", "f2z-load-fixture"]
+    cases:
+      - "accepted: reconstruction lists every active owner and excludes a distinct standing entry"
+    also_proven_by: null
+
+  - id: "CTL-026"
+    control: "Publish a private verified schema-29 recovery copy before committing schema 30. Distinguish a partial copy from a published backup."
+    script: "supply-config-migration/schema29-backup-publication.rb"
+    area: "supply-config-migration"
+    boundaries: ["BND-005"]
+    threats: ["THR-209"]
+    needs: ["root", "ruby", "sqlite3", "systemd", "fail2zig service account", "schema-29 fixture (FAIL2ZIG_UPGRADE_FIXTURES/small-0414)"]
+    cases:
+      - "accepted: stale partial is discarded and a coherent private schema-29 backup survives restart"
+      - "refused: a preexisting final backup is preserved across repeated start attempts"
+    also_proven_by: null
+
+  - id: "CTL-027"
+    control: "Accept kernel evidence for the current wanted revision of a scope."
+    script: "enforcement-storage/current-revision-confirmation.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-005"]
+    threats: ["THR-206"]
+    needs: ["root", "ruby", "sqlite3", "systemd", "iproute2", "nft", "fail2zig service account", "matching diagnostic executable"]
+    cases:
+      - "accepted: a committed newer owner waits for current revision confirmation"
+      - "accepted: recovery confirms the newer deadline in the kernel"
+    also_proven_by: null
+
   - id: "CTL-021"
     control: "Preserve the current source checkpoint and its record group while earlier groups are pruned, so a restart resumes from that checkpoint."
     script: "enforcement-storage/retained-record-anchors.rb"
@@ -1294,7 +1341,7 @@ proofs:
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
       - "refused: pruning removes the current group or leaves the checkpoint at an old group"
-      - "accepted: restart keeps the new checkpoint and resumes subsequent detection"
+      - "accepted: restart preserves the source cursor and resumes subsequent detection"
   - id: "CTL-017"
     control: "Raise the soft descriptor limit up to the lesser of the hard and product limits. Compare the estimated jail workload against admitted capacity."
     script: "supply-config-migration/descriptor-admission.rb"
@@ -1468,7 +1515,7 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-005", "BND-006"]
     threats: ["THR-372"]
-    needs: ["root", "ruby", "fail2zig executable", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    needs: ["root", "ruby", "fail2zig executable", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "schema-29 fixtures (FAIL2ZIG_UPGRADE_FIXTURES)"]
     cases:
       - "accepted: a complete schema-29 upgrade carries every owner once and writes one cut instant"
       - "accepted: kill after upgrade_page occurrence 1 resumes with every owner once"
@@ -1495,7 +1542,7 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-004", "BND-005", "BND-012"]
     threats: ["THR-375"]
-    needs: ["root", "ruby", "fail2zig executable", "scripts/install.sh from the same checkout"]
+    needs: ["root", "ruby", "fail2zig executable", "scripts/install.sh from the same checkout", "schema-29 fixtures (FAIL2ZIG_UPGRADE_FIXTURES)"]
     cases:
       - "accepted: JSON preview reports the schema-29 classification and proceed verdict"
       - "refused: unreadable state returns unknown and does not report proceed"
@@ -1509,7 +1556,7 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-005", "BND-006"]
     threats: ["THR-389"]
-    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "schema-29 fixtures (FAIL2ZIG_UPGRADE_FIXTURES)"]
     cases:
       - "accepted: exactly 16,384 temporary bans proceed and permanent bans are excluded"
       - "refused: 16385 temporary bans are refused by check and start without changing the state"
@@ -1678,6 +1725,7 @@ proofs:
       - "refused: a covered filter added after planning is accepted"
       - "refused: changed plan content retains the original fingerprint"
       - "accepted: an offline resume reuses its stage and rejects a different plan"
+      - "refused: a legitimate source update after recovery-point capture requires a new plan before staging"
     also_proven_by: null
 
   - id: "CTL-070"

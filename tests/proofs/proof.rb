@@ -129,6 +129,14 @@ class Proof
     refuse_to_run("set FAIL2ZIG_PROOF_HOST=1 on a disposable proof host") unless ENV["FAIL2ZIG_PROOF_HOST"] == "1"
     refuse_to_run("proofs need root") unless Process.euid.zero?
     refuse_to_run("no fail2zig executable at #{F2Z}") unless File.executable?(F2Z)
+    expected = ENV["FAIL2ZIG_PROOF_SHA256"]
+    refuse_to_run("set FAIL2ZIG_PROOF_SHA256 to the expected build's SHA-256") if expected.to_s.empty?
+    digest = binary_digest(F2Z)
+    refuse_to_run("selected executable SHA-256 #{digest} differs from FAIL2ZIG_PROOF_SHA256") unless digest == expected
+    version = fail2zig("--version")
+    refuse_to_run("cannot read the selected executable's version") unless version.success?
+    @version = version.first_line
+    puts "#{@version} sha256 #{digest}"
   end
 
   # Does:  Passes when the case's command exits zero, or, given with: or without:, when its output contains or lacks that text.
@@ -158,20 +166,52 @@ class Proof
   # Does:  Gives the -Ddiag build of the candidate, whose stop points and compressed clock reach crash seams and long deadlines.
   def diag_executable
     refuse_to_run("set FAIL2ZIG_DIAG_BIN to the -Ddiag build of the candidate") unless F2Z_DIAG && File.executable?(F2Z_DIAG)
+    version = command(F2Z_DIAG, "--version")
+    refuse_to_run("diagnostic executable must identify as #{@version}+diag") unless version.success? && version.first_line == "#{@version}+diag"
     F2Z_DIAG
   end
 
+  # Does:  Confirms a running systemd service executes the requested fail2zig bytes, not a stale installed copy.
+  def verify_unit_binary!(unit, binary)
+    result = command("systemctl", "show", unit, "--property=MainPID", "--value")
+    pid = result.success? ? result.output.strip.to_i : 0
+    refuse_to_run("#{unit} has no live MainPID for executable identity check") unless pid.positive?
+    verify_pid_binary!(pid, binary, "#{unit}")
+  end
+
+  # Does:  Refuses an installed-service proof unless the live service and installed artifact both match the candidate.
+  def require_installed_candidate!(unit = "fail2zig.service", artifact: "/usr/local/bin/fail2zig")
+    expected = binary_digest(F2Z)
+    installed = binary_digest(artifact)
+    refuse_to_run("installed artifact #{artifact} does not match candidate #{F2Z}") unless installed == expected
+    verify_unit_binary!(unit, F2Z)
+  end
+
+  def binary_digest(path)
+    Digest::SHA256.file(path).hexdigest
+  rescue SystemCallError => e
+    refuse_to_run("cannot hash executable #{path}: #{e.message}")
+  end
+
+  def verify_pid_binary!(pid, binary, context)
+    expected = binary_digest(binary)
+    running = binary_digest("/proc/#{pid}/exe")
+    refuse_to_run("#{context} PID #{pid} executable does not match requested #{binary}") unless running == expected
+  end
+
   # Does:  Starts a daemon as a transient systemd unit under the service account in its own network namespace, stopped when the proof ends.
-  def start_daemon(unit, config, capabilities: [], network: "PrivateNetwork=yes", binary: F2Z, extra: [])
+  def start_daemon(unit, config, capabilities: [], network: "PrivateNetwork=yes", binary: F2Z, extra: [], startup_timeout: 15)
     on_exit do
       command "systemctl", "stop", unit
       command "systemctl", "reset-failed", unit
     end
-    properties = ["Type=notify", "NotifyAccess=main", "TimeoutStartSec=15", "User=fail2zig", "Group=fail2zig", network]
+    properties = ["Type=notify", "NotifyAccess=main", "TimeoutStartSec=#{startup_timeout}", "User=fail2zig", "Group=fail2zig", network]
     caps = capabilities.join(" ")
     properties += ["AmbientCapabilities=#{caps}", "CapabilityBoundingSet=#{caps}"] unless capabilities.empty?
     properties += extra
-    command "systemd-run", "--unit=#{unit}", *properties.map { |p| "--property=#{p}" }, binary, "--config", config, seconds: 20
+    result = command "systemd-run", "--unit=#{unit}", *properties.map { |p| "--property=#{p}" }, binary, "--config", config, seconds: startup_timeout + 5
+    verify_unit_binary!(unit, binary) if result.success?
+    result
   end
 
   def status_json(socket)
@@ -812,9 +852,10 @@ class Proof
     require_success(command("systemctl", "stop", unit), "stop isolated daemon")
   end
 
-  def fixture_sql(state, statement, readonly: true)
+  # Does:  Runs scratch SQL with a bounded lock wait and names the operation if it fails.
+  def fixture_sql(state, statement, readonly: true, context: "run fixture SQL")
     flags = readonly ? ["-readonly"] : []
-    require_success(command("sqlite3", "-batch", "-bail", *flags, state, statement), "read or prepare scratch SQLite state")
+    require_success(command("sqlite3", "-batch", "-bail", "-cmd", ".timeout 5000", *flags, state, statement), context)
   end
 
   def fixture_file_committed?(state, jail, path)
@@ -924,8 +965,11 @@ class Proof
       logpath = #{daemon.fetch(:live)}
       banaction = #{backend}-multiport
     INI
-    # Why: This fixture has no source service; hide unrelated host fail2ban processes from cutover's source-writer guard.
     run_migrate = lambda do |binary, *args|
+      # Why: Verified rollback must see the fixture's running source process. Cutover needs an isolated process list.
+      if args.first == "rollback" && args.include?("--source-verified")
+        next command(binary, "migrate", *args, as: "fail2zig", seconds: 60)
+      end
       command "unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL",
               "setpriv", "--reuid=#{uid("fail2zig")}", "--regid=#{Etc.getgrnam("fail2zig").gid}", "--clear-groups",
               binary, "migrate", *args, seconds: 60

@@ -7,6 +7,7 @@
 require_relative "../proof"
 
 Proof.run "CTL-071" do
+  require_installed_candidate!
   config = "/etc/fail2zig/config.toml"
   setting = ->(key) { File.read(config)[/^#{key}\s*=\s*"([^"]+)"/, 1] }
   state = setting.call("state_file")
@@ -35,7 +36,6 @@ Proof.run "CTL-071" do
     same = File.read("/etc/systemd/system/fail2zig.service") == File.read(shipped_unit)
     [ok && same, "#{text}; identical to deploy/fail2zig.service: #{same}"]
   end
-  # Why: The installed service may run an older binary, so the candidate is started under the shipped unit's runtime directory settings.
   holds "accepted: the daemon keeps the unit's RuntimeDirectoryMode 0710 under UMask 0077" do
     name = "f2z-proof-rundir-#{Process.pid}"
     dir = scratch_dir "rundir", owner: "fail2zig", mode: 0o750

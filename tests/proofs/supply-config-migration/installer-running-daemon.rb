@@ -9,6 +9,7 @@ require "securerandom"
 require_relative "../proof"
 
 Proof.run "CTL-085" do
+  require_installed_candidate!
   installer = File.expand_path("../../../scripts/install.sh", __dir__)
   installed = "/usr/local/bin/fail2zig"
   unit = "f2z-proof-installer-#{SecureRandom.hex(4)}.service"

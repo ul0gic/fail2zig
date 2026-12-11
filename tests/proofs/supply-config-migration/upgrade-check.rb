@@ -8,6 +8,7 @@ require_relative "../proof"
 require_relative "upgrade-fixtures"
 
 Proof.run "CTL-130" do
+  require_installed_candidate!
   good = upgrade_fixture("small-0414")
   unreadable = upgrade_fixture("unreadable")
   command_check = lambda do |fixture|

@@ -7,6 +7,7 @@
 require_relative "../proof"
 
 Proof.run "CTL-082" do
+  require_installed_candidate!
   socket = "/run/fail2zig/fail2zig.sock"
 
   accepts "root client to the installed daemon" do

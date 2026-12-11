@@ -8,6 +8,7 @@ require "digest"
 require_relative "../proof"
 
 Proof.run "CTL-109" do
+  require_installed_candidate!
   installer = File.expand_path("../../../scripts/install.sh", __dir__)
   watched = %w[/usr/local/bin/fail2zig /etc/systemd/system/fail2zig.service /etc/fail2zig/config.toml]
   fingerprint = -> { watched.to_h { |f| [f, File.exist?(f) ? [Digest::SHA256.file(f).hexdigest, File.stat(f).mode, File.stat(f).uid] : nil] } }

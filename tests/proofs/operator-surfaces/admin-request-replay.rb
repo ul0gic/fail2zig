@@ -79,7 +79,7 @@ Proof.run "CTL-117" do
     baseline = firewall_peers(daemon)
     raise "fixture jail is already paused" if jail.call("short").fetch("paused")
 
-    fixture_sql(state, <<~SQL, readonly: false)
+    fixture_sql(state, <<~SQL, readonly: false, context: "install outcome-write trigger")
       CREATE TRIGGER proof_fail_outcome BEFORE INSERT ON admin_requests
       WHEN NEW.request_id = X'#{request_hex}' BEGIN SELECT RAISE(FAIL, 'proof outcome write fault'); END;
     SQL
@@ -87,7 +87,7 @@ Proof.run "CTL-117" do
     code, uncertain = request.call(request_id, pause)
     unchanged = !jail.call("short").fetch("paused") && firewall_peers(daemon) == baseline &&
                 firewall_status(daemon).fetch("mutation_revision") == before.fetch("mutation_revision")
-    fixture_sql(state, "DROP TRIGGER proof_fail_outcome;", readonly: false)
+    fixture_sql(state, "DROP TRIGGER proof_fail_outcome;", readonly: false, context: "remove outcome-write trigger")
     installed = false
 
     wait_until(12, "storage to accept requests again") { firewall_status(daemon).fetch("storage") == "healthy" }
@@ -115,7 +115,7 @@ Proof.run "CTL-117" do
     last_id = fixture_sql(state, "SELECT max(id) FROM placement WHERE placer=(SELECT id FROM placer WHERE kind=1 AND name='live');").strip
     raise "fixture has no final placement of the live jail" unless last_id.match?(/\A\d+\z/)
 
-    fixture_sql(state, <<~SQL, readonly: false)
+    fixture_sql(state, <<~SQL, readonly: false, context: "install late-release trigger")
       CREATE TRIGGER proof_fail_late_release BEFORE UPDATE OF state ON placement
       WHEN OLD.id=#{last_id} AND NEW.state=5
       BEGIN SELECT RAISE(FAIL, 'proof later disable page fault'); END;
@@ -138,7 +138,7 @@ Proof.run "CTL-117" do
     puts "replay before restart: code=#{replay_code}; recorded fields match=#{replay_matches}; " \
          "kernel count=#{remaining.size}->#{replay_peers.size}"
     stopped_fixture daemon
-    fixture_sql(state, "DROP TRIGGER proof_fail_late_release;", readonly: false)
+    fixture_sql(state, "DROP TRIGGER proof_fail_late_release;", readonly: false, context: "remove late-release trigger")
     installed = false
 
     restarted = "#{daemon.fetch(:unit_prefix)}-partial.service"

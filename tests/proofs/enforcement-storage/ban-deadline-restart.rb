@@ -95,32 +95,49 @@ Proof.run "CTL-112" do
     end
   end
 
-  holds "accepted: the upgrade cuts only deadlines over seven days from its recorded instant, once" do
+  holds "accepted: the upgrade cuts five deadlines once and preserves all fifteen per-owner deadlines across restart" do
     fixture = upgrade_fixture("small-0414")
-    unit = "f2z-proof-upgrade-cut-#{Process.pid}.service"
-    on_exit do
-      command "systemctl", "stop", unit
-      command "systemctl", "reset-failed", unit
+    units = %w[first second].map { |label| "f2z-proof-upgrade-cut-#{Process.pid}-#{label}.service" }
+    units.each do |unit|
+      on_exit do
+        command "systemctl", "stop", unit
+        command "systemctl", "reset-failed", unit
+      end
     end
-    started = start_daemon unit, fixture.fetch(:config), capabilities: ["CAP_NET_ADMIN"]
-    require_success(started, "start the schema-29 cut-deadline fixture")
-    instant = Integer(fixture_sql(fixture.fetch(:state), "SELECT instant_us FROM upgrade_state WHERE id=1;").strip)
-    backup = "#{fixture.fetch(:state)}.pre30-backup"
-    old = JSON.parse(require_success(command("sqlite3", "-readonly", "-json", backup,
-                                            "SELECT deadline_us FROM effect_owners WHERE deadline_us IS NOT NULL ORDER BY deadline_us;"),
-                                    "read source deadlines from verified backup").output)
-    current = JSON.parse(require_success(command("sqlite3", "-readonly", "-json", fixture.fetch(:state),
-                                                "SELECT deadline_us,cut_from_us FROM placement WHERE deadline_us IS NOT NULL ORDER BY coalesce(cut_from_us,deadline_us);"),
-                                        "read carried deadlines").output)
-    old_deadlines = old.map { |row| row.fetch("deadline_us") }
+    old = JSON.parse(require_success(command("sqlite3", "-readonly", "-json", fixture.fetch(:state),
+      "SELECT hex(substr(n.canonical_scope,17,4)) AS ip,o.jail,o.deadline_us FROM effect_owners o JOIN native_effects n USING(scope_key) WHERE o.deadline_us IS NOT NULL ORDER BY ip,o.jail;"),
+      "read per-owner deadlines from the schema-29 fixture"))
+    original = old.to_h do |row|
+      ip = IPAddr.new(row.fetch("ip").to_i(16), Socket::AF_INET).to_s
+      [[ip, row.fetch("jail")], row.fetch("deadline_us")]
+    end
+
+    snapshot = lambda do
+      instant = Integer(fixture_sql(fixture.fetch(:state), "SELECT instant_us FROM upgrade_state WHERE id=1;").strip)
+      current = JSON.parse(require_success(command("sqlite3", "-readonly", "-json", fixture.fetch(:state),
+        "SELECT hex(substr(p.scope,2,4)) AS ip,coalesce(c.name,'') AS jail,p.deadline_us,p.cut_from_us FROM placement p LEFT JOIN placer c ON c.id=p.placer WHERE p.deadline_us IS NOT NULL ORDER BY ip,jail;"),
+        "read carried per-owner deadlines"))
+      rows = current.to_h do |row|
+        ip = IPAddr.new(row.fetch("ip").to_i(16), Socket::AF_INET).to_s
+        [[ip, row.fetch("jail")], [row.fetch("deadline_us"), row.fetch("cut_from_us")]]
+      end
+      raise "duplicate migrated owner" unless rows.size == current.size
+      [instant, rows]
+    end
+
+    require_success(start_daemon(units.first, fixture.fetch(:config), capabilities: ["CAP_NET_ADMIN"]), "start the schema-29 cut-deadline fixture")
+    instant, first = snapshot.call
+    require_success(command("systemctl", "stop", units.first), "stop first upgraded fixture start")
+    require_success(start_daemon(units.last, fixture.fetch(:config), capabilities: ["CAP_NET_ADMIN"]), "restart the upgraded cut-deadline fixture")
+    second_instant, second = snapshot.call
     cut_window = instant + 604_800_000_000
-    old_cut = old_deadlines.select { |deadline| deadline > cut_window }.sort
-    old_unchanged = old_deadlines.select { |deadline| deadline <= cut_window }.sort
-    new_cut = current.filter_map { |row| row.fetch("cut_from_us") }.sort
-    new_unchanged = current.select { |row| row.fetch("cut_from_us").nil? }.map { |row| row.fetch("deadline_us") }.sort
-    cut_deadlines = current.select { |row| !row.fetch("cut_from_us").nil? }.map { |row| row.fetch("deadline_us") }.uniq
-    [old_cut.size == 5 && old_unchanged.size == 10 && new_cut == old_cut && new_unchanged == old_unchanged &&
-       cut_deadlines == [cut_window],
-     "instant_us=#{instant}; cut old/new=#{old_cut.size}/#{new_cut.size}; unchanged old/new=#{old_unchanged.size}/#{new_unchanged.size}; cut deadline=#{cut_deadlines.inspect}"]
+    expected = original.to_h do |owner, deadline|
+      [owner, deadline > cut_window ? [cut_window, deadline] : [deadline, nil]]
+    end
+    cut_count = first.values.count { |deadline, cut_from| !cut_from.nil? && deadline == cut_window }
+    unchanged_count = first.values.count { |deadline, cut_from| cut_from.nil? && deadline <= cut_window }
+    [old.size == 15 && original.size == old.size && first == expected && second == expected && second_instant == instant &&
+       cut_count == 5 && unchanged_count == 10,
+     "owners=#{original.size}; cut=#{cut_count}; unchanged=#{unchanged_count}; first and second rows match original deadlines=#{first == expected && second == expected}; instant #{instant} -> #{second_instant}"]
   end
 end

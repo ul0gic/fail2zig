@@ -25,13 +25,41 @@ Proof.run "CTL-062" do
     listing = firewall_kernel(daemon, "nft", *(handles ? ["-a"] : []), "list", "chain", "inet", table, chain)
     listing.lines.map(&:strip).reject { |line| line.empty? || line == "}" || line.end_with?("{") || line.start_with?("type ") }
   end
+  structure = lambda do
+    inventory = JSON.parse(firewall_kernel(daemon, "nft", "-j", "list", "table", "inet", table)).fetch("nftables")
+    stable = lambda do |value|
+      case value
+      when Hash then value.reject { |key, _| %w[handle packets bytes].include?(key) }.transform_values { |item| stable.call(item) }
+      when Array then value.map { |item| stable.call(item) }
+      else value
+      end
+    end
+    inventory.filter_map do |object|
+      next if object["metainfo"] || object["table"]
+
+      if (chain = object["chain"])
+        ["chain", chain.values_at("name", "type", "hook", "prio", "policy")]
+      elsif (set = object["set"])
+        ["set", set.values_at("name", "type", "flags", "size", "policy")]
+      elsif (rule = object["rule"])
+        ["rule", stable.call(rule.values_at("chain", "expr"))]
+      end
+    end
+  end
+  input_rule_objects = lambda do
+    JSON.parse(firewall_kernel(daemon, "nft", "-j", "list", "chain", "inet", table, "input")).fetch("nftables").filter_map { |object| object["rule"] }
+  end
   jump_placed = lambda do
     rules = chain_rules.call("input")
-    drops = %w[@banned_ipv4 @banned_ipv6].map { |set| rules.index { |line| line.include?(set) && line.match?(/\bdrop\b/) } }
-    drops.all? && drops.first < drops.last && rules[drops.last + 1].to_s.start_with?("jump standing")
+    drops = %w[@banned_ipv4 @banned_ipv6].map do |set|
+      matches = rules.each_index.select { |index| rules[index].include?(set) && rules[index].match?(/\bdrop\b/) }
+      matches.one? ? matches.first : nil
+    end
+    jumps = rules.each_index.select { |index| rules[index].match?(/\bjump standing\b/) }
+    drops.none?(&:nil?) && jumps.one? && drops.max < jumps.first
   end
   standing_structure = lambda do
-    [chain_rules.call("standing").map { |line| line.scan(/@(\w+)\b.*?\b(return|drop)\b/).first }, jump_placed.call, standing_kernel(daemon)]
+    [chain_rules.call("standing").map { |line| line.scan(/@(\w+)\b.*?\b(return|drop)\b/).first }, jump_placed.call, structure.call]
   end
   restart = lambda do |suffix, &prepare|
     require_success(command("systemctl", "stop", unit), "stop #{unit}")
@@ -41,33 +69,51 @@ Proof.run "CTL-062" do
   end
 
   holds "accepted: the owned installation holds the standing chain's ten rules in order, its jump after the active drops and eleven sets" do
-    rules, jumped, sets = standing_structure.call
-    [rules == ordered && jumped && sets.keys.sort == STANDING_SLOTS.keys.sort && sets.fetch("marker").size == 1,
-     "standing rules #{rules.size} in order=#{rules == ordered}; jump after the active drops=#{jumped}; sets #{sets.keys.size}"]
+    rules, jumped, objects = standing_structure.call
+    sets = objects.select { |kind, fields| kind == "set" && Proof::STANDING_NFT_SETS.include?(fields.fetch(0)) }
+                 .map(&:last).to_h { |fields| [fields.fetch(0), fields] }
+    expected_flags = Proof::STANDING_NFT_SETS.to_h do |name|
+      range = name.start_with?("standing_net", "ignore")
+      [name, [name.end_with?("ipv4", "net4_a", "net4_b") || name.start_with?("ignore4") ? "ipv4_addr" : "ipv6_addr", range ? ["interval"] : []]]
+    end
+    actual = sets.to_h { |name, fields| [name, [fields.fetch(1), fields.fetch(2) || []]] }
+    [rules == ordered && jumped && actual == expected_flags,
+     "standing rules #{rules.size} in order=#{rules == ordered}; jump after both active drops=#{jumped}; sets and types/flags match=#{actual == expected_flags}"]
   end
 
   holds "refused: a restart rebuilds or alters the complete standing structure" do
     before = standing_structure.call
     require_success(restart.call("restart"), "restart over the complete installation")
     after = standing_structure.call
-    [before == after, "standing chain, jump and set contents unchanged=#{before == after}"]
+    [before == after, "standing chain, jump and structural objects unchanged=#{before == after}"]
   end
 
-  holds "accepted: a start over the standing objects without their jump completes them" do
-    jump = chain_rules.call("input", handles: true).find { |line| line.start_with?("jump standing ") }
+  holds "refused: a start over the standing objects without their jump leaves the partial installation unchanged" do
+    jump = input_rule_objects.call.find { |rule| rule.fetch("expr", []).any? { |expression| expression.dig("jump", "target") == "standing" } }
+    raise "the input jump to standing was not found" unless jump
+    before = nil
     started = restart.call("jump") do
-      firewall_kernel daemon, "nft", "delete", "rule", "inet", table, "input", "handle", jump[/# handle (\d+)\z/, 1]
+      firewall_kernel daemon, "nft", "delete", "rule", "inet", table, "input", "handle", jump.fetch("handle").to_s
+      before = structure.call
       raise "the jump was not removed" if jump_placed.call
     end
-    rules, jumped, = standing_structure.call
-    [started.success? && jumped && rules == ordered, "start exit=#{started.status.exitstatus}; jump after the active drops=#{jumped}"]
+    after = structure.call
+    refused = !started.success? && !jump_placed.call && before == after
+    firewall_kernel daemon, "nft", "delete", "table", "inet", table
+    unit = "#{daemon.fetch(:unit_prefix)}-jump-recovered.service"
+    require_success(daemon.fetch(:launch).call(unit), "recover the partial jump fixture")
+    wait_until(15, "the fixture peer after partial-installation recovery") { firewall_peers(daemon) == [peer] }
+    table = nft_table(daemon)
+    [refused, "start exit=#{started.status.exitstatus}; partial structure unchanged=#{before == after}; recovered=#{firewall_peers(daemon) == [peer]}"]
   end
 
   holds "refused: a start over a damaged standing chain runs or repairs it" do
-    first = chain_rules.call("standing", handles: true).first
+    first = JSON.parse(firewall_kernel(daemon, "nft", "-j", "list", "chain", "inet", table, "standing")).fetch("nftables").filter_map { |object| object["rule"] }
+                 .find { |rule| JSON.generate(rule.fetch("expr", [])).include?("ignore4_a") }
+    raise "the standing ignore4_a rule was not found" unless first
     before = nil
     started = restart.call("damaged") do
-      firewall_kernel daemon, "nft", "delete", "rule", "inet", table, "standing", "handle", first[/# handle (\d+)\z/, 1]
+      firewall_kernel daemon, "nft", "delete", "rule", "inet", table, "standing", "handle", first.fetch("handle").to_s
       before = firewall_kernel(daemon, "nft", "-s", "list", "table", "inet", table)
     end
     status = Integer(require_success(command("systemctl", "show", unit, "--property=ExecMainStatus", "--value"), "read daemon exit class"))

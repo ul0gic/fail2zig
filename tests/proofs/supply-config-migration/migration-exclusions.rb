@@ -45,7 +45,7 @@ Proof.run "CTL-099" do
     CREATE TABLE logs(jail TEXT NOT NULL, path TEXT, firstlinemd5 TEXT, lastfilepos INTEGER DEFAULT 0, UNIQUE(jail, path), UNIQUE(jail, path, firstlinemd5));
     CREATE TABLE bans(jail TEXT NOT NULL, ip TEXT, timeofban INTEGER NOT NULL, bantime INTEGER NOT NULL, bancount INTEGER NOT NULL default 1, data JSON);
     CREATE TABLE bips(ip TEXT NOT NULL, jail TEXT NOT NULL, timeofban INTEGER NOT NULL, bantime INTEGER NOT NULL, bancount INTEGER NOT NULL default 1, data JSON, PRIMARY KEY(ip, jail));
-    INSERT INTO bans VALUES('sshd', '#{attacker}', strftime('%s','now') - 60, 3600, 1, '{"failures": 5}');
+    INSERT INTO bans VALUES('sshd', '#{attacker}', strftime('%s','now') - 1, 60, 1, '{"failures": 5}');
     INSERT INTO bans VALUES('sshd', '#{ignored}', strftime('%s','now') - 60, -1, 1, '{"failures": 5}');
     INSERT INTO bans VALUES('sshd', '#{host_address}', strftime('%s','now') - 60, 3600, 1, '{"failures": 5}');
     INSERT INTO bips SELECT ip, jail, timeofban, bantime, bancount, data FROM bans;
@@ -72,7 +72,25 @@ Proof.run "CTL-099" do
     command "nsenter", "--net=/run/netns/#{netns}", "unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL",
             "setpriv", "--reuid=#{uid "fail2zig"}", "--regid=#{Etc.getgrnam("fail2zig").gid}", "--clear-groups", executable, "migrate", *args, seconds: 60
   end
-  kernel_set = -> { command("ip", "netns", "exec", netns, "nft", "list", "ruleset").output }
+  standing_ban_sets = %w[hosts4 hosts6 ranges4_a ranges4_b ranges6_a ranges6_b].map { |slot| Proof::STANDING_SLOTS.fetch(slot).first }
+  expected_ban_sets = %w[banned_ipv4 banned_ipv6] + standing_ban_sets
+  owned_bans = lambda do
+    ruleset = proof_json(command("ip", "netns", "exec", netns, "nft", "-j", "list", "ruleset"), "read migration firewall")
+    objects = ruleset.fetch("nftables")
+    table = objects.filter_map { |object| object.dig("set", "table") if object.dig("set", "name") == "standing_marker" }.first
+    raise "destination standing marker set is missing" unless table
+
+    sets = objects.filter_map { |object| object["set"] }.select { |set| set["table"] == table }
+    present = sets.map { |set| set.fetch("name") }
+    missing = expected_ban_sets - present
+    raise "owned ban sets missing: #{missing.inspect}" unless missing.empty?
+
+    sets.filter_map do |set|
+      next unless expected_ban_sets.include?(set.fetch("name"))
+
+      set.fetch("elem", []).map { |entry| standing_element(entry) }
+    end.flatten
+  end
   cutover_report = lambda do |result|
     line = result.output.lines.find { |text| text.start_with?("{") }
     raise "migrate exit=#{result.status.exitstatus}: #{result.output.strip}" unless line
@@ -90,16 +108,18 @@ Proof.run "CTL-099" do
   require_success(command("systemctl", "stop", units[0]), "stop private destination before staging")
 
   accepts "a plan is made from the fail2ban configuration and database" do
-    migrate.call "plan", "--source-dir", source, "--source-db", db, "--runtime-socket", "#{source}/fail2ban.sock", "--staging-dir", staging, "--out", plan,
-                 "--continuity", "reset-replay", "--replay-window", "600"
+    result = migrate.call "plan", "--source-dir", source, "--source-db", db, "--runtime-socket", "#{source}/fail2ban.sock", "--staging-dir", staging, "--out", plan,
+                         "--continuity", "reset-replay", "--replay-window", "600"
+    result
   end
 
-  holds "accepted: cutover stages the destination while its daemon is stopped" do
+  holds "accepted: offline permanent-ban preflight records a recovery point and resumable run" do
     result = migrate.call "cutover", "--plan", plan, "--state-file", state, "--staging-dir", staging, "--backend", "nftables", "--socket", socket
     report = cutover_report.call(result)
     @run_id = report.fetch("run_id")
-    staged = result.status.exitstatus == 3 && @run_id.match?(/\A[0-9a-f]{64}\z/) && report.fetch("state") == "staged"
-    [staged, staged ? "exit=3, run=#{@run_id}, state=staged" : "exit=#{result.status.exitstatus}: #{result.output.strip}"]
+    diagnostic = result.output.match?(/1 imported permanent bans need standing entries/) && result.output.match?(/\.sock is not reachable/)
+    resumable = result.status.exitstatus == 3 && @run_id.match?(/\A[0-9a-f]{64}\z/) && report.fetch("state") == "recovery_point" && diagnostic
+    [resumable, resumable ? "exit=3, recovery point, permanent preflight deferred; run=#{@run_id}" : "exit=#{result.status.exitstatus}: #{result.output.strip}"]
   end
 
   holds "accepted: the resumed cutover activates the imported bans on the running daemon" do
@@ -113,15 +133,21 @@ Proof.run "CTL-099" do
   end
 
   holds "accepted: the ordinary imported ban is live in the kernel" do
-    [kernel_set.call.include?(attacker), kernel_set.call.include?(attacker) ? "#{attacker} in the owned set" : "#{attacker} missing"]
+    present = owned_bans.call.any? { |entry| IPAddr.new(entry).include?(IPAddr.new(attacker)) }
+    [present, present ? "#{attacker} covered by an owned ban set" : "#{attacker} missing from owned ban sets"]
   end
 
-  holds "refused: an imported ban on an ignoreip address reaching the kernel" do
-    [!kernel_set.call.include?(ignored), kernel_set.call.include?(ignored) ? "#{ignored} is live" : "#{ignored} not in the ruleset"]
+  holds "refused: an imported permanent ban on an ignoreip address reaching the kernel" do
+    present = owned_bans.call.any? { |entry| IPAddr.new(entry).include?(IPAddr.new(ignored)) }
+    lookup = proof_json(fail2zig("--socket", socket, "--output", "json", "lookup", ignored), "look up ignored imported address")
+    no_standing = lookup.fetch("placements").none? { |placement| placement.fetch("state") == "standing" }
+    [!present && no_standing && lookup["ignored"] == { "source" => "config" },
+     "#{ignored} absent from ban sets=#{!present}; no standing placement=#{no_standing}; ignored=#{lookup['ignored'].inspect}"]
   end
 
   holds "refused: an imported ban on the host's own address reaching the kernel" do
-    [!kernel_set.call.include?(host_address), kernel_set.call.include?(host_address) ? "#{host_address} is live" : "#{host_address} not in the ruleset"]
+    present = owned_bans.call.any? { |entry| IPAddr.new(entry).include?(IPAddr.new(host_address)) }
+    [!present, present ? "#{host_address} is banned" : "#{host_address} absent from owned ban sets"]
   end
 
   holds "accepted: migrate status lists both skips with their reasons" do
@@ -148,20 +174,11 @@ Proof.run "CTL-099" do
     imported = bans.call
     raise "expected the imported ban alone: #{imported.inspect}" unless imported.size == 1 && imported.first.fetch("origin") == "import"
 
-    require_success(command("systemctl", "stop", units[1]), "stop the destination to end the imported ban")
-    # Why: The imported ban has about an hour left, so its stored deadline is moved into the past instead of waiting for it.
-    ended = fixture_write(state, <<~SQL).strip
-      UPDATE placement SET deadline_us=#{(Time.now.to_r * 1_000_000).to_i - 1_000_000} WHERE scope=#{fixture_host_scope(attacker)} AND origin=5;
-      SELECT changes();
-    SQL
-    raise "expected one imported placement, changed #{ended}" unless ended == "1"
-
-    require_success(daemon.call("f2z-proof-mig-#{token}-c.service"), "restart the destination past the imported deadline")
     record = nil
-    wait_until(20, "the imported ban to expire into a record") do
+    wait_until(75, "the imported ban to expire into a record") do
       items = proof_json(fail2zig("--socket", socket, "--output", "json", "history", "--address", attacker), "read closed records").fetch("items")
       record = items.find { |item| item.fetch("origin") == "import" }
-      record && bans.call.empty? && !kernel_set.call.include?(attacker)
+      record && bans.call.empty? && !owned_bans.call.include?(attacker)
     end
     issued = Time.now.to_r
     firewall_failures("#{logs}/auth.log", [attacker] * 5)
@@ -169,7 +186,7 @@ Proof.run "CTL-099" do
     wait_until(20, "a native detection ban of the formerly imported address") do
       rows = bans.call
       native = rows.first if rows.size == 1 && rows.first.fetch("confirmed")
-      native && kernel_set.call.include?(attacker)
+      native && owned_bans.call.include?(attacker)
     end
     due = Rational(native.fetch("expiry_us"), 1_000_000)
     [activated == "1" && record.fetch("end") == "expired" && record.fetch("strike").nil? &&

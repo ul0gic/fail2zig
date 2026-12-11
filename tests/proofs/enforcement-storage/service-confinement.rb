@@ -7,6 +7,7 @@
 require_relative "../proof"
 
 Proof.run "CTL-068" do
+  require_installed_candidate!
   unit_file = File.expand_path("../../../deploy/fail2zig.service", __dir__)
   shipped = File.readlines(unit_file).grep(/^[A-Z][A-Za-z]+=/).to_h { |l| l.chomp.split("=", 2) }
   show = lambda do |property|
