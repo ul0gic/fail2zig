@@ -123,30 +123,42 @@ with absolute paths. Substitute the configured service group if it differs. Stag
 belong to the invoking UID, and the native destination parent/database must belong to the
 daemon UID; configuration and executable files remain administrator-owned. The capability
 grant does not make an inaccessible source path writable or bypass systemd mount restrictions.
-Keep the destination daemon stopped while creating/staging native state. The commands below
-show the migration arguments; apply the account/capability prefix above for destination access.
+Initialize the destination state by starting fail2zig once. For an import with permanent
+bans, leave fail2zig running and keep fail2ban protecting the host for the first cutover
+command. It checks the destination's standing capacity before it asks you to stop fail2ban.
+The check counts distinct permanent scopes before applying exclusions. For a finite-only
+import you can stop the destination after initialization and stage offline.
+Run the migration commands below with the account and capability prefix above.
 
 The cutover is journaled and resumable:
 
 ```
-systemctl stop fail2ban
 fail2zig migrate cutover --plan plan.json --state-file /var/lib/fail2zig/state.bin \
                          --staging-dir <dir> --backend nftables|ipset|iptables [--socket <path>]
 fail2zig migrate status  --plan plan.json --state-file <db> --staging-dir <dir> \
                          --backend nftables|ipset|iptables --run-id <hex>
 ```
 
-Staging happens offline with the daemon stopped; activation and kernel verification run
-inside the daemon over the socket. Without `--socket`, `migrate` uses the `socket_path`
-set in `/etc/fail2zig/config.toml`. When the socket is unreachable the command exits 3 and
+When cutover asks you to stop the source writer, stop fail2ban. **On 0.5.0, take a
+fresh snapshot and plan from the stopped source, then start a new cutover.** A 0.5.0
+resume uses the earlier recovery copy even if a ban changed before shutdown.
+Starting with 0.5.1, resume with the printed `--run-id`. Cutover compares the
+stopped database with the plan just before staging. If it reports a difference,
+take a fresh snapshot, plan again and start a new run.
+
+Keep fail2zig running for a permanent import so cutover can check capacity again.
+Cutover stages the rows in the native database. The daemon activates them and verifies
+the kernel over the socket.
+Without `--socket`, `migrate` uses the `socket_path` in `/etc/fail2zig/config.toml`.
+When the command needs an unreachable destination socket, it exits 3 and
 prints the exact `--run-id` command to resume; a rerun with `--run-id` classifies the journal
 and the store instead of replaying. Exit mapping: before any mutation every failure is 1;
 after a mutation, incomplete protection is 4 (`partial`) and an unestablished outcome is 5
 (`uncertain`); `pending` is 3.
 
 The disclosed protection gap is the interval between stopping fail2ban and the daemon's
-activation. Start the destination service explicitly after offline staging, then use the
-printed resume command against its socket to complete activation. The installer does not
+activation. If you staged offline, start fail2zig and use the printed resume command
+against its socket to complete activation. The installer does not
 perform this handoff.
 
 ### Configuration files must still match the plan

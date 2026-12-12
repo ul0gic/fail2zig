@@ -21,10 +21,12 @@ export function siteHeader(path: string) {
   return html`
     <header class="site-header">
       <div class="header-inner">
+        <div class="brand-line">
         <a class="brand" href="/" aria-current=${current(path, '/')}>
           <span class="brand-name">fail<span class="brand-two">2</span>zig</span>
         </a>
         <a class="release-tag" href=${releaseUrl} title=${`fail2zig v${version.number}, ${status}`}>v${version.number}</a>
+        </div>
         <nav class="header-links" aria-label="Primary">
           ${destinations.map(({ href, label }) => html`<a class="header-link" href=${href} aria-current=${current(path, href)}>${label}</a>`)}
         </nav>

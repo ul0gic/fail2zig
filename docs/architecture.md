@@ -5,14 +5,13 @@ testing and migration tools. Zig application code statically embeds pinned upstr
 Runtime installation does not require Python, a SQLite service, the SQLite CLI or a shared SQLite
 library.
 
-Selected live release qualification runs on Debian 13 x86_64 using the stripped
-`x86_64-linux-musl` executable. The ARM64
-artifact is cross-built and its ELF is checked to be static and stripped; nothing runs
-it, so it carries no runtime, real-hardware or kernel-enforcement claim. Journal input uses journald and `journalctl`; iptables
-and ipset enforcement use those host tools with fixed argument arrays; nftables enforcement talks
-directly to the kernel through netlink. The SSH defaults passed isolated log-only journal-origin and restart checks
-on Debian 13 and Ubuntu 24.04, covering split-session and single-executable SSH layouts.
-These checks do not qualify Ubuntu kernel enforcement or a full platform release.
+Releases are static executables for x86_64 and AArch64 Linux. Enforcement is tested on
+Debian 13 x86_64; the AArch64 executable is cross-built and is not run before release. The
+built-in SSH jails' journal defaults are also tested on Ubuntu 24.04, in log-only mode.
+
+Journal input uses journald and `journalctl`. iptables and ipset enforcement run those host
+tools with fixed argument arrays. nftables enforcement talks to the kernel directly through
+netlink.
 
 ## Processing and durable state
 
@@ -62,8 +61,8 @@ remain observable.
 ### File sources
 
 File sources preserve exact saved positions and source identity across restart and rotation.
-Operators select an explicit timestamp contract appropriate to the log format. Lost continuity or
-unsafe replay becomes visible intervention rather than an invented position.
+Operators select the timestamp format that matches the log. When the daemon cannot establish
+where it stopped, it pauses the source and reports it; it never guesses a position.
 
 A file truncated in place below its saved position is refused rather than re-read. The
 `repair-source` command acknowledges one such truncation, records a replayable token
@@ -88,15 +87,12 @@ generation.
 - Disposition, diagnostic counters and cursor movement commit together.
 - Encoding warnings are rate-limited without printing raw payloads.
 
-The repair reads legacy processor checkpoints; older binaries cannot restore its
-extended checkpoints.
-
 ### Schema upgrades
 
 A new state starts at schema 30. Existing schema 29 state converts behind
 a verified backup before source admission. The daemon commits pages of the
 conversion with their resume cursor and records the deadline adjustment
-instant once. An older schema needs an intermediate start with 0.4.14.
+instant once. Older state must first be started once with 0.4.14.
 See the [upgrade guide](guides/upgrading.md) for the preflight check, refusal
 conditions and rollback.
 
@@ -157,7 +153,7 @@ stays the socket's peer-credential check.
 ### Timed entries
 
 Timed `banip` and `ignoreip` entries, and undated `ignoreip` entries that take
-`ignoretime`, keep their first-applied time and deadline in `config_timed_entries`,
+`ignoretime`, keep their first-applied time and deadline in the state file,
 keyed by list, jail, canonical address and duration.
 
 - A ban lease or ignore deadline is always read from that row and never computed again
@@ -390,20 +386,11 @@ the storage health, and holds enforcement off in memory until the next start:
 
 ### Measured cost
 
-Idle cost was measured on `f2z-target` with the nftables backend:
+Measured on a Debian 13 virtual machine with 8 vCPU and 16 GiB, on the nftables backend:
 
-- On Debian 13 with one vCPU, 4 GiB and kernel 6.12.111+deb13-amd64, with 2,000
-  installed bans: over a 5 minute window of 301 one-second intervals the daemon used a
-  mean of 2.61 % CPU, a median of 2.0 % and a maximum of 6.0 %, and its journal child
-  processes a further 1.36 % mean.
-- On the same VM resized to 8 vCPU and 16 GiB, the 0.4.8 campaign with 65,536 installed bans: a cold restart
-  (every element reinstalled) reached readiness in 373 s and idled at 12 % of one core
-  over 3 minutes, against 371 s and 21 % before installs were confirmed by
-  acknowledgement and drift by events. With 20,000 bans the daemon spent 3.5 % of one
-  core over 2 minutes, 2.1 s of it per audit. Ingest through one file source went from 5
-  to 79 records per second with bans enforced as they were decided.
-
-These are the figures measured on that host, not a guarantee for other hosts.
+- A state with 16,384 active bans started in 6.9 seconds, the median of three starts.
+- The idle daemon used 32,036 KiB of memory with 1,048,576 standing entries and
+  28,896 KiB with none.
 
 ### Network namespace
 
@@ -471,8 +458,8 @@ the outcome and `request=<id>`.
 - A request refused while it is still being parsed (a malformed body or a missing field)
   writes no audit line.
 
-The durable record of a mutation remains its `admin_requests` row; `firewall withdraw`
-has none, so its audit line is the only record of the caller. With
+A mutation is also recorded in the state file. `firewall withdraw` is not, so its audit
+line is the only record of the caller. With
 `log_format = "json"` (restart-only, default `text`) every log line is one JSON object
 with `ts`, `level`, `scope` and `msg`, plus the audit keys as fields.
 
@@ -483,7 +470,7 @@ the running generation is untouched. It then, in order:
 
 1. applies policy transitions, ignore lists (including `ignoreself`, `ignoretime` and
    duration changes, rebuilt with a freshly read self list, or the last one when the
-   read fails), escalation decay, `banip` lists and added jails;
+   read fails), `banip` lists and added jails;
 2. commits the generation;
 3. removes jails last, so a failed reload never has to recreate a removed jail.
 
@@ -499,7 +486,7 @@ fenced from new work by a durable retirement intent, and then:
 Retirement finishes only after verified kernel absence and completion of the Store
 cleanup; the daemon then logs `native: jail=<name> removed: <n> bans lifted`. A start
 that finds state for a jail the configuration no longer names retires it the same way
-before validating owners, instead of refusing with `UnconfiguredStateOwner`.
+before validating owners.
 
 A configured jail with `enabled = false` is also retired at startup. It keeps
 confirmed history, runtime ignore entries and configured ignore deadlines; its
@@ -533,8 +520,8 @@ what the kernel holds:
 - An element the kernel already removed and the daemon has not yet booked
   (`overdue_bookkeeping`) does not.
 
-Effect-changing transactions still invalidate the expiry authority before commit and the
-next readback restores it. Stalled workers, clock uncertainty and a fatal backend cause
+A transaction that changes kernel state invalidates the expiry view before it commits,
+and the next readback restores it. Stalled workers, clock uncertainty and a fatal backend cause
 degrade protection. Jail `source_healthy` describes the source independently of storage
 and firewall health; it does not by itself establish enforcement.
 
@@ -542,8 +529,8 @@ and firewall health; it does not by itself establish enforcement.
 
 The shipped systemd unit uses the non-login `fail2zig` user and group. It restricts
 filesystem access, syscalls and capabilities while retaining the access required to read
-configured logs, own SQLite state and manage the selected firewall. All-log-only
-configurations can run without firewall capability when started appropriately.
+configured logs, own SQLite state and manage the selected firewall. A configuration whose
+jails are all log-only does not need `CAP_NET_ADMIN`.
 
 | Capability            | Why the service keeps it                                                                        |
 | --------------------- | ----------------------------------------------------------------------------------------------- |
@@ -551,8 +538,7 @@ configurations can run without firewall capability when started appropriately.
 | `CAP_DAC_READ_SEARCH` | Reading protected logs and the journal                                                          |
 | `CAP_NET_RAW`         | The iptables ipset extension; it also grants raw IPv4/IPv6 socket authority. The unit excludes AF_PACKET |
 
-HTTP still shares these capabilities; dedicated UID operation is not a separate
-monitoring process or privilege broker. Configuration and executable files remain
+The HTTP listener runs in the same process and holds the same capabilities. Configuration and executable files remain
 administrator-owned; the native state parent/database must belong to the daemon UID.
 
 The installer refuses ownership changes with an active writer, and limits automatic transitions
@@ -695,40 +681,23 @@ pressure.
   the only way back to the earlier release is that backup; see the
   [upgrade guide](guides/upgrading.md).
 
-### Inspection cache
+### Firewall inspection
 
-The CLI inspection path uses an optional observation cache owned by the coordinator and
-borrowed by the effect manager.
+`fail2zig firewall show` reads a copy of the daemon's last complete kernel readback. The
+command never inspects the kernel itself.
 
-- Existing complete readbacks publish at most 256 pointer-free entries; failures retain
-  the prior sample and update attempt metadata.
-- A separate cache mutex bounds copying to one page/sample. IPC serializes the copied
-  page after unlocking and performs no kernel inspection.
-- Cursors bind a process and observation identity, page limit and a 60-second
-  pagination lifetime.
+- The copy holds at most 256 entries. A failed readback keeps the previous copy.
+- Results are paged. A cursor is valid for 60 seconds, and only for the daemon process
+  and readback it came from.
+- The output includes the structure of the installation (tables, chains, sets and base
+  rules) only after two complete readbacks match. The two may differ only by set elements
+  whose kernel timeout could have elapsed between them. Until then `structure` and each
+  item's `placement` are null.
+- Set key types are `ipv4_addr` and `ipv6_addr` on nftables and `hash:ip` on ipset.
 
-Complete readback, sample truncation, inventory membership and durable confirmation
-remain separate facts.
-
-A fixed `exact_v1` structure proof is attached only after two complete matching
-inspector passes establish the owned installation. The passes may differ only by set
-elements whose kernel timeout could have elapsed between them; any other difference is a
-change and leaves enforcement uncertain. Cache metadata carries that proof with the
-observation; failures retain it and absent observations clear it.
-
-The query projects only the validated scaffold (tables, chains, sets, attachment and
-base rules), plus a chain/set placement for each sampled entry. Dynamic scope rules
-retain their canonical protocol/port/network projection and are subject to the existing
-sample/page bounds. The JSON additions are nullable `structure` and per-item
-`placement`; no proof means no inferred structure. Backend-native set key types are
-`ipv4_addr`/`ipv6_addr` for nftables and `hash:ip` for ipset, whose family is reported
-separately. These are normalized observations, not general host ruleset enumeration or
-assertions about packet reachability.
-
-Cache and transient-page costs use actual Zig type sizes in resource admission.
-Optional cache admission or allocation failure makes inspection unavailable while
-preserving the baseline enforcement resource contract. It never evicts durable state
-or changes readiness. This path adds no persistence schema or telemetry history.
+The output describes fail2zig's own objects. It does not list the host's other rules or
+say whether a packet can get through. If memory for the copy cannot be reserved,
+inspection is unavailable and enforcement carries on.
 
 ## Migration boundary
 

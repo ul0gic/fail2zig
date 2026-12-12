@@ -6,22 +6,22 @@ import { html } from '@lightstart/light/html/core';
 const stages = [
   {
     name: 'Read',
-    text: 'fail2zig follows log files and the systemd journal. It saves its position in each log, keeps it across restarts and rotation, and reports a lost position instead of guessing one.',
+    text: 'It follows log files and the systemd journal, keeps its position across restarts and rotation, and reports a lost position instead of guessing.',
     link: { href: '/docs/architecture/log-watching/', label: 'Log watching' },
   },
   {
     name: 'Match',
-    text: 'Built-in parsers take the address from the field a supported log writes for the connection. An address typed into a user name or request path does not count.',
+    text: 'Built-in parsers take the address from the field the service logs for the connection. One typed into a user name or request path does not count.',
     link: { href: '/docs/architecture/parser-engine/', label: 'Parsers and native rules' },
   },
   {
     name: 'Count',
-    text: 'Failures are counted per address within findtime. At maxretry the address is banned for bantime, and repeat bans can grow longer, up to a cap you set.',
+    text: 'Failures are counted per address within findtime. At maxretry the address is banned, for longer each time it earns a ban.',
     link: { href: '/docs/reference/config/', label: 'Configuration reference' },
   },
   {
     name: 'Ban',
-    text: 'Each ban is written to SQLite, applied by the firewall and checked against the kernel. A ban the kernel does not confirm stays marked uncertain until reconciled.',
+    text: 'Each ban is saved to disk, applied by the firewall, then checked in the kernel. If another tool removes it, fail2zig puts it back.',
     link: { href: '/docs/architecture/netlink-interop/', label: 'Firewall enforcement' },
   },
 ] as const;

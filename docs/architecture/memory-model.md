@@ -1,6 +1,6 @@
 ---
 title: 'Memory and durable resource limits'
-description: 'How native admission, bounded storage and recovery preserve protection under resource pressure.'
+description: 'How fail2zig checks memory before it starts, limits the state file and keeps bans in force when either runs short.'
 sidebar_position: 2
 category: Architecture
 audience: engineer

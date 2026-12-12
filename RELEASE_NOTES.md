@@ -1,3 +1,72 @@
+# fail2zig v0.5.1
+
+Version 0.5.1 fixes two defects in v0.5.0. A migration cutover compares the
+stopped fail2ban database with its plan before it stages anything, and the
+daemon refuses an inconsistent stored ban record where it used to leave it out
+of a reply. The state format is unchanged from v0.5.0. Every change is
+described in the [changelog](CHANGELOG.md).
+
+## Changes
+
+- Compare the stopped fail2ban database with the plan before a cutover stages
+  anything. On v0.5.0, a ban that fail2ban placed or removed between the
+  snapshot and its shutdown was not in the import, and a resumed cutover staged
+  the earlier copy. When the two differ, cutover now stages nothing and asks
+  for a new plan. ([#143](https://github.com/ul0gic/fail2zig/issues/143))
+- Refuse an inconsistent ban record when it is read. `activity offenders` and
+  `activity candidates` left out a stored record whose strike count and end
+  reason contradicted each other. The command now fails and leaves the record
+  as it is. A record with an unknown end reason is refused in the same way.
+  ([#144](https://github.com/ul0gic/fail2zig/issues/144))
+- Say in the migration guide when the destination daemon must run: an import
+  that carries permanent bans needs fail2zig running, so cutover can check
+  standing capacity before it asks you to stop fail2ban.
+
+## Upgrade and compatibility
+
+From v0.5.0, install the new executable and restart the daemon. Both releases
+use schema 30: there is no upgrade step, no backup and no extra time at the
+first start.
+
+From v0.4.14, the upgrade is the one described for v0.5.0. Run
+`fail2zig upgrade-check` with the new executable first and follow the
+[upgrade guide](docs/guides/upgrading.md). For an older state, install and
+start v0.4.14 first.
+
+If you are migrating from fail2ban with v0.5.0 and a cutover is unfinished,
+install v0.5.1, take a fresh snapshot of the stopped fail2ban database, plan
+again and start a new cutover.
+
+To return to v0.5.0, stop the daemon, reinstall the v0.5.0 executable and start
+it. No backup is needed.
+
+## Known limitations
+
+- The limitations listed for v0.5.0 still apply.
+
+## Verification scope
+
+The contract tests for the command line, configuration, daemon lifecycle and
+operations run in CI against the x86_64 executable, and the release workflow
+runs them against the bytes it publishes before it creates the release.
+
+The control proofs in the
+[control register](docs/security/control-register.md) ran on a Debian 13
+x86_64 lab host on 2026-12-11, against a build of this release made during its
+development: 828 cases across 123 scripts passed. They include the two fixes
+above (CTL-078 and CTL-061).
+
+The AArch64 executable is cross-built and statically checked. It is not run.
+
+The upgrade from v0.4.14 ran on the Debian 13 x86_64 lab host on 2026-12-12
+with an x86_64 build of this release, once with the default paths and once with
+paths set through a systemd override. In both runs every kind of record (active
+and standing bans with their deadlines, configured bans, history with matched
+lines, ignore entries, jail states, source positions and kernel scopes) was
+carried across the upgrade and a restart, pending failures carried over, and a
+new ban and unban reached the kernel. The upgrade from v0.5.0 was not
+rehearsed; the two releases use the same state format.
+
 # fail2zig v0.5.0
 
 Version 0.5.0 changes how bans are held. A temporary ban is an active ban with

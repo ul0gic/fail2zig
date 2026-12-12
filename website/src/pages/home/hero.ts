@@ -1,4 +1,4 @@
-// Does:  Introduces fail2zig as a fail2ban replacement in one static binary, with the install action and one ban shown end to end.
+// Does:  Introduces fail2zig as a fail2ban replacement whose bans can be checked, with the install action and one ban shown end to end.
 // Holds: Every word of the hero is in the markup; motion only fades the ban example in.
 
 import { html } from '@lightstart/light/html/core';
@@ -10,10 +10,10 @@ export function hero() {
       <div class="wrap hero-grid">
         <div class="hero-copy">
           <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>A fail2ban replacement for Linux</p>
-          <h1 id="hero-title">Log-based bans.<br /><span class="hero-accent">One static binary.</span></h1>
+          <h1 id="hero-title">Bans you can verify.<br /><span class="hero-accent">One static binary.</span></h1>
           <p class="hero-summary">
-            fail2zig reads your SSH, web, mail and other service logs and bans addresses that keep failing, through
-            nftables, ipset or iptables.
+            fail2zig reads your service logs and bans addresses that keep failing. Each ban is confirmed in the kernel,
+            survives a power cut and stays on record.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="/docs/operations/installation/">Install fail2zig <span aria-hidden="true">→</span></a>

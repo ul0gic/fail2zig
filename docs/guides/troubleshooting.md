@@ -1,6 +1,6 @@
 ---
 title: 'Troubleshooting'
-description: 'Find the cause of a daemon that will not start, a jail that is paused, degraded protection, a refused command or a ban that did not happen, and the command that resolves it.'
+description: 'Find why the daemon will not start, a jail is paused, protection is degraded, a command is refused or a ban did not happen, and the command that fixes it.'
 sidebar_position: 7
 category: Getting Started
 audience: operator

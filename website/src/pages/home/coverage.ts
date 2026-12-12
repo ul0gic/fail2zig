@@ -21,8 +21,7 @@ const groups = [
   { service: 'DNS', products: 'BIND', filters: ['named-refused'] },
   { service: 'FTP', products: 'vsftpd and ProFTPD', filters: ['vsftpd', 'proftpd'] },
   { service: 'Database', products: 'MySQL and MariaDB', filters: ['mysqld-auth'] },
-  { service: 'Port scans', products: 'PortSentry 2.0.7 history', filters: ['portsentry'] },
-  { service: 'Repeat offenders', products: 'Bans from your other jails', filters: ['recidive'] },
+  { service: 'Port scans', products: 'PortSentry', filters: ['portsentry'] },
 ] as const;
 
 const count = groups.reduce((total, group) => total + group.filters.length, 0);
@@ -37,7 +36,7 @@ export function coverage() {
             <h2 id="coverage-title">The jail model you know, with ${count} filters built in.</h2>
             <p class="lede">
               A jail pairs a filter with a log file or the journal, then bans an address after maxretry failures within
-              findtime, for bantime.
+              findtime.
             </p>
           </div>
         </div>

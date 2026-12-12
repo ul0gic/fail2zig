@@ -83,7 +83,7 @@ is required and must not substitute fabricated zero values.
 
 | fail2ban-client | fail2zig | Exit | JSON |
 |---|---|---|---|
-| `status` | `fail2zig status [--details]` | 0 / 3 | object: `version`, `protection`, `active_bans`, `total_bans` (retained confirmed effect events, not lifetime bans), `storage`, `backend`, `generation`, worker and clock flags |
+| `status` | `fail2zig status [--details]` | 0 / 3 | object: `version`, `protection`, `active_bans`, `total_bans` (first kernel confirmations of active placements since daemon start), `storage`, `backend`, `generation`, worker and clock flags |
 | `status <jail>` | `fail2zig jails [--details]` (all jails) or `fail2zig list --jail <jail> [--details]` (bans) | 0 / 3 | `jails`: array of `name`, `enabled`, `paused`, `healthy`, `active_bans`, `maxretry`, `findtime`, `action`, `enforce_configured`, `enforcing`, `source`, `revision` |
 | `get <jail> banip` / `banned` | `fail2zig list [--jail <jail>] [--details] [--sort]` | 0 / 3 | array of active bans; `--sort` orders rows numerically by IP, IPv4 before IPv6, then prefix, host/network form and jail name; without it order is unchanged |
 | (no equivalent) | `fail2zig stats [--details] [--output table\|plain\|json]` | 0 / 3 | query-v1 `kind: "stats"`; one retained worker snapshot with explicit nullable fields, separate snapshot/readback ages and daemon-start counters |
@@ -92,7 +92,8 @@ is required and must not substitute fabricated zero values.
 | `unban --all` | not supported; loop `fail2zig list --output json` and `unban` per address and jail | | |
 | `set <jail> banip <ip>` without a jail | not supported; exactly one `--jail` is required | 2 | |
 | `reload` / `reload <jail>` | `fail2zig reload` (whole configuration generation) | 0 / 1 / 3 | `schema_version` 1, `outcome` `noop\|applied\|rejected\|restart_required`, `generation`, `reasons[]` |
-| `set <jail> maxretry\|findtime …` | not supported at runtime by design; edit the file, then `fail2zig reload` | | |
+| `set <jail> maxretry …` | Edit `maxretry` for the jail, then run `fail2zig reload`. | | |
+| `set <jail> findtime …` | Edit `findtime` for the jail, then restart the service. | | |
 | `start <jail>` / `stop <jail>` | `fail2zig jail enable <jail>` / `fail2zig jail disable <jail>` | 0 / 1 / 4 / 5 | `kind` `group_enable\|group_disable`, `outcome`, `mutation_revision` |
 | (no equivalent) | `fail2zig jail pause <jail>` / `fail2zig jail resume <jail>` | 0 / 1 | `kind` `group_pause\|group_resume` |
 | (no equivalent) | `fail2zig firewall show [--limit 1..256] [--cursor <token>] [--details]` | 0 / 3 | retained fail2zig-owned observation with bounded `items[]`, optional `structure`, per-item `placement` and `next_cursor` |
@@ -233,29 +234,41 @@ with absolute paths. Substitute the configured service group if it differs. Stag
 belong to the invoking UID, and the native destination parent/database must belong to the
 daemon UID; configuration and executable files remain administrator-owned. The capability
 grant does not make an inaccessible source path writable or bypass systemd mount restrictions.
-Keep the destination daemon stopped while creating/staging native state. The commands below
-show the migration arguments; apply the account/capability prefix above for destination access.
+Initialize the destination state by starting fail2zig once. For an import with permanent
+bans, leave fail2zig running and keep fail2ban protecting the host for the first cutover
+command. It checks the destination's standing capacity before it asks you to stop fail2ban.
+The check counts distinct permanent scopes before applying exclusions. For a finite-only
+import you can stop the destination after initialization and stage offline.
+Run the migration commands below with the account and capability prefix above.
 
 The cutover is journaled and resumable:
 
 ```
-systemctl stop fail2ban
 fail2zig migrate cutover --plan plan.json --state-file /var/lib/fail2zig/state.bin \
                          --staging-dir <dir> --backend nftables|ipset|iptables [--socket <path>]
 fail2zig migrate status  --plan plan.json --state-file <db> --staging-dir <dir> \
                          --backend nftables|ipset|iptables --run-id <hex>
 ```
 
-Staging happens offline with the daemon stopped; activation and kernel verification run
-inside the daemon over the socket. When the socket is unreachable the command exits 3 and
+When cutover asks you to stop the source writer, stop fail2ban. **On 0.5.0, take a
+fresh snapshot and plan from the stopped source, then start a new cutover.** A 0.5.0
+resume uses the earlier recovery copy even if a ban changed before shutdown.
+Starting with 0.5.1, resume with the printed `--run-id`. Cutover compares the
+stopped database with the plan just before staging. If it reports a difference,
+take a fresh snapshot, plan again and start a new run.
+
+Keep fail2zig running for a permanent import so cutover can check capacity again.
+Cutover stages the rows in the native database. The daemon activates them and verifies
+the kernel over the socket.
+When the command needs an unreachable destination socket, it exits 3 and
 prints the exact `--run-id` command to resume; a rerun with `--run-id` classifies the journal
 and the store instead of replaying. Exit mapping: before any mutation every failure is 1;
 after a mutation, incomplete protection is 4 (`partial`) and an unestablished outcome is 5
 (`uncertain`); `pending` is 3.
 
 The disclosed protection gap is the interval between stopping fail2ban and the daemon's
-activation. Start the destination service explicitly after offline staging, then use the
-printed resume command against its socket to complete activation. The installer does not
+activation. If you staged offline, start fail2zig and use the printed resume command
+against its socket to complete activation. The installer does not
 perform this handoff.
 
 Activation is refused whole when a staged ban's destination jail is disabled, log-only

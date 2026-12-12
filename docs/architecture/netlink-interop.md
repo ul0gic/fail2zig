@@ -1,6 +1,6 @@
 ---
 title: 'Firewall enforcement'
-description: 'Typed intent, backend selection, owned-kernel readback and retained firewall observation.'
+description: 'How a ban becomes a kernel rule: choosing the backend, installing the rule, reading it back and watching for changes.'
 sidebar_position: 5
 category: Architecture
 audience: engineer

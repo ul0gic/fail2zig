@@ -336,9 +336,7 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
                 return err;
             };
             defer captured.deinit(ctx.allocator);
-            var recorded: [32]u8 = undefined;
-            _ = try std.fmt.hexToBytes(&recorded, ctx.loaded.doc.snapshot.?.recorded_sha256);
-            if (!std.mem.eql(u8, &recorded, &captured.destination_sha256)) {
+            if (!std.mem.eql(u8, &log.run.source_db_fp, &captured.destination_sha256)) {
                 try log.finish(pending, .validation_failed, "source database changed since the plan snapshot", .failed, shared.clock.microTimestamp());
                 stderr.writeAll("migrate cutover: the source database changed since the plan was made; plan again\n") catch {};
                 return .{ .stop = .rejected };
@@ -369,6 +367,16 @@ fn executeStep(ctx: *Context, log: *journal.Journal, step: journal.Step, stderr:
         .stage_destination => {
             const pending = try log.begin(step, "", now);
             faultAfterIntent(step);
+            // Why: The source can accept a final change between capture and shutdown, including a commit in its WAL.
+            const stopped_source = sourceFingerprint(ctx) catch |err| {
+                try log.finish(pending, .operational_failure, @errorName(err), null, shared.clock.microTimestamp());
+                return err;
+            };
+            if (!std.mem.eql(u8, &log.run.source_db_fp, &stopped_source)) {
+                try log.finish(pending, .validation_failed, "source database changed before staging", .failed, shared.clock.microTimestamp());
+                stderr.writeAll("migrate cutover: the stopped source database differs from the plan; plan again\n") catch {};
+                return .{ .stop = .rejected };
+            }
             {
                 // Why: A resumed run reaches staging without repeating validate_plan, so filters and actions are checked again here.
                 var scratch = std.heap.ArenaAllocator.init(ctx.allocator);

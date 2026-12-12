@@ -36,7 +36,7 @@ export function modelCounts(): ModelCounts {
     boundaries: count(read('threat-model.md'), /^\| <span id="bnd-\d+">/gm),
     guarantees: count(
       section(read('guarantees.md'), '\n## Guarantees', '\n## Non-guarantees'),
-      /<span id="guar-\d+">/g,
+      /<span id="guar-\d+"><\/span>GUAR-\d+ \| (?!Retired\.)/g,
     ),
     threats: count(read('threats.md'), /<span id="thr-\d+">/g),
     controls: count(read('control-register.md'), /^### CTL-\d+/gm),

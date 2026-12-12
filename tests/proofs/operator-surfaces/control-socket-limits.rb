@@ -89,12 +89,17 @@ Proof.run "CTL-049" do
   end
 
   holds "refused: an unread reply keeps its slot past the drain deadline" do
-    records = (1..128).map do |number|
-      prefix = JSON.generate(event: "login_failed", peer: "198.51.100.#{number}").delete_suffix("}")
+    peers = (1..128).map { |number| "198.51.100.#{number}" }
+    records = peers.map do |peer|
+      prefix = JSON.generate(event: "login_failed", peer: peer).delete_suffix("}")
       prefix.ljust(2046, "\t") + "}\n"
     end
     File.write daemon.fetch(:live), records.join, mode: "a"
-    wait_until(30, "the synthetic history for a buffered reply") { firewall_status(daemon).fetch("total_bans") == records.length }
+    wait_until(30, "the synthetic bans to be confirmed") { firewall_status(daemon).fetch("total_bans") == records.length }
+    # Why: The CLI reference limits history to closed records, so live bans leave the reply too small to block.
+    peers.each do |peer|
+      require_success(daemon.fetch(:client).call("unban", peer, "--jail", "live"), "close the fixture ban for #{peer}")
+    end
 
     path = "#{scratch_dir('capture')}/control.sock"
     request = nil
@@ -117,7 +122,8 @@ Proof.run "CTL-049" do
           caller.close
         end
       end
-      require_success(client.value, "read complete history reply through capture socket")
+      history = proof_json(client.value, "read complete history reply through capture socket")
+      raise "incomplete history fixture" unless history.fetch("items").length == peers.length
     end
 
     UNIXSocket.open(socket) do |connection|

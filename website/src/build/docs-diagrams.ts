@@ -14,7 +14,7 @@ const font = family;
 
 export function renderDiagram(source: string, title: string): string {
   const label = escapeHtml(`${title} diagram`);
-  const drawing = renderMermaidSVG(source, { font, padding: 16 })
+  const drawing = renderMermaidSVG(source, { font, padding: 16, layerSpacing: 28 })
     .replace(/<style>[\s\S]*?<\/style>/g, '')
     .replace(/ style="[^"]*"/, '')
     // Why: Light's markup parser needs an explicit end tag on every SVG element.

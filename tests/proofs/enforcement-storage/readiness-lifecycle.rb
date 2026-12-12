@@ -19,13 +19,14 @@ Proof.run "CTL-066" do
   log = "#{logs}/auth.log"
   File.write log, ""
   File.write received, ""
-  body = lambda do |state: "#{run_dir}/state.sqlite", extra: ""|
+  body = lambda do |state: "#{run_dir}/state.sqlite", log_level: "info", extra: ""|
     <<~TOML
       [global]
       native_ingestion = true
       state_file = "#{state}"
       socket_path = "#{socket}"
       metrics_enabled = false
+      log_level = "#{log_level}"
       [defaults]
       enforce = false
       maxretry = 3
@@ -84,16 +85,38 @@ Proof.run "CTL-066" do
   restart_sent = []
   holds "accepted: after a restart on a state with 400 decisions, READY=1 comes once with every decision recovered" do
     peers = Array.new(400) { |n| "198.18.#{n / 250}.#{n % 250 + 1}" }
+    history = lambda do
+      decisions = []
+      cursor = nil
+      loop do
+        args = ["--jail", "sshd", "--limit", "256"]
+        args.concat(["--cursor", cursor]) if cursor
+        page = proof_json(fail2zig("--socket", socket, "--output", "json", "history", *args), "read sshd history")
+        items = page.fetch("items")
+        items.each do |row|
+          raise "unexpected end #{row.fetch("end").inspect} in log-only history" unless row.fetch("end") == "log_only"
+
+          decisions << [row.fetch("entry").delete_suffix("/32"), row.fetch("id")]
+        end
+        cursor = page["next_cursor"]
+        break unless cursor
+        raise "unexpected continuation after #{decisions.size} decisions" if items.empty? || decisions.size >= peers.size
+      end
+      decisions.sort
+    end
     File.write log, peers.map { |peer| "Failed password for root from #{peer} port 50022 ssh2\n" * 3 }.join, mode: "a"
     wait_until(30, "400 decisions") { status_json(socket).fetch("decisions_total", 0) >= 400 }
-    command "systemctl", "stop", unit, seconds: 20
+    stored = history.call
+    seeded = stored.map(&:first) == peers.sort && stored.map(&:last).uniq.size == peers.size
+    require_success(command("systemctl", "stop", unit, seconds: 20), "stop the seeded daemon")
     before = messages.call.size
     unit = launch.call("restarted", config)
     wait_until(30, "READY=1 after the restart") { messages.call.drop(before).any? { |m| m.include?("READY=1") } }
-    decisions = status_json(socket).fetch("decisions_total", 0)
+    recovered = history.call
     restart_sent = messages.call.drop(before)
     ready = restart_sent.count { |m| m.include?("READY=1") }
-    [decisions == 400 && ready == 1, "decisions #{decisions} at READY; READY=1 sent #{ready} times"]
+    [seeded && recovered == stored && ready == 1,
+     "sshd history #{stored.size} before stop, #{recovered.size} at READY; expected peers and unique IDs #{seeded}; same records #{recovered == stored}; READY=1 sent #{ready} times"]
   end
 
   holds "refused: a restart reaches READY without a startup extension and its step, or extends past 30 seconds" do
@@ -104,25 +127,28 @@ Proof.run "CTL-066" do
   end
 
   holds "accepted: a valid reload by SIGHUP is announced with RELOADING=1 then READY=1" do
-    File.write config, body.call(extra: "findtime = 120")
+    File.write config, body.call(log_level: "warn")
     before = messages.call.size
-    command "systemctl", "kill", "--kill-who=main", "--signal=HUP", unit
+    require_success(command("systemctl", "kill", "--kill-who=main", "--signal=HUP", unit), "send SIGHUP for the valid configuration")
     wait_until(10, "RELOADING then READY") do
       sent = messages.call.drop(before)
-      sent.index { |m| m.include?("RELOADING=1") }.to_i < sent.rindex { |m| m.include?("READY=1") }.to_i
+      reloading = sent.index { |m| m.include?("RELOADING=1") }
+      ready = sent.index { |m| m.include?("READY=1") }
+      reloading && ready && reloading < ready
     end
-    [true, messages.call.drop(before).join(" | ")[0, 140]]
+    level = proof_json(fail2zig("--socket", socket, "--output", "json", "config"), "read the reloaded configuration").fetch("global").fetch("log_level")
+    [level == "warn", "log_level #{level}; #{messages.call.drop(before).join(" | ")[0, 140]}"]
   end
 
   holds "refused: an invalid configuration on SIGHUP announcing a reload" do
-    File.write config, body.call(extra: "proof_unknown_key = 1")
+    File.write config, body.call(log_level: "warn", extra: "proof_unknown_key = 1")
     before = messages.call.size
-    generation = status_json(socket)["generation"]
-    command "systemctl", "kill", "--kill-who=main", "--signal=HUP", unit
+    generation = status_json(socket).fetch("generation")
+    require_success(command("systemctl", "kill", "--kill-who=main", "--signal=HUP", unit), "send SIGHUP for the invalid configuration")
     sleep 2
     sent = messages.call.drop(before)
-    same = status_json(socket)["generation"] == generation
-    File.write config, body.call(extra: "findtime = 120")
+    same = status_json(socket).fetch("generation") == generation
+    File.write config, body.call(log_level: "warn")
     [sent.empty? && same, "sent #{sent.inspect}; generation unchanged #{same}"]
   end
 

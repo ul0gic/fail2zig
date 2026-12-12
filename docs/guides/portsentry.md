@@ -1,6 +1,6 @@
 ---
 title: 'PortSentry scan detection'
-description: 'Configure the qualified PortSentry v2.0.7 history-file recipe, in connect or stealth mode.'
+description: 'Configure fail2zig to read the PortSentry v2.0.7 history file, in connect or stealth mode.'
 sidebar_position: 5
 category: Getting Started
 audience: operator

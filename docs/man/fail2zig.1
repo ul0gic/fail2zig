@@ -261,9 +261,10 @@ Plain output adds named diagnostic keys; JSON fields are additive and optional.
 Table output uses a compact protection summary. Add
 .B --details
 to include identifiers and additional counters; failures remain visible without it.
-History counts retained confirmed effect events; maintenance can remove these rows,
-so this is not a lifetime ban count. The machine-readable key remains
-.BR total_bans .
+The machine-readable
+.B total_bans
+counts first kernel confirmations of active placements since the daemon started.
+It resets on restart.
 .B memory_admission_bytes
 is the memory the daemon planned and admitted against
 .BR native_memory_ceiling_mb ;
@@ -1349,8 +1350,14 @@ and
 .PP
 .B cutover
 (\fB\-\-plan \-\-state\-file \-\-staging\-dir \-\-backend nftables|ipset|iptables\fR
-[\fB\-\-socket\fR] [\fB\-\-run\-id\fR]) stages the destination offline with the daemon
-stopped and drives activation and kernel verification inside the daemon. It is
+[\fB\-\-socket\fR] [\fB\-\-run\-id\fR]) stages an initialized destination database.
+For permanent imports keep the destination daemon running so cutover can check
+standing capacity before asking you to stop fail2ban, and again on resuming that step.
+Finite-only imports can stage offline. Activation and kernel verification require
+the running destination daemon. Take a fresh snapshot and plan after stopping
+the source when using 0.5.0. Starting with 0.5.1, a resume compares the
+stopped source with the plan before staging. A difference requires a new plan
+and a new run. Cutover is
 journaled: an unreachable socket exits 3 and prints the exact
 .B \-\-run\-id
 command to resume, and a rerun classifies the journal instead of replaying.

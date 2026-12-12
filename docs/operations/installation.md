@@ -1,7 +1,7 @@
 # Installation and upgrades
 
 The [latest release](https://github.com/ul0gic/fail2zig/releases/latest) is the
-recommended installation. A new 0.5.0 daemon converts schema 29. For an
+recommended installation. It converts a 0.4.14 state at its first start. For an
 older database, reach 0.4.14 first. The installer leaves starting the service
 to you. See the [upgrade guide](../guides/upgrading.md).
 

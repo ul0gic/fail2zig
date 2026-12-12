@@ -69,6 +69,7 @@ Proof.run "CTL-080" do
     pid = background witness, "60"
     wait_until(5, "the scratch source process to start") { File.read("/proc/#{pid}/comm").strip == "fail2ban-server" }
     result = migrate.call("rollback", "--run-id", run_id, "--source-verified")
+    require_success(result, "release the verified iptables import")
     wait_until(15, "only the superseding manual iptables owner to remain") do
       firewall_peers(iptables) == [native_peer] && firewall_owners_match?(iptables, [native_peer])
     end
@@ -123,6 +124,7 @@ Proof.run "CTL-080" do
     pid = background witness, "60"
     wait_until(5, "the disposable source process to start") { File.read("/proc/#{pid}/comm").strip == "fail2ban-server" }
     released = migrate.call("rollback", "--run-id", run_id, "--source-verified")
+    require_success(released, "release the verified standing import")
     wait_until(20, "the imported standing owner to leave the kernel") do
       !standing_kernel(target).values.flatten.include?(permanent.fetch(:peer)) &&
         standing_lookup(target, permanent.fetch(:peer)).fetch("placements").none? do |row|
@@ -162,6 +164,7 @@ Proof.run "CTL-080" do
     pid = background witness, "60"
     wait_until(5, "the disposable source process to start") { File.read("/proc/#{pid}/comm").strip == "fail2ban-server" }
     released = migrate.call("rollback", "--run-id", run_id, "--source-verified")
+    require_success(released, "release the verified legacy import")
     wait_until(20, "the legacy import's effects to leave the kernel") do
       firewall_peers(target).empty? &&
         standing_lookup(target, legacy.fetch(:peer)).fetch("placements").none? do |row|

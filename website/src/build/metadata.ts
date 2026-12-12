@@ -5,7 +5,7 @@ import { questionEntries } from '../pages/home/questions.ts';
 import { publicUrl, releaseUrl, site, version } from '../site.ts';
 
 const image = publicUrl('/fail2zig-og-card.png');
-const imageAlt = 'fail2zig: intrusion prevention, rebuilt. One executable, durable state and verified enforcement.';
+const imageAlt = 'fail2zig. One executable. No runtime. Every ban on record.';
 const organizationId = publicUrl('/#org');
 const websiteId = publicUrl('/#website');
 const softwareId = publicUrl('/#software');
@@ -51,6 +51,8 @@ const shared = [
     description: site.description,
     image,
     applicationCategory: 'SecurityApplication',
+    keywords:
+      'SSH brute-force protection, IP banning, Linux server security, log monitoring, nftables, iptables, ipset, fail2ban alternative',
     operatingSystem: 'Linux',
     processorRequirements: 'x86_64 or AArch64',
     ...(version.released ? { softwareVersion: version.number } : {}),
@@ -123,7 +125,7 @@ function graph(document: string, path: string, title: string, description: strin
       inLanguage: site.language,
       isPartOf: { '@id': websiteId },
       about: { '@id': softwareId },
-      primaryImageOfPage: { '@type': 'ImageObject', url: image, width: 1752, height: 897 },
+      primaryImageOfPage: { '@type': 'ImageObject', url: image, width: 1200, height: 630 },
       // Why: Assistants read the speakable parts aloud for a voice answer (schema.org SpeakableSpecification).
       speakable: {
         '@type': 'SpeakableSpecification',
@@ -193,8 +195,8 @@ export function withMetadata(document: string, path: string): string {
     <meta property="og:url" content="${url}" />
     <meta property="og:image" content="${image}" />
     <meta property="og:image:type" content="image/png" />
-    <meta property="og:image:width" content="1752" />
-    <meta property="og:image:height" content="897" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="${imageAlt}" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="${title}" />

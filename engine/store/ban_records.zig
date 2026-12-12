@@ -798,11 +798,12 @@ pub fn Methods(comptime Store: type) type {
                     return .{ .count = if (flags.forgiven) 0 else strike, .ended_us = null };
                 }
             }
-            var row = try self.statement("SELECT strike,flags,origin,placed_us,end_s FROM record " ++
+            var row = try self.statement("SELECT strike,flags,origin,placed_us,end_s,end_reason FROM record " ++
                 "WHERE scope=?1 AND end_reason<>11 AND strike>0 ORDER BY seq DESC LIMIT 1;");
             defer row.deinit();
             try row.blob(1, key);
             if (!try row.row()) return .{ .count = 0, .ended_us = null };
+            _ = try decodeEnum(placement.EndReason, try row.signed(5));
             const strike = try decodeStrike(try row.signed(0), try decodeEnum(placement.Origin, try row.signed(2)));
             const flags = try decodeFlags(try row.signed(1), true);
             const end_s = try row.signed(4);

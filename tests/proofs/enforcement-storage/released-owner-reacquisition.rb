@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks release and reacquisition of a host scope on each backend, and that churn leaves only the current revision's answer settled.
-# Holds: Each backend has its own state and namespace; the churn case races revisions and cannot force an answer for an older one.
+# Does:  Checks release and reacquisition of a host scope on each backend while file input continues through the churn.
+# Holds: Each backend has its own state and namespace, and the churn case observes only committed file progress and final ownership.
 
 require_relative "../proof"
 
 Proof.run "CTL-028" do
   %w[nftables ipset iptables].each do |backend|
-    holds "refused: #{backend} an answer for an older revision settles the address after release and detection churn" do
+    holds "accepted: #{backend} commits file input and settles the final release after detection churn" do
       daemon = firewall_fixture(backend, name: "revision-#{backend}")
       require_success(daemon.fetch(:launch).call(daemon.fetch(:unit)), "start #{backend} revision fixture")
       client = daemon.fetch(:client)
@@ -18,7 +18,7 @@ Proof.run "CTL-028" do
         fixture_sql(state, "SELECT wanted_rev,confirmed_rev,confirmed_present FROM active_evidence WHERE scope=#{fixture_host_scope(peer)};").strip
       end
       consumed = lambda do
-        firewall_status(daemon).fetch("sources").any? { |row| row.fetch("path") == log && row.fetch("committed_offset") == File.size(log) }
+        fixture_file_committed?(state, "live", log)
       end
       writing = true
       # Why: Interleaved detections and releases of one address give a kernel answer the chance to arrive after a newer revision.
@@ -48,10 +48,10 @@ Proof.run "CTL-028" do
       present = nil
       wait_until(15, "the #{backend} ban after the churn settled") do
         present = evidence.call.split("|")
-        firewall_peers(daemon) == [peer] && firewall_owners_match?(daemon, [peer]) && present.size == 3 && present[0] == present[1]
+        firewall_peers(daemon) == [peer] && firewall_owners_match?(daemon, [peer]) && present == %w[1 1 1]
       end
-      [%w[applied absent].include?(released.fetch("outcome")) && present[2] == "1",
-       "release #{released.fetch('outcome')} left no evidence row; ban settled at revision #{present[0]} with present=#{present[2]}"]
+      [%w[applied absent].include?(released.fetch("outcome")) && present == %w[1 1 1],
+       "release #{released.fetch('outcome')} left no evidence row; final wanted and confirmed revisions are #{present[0]}, kernel owner=#{firewall_owners(daemon).inspect}"]
     end
 
     holds "accepted: #{backend} releases and then reacquires the same owner" do

@@ -3,13 +3,17 @@
 
 import { html } from '@lightstart/light/html/core';
 import { getStarted } from '../../components/get-started.ts';
+import { afterBan } from './after-ban.ts';
 import { pageShell } from '../../components/page-shell.ts';
 import { coverage } from './coverage.ts';
 import { hero } from './hero.ts';
 import { pipeline } from './pipeline.ts';
 import { questions } from './questions.ts';
-import { security } from './security.ts';
+import { reasonsBand } from './reasons.ts';
 
 export function homePage() {
-  return pageShell('/', html`${hero()} ${coverage()} ${pipeline()} ${security()} ${questions()} ${getStarted()}`);
+  return pageShell(
+    '/',
+    html`${hero()} ${reasonsBand()} ${pipeline()} ${afterBan()} ${coverage()} ${questions()} ${getStarted()}`,
+  );
 }

@@ -10,18 +10,34 @@ Proofs are Ruby scripts using only Ruby's standard library (`apt install ruby` o
 
 ## Run
 
+For release evidence, get the expected checksum from the latest published
+release. On an x86_64 or aarch64 proof host with the GitHub CLI, run
+
 ```bash
-sudo FAIL2ZIG_PROOF_HOST=1 ruby tests/proofs/run.rb                  # every proof
-sudo FAIL2ZIG_PROOF_HOST=1 ruby tests/proofs/run.rb --check CTL-082  # one proof
+tag=$(gh release view --repo ul0gic/fail2zig --json tagName --jq .tagName)
+sha=$(gh release download "$tag" --repo ul0gic/fail2zig --pattern SHA256SUMS --output - |
+  awk -v name="fail2zig-$tag-$(uname -m)-linux-musl" '$2 == name { print $1 }')
+sudo FAIL2ZIG_PROOF_HOST=1 FAIL2ZIG_PROOF_SHA256="$sha" ruby tests/proofs/run.rb --check CTL-082
 ```
 
-`FAIL2ZIG_BIN` selects another executable; the default is `/usr/local/bin/fail2zig`.
+Omit `--check CTL-082` to run every proof. On an offline proof host, supply the
+published SHA-256 from the machine that fetched the release. For an unreleased
+candidate, supply the checksum from its build. `FAIL2ZIG_BIN` selects the
+executable and defaults to `/usr/local/bin/fail2zig`. Every proof checks the
+expected digest and prints the version and digest before its cases. Proofs that
+use the installed service also check the installed file and the running process.
 
-CTL-124 and CTL-131 need the `-Ddiag` build of the same candidate. CTL-124 stops the daemon between the steps of a move. CTL-131 pauses it after restoring the expected host entries and before recording their confirmation. Set `FAIL2ZIG_DIAG_BIN` to its absolute path. The `fail2zig` service account must be able to execute it.
+For proofs that use diagnostic stop points, set `FAIL2ZIG_DIAG_BIN` to an
+executable built with `-Ddiag` from the same revision. The service account
+must be able to execute it. CTL-027, for example, observes a new revision
+after the kernel change and before the daemon records confirmation.
 
-CTL-009, CTL-022 and CTL-025 also use `f2z-load-fixture` built from the candidate tree. Set `FAIL2ZIG_LOAD_FIXTURE` to the helper's absolute path on the proof host, or place it at `/usr/local/bin/f2z-load-fixture`. The `fail2zig` service account must be able to execute it. The CTL-022 capacity case needs two GiB free under `/var/tmp`. [Build the fixture generator](../tools/load_fixture/README.md).
+CTL-009, CTL-015, CTL-025 and CTL-110 use `f2z-load-fixture` built from the candidate tree. Set `FAIL2ZIG_LOAD_FIXTURE` to the helper's absolute path on the proof host, or place it at `/usr/local/bin/f2z-load-fixture`. The `fail2zig` service account must be able to execute it. The CTL-024 capacity case needs two GiB free under `/var/tmp`. [Build the fixture generator](../tools/load_fixture/README.md).
 
-The CTL-009 legacy custom-jail case uses the fail2zig 0.4.8 release to create its original binding. Set `FAIL2ZIG_LEGACY_CUSTOM_BIN` to that executable's absolute path, or place it at `/usr/local/bin/fail2zig-0.4.8`.
+CTL-026 and CTL-112 take a fresh schema-29 database and configuration under
+`FAIL2ZIG_UPGRADE_FIXTURES/small-0414/`. Release 0.4.14 creates this input.
+The selected proof executable performs the upgrade, the restart and every
+observation of the resulting state.
 
 The runner prints each script's position, control ID and name before it starts. Cases appear as they finish, with elapsed time and the observation under a failed case. Polls with a deadline of at least 10 seconds announce the reason and deadline when they need to wait. Commands with a timeout over 10 seconds announce their limit before starting.
 

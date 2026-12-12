@@ -8,6 +8,7 @@ require "fileutils"
 require_relative "../proof"
 
 Proof.run "CTL-086" do
+  require_installed_candidate!
   installer = File.expand_path("../../../scripts/install.sh", __dir__)
   work = scratch_dir "work"
 

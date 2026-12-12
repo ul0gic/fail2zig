@@ -104,4 +104,38 @@ Proof.run "CTL-078" do
        firewall_peers(fixture.fetch(:daemon)).empty?,
      "resume=#{resumed.status.exitstatus}; other plan=#{other.status.exitstatus}; original recovery point and empty kernel retained"]
   end
+
+  holds "refused: a legitimate source update after recovery-point capture requires a new plan before staging" do
+    fixture = migration_run_fixture(name: "source-update-before-stage")
+    faulted = command "unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL",
+      "setpriv", "--reuid=#{uid('fail2zig')}", "--regid=#{Etc.getgrnam('fail2zig').gid}", "--clear-groups",
+      "env", "F2Z_MIGRATE_FAULT=quiesce_source", executable, "migrate", "cutover",
+      "--plan", fixture.fetch(:plan), "--state-file", fixture.fetch(:destination),
+      "--staging-dir", fixture.fetch(:paths), "--backend", "nftables", "--socket", fixture.fetch(:socket), seconds: 60
+    run_rows = fixture_sql(fixture.fetch(:destination), "SELECT lower(hex(run_id)) FROM migration_runs;").lines.map(&:strip)
+    raise "cutover did not stop after recovery-point capture: exit=#{faulted.status.exitstatus}; runs=#{run_rows.inspect}" unless
+      faulted.status.exitstatus == 137 && run_rows.size == 1
+    run = run_rows.fetch(0)
+    recovery = File.join(fixture.fetch(:paths), "recovery-point-#{run[0, 16]}.sqlite3")
+    raise "recovery point was not captured" unless File.file?(recovery)
+    original_rows = fixture_sql(fixture.fetch(:source), "SELECT jail,ip,timeofban,bantime,bancount,data FROM bans ORDER BY jail,ip;")
+    recovery_rows = fixture_sql(recovery, "SELECT jail,ip,timeofban,bantime,bancount,data FROM bans ORDER BY jail,ip;")
+    raise "recovery point did not preserve the planned source rows" unless recovery_rows == original_rows
+
+    address = "192.0.2.182"
+    now = Time.now.to_i
+    fixture_sql(fixture.fetch(:source), <<~SQL, readonly: false, context: "append a legitimate source ban after recovery capture")
+      INSERT INTO bans VALUES('live','#{address}',#{now},600,1,'{}');
+      INSERT INTO bips VALUES('#{address}','live',#{now},600,1,'{}');
+    SQL
+    changed_rows = fixture_sql(fixture.fetch(:source), "SELECT jail,ip,timeofban,bantime,bancount,data FROM bans ORDER BY jail,ip;")
+    resumed = fixture.fetch(:invoke).call("cutover", "--run-id", run)
+    imported = fixture_sql(fixture.fetch(:destination), "SELECT count(*) FROM placement WHERE origin=5;").strip
+    activations = fixture_sql(fixture.fetch(:destination), "SELECT count(*) FROM migration_activations WHERE run_id=x'#{run}';").strip
+    preserved = fixture_sql(fixture.fetch(:source), "SELECT jail,ip,timeofban,bantime,bancount,data FROM bans ORDER BY jail,ip;") == changed_rows &&
+                fixture_sql(recovery, "SELECT jail,ip,timeofban,bantime,bancount,data FROM bans ORDER BY jail,ip;") == original_rows
+    [resumed.status.exitstatus == 1 && resumed.output.include?("source database differs from the plan") && imported == "0" &&
+       activations == "0" && preserved && firewall_peers(fixture.fetch(:daemon)).empty?,
+     "resume exit=#{resumed.status.exitstatus}; requires new plan=#{resumed.output.include?('source database differs from the plan')}; imported owners=#{imported}; activations=#{activations}; source update and recovery point preserved=#{preserved}; kernel empty=#{firewall_peers(fixture.fetch(:daemon)).empty?}"]
+  end
 end

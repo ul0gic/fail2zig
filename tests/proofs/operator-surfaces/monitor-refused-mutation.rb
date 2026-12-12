@@ -8,10 +8,19 @@ require "json"
 require_relative "../proof"
 
 Proof.run "CTL-045" do
-  socket = "/run/fail2zig/fail2zig.sock"
+  daemon = operator_fixture
+  socket = daemon.fetch(:socket)
   monitor = { as: "nobody", group: "fail2zig" }
-  before = status_json(socket)
-  as_monitor = ->(*args) { fail2zig("--socket", socket, *args, **monitor) }
+  before = firewall_status(daemon)
+  probe = "192.0.2.250"
+  lists_before = proof_json(daemon.fetch(:client).call("blocklist", "list"), "read initial blocklists")
+  lookup_before = proof_json(daemon.fetch(:client).call("lookup", probe), "look up unbanned probe")
+  initial_owners = proof_json(daemon.fetch(:client).call("list"), "read initial active owners")
+  raise "probe must start unbanned" unless lookup_before.fetch("state") == "not_banned" && initial_owners.none? { |row| row.fetch("ip") == probe }
+  as_monitor = lambda do |*args|
+    daemon.fetch(:kernel).call("setpriv", "--reuid=#{uid("nobody")}", "--regid=#{Etc.getgrnam("fail2zig").gid}",
+                               "--clear-groups", executable, "--socket", socket, *args)
+  end
 
   accepts "a monitor peer's status query answers" do
     as_monitor.call "status"
@@ -59,7 +68,6 @@ Proof.run "CTL-045" do
     [result.output.strip == "403", "protocol status #{result.output.strip} for a truncated ban_permanent body"]
   end
 
-  lists_before = fail2zig("--socket", socket, "--output", "json", "blocklist", "list").output
   # Why: A truncated body cannot be parsed, so a 403 shows the refusal came before the body was read; the load frame has no request id.
   frame_status = <<~'RUBY'
     tag = Integer(ARGV.fetch(1))
@@ -80,36 +88,46 @@ Proof.run "CTL-045" do
     "a list removal" => [8, '{"schema_version":1,"kind":"blocklist_remove","name":"probe-list']
   }.each do |name, (tag, body)|
     holds "refused: a monitor peer's #{name} is answered 403 before its body is parsed" do
-      result = command "ruby", "-rsocket", "-e", frame_status, socket, tag.to_s, body, **monitor
+      result = daemon.fetch(:kernel).call("setpriv", "--reuid=#{uid("nobody")}", "--regid=#{Etc.getgrnam("fail2zig").gid}",
+                                          "--clear-groups", "ruby", "-rsocket", "-e", frame_status, socket, tag.to_s, body)
       [result.output.strip == "403", "protocol status #{result.output.strip} for tag #{tag}"]
     end
   end
 
-  holds "accepted: the lists and the standing count are exactly as they were after the monitor's list mutations" do
-    lists_after = fail2zig("--socket", socket, "--output", "json", "blocklist", "list").output
-    [lists_after == lists_before && status_json(socket).dig("standing", "entries") == before.dig("standing", "entries"),
-     "blocklist list unchanged=#{lists_after == lists_before}; standing entries #{before.dig('standing', 'entries')} -> #{status_json(socket).dig('standing', 'entries')}"]
+  holds "accepted: the lists, lookup and standing count are unchanged after the monitor's list mutations" do
+    lists_after = proof_json(daemon.fetch(:client).call("blocklist", "list"), "read blocklists after monitor frames")
+    lookup_after = proof_json(daemon.fetch(:client).call("lookup", probe), "look up probe after monitor frames")
+    owners_after = proof_json(daemon.fetch(:client).call("list"), "read active owners after monitor frames")
+    after = firewall_status(daemon)
+    [lists_after == lists_before && lookup_after.fetch("state") == "not_banned" && owners_after.none? { |row| row.fetch("ip") == probe } &&
+       after.fetch("active_bans") == before.fetch("active_bans") &&
+       after.dig("standing", "entries") == before.dig("standing", "entries"),
+     "blocklist list unchanged=#{lists_after == lists_before}; lookup=#{lookup_after.fetch('state')}; probe active=#{owners_after.any? { |row| row.fetch('ip') == probe }}; " \
+       "active bans #{before.fetch('active_bans')} -> #{after.fetch('active_bans')}; " \
+       "standing entries #{before.dig('standing', 'entries')} -> #{after.dig('standing', 'entries')}"]
   end
 
-  holds "refused: a monitor peer's JSON-mode reload printing a non-JSON reply on stdout" do
-    result = command "bash", "-c", "setpriv --reuid=#{uid "nobody"} --regid=#{Etc.getgrnam("fail2zig").gid} --clear-groups " \
-                                   "#{executable} --socket #{socket} --output json reload 2>/tmp/f2z-proof-reload-err; " \
-                                   "echo \"stderr=$(cat /tmp/f2z-proof-reload-err)\"; rm -f /tmp/f2z-proof-reload-err"
-    stdout, stderr = result.output.split("stderr=", 2)
-    error = JSON.parse(stderr.to_s.strip) rescue nil
-    [stdout.to_s.strip.empty? && error.is_a?(Hash) && error.dig("error", "code") == 403, "stdout #{stdout.to_s.strip.inspect}; stderr #{stderr.to_s.strip[0, 90]}"]
+  holds "refused: a monitor's JSON-mode reload emits empty stdout and a 403 JSON error on stderr" do
+    stdout, stderr, status = Open3.capture3("timeout", "10", "setpriv", "--reuid=#{uid('nobody')}",
+                                             "--regid=#{Etc.getgrnam('fail2zig').gid}", "--clear-groups",
+                                             executable, "--socket", socket, "--output", "json", "reload")
+    error = JSON.parse(stderr).fetch("error")
+    [stdout.empty? && status.exitstatus == 1 && error.fetch("code") == 403,
+     "stdout=#{stdout.inspect}; exit=#{status.exitstatus}; stderr error code=#{error.fetch('code')}"]
   end
 
   holds "accepted: the daemon logged each refusal and its policy is unchanged" do
-    after = status_json(socket)
-    logged = command("journalctl", "-u", "fail2zig.service", "--since", "-2min", "--no-pager", "-o", "cat").output
+    after = firewall_status(daemon)
+    lookup_final = proof_json(daemon.fetch(:client).call("lookup", probe), "look up probe for final policy check")
+    owners_final = proof_json(daemon.fetch(:client).call("list"), "read active owners for final policy check")
+    logged = journal(daemon.fetch(:unit))
                  .scan(/attempted mutation tag \d+; refused/).size
-    listed = fail2zig("--socket", socket, "list").output.include?("192.0.2.250")
-    looked = JSON.parse(fail2zig("--socket", socket, "--output", "json", "lookup", "192.0.2.250").output)
     same = after["active_bans"] == before["active_bans"] && after["generation"] == before["generation"] &&
-           after.dig("standing", "entries") == before.dig("standing", "entries")
-    [logged >= 13 && same && !listed && looked["state"] == "not_banned",
-     "#{logged} refusals logged; active_bans #{before["active_bans"]} -> #{after["active_bans"]}; " \
-     "standing entries #{before.dig("standing", "entries")} -> #{after.dig("standing", "entries")}; lookup #{looked["state"]}"]
+           after.dig("standing", "entries") == before.dig("standing", "entries") && lookup_final.fetch("state") == "not_banned" &&
+           owners_final.none? { |row| row.fetch("ip") == probe }
+    [logged == 14 && same,
+     "#{logged} refusals logged (expected 14); initial list and lookup succeeded; final lookup=#{lookup_final.fetch('state')}; " \
+       "active_bans #{before["active_bans"]} -> #{after["active_bans"]}; " \
+     "standing entries #{before.dig("standing", "entries")} -> #{after.dig("standing", "entries")}"]
   end
 end

@@ -10,6 +10,8 @@ export interface DocTopic {
 export interface DocDefinition extends DocTopic {
   source: string;
   section: 'docs' | 'security' | 'page';
+  // Does:  Describes a page whose file has no front matter, such as one that GitHub also renders.
+  description?: string;
   select?: (markdown: string) => string;
 }
 
