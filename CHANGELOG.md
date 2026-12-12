@@ -13,7 +13,7 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
-## 0.5.1 — 2026-12-11
+## 0.5.1 — 2026-12-12
 
 **A source check before a migration is staged, and stricter reads of stored ban records**
 

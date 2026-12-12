@@ -58,6 +58,15 @@ above (CTL-078 and CTL-061).
 
 The AArch64 executable is cross-built and statically checked. It is not run.
 
+The upgrade from v0.4.14 ran on the Debian 13 x86_64 lab host on 2026-12-12
+with an x86_64 build of this release, once with the default paths and once with
+paths set through a systemd override. In both runs every kind of record (active
+and standing bans with their deadlines, configured bans, history with matched
+lines, ignore entries, jail states, source positions and kernel scopes) was
+carried across the upgrade and a restart, pending failures carried over, and a
+new ban and unban reached the kernel. The upgrade from v0.5.0 was not
+rehearsed; the two releases use the same state format.
+
 # fail2zig v0.5.0
 
 Version 0.5.0 changes how bans are held. A temporary ban is an active ban with
