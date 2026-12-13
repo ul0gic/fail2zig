@@ -33,9 +33,10 @@ a group:
   `kill -9` at any point never loses or re-reads an acknowledged record.
 
 One record can commit in its own turn. A refusal leaves earlier records free to
-commit and reports its cause. A [correlation wait](#admission-and-backpressure)
-keeps the waiting record's first receipt. Journal sources keep one commit per record. Every
-commit uses `synchronous=FULL`, and one storage worker writes them all.
+commit and reports its cause. A [wait for a correlation key or active ban
+slot](#admission-and-backpressure) keeps the waiting record's first receipt.
+Journal sources keep one commit per record. Every commit uses
+`synchronous=FULL`, and one storage worker writes them all.
 
 SQLite stores source checkpoints and receipts beside the four forms of ban state:
 
@@ -582,13 +583,17 @@ partial count by replacing its oldest entry. `StorageCapacity` means the
 write would exceed the [page budget](#state-file-pages), which reserves
 room to confirm, release or expire existing bans.
 
-Each record in a batch has a savepoint. On refusal the store rolls back
-that record and can commit the records before it. When all eight keys of
-a correlation rule are live, a start for another key waits with
-`ContextCapacity`. At this point only its receipt has been written. The
-store keeps that receipt in the same transaction, even when the start
-is first in the batch. Reusing the time after restart keeps the original
-deadline. The source advances only through the completed records.
+Each record in a batch has a savepoint. When all eight keys of a
+correlation rule are live, a start for another key waits with
+`ContextCapacity`. Only its receipt and clock floor have been written.
+If all active slots are occupied, `RetryCapacity` can occur after the
+store has changed the record and its retry state. The store rolls back
+those changes and restores the first receipt and clock floor.
+
+In both cases the store commits the receipt with any earlier completed
+records, even when the waiting record is first in the batch. Retries
+and restarts reuse that time, so an undated line can age out while it
+waits. The source advances only through the completed records.
 A failed rollback or outer commit leaves the whole batch unacknowledged.
 
 The next record can finish a correlation started earlier in the batch.
@@ -600,8 +605,10 @@ confirms the counts. Otherwise the reader can retry from the restored
 position. Recovery rebuilds the processor and its correlation contexts
 before the reader resumes.
 
-While a source waits, `status` reports degraded protection and `jails`
-shows the cause. Reading resumes at the blocked record when room returns.
+During a wait, `status` reports degraded protection and `jails` shows
+the cause. A jail retries the file record it holds before polling sibling
+files or [discovering new ones](guides/log-lifecycle.md#reading-position).
+Other jails still get their turns.
 
 ### The tracking pool
 

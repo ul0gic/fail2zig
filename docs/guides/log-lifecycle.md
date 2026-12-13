@@ -22,10 +22,18 @@ lost. Records written after the committed offset and then removed from the file
 before they were read were never read; the policies below record that loss, they
 do not recover those records.
 
-On first attachment an undated file source starts at EOF if the file ends in a
-newline. If the last line is unfinished, it starts immediately after the last
-complete newline, or at byte zero if the file contains none. It reads the
-unfinished line once its writer completes it. A restart uses the saved boundary.
+On the first scan of a log path at startup, the daemon skips complete lines
+in undated files without a saved position. If the last line is unfinished,
+it starts immediately after the last complete newline, or at byte zero if
+the file contains none. It reads the line once its writer completes it.
+Files with saved positions resume there.
+
+On later scans, the running daemon reads a newly matched file from the
+beginning. A jail waiting for an active ban slot or a correlation key
+retries the held record before it checks sibling files and discovers new
+ones. If the daemon restarts before it saves a new file's position, the
+first scan can skip complete undated lines written during that wait.
+This includes a new file at a rotated log's original path.
 
 File records have a 2,048-byte limit including the encoded newline. The reader
 scans a longer line in bounded chunks and keeps its checkpoint at the start of

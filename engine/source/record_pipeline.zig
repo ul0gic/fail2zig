@@ -295,7 +295,7 @@ pub const Pipeline = struct {
         errdefer self.store.dropBatchRecord(frame);
         var observed = record;
         var receipt: ?durable.Receipt = null;
-        var new_receipt = false;
+        var new_receipt: ?struct { identity: durable.ReceiptIdentity, first: time.Timestamp } = null;
         if (self.receipts) |admission| if (record.kind == .data) {
             const identity = self.receiptIdentity(record, admission);
             const key = receiptKey(identity);
@@ -311,13 +311,13 @@ pub const Pipeline = struct {
                 return cause;
             };
             observed.receipt_time = reserved.time;
-            new_receipt = reserved.reserved;
+            if (reserved.reserved) new_receipt = .{ .identity = identity, .first = reserved.time };
             receipt = .{ .time = reserved.time, .generation = admission.generation };
             try self.admitClock(true);
         };
         const prepared = self.processor.prepare(observed, self.processor.context) catch |failure| {
             // Why: A context can expire during a restart, so keep the first receipt before any record or checkpoint write.
-            if (failure == error.ContextCapacity and new_receipt) {
+            if (failure == error.ContextCapacity and new_receipt != null) {
                 frame.release(self.store, .receipt) catch |err| {
                     self.failed(err);
                     return err;
@@ -329,6 +329,12 @@ pub const Pipeline = struct {
         defer prepared.release(prepared.context);
         try self.admitClock(true);
         const result = self.store.closeBatchRecord(frame, self.storeRecord(record, prepared, receipt)) catch |err| {
+            if (err == error.RetryCapacity) if (new_receipt) |reservation| {
+                self.store.restoreReceipt(frame, reservation.identity, reservation.first) catch |failure| {
+                    self.failed(failure);
+                    return failure;
+                };
+            };
             if (err == error.StaleCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
             self.failed(err);
             return err;

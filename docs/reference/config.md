@@ -512,10 +512,11 @@ limit pauses the source with cause `DiscoveryEntryLimit` or `DiscoveryDepthLimit
 
 ### Source and time contracts
 
-On first attachment an undated file source skips complete lines already in the
-file. If the file ends partway through a line, it starts at that line's beginning.
-A file with no newline starts at byte zero. After a checkpoint is saved the
-source resumes there.
+At startup, an undated file without a saved position skips complete lines
+already in the file. An unfinished line starts at its first byte. A file with
+no newline starts at byte zero. On later scans a newly matched file starts
+at byte zero. A saved checkpoint takes precedence in either case. See
+[reading position during rotation and waits](../guides/log-lifecycle.md#reading-position).
 
 The record limit is 2,048 bytes. For files it includes the encoded newline.
 For the journal it applies to the bytes of `MESSAGE` before text decoding.

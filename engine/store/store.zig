@@ -872,6 +872,7 @@ pub const Store = struct {
     pub const validateReceiptGeneration = ReceiptsMethods.validateReceiptGeneration;
     pub const beginReceipt = ReceiptsMethods.beginReceipt;
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
+    pub const restoreReceipt = ReceiptsMethods.restoreReceipt;
 
     const RecordCommitMethods = @import("record_commit.zig").Methods(@This());
     pub const commitRecord = RecordCommitMethods.commitRecord;

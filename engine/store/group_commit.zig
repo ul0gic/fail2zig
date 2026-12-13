@@ -28,11 +28,15 @@ pub const RecordSavepoint = struct {
         try db.exec("RELEASE batch_record;");
     }
 
-    pub fn rollback(saved: RecordSavepoint, db: *store.Store) Error!void {
+    fn rewind(saved: RecordSavepoint, db: *store.Store) Error!void {
         db.noted_count = saved.noted_count;
         db.noted_ambiguous = saved.noted_ambiguous;
         db.ban_delta = saved.ban_delta;
         try db.exec("ROLLBACK TO batch_record;");
+    }
+
+    pub fn rollback(saved: RecordSavepoint, db: *store.Store) Error!void {
+        try saved.rewind(db);
         try release(db);
     }
 };
@@ -42,6 +46,15 @@ pub const Frame = struct {
     open: ?RecordSavepoint = null,
     previous: ?store.Store.SourceRange = null,
     pending_receipt: bool = false,
+
+    // Holds: The savepoint stays open after undoing the record so a late refusal can keep just its receipt.
+    pub fn rewind(self: *Frame, db: *store.Store) Error!void {
+        const saved = self.open orelse return error.InvalidRecord;
+        saved.rewind(db) catch |failure| {
+            self.cause = failure;
+            return failure;
+        };
+    }
 
     pub fn release(self: *Frame, db: *store.Store, kept: enum { record, receipt }) Error!void {
         try db.assertIntake();
@@ -78,6 +91,7 @@ pub fn Methods(comptime Store: type) type {
 
         pub fn dropBatchRecord(self: *Store, frame: *Frame) void {
             const saved = frame.open orelse return;
+            if (frame.cause != null) return;
             frame.open = null;
             saved.rollback(self) catch |failure| {
                 frame.cause = failure;
