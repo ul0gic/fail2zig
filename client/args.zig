@@ -1836,11 +1836,10 @@ pub const help_jails =
     \\    ok                      Reading normally
     \\    missing (FileNotFound)  The log file is absent; reading resumes when it
     \\                            appears, and protection is not affected
-    \\    waiting (<cause>)       The jail waits for room (RetryCapacity,
-    \\                            ReserveBackpressure, RetryEligibilityPending, or
-    \\                            StorageCapacity when the state file is at its
-    \\                            capacity); nothing is lost and it continues as
-    \\                            room frees up
+    \\    waiting (<cause>)       RetryCapacity means the active ban pool is full.
+    \\                            StorageCapacity means the next write and its
+    \\                            reserve need more space in the state file.
+    \\                            Reading resumes when room returns
     \\    paused (<cause>)        The source stopped until repaired; status prints
     \\                            the repair command
     \\    broken (<cause>)        The source cannot be read; the cause names why

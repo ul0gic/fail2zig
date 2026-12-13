@@ -159,8 +159,8 @@ The other capacity lines include:
 - `State file: <bytes> (<pages> pages of <max_pages>)`, where `<max_pages>` is SQLite's
   limit of 278,528 pages.
 - `Used pages: <used_pages> of <pages> allocated`: pages in use, excluding the free
-  pages the file keeps for reuse. New work waits when these, plus the pages owed to
-  admitted work, reach 262,144.
+  pages the file keeps for reuse. A new record waits if the pages in use, the
+  reserve for active bans and the write together would exceed 262,144 pages.
 - `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned`, against
   separate shared pools of 16,384 tracked addresses and 16,384 active bans.
 
@@ -237,8 +237,9 @@ also adds:
 | SOURCE HEALTH | Meaning |
 | --- | --- |
 | `missing (FileNotFound)` | A healthy state: the log is absent and reading resumes when it appears. |
-| `waiting (RetryCapacity)` | The jail is waiting for room in the tracking pool and resumes as room frees. |
-| `waiting (StorageCapacity)` | The state file has reached its page capacity: the source keeps its position without pausing, rules stay enforced, and reading resumes by itself when room returns. |
+| `waiting (ContextCapacity)` | A [correlation rule](custom-rules.md#correlation) holds eight live keys. The jail retries the next start with its original receipt time as keys expire. |
+| `waiting (RetryCapacity)` | The record needs a new active ban and all active slots are in use. Reading resumes when a slot opens. A full tracking pool can still replace its oldest partial count. |
+| `waiting (StorageCapacity)` | The next write and the space reserved for existing work exceed the state file's page budget. Rules stay enforced and reading resumes at the blocked record when room returns. |
 | `waiting (DnsUnresolved: <resolver cause>, held <age>)` | The jail holds a log line until a DNS lookup for an allowlist host name is answered. JSON adds `dns_held`, `dns_cause` and `dns_held_ms`, and plain output keeps its 11 columns. |
 | `broken (<cause>; exit=<code>)` or `broken (<cause>; signal=<number>)` | For a journal source, how `journalctl` failed, with `; stderr` when it wrote to standard error. JSON carries `source_exit_code`, `source_signal` and `source_stderr_present`. |
 
@@ -251,9 +252,10 @@ for the source states.
 
 ### Failures in `jails`
 
-FAILURES is the number of log lines a jail has matched and counted toward a ban.
-A line from an excluded address is not counted. The count starts at zero when the
-daemon starts and stays cumulative across a reload. It is the value of the metric
+FAILURES shows how many committed detections contributed toward a ban.
+An excluded address adds nothing. If a batch rolls back and the reader
+retries it, only the committed attempt counts. The count starts at zero when
+the daemon starts and stays cumulative across a reload. It is the value of the metric
 [`fail2zig_jail_failures_counted_total`](api.md#per-jail), and the table says so
 under its last row:
 

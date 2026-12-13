@@ -163,7 +163,6 @@ fn create(self: *Store, options: store.SchemaReadyOptions) Error!void {
         \\CREATE TABLE upgrade_legacy_range(scope BLOB NOT NULL, effect_id BLOB NOT NULL, PRIMARY KEY(scope,effect_id)) STRICT,WITHOUT ROWID;
         \\CREATE TABLE upgrade_tracking(id INTEGER PRIMARY KEY CHECK(id=1),eligible INTEGER NOT NULL,carried INTEGER,active INTEGER,standing INTEGER,cut INTEGER,historical INTEGER) STRICT;
         \\INSERT INTO upgrade_tracking(id,eligible) VALUES(1,0);
-        \\CREATE INDEX detection_evidence_upgrade_age ON detection_evidence(last_processed_us);
         \\DROP INDEX admin_requests_by_revision;
         \\DROP TRIGGER admin_request_revision_insert;
         \\DROP TRIGGER admin_request_revision_update;
@@ -299,7 +298,6 @@ fn dropOldTables(self: *Store, progress: Progress) Error!DropPage {
         \\DROP TABLE record_detections;
         \\DROP TABLE shared_checkpoints;
         \\DROP TABLE retained_subject_summaries;
-        \\DROP INDEX detection_evidence_upgrade_age;
     );
     try advance(self, progress, next, 0);
     if (next == .done) try removeScratch(self);

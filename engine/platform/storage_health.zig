@@ -280,10 +280,10 @@ pub const Gate = struct {
         self.notice(at);
     }
 
-    pub fn committed(self: *Gate) void {
+    pub fn committed(self: *Gate, records: u16) void {
         const at = self.now() catch return;
         self.state.last_commit_ms = at;
-        self.state.committed_records +|= 1;
+        self.state.committed_records +|= records;
         self.state.retry_delay_ms = 1000;
     }
 };
@@ -308,8 +308,7 @@ pub fn retryable(cause: anyerror) bool {
         error.EffectBackendUncertain,
         error.StaleEffect,
         error.EffectReconciliationRequired,
-        // Why: Backpressure and capacity causes must stay listed, or failAt would latch them into intervention instead of a retry.
-        error.ReserveBackpressure,
+        // Why: Without these capacity causes failAt would require intervention even after room returns.
         error.RetryCapacity,
         error.StorageCapacity,
         => true,

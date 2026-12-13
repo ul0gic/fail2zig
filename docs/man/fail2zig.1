@@ -1444,9 +1444,12 @@ database unchanged. SQLite can create shared memory and an empty WAL file.
 The check prints the schema, the permanent bans to carry, the bans to shorten,
 the number that keep their deadlines, tracking and active capacity, ignored
 settings, and the standing backend and capacity. The exit status is 0 when the
-upgrade can proceed, including a first install or schema 30. It is 1 for an
-unreadable state, schema below 29, more than 16,384 temporary bans, or permanent
-bans requiring ipset on an iptables backend without usable ipset. Invalid
+upgrade can proceed, including a first install or compatible schema 30.
+The state file must use 4,096-byte pages with no reserved bytes and contain
+at most 278,528 allocated pages. The check exits 1 for either page refusal,
+an unreadable state, schema below 29, an incompatible development layout,
+more than 16,384 temporary bans, or permanent bans requiring ipset on an
+iptables backend without usable ipset. Invalid
 configuration or arguments exit 2. Use
 .B --output json
 or

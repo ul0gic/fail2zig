@@ -83,7 +83,8 @@ pub fn countUpgradeClasses(self: *durable.Store, now_us: i64) durable.Error!Coun
             if (examined > limits.upgrade_source_cap * 2) return error.StorageLimit;
             if (try tracked.signed(0) != 0 or try tracked.signed(2) == 0) continue;
             const policy = try retry.Policy.decodeWithSubjectLimit(try tracked.bytes(3), limits.upgrade_source_cap);
-            if ((try tracked.signed(1)) +| policy.window_us > now_us) counts.tracked += 1;
+            if (retry.trackingLapsed(try tracked.signed(1), now_us, policy.window_us)) continue;
+            counts.tracked += 1;
         }
     }
     try self.commitTransaction();

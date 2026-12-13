@@ -336,7 +336,17 @@ proofs:
     threats: ["THR-001"]
     needs: ["root", "ruby"]
     cases:
-      - "accepted: <filter> attributes every genuine record to its producer's peer and refuses every ambiguous one (one case per filter, eleven filters, 97 records)"
+      - "accepted: apache-auth attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: apache-overflows attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: courier attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: dovecot attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: mysqld-auth attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: named-refused attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: nginx-http-auth attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: nginx-limit-req attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: postfix attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: proftpd attributes every genuine record to its producer's peer and refuses every ambiguous one"
+      - "accepted: vsftpd attributes every genuine record to its producer's peer and refuses every ambiguous one"
     also_proven_by: null
 
   - id: "CTL-045"
@@ -451,6 +461,8 @@ proofs:
       - "refused: a guarded permanent ban when host address discovery was incomplete"
       - "refused: a guarded promotion when host address discovery was incomplete"
       - "accepted: --force lets the operator ban permanently and promote anyway"
+      - "refused: a list load when host address discovery was incomplete, and --force loads it"
+      - "refused: --allow-wide alone overrides the incomplete-discovery refusal of a list load"
     also_proven_by: null
 
   - id: "CTL-038"
@@ -611,10 +623,18 @@ proofs:
     threats: ["THR-354"]
     needs: ["root", "ruby", "iproute2", "nft", "ipset", "iptables", "systemd", "fail2zig service account", "schema-29 fixture (FAIL2ZIG_UPGRADE_FIXTURES/small-0414)"]
     cases:
-      - "accepted: <backend>: a ban is installed in the kernel and listed with its deadline (nftables, ipset, iptables)"
-      - "accepted: <backend>: a stop leaves the ban in the kernel"
-      - "refused: <backend>: a restart resetting the ban's deadline or kernel timeout"
-      - "accepted: <backend>: the ban leaves the kernel at its original deadline"
+      - "accepted: nftables: a ban is installed in the kernel and listed with its deadline"
+      - "accepted: ipset: a ban is installed in the kernel and listed with its deadline"
+      - "accepted: iptables: a ban is installed in the kernel and listed with its deadline"
+      - "accepted: nftables: a stop leaves the ban in the kernel"
+      - "accepted: ipset: a stop leaves the ban in the kernel"
+      - "accepted: iptables: a stop leaves the ban in the kernel"
+      - "refused: nftables: a restart resetting the ban's deadline or kernel timeout"
+      - "refused: ipset: a restart resetting the ban's deadline or kernel timeout"
+      - "refused: iptables: a restart resetting the ban's deadline or kernel timeout"
+      - "accepted: nftables: the ban leaves the kernel at its original deadline"
+      - "accepted: ipset: the ban leaves the kernel at its original deadline"
+      - "accepted: iptables: the ban leaves the kernel at its original deadline"
       - "accepted: the upgrade cuts five deadlines once and preserves all fifteen per-owner deadlines across restart"
     also_proven_by: "enforcement-storage/receipt-checkpoint-restart.rb (confirmed deadline across SIGKILL)"
 
@@ -677,7 +697,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001"]
     threats: ["THR-012"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft","sqlite3"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft", "sqlite3"]
     cases:
       - "accepted: one file record counts once below threshold"
       - "refused: file growth turns a retried record into a second failure"
@@ -690,7 +710,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001"]
     threats: ["THR-002"]
-    needs: ["root","ruby","fail2zig executable"]
+    needs: ["root", "ruby", "fail2zig executable"]
     cases:
       - "accepted: password failure"
       - "accepted: invalid-user password failure"
@@ -713,7 +733,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001"]
     threats: ["THR-005"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft","ip"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft", "ip"]
     cases:
       - "accepted: built-in jail tracks an eligible peer and enforces at threshold"
       - "accepted: custom jail tracks an eligible peer and enforces at threshold"
@@ -733,7 +753,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-001"]
     threats: ["THR-013"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft"]
     cases:
       - "accepted: a matching record at the encoded limit counts"
       - "refused: an oversized record with an eligible prefix"
@@ -743,8 +763,8 @@ proofs:
     control: "Enforcement receives a typed address or scope. Log text has no role as an executable command."
     script: "ingestion-detection/typed-file-enforcement.rb"
     area: "ingestion-detection"
-    boundaries: ["BND-001","BND-007"]
-    threats: ["THR-010","THR-024"]
+    boundaries: ["BND-001", "BND-007"]
+    threats: ["THR-010", "THR-024"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "ip", "nft", "ipset", "iptables", "logger", "journalctl", "strace"]
     cases:
       - "accepted: only the connection peer reaches the kernel"
@@ -760,7 +780,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-007"]
     threats: ["THR-023"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","sshd","ip","nft"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "sshd", "ip", "nft"]
     cases:
       - "accepted: an empty journal is polled again without pausing its source"
       - "refused: a new poll starts less than one second after an empty poll"
@@ -776,7 +796,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-008"]
     threats: ["THR-033"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft","setpriv"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft", "setpriv"]
     cases:
       - "accepted: administrator reads the complete retained line with history"
       - "accepted: administrator reads the complete retained line with list"
@@ -806,7 +826,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-009"]
     threats: ["THR-040"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft"]
     cases:
       - "accepted: matching endpoint and question admit the answer addresses"
       - "refused: reply with wrong port"
@@ -822,7 +842,7 @@ proofs:
     area: "ingestion-detection"
     boundaries: ["BND-009"]
     threats: ["THR-045", "THR-360"]
-    needs: ["root","ruby","fail2zig executable","systemd","fail2zig service account","nsenter","nft"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft"]
     cases:
       - "accepted: 16 addresses fit in one lookup result"
       - "refused: a lookup admits more than 16 addresses"
@@ -1027,9 +1047,14 @@ proofs:
     threats: ["THR-103"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
     cases:
-      - "accepted: promote, permanent ban, release, list begin, commit, abort and removal have attributable audit lines"
-      - "accepted: a load has one terminal record on commit, abort, failure or abandonment"
-      - "refused: a chunk writes an audit line"
+      - "accepted: a promotion, a permanent ban and a release each write exactly one audit line with their kind, request and peer"
+      - "accepted: a load of three chunks writes no line for a chunk, a begin line with its load and allow_wide, and one commit record"
+      - "accepted: an abort writes its own audit line as the load's one record"
+      - "accepted: a refusal that aborts the load is written as its one record, with the refusal word"
+      - "accepted: a removal writes one audit line"
+      - "accepted: a load that a restart abandons is written as its one record, with the cause, the list and the uid of its begin"
+      - "accepted: a load idle for 60 s is written as its one record, with the cause"
+      - "accepted: the four endings are each shown, the commit, the abort, the failure and the abandonment by a restart and by idling"
     also_proven_by: null
 
   - id: "CTL-048"
@@ -1046,6 +1071,14 @@ proofs:
       - "refused: a monitor reads firewall"
       - "refused: a monitor reads lookup"
       - "refused: a monitor reads standing"
+      - "refused: a monitor reads activity"
+      - "refused: a monitor reads blocklists"
+      - "refused: a monitor reads the plan of a list load, and an administrator is answered"
+      - "refused: a monitor reads the entries of a list, and an administrator is answered"
+      - "refused: a monitor reads the ban records of an export, and an administrator is answered"
+      - "refused: a monitor reads the offenders of the activity view, and an administrator is answered"
+      - "refused: a monitor reads the candidates of the activity view, and an administrator is answered"
+      - "refused: a monitor reads the name of the list a load is building, from status"
       - "refused: monitor config discloses a private address or path"
       - "refused: monitor stats contains the confirmed fixture's private values"
       - "refused: monitor continuity details disclose the rotated source path"
@@ -1146,6 +1179,15 @@ proofs:
       - "accepted: a complete named bundle is a private regular file"
       - "refused: an existing bundle is replaced"
       - "refused: an output symlink is followed or replaced"
+      - "accepted: export writes a private regular file that ends with its end line"
+      - "refused: export replaces an existing file"
+      - "refused: export follows or replaces an output symlink"
+      - "refused: a failed export leaves no file and no temporary file"
+      - "accepted: blocklist export writes a private regular file that ends with its end line"
+      - "refused: blocklist export replaces an existing file"
+      - "refused: blocklist export follows or replaces an output symlink"
+      - "refused: a failed blocklist export leaves no file and no temporary file"
+      - "refused: an export asked of a daemon that is not there leaves no file"
     also_proven_by: null
 
   - id: "CTL-058"
@@ -1443,8 +1485,40 @@ proofs:
       - "accepted: a complete load of three chunks is in force nowhere until its commit and then every entry is"
       - "accepted: a committed replacement survives a restart and keeps its shared address blocked"
       - "refused: a second load or a removal while one load is open, though the first loader's connection closed"
+      - "refused: a load that declares one past the ceiling"
+      - "refused: a load that declares far past the ceiling"
+      - "refused: a load that declares a replacement counted out of the ceiling and then one past it"
+      - "refused: a load that declares no entries declared"
+      - "accepted: a load that declares exactly at the ceiling"
+      - "accepted: a load that declares a replacement of alpha counted out of the ceiling"
+      - "accepted: a load that declares the longest name, 32 bytes"
+      - "accepted: a load that declares a name with every punctuation mark the rule allows"
+      - "accepted: a load that declares a name of one digit"
+      - "refused: a load named \"\""
+      - "refused: a load named \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+      - "refused: a load named \"Alpha\""
+      - "refused: a load named \"-lead\""
+      - "refused: a load named \".lead\""
+      - "refused: a load named \"_lead\""
+      - "refused: a load named \"a b\""
+      - "refused: a load named \"a/b\""
+      - "refused: a load named \"a\\nb\""
+      - "refused: a load named \"..\""
+      - "refused: a load named \"café\""
       - "refused: a chunk out of order leaves the load open, and the one before it is answered again and not applied twice"
       - "refused: a chunk of 513 entries or past 16 KiB is a 400 and leaves the load open"
+      - "refused: a chunk that takes the total past the count declared"
+      - "refused: a commit that claims more entries than were received"
+      - "refused: a commit that claims the declared count after fewer entries arrived"
+      - "refused: a chunk holding host bits set aborts the whole load"
+      - "refused: a chunk holding an octet past 255 aborts the whole load"
+      - "refused: a chunk holding a hostname aborts the whole load"
+      - "refused: a chunk holding an empty entry aborts the whole load"
+      - "refused: a chunk holding a range with no prefix aborts the whole load"
+      - "refused: a chunk holding a prefix past 32 aborts the whole load"
+      - "refused: a chunk holding a prefix past 128 aborts the whole load"
+      - "refused: a chunk holding an a-b range aborts the whole load"
+      - "refused: a chunk holding an address with a port aborts the whole load"
       - "refused: a chunk, a commit or an abort of a load that is not open"
       - "accepted: a load idle for 60 s is abandoned, and until then it holds the one slot"
       - "refused: a 65th list is begun, and a replacement of a held name is not a new list"
@@ -1458,7 +1532,26 @@ proofs:
     threats: ["THR-364", "THR-366", "THR-367"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
+      - "accepted: lines with comments, blank lines, CRLF, quotes, a trailing comment, a CSV column and a byte-order mark"
+      - "accepted: a CSV file whose first line is a header, with --header"
+      - "accepted: a JSON array of strings"
+      - "accepted: a line of exactly 4,096 bytes"
+      - "accepted: repeated entries, each counted once"
       - "accepted: a link to a regular file is followed, and --dry-run reads the file and sends nothing"
+      - "refused: a bad line 7"
+      - "refused: host bits set on line 3"
+      - "refused: a hostname"
+      - "refused: an a-b range"
+      - "refused: a CSV header without --header"
+      - "refused: a line of 4,097 bytes"
+      - "refused: a file beginning with a JSON object"
+      - "refused: a JSON array holding a number"
+      - "refused: text after a JSON array"
+      - "refused: a JSON file with --header"
+      - "refused: a file with no entry"
+      - "refused: a directory"
+      - "refused: a named pipe, without blocking"
+      - "refused: a missing file"
       - "refused: a file read from standard input, and a list name outside the rule"
       - "accepted: a file of exactly 64 MiB passes the size check, read to its end"
       - "refused: a file one byte over 64 MiB, before its entries are read"
@@ -1527,6 +1620,7 @@ proofs:
       - "accepted: kill after upgrade_page occurrence 7 resumes with every owner once"
       - "accepted: kill after owner page at cursor 256 resumes with every owner once"
       - "accepted: kill after owner page at cursor 512 resumes with every owner once"
+      - "accepted: resumed tracking keeps a row exactly at findtime and drops one a microsecond older"
       - "accepted: a second start leaves the completed upgrade and cut instant unchanged"
       - "accepted: restart after the first receipt page preserves all 4,096 receipts and retires the legacy history consumer"
       - "accepted: an ended owner whose removal was owed becomes retiring and is removed on the resumed start"
@@ -1542,9 +1636,10 @@ proofs:
     area: "supply-config-migration"
     boundaries: ["BND-004", "BND-005", "BND-012"]
     threats: ["THR-375"]
-    needs: ["root", "ruby", "fail2zig executable", "scripts/install.sh from the same checkout", "schema-29 fixtures (FAIL2ZIG_UPGRADE_FIXTURES)"]
+    needs: ["root", "ruby", "sqlite3", "fail2zig executable", "scripts/install.sh from the same checkout", "schema-29 fixtures (FAIL2ZIG_UPGRADE_FIXTURES)"]
     cases:
       - "accepted: JSON preview reports the schema-29 classification and proceed verdict"
+      - "refused: an incompatible page size leaves the old state untouched"
       - "refused: unreadable state returns unknown and does not report proceed"
       - "accepted: running the offline check creates no backup and opens no admin socket"
       - "refused: installer check failure stops before checking or changing the running service"
@@ -1604,10 +1699,13 @@ proofs:
     cases:
       - "accepted: a network ban lists and reads back as the canonical CIDR"
       - "refused: nftables ending the operator's ban changes the remaining detection ban's protection"
-      - "refused: ipset ending the operator's ban changes the remaining detection ban's protection"
-      - "refused: iptables ending the operator's ban changes the remaining detection ban's protection"
+      - "refused: nftables ending an operator's standing ban, then a list, then a detection ban changes the protection the others give"
       - "refused: nftables a second claim on an installed network scope changes its kernel entry or stays unconfirmed"
+      - "refused: ipset ending the operator's ban changes the remaining detection ban's protection"
+      - "refused: ipset ending an operator's standing ban, then a list, then a detection ban changes the protection the others give"
       - "refused: ipset a second claim on an installed network scope changes its kernel entry or stays unconfirmed"
+      - "refused: iptables ending the operator's ban changes the remaining detection ban's protection"
+      - "refused: iptables ending an operator's standing ban, then a list, then a detection ban changes the protection the others give"
   - id: "CTL-036"
     control: "A polled source yields so another jail can reach a decision while one input stays busy."
     script: "ingestion-detection/jail-flood-isolation.rb"
@@ -1620,14 +1718,14 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-013"
-    control: "Retry admission preserves live bans while admitting a new tracked subject or reporting retryable backpressure."
+    control: "At tracking capacity new partial counts replace the oldest entries across jails and preserve live bans."
     script: "enforcement-storage/tracking-pool-admission.rb"
     area: "enforcement-storage"
     boundaries: ["BND-001"]
     threats: ["THR-008"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
     cases:
-      - "accepted: tracking capacity admits a new peer without evicting existing bans"
+      - "accepted: a full pool replaces the oldest entries across jails and preserves live bans"
     also_proven_by: null
 
   - id: "CTL-007"
@@ -1701,7 +1799,7 @@ proofs:
     script: "supply-config-migration/migration-snapshot-privacy.rb"
     area: "supply-config-migration"
     boundaries: ["BND-011"]
-    threats: ["THR-345","THR-346"]
+    threats: ["THR-345", "THR-346"]
     needs: ["root", "ruby", "fail2zig executable", "sqlite3"]
     cases:
       - "accepted: snapshot preserves committed source rows and restricts output mode"
@@ -1715,7 +1813,7 @@ proofs:
     script: "supply-config-migration/migration-plan-fingerprints.rb"
     area: "supply-config-migration"
     boundaries: ["BND-011"]
-    threats: ["THR-353","THR-344"]
+    threats: ["THR-353", "THR-344"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "setpriv"]
     cases:
       - "accepted: inspecting a supported source succeeds repeatedly without touching its files"

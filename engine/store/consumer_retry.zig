@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Stores the retry policies, counts tracking-pool evictions and checks startup state ownership.
+// Does:  Stores the retry policies and checks startup state ownership.
 // Holds: A jail's retry policy is admitted only when the saved generation and policy equal the configured ones, or none is saved yet.
 
 const std = @import("std");
@@ -10,48 +10,6 @@ const store = @import("store.zig");
 const Error = store.Error;
 const Stmt = store.Stmt;
 const latest_schema = store.latest_schema;
-const eviction_warn_interval_us: i64 = 60 * 1_000_000;
-
-pub const Evictions = struct {
-    slots: [max_jail_slots]Slot = @splat(.{}),
-    used: u8 = 0,
-
-    const max_jail_slots = 64;
-    const Slot = struct { jail: detection.Name = .{ .len = 0 }, total: u64 = 0, unreported: u64 = 0, warned_us: ?i64 = null };
-
-    fn find(self: *const Evictions, jail: []const u8) ?usize {
-        for (self.slots[0..self.used], 0..) |*slot, i| if (std.mem.eql(u8, slot.jail.slice(), jail)) return i;
-        return null;
-    }
-
-    pub fn count(self: *const Evictions, jail: []const u8) u64 {
-        return if (self.find(jail)) |i| self.slots[i].total else 0;
-    }
-
-    pub fn note(self: *Evictions, jail: []const u8, now_us: i64) error{InvalidRecord}!void {
-        const index = self.find(jail) orelse blk: {
-            const name = detection.Name.init(jail) catch return error.InvalidRecord;
-            var chosen: usize = self.used;
-            if (self.used == max_jail_slots) {
-                chosen = 0;
-                for (self.slots, 0..) |slot, i| {
-                    const oldest = self.slots[chosen].warned_us orelse std.math.minInt(i64);
-                    if ((slot.warned_us orelse std.math.minInt(i64)) < oldest) chosen = i;
-                }
-            } else self.used += 1;
-            self.slots[chosen] = .{ .jail = name };
-            break :blk chosen;
-        };
-        const slot = &self.slots[index];
-        slot.total +|= 1;
-        slot.unreported +|= 1;
-        if (slot.warned_us) |last| if (now_us - last < eviction_warn_interval_us) return;
-        std.log.warn("native: jail={f} tracking pool full: evicted {d} idle subjects in the last 60 s", .{ @import("shared").types.fmtEscapes(jail), slot.unreported });
-        slot.unreported = 0;
-        slot.warned_us = now_us;
-    }
-};
-
 pub fn Methods(comptime Store: type) type {
     return struct {
         pub const PoolOccupancy = struct { tracked: u32, banned: u32, tracking_limit: u32, ban_limit: u32 };
@@ -272,10 +230,6 @@ pub fn Methods(comptime Store: type) type {
             subject.validate() catch return error.InvalidRetryState;
             if (subject.unenforceable()) return error.InvalidRetryState;
             return subject;
-        }
-
-        pub fn evictionCount(self: *Store, jail: []const u8) u64 {
-            return self.retry_evictions.count(jail);
         }
     };
 }

@@ -183,6 +183,10 @@ pub fn occurrenceKey(source: []const u8, occurrence: []const u8) [32]u8 {
     return hash.finalResult();
 }
 
+pub fn trackingLapsed(last_processed_us: i64, now_us: i64, window_us: i64) bool {
+    return last_processed_us < now_us -| window_us;
+}
+
 pub fn prune(policy: Policy, previous: State, now_us: i64) Error!PruneResult {
     try previous.validate(policy);
     if (now_us < previous.last_processed_us) return error.RetryClockReversed;

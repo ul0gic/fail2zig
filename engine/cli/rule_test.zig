@@ -773,13 +773,7 @@ fn processDecodedImpl(self: *Session, line_no: u64, decoded: []const u8, input: 
             }
         },
         .rule => |program| {
-            const observation = program.analyze(.{ .source = program.metadata().source, .record = decoded }, self.rule_scratch) catch |err| {
-                const reason: []const u8 = switch (err) {
-                    error.RecordTooLarge => "record_too_large",
-                    error.ResourceLimit => "resource_limit",
-                };
-                return self.record(line_no, .reject, reason, null, null, disposition, null, null, decoded);
-            };
+            const observation = program.analyze(.{ .source = program.metadata().source, .record = decoded }, self.rule_scratch);
             const outcome = observation.outcome;
             const kind: Outcome = switch (outcome.kind) {
                 .candidate => .match,
@@ -795,7 +789,11 @@ fn processDecodedImpl(self: *Session, line_no: u64, decoded: []const u8, input: 
             };
             var correlation: ?Sample.Correlation = null;
             if (observation.correlation) |c| correlation = .{ .key = c.key.slice(), .phase = @tagName(c.phase) };
-            try self.record(line_no, kind, @tagName(outcome.reason), identity, evidence.timestamp.us, disposition, null, correlation, decoded);
+            const timestamp = switch (outcome.reason) {
+                .record_too_large, .resource_limit => null,
+                else => evidence.timestamp.us,
+            };
+            try self.record(line_no, kind, @tagName(outcome.reason), identity, timestamp, disposition, null, correlation, decoded);
         },
     }
 }

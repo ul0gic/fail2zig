@@ -18,6 +18,9 @@ const sqliteError = @import("store.zig").sqliteError;
 const latest_schema = @import("store.zig").latest_schema;
 const load_repair_schema = @import("store.zig").load_repair_schema;
 const upgrade = @import("upgrade30_count.zig");
+const budget = @import("budget.zig");
+
+extern fn sqlite3_file_control(db: *Db, name: ?[*:0]const u8, op: c_int, arg: ?*anyopaque) c_int;
 
 fn openPosixCause(failure: anyerror) OpenPosixCause {
     if (failure == error.AccessDenied) return .access_denied;
@@ -136,6 +139,18 @@ pub fn Methods(comptime Store: type) type {
             };
         }
 
+        // Holds: The connection uses the budget's full page size and cannot grow the main database past its allocation limit.
+        pub fn configurePageLimit(self: *Store) Error!void {
+            if (try self.integer("PRAGMA page_size;") != budget.page_bytes) return error.UnsupportedPageLayout;
+            // Why: With a negative input SQLITE_FCNTL_RESERVE_BYTES reads the page trailer without changing it (sqlite3.c:192604).
+            var reserved: c_int = -1;
+            try self.check(sqlite3_file_control(self.db, "main", 38, &reserved));
+            if (reserved != 0) return error.UnsupportedPageLayout;
+            // Why: OP_MaxPgcnt returns the existing page count if it already exceeds the requested limit (sqlite3.c:105241).
+            const limit = std.fmt.comptimePrint("PRAGMA max_page_count={d};", .{budget.limit_pages});
+            if (try self.integer(limit) != budget.limit_pages) return error.StorageLimit;
+        }
+
         const OpenMode = enum { runtime, readonly, preflight, existing };
         // Holds: Opens only a regular file owned by the caller's euid, mode 0600 or tighter, in a parent no group or other user can write.
         fn openImpl(allocator: std.mem.Allocator, path: []const u8, open_mode: OpenMode, guard: ?std.Io.File, diagnostic: *OpenDiagnostic) Error!Store {
@@ -209,11 +224,10 @@ pub fn Methods(comptime Store: type) type {
             // Why: The path is stat'd again after sqlite3_open_v2, so a file swapped in after the checks above is refused.
             if (selected.dev != stat.dev or selected.ino != stat.ino or selected.uid != stat.uid or selected.mode != stat.mode)
                 return openFailure(diagnostic, .file_identity_changed, error.OpenFailed, null, null);
-            const file_control = @extern(*const fn (*Db, ?[*:0]const u8, c_int, ?*anyopaque) callconv(.c) c_int, .{ .name = "sqlite3_file_control" });
             var moved: c_int = 1;
             // Why: 20 is SQLITE_FCNTL_HAS_MOVED (sqlite3.h); a file renamed, moved or deleted since SQLite opened it is refused.
             self.last_error_code = null;
-            self.check(file_control(self.db, "main", 20, &moved)) catch |failure|
+            self.check(sqlite3_file_control(self.db, "main", 20, &moved)) catch |failure|
                 return openFailure(diagnostic, .sqlite_file_identity, failure, null, self.last_error_code);
             if (moved != 0) return openFailure(diagnostic, .sqlite_file_identity, error.OpenFailed, null, null);
             // Why: Limit 0 is SQLITE_LIMIT_LENGTH (sqlite3.h), the largest string, blob or row; this caps it at a checkpoint plus 128 KiB.
@@ -269,6 +283,8 @@ pub fn Methods(comptime Store: type) type {
                 diagnostic.* = .{};
                 return self;
             }
+            self.configurePageLimit() catch |failure|
+                return openFailure(diagnostic, .sqlite_limits, failure, null, self.last_error_code);
             if (runtime) {
                 self.last_error_code = null;
                 self.configureRuntimeLimits() catch |failure|

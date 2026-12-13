@@ -2,6 +2,17 @@ contracts:
   - id: configuration-diagnostics
     name: Configuration diagnostics
     script: configuration/diagnostics.rb
+    cases:
+      - "unknown key identifies its file, line, column, key and section"
+      - "valid replacement on line 37 validates the 40-line configuration"
+      - "non-address dns_server is refused as InvalidNativeDns"
+      - "zero maxretry is refused as InvalidMaxretry"
+      - "unrecognized filter is refused as UnknownFilter"
+      - "backend and source in the same jail are refused at the conflicting key"
+      - "zero metrics_port is refused even when metrics are disabled"
+      - "unknown firewall selector is refused with position context"
+      - "an ignored bantime_increment key validates with one warning at its section and key"
+      - "recidive using auto under an internal default is ignored while a file jail validates"
     docs:
       - docs/reference/config.md#file-format-and-permissions
       - docs/reference/config.md#validation-errors
@@ -11,6 +22,11 @@ contracts:
   - id: configuration-compatibility
     name: Configuration compatibility
     script: configuration/compatibility.rb
+    cases:
+      - "the deprecated systemd source alias validates as journald with one warning"
+      - "a state file under /run validates with the volatile-storage warning and creates nothing"
+      - "a state file on persistent storage validates without the volatile-storage warning"
+      - "a log-only configuration accepts the explicit ipset selector"
     docs:
       - docs/reference/config.md#backend-deprecated
       - docs/reference/config.md#state-and-resource-limits
@@ -20,6 +36,9 @@ contracts:
   - id: configuration-durations
     name: Configuration durations
     script: configuration/durations.rb
+    cases:
+      - "duration strings validate in defaults and jail overrides"
+      - "a rootless log-only daemon reports findtime in seconds in configuration JSON and warns that the ban-length keys are ignored"
     docs:
       - docs/reference/config.md#duration-strings
       - docs/reference/cli-fail2zig-client.md#status-and-inspection
@@ -28,6 +47,11 @@ contracts:
   - id: cli-entry
     name: Offline commands and exit classes
     script: cli/entry.rb
+    cases:
+      - "import-config exits 0 with an enabled jail, 1 with none and 2 on a parse failure"
+      - "usage errors exit 2 and a missing daemon exits 3"
+      - "rule-test reports the documented custom-rule example, repeats it, and exits 1 for a missing input and 2 without a rule"
+      - "help exits 0 when the reader of its output has gone"
     docs:
       - docs/reference/cli-fail2zig.md#configuration-inspection-and-projection
       - docs/reference/cli-fail2zig.md#offline-rule-testing
@@ -38,6 +62,9 @@ contracts:
   - id: cli-daemon
     name: One executable runs and answers
     script: cli/daemon.rb
+    cases:
+      - "a log-only daemon detects an attack and answers the read-only commands"
+      - "metrics_enabled = false binds no HTTP port and the socket still answers"
     docs:
       - docs/reference/cli-fail2zig-client.md#status-and-inspection
       - docs/reference/cli-fail2zig-client.md#ban-and-unban
@@ -47,6 +74,9 @@ contracts:
   - id: lifecycle-signals
     name: Signals
     script: lifecycle/signals.rb
+    cases:
+      - "SIGINT stops the daemon cleanly with exit 0 and reports STOPPING=1"
+      - "SIGUSR1 reopens a rotated log target and leaves the rotated file untouched"
     docs:
       - docs/reference/cli-fail2zig.md#signals-and-service-readiness
       - docs/operations/installation.md
@@ -54,6 +84,11 @@ contracts:
   - id: lifecycle-startup
     name: Startup refusal, progress and admission
     script: lifecycle/startup.rb
+    cases:
+      - "an unwritable state directory refuses start with exit 1 and its log line, then starts after repair"
+      - "startup extends the start timeout with its phase before sending READY=1 once"
+      - "an SSH journal jail with the source omitted passes admission and starts"
+      - "an SSH journal jail with the source explicit passes admission and starts"
     docs:
       - docs/guides/troubleshooting.md#state-file
       - docs/reference/cli-fail2zig.md#signals-and-service-readiness
@@ -62,6 +97,10 @@ contracts:
   - id: lifecycle-saved-state
     name: Saved state across configuration changes
     script: lifecycle/saved_state.rb
+    cases:
+      - "a jail added to the configuration starts on the existing state and keeps the earlier decision"
+      - "a maxretry changed while stopped is refused with RetryGenerationMismatch and the restored file starts on the same state"
+      - "reordering journal_executables is refused with RetryGenerationMismatch and the original order starts"
     docs:
       - docs/guides/troubleshooting.md#state-file
       - docs/man/fail2zig.toml.5
@@ -70,6 +109,10 @@ contracts:
   - id: operations-protection
     name: Protection without a usable backend
     script: operations/protection.rb
+    cases:
+      - "an enforcing jail with no usable backend (auto) runs degraded with a cause under on_no_backend = log-only"
+      - "an enforcing jail with no usable backend (ipset off PATH) runs degraded with a cause under on_no_backend = log-only"
+      - "a log-only fallback restarts on the same state"
     docs:
       - docs/reference/config.md#on_no_backend
       - docs/reference/api.md#apistatus
@@ -78,6 +121,10 @@ contracts:
   - id: operations-jail-controls
     name: Jail controls
     script: operations/jail_controls.rb
+    cases:
+      - "a paused jail reads its input without deciding, stays paused across a restart and decides again after resume"
+      - "a disabled jail makes no decision from its input and enable restores it"
+      - "history reset for an address answers applied"
     docs:
       - docs/reference/cli-fail2zig-client.md#jail-controls-and-history
       - docs/man/fail2zig.1

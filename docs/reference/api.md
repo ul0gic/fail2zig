@@ -148,9 +148,15 @@ added by a reload and stop when it is removed.
 | `fail2zig_jail_bans_active`              | gauge   | Live bans confirmed in the kernel.                                   |
 | `fail2zig_jail_bans_total`               | counter | Bans issued.                                                         |
 | `fail2zig_jail_failures_counted_total`   | counter | Failures counted toward a ban.                                       |
-| `fail2zig_jail_ignored_detections_total` | counter | Detections skipped because the address is on the ignore list.        |
-| `fail2zig_jail_pool_evictions_total`     | counter | Idle addresses evicted from the shared tracking pool.                |
+| `fail2zig_jail_ignored_detections_total` | counter | Detections skipped by an exclusion or ignore policy.                 |
+| `fail2zig_jail_pool_evictions_total`     | counter | Partial counts displaced to admit a new subject in this jail.        |
 | `fail2zig_jail_source_state`             | gauge   | `0` ok, `1` paused or unhealthy, `2` missing, `3` blocked.           |
+
+The daemon counts a detection or eviction once its record commits. A
+retry after rollback counts only the successful attempt. The jail that
+admits a new subject gets the eviction count, even when the old subject
+belonged to another jail. The upgrade summary reports conversion losses
+separately. A daemon restart resets the counters.
 
 ### Useful alerts
 

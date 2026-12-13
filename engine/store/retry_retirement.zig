@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const detection = @import("../detect/detection_record.zig");
+const retry = @import("../detect/retry.zig");
 const effects = @import("../effect/effect.zig");
 const store = @import("store.zig");
 const Error = store.Error;
@@ -91,7 +92,7 @@ pub fn Methods(comptime Store: type) type {
                 cursor = candidate.subject;
                 batch.last = candidate.subject;
                 batch.examined += 1;
-                if (candidate.last_processed_us < now_us -| window_us) {
+                if (retry.trackingLapsed(candidate.last_processed_us, now_us, window_us)) {
                     try retireOneTx(self, fence, candidate);
                     batch.retired += 1;
                 } else {

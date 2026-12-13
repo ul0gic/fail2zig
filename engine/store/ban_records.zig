@@ -83,8 +83,8 @@ pub const Counts = struct {
     pending: i64 = 0,
     // Does:  In-force single placements in each membership key range, in set kind order: the entries each content set should hold.
     in_force: [4]i64 = @splat(0),
-    // Does:  Detection decisions committed since the counts were read: bans placed and log-only records.
-    decided: u64 = 0,
+    // Does:  Intake outcomes restored by a record savepoint and excluded from the store-wide counts.
+    intake: store.RecordDelta = .{},
     // Does:  Active placements first confirmed in the kernel since the counts were read.
     confirmed: u64 = 0,
     // Does:  The fourth strikes the open transaction held as 7-day bans, announced after its commit and never added by plus.
@@ -97,7 +97,6 @@ pub const Counts = struct {
             .standing = self.standing + other.standing,
             .pending = self.pending + other.pending,
             .in_force = @as(@Vector(4, i64), self.in_force) + @as(@Vector(4, i64), other.in_force),
-            .decided = self.decided +| other.decided,
             .confirmed = self.confirmed +| other.confirmed,
         };
     }

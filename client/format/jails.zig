@@ -356,7 +356,10 @@ fn formatJailHealth(buffer: []u8, jail: JailEntry) []const u8 {
         writer.print("paused ({s})", .{cause}) catch return "paused (unknown)";
         return stream.buffered();
     }
-    if (std.mem.eql(u8, cause, "RetryCapacity") or std.mem.eql(u8, cause, "ReserveBackpressure") or std.mem.eql(u8, cause, "RetryEligibilityPending") or std.mem.eql(u8, cause, "StorageCapacity")) {
+    // Why: During an upgrade the daemon can still report ReserveBackpressure or RetryEligibilityPending until it restarts.
+    if (std.mem.eql(u8, cause, "ContextCapacity") or std.mem.eql(u8, cause, "RetryCapacity") or std.mem.eql(u8, cause, "StorageCapacity") or
+        std.mem.eql(u8, cause, "ReserveBackpressure") or std.mem.eql(u8, cause, "RetryEligibilityPending"))
+    {
         writer.print("waiting ({s})", .{cause}) catch return "waiting (unknown)";
         return stream.buffered();
     }

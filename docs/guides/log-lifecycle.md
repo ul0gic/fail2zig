@@ -180,7 +180,7 @@ relying on `reload`, which is not a confirmed way to clear the pause.
 | ----------------- | ------------------------------------------------------------------------------ |
 | `ok`              | Reading at the committed offset.                                               |
 | `missing (cause)` | No file at the path; healthy, resumes when one appears. JSON `source_missing`. |
-| `waiting (cause)` | Waiting for room, for example `RetryCapacity` when the tracking pool is full or `StorageCapacity` when the state file is at its page capacity; resumes by itself. |
+| `waiting (cause)` | `ContextCapacity` means a correlation rule holds eight live keys. `RetryCapacity` means the record needs an active ban slot. `StorageCapacity` means the state file needs room for the write and its reserve. Reading resumes automatically at the blocked record. |
 | `paused (cause)`  | Status gives the cause and the command for a repairable loss. A changed prefix requires investigation. For a [refused path](#refused-paths), fix the path and restart the daemon. |
 | `broken (cause)`  | The source failed; the cause in parentheses names why.                         |
 

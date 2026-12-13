@@ -33,7 +33,6 @@ pub fn Methods(comptime Coordinator: type) type {
         const bindDecay = Coordinator.bindDecay;
         const setJailPaused = Coordinator.setJailPaused;
         const wallClock = Coordinator.wallClock;
-        const sessionProcessor = Coordinator.sessionProcessor;
         const journalFailureDetail = Coordinator.journalFailureDetail;
         const logJournalFailure = Coordinator.logJournalFailure;
         const verify_interval_ns = Coordinator.verify_interval_ns;
@@ -284,14 +283,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn dropRuntimeJail(jail: *Jail) void {
-            if (sessionProcessor(jail)) |processor| {
-                jail.failures_carried +|= processor.failures_counted;
-                jail.ignored_carried +|= processor.ignored_detections;
-            }
-            if (jail.session) |value| {
-                jail.decisions_carried +|= value.decisions();
-                value.destroy();
-            }
+            if (jail.session) |value| value.destroy();
             jail.session = null;
             jail.source_signature = .{};
             if (jail.consumer) |value| value.destroy();
@@ -411,7 +403,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                 options.staged_detection = value.stagedConsumer();
                                 options.consumer_sources = value.consumerSources();
                             }
-                            break :blk .{ .file = try sessions.Session.createDeferred(self.allocator, &self.store, options, plan.specs) };
+                            break :blk .{ .file = try sessions.Session.createDeferred(self.allocator, &self.store, options, plan.specs, &jail.totals) };
                         },
                         .journal => |plan| blk: {
                             var options = plan.sessionOptions();
@@ -425,7 +417,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                 options.staged_detection = value.stagedConsumer();
                                 options.consumer_sources = value.consumerSources();
                             }
-                            break :blk .{ .journal = try journal_sessions.Session.createDeferred(self.allocator, &self.store, options) };
+                            break :blk .{ .journal = try journal_sessions.Session.createDeferred(self.allocator, &self.store, options, &jail.totals) };
                         },
                     };
                     errdefer next.destroy();

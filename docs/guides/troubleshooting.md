@@ -169,6 +169,7 @@ or a set are missing, the daemon refuses it as `ForeignState`; see
 | --- | --- | --- |
 | `ok` | Reading normally. | Nothing. |
 | `missing (FileNotFound)` | The log file does not exist yet. | Nothing if the service has not logged yet; otherwise correct `logpath`. |
+| `waiting (ContextCapacity)` | A [correlation rule](../reference/custom-rules.md#correlation) holds eight live keys. | Reading resumes automatically. If waits repeat, check how many keys overlap during `ttl_seconds`. |
 | `waiting (StorageCapacity)` | The state file is at its page capacity; intake resumes by itself as old records are cleaned up. | Watch the `State file:` row in `status`. |
 | `waiting (...)` | A bounded internal queue is full. | It resumes by itself. Persistent waiting belongs in a support bundle. |
 | `paused (truncated)`, `paused (replaced)`, `paused (rotated_unread_removed)` | The file changed in a way that may have lost unread lines, and `on_truncation` is `refuse`. | Run the `repair-source` command that `status` prints. |

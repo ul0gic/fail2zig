@@ -41,12 +41,12 @@ observation of the resulting state.
 
 The runner prints each script's position, control ID and name before it starts. Cases appear as they finish, with elapsed time and the observation under a failed case. Polls with a deadline of at least 10 seconds announce the reason and deadline when they need to wait. Commands with a timeout over 10 seconds announce their limit before starting.
 
-Each script ends with its case count and elapsed time. The runner lists failed scripts first in the final summary, followed by the five slowest scripts and the run totals. It exits non-zero if a case fails or a script exits unsuccessfully. Color is enabled on terminals and can be disabled with `NO_COLOR`.
+Each script ends with its case count and elapsed time. The runner lists failed scripts first in the final summary, followed by the five slowest scripts and the run totals. A pass requires a nonempty selection, a successful exit from each script and one passing result for every indexed case in that script. Missing, duplicate, unexpected or malformed results fail the script. A wait never counts as a result. Color is enabled on terminals and can be disabled with `NO_COLOR`.
 
 ## Adding a proof
 
-- One script per control, in the folder of its threat-model area, named for what it proves. The four areas are [`ingestion-detection/`](ingestion-detection/), [`operator-surfaces/`](operator-surfaces/), [`enforcement-storage/`](enforcement-storage/) and [`supply-config-migration/`](supply-config-migration/); each folder's README lists its boundaries.
+- Name each script for what it proves and put it in the folder for its area. A control can have several scripts. Selecting its ID runs all of them. The four areas are [`ingestion-detection/`](ingestion-detection/), [`operator-surfaces/`](operator-surfaces/), [`enforcement-storage/`](enforcement-storage/) and [`supply-config-migration/`](supply-config-migration/). Each folder's README lists its boundaries.
 - Start with `require_relative "../proof"` and wrap the cases in `Proof.run "CTL-NNN" do ... end`; `proof.rb` checks the proof host before any case runs.
-- Write the accepted case first (`accepts`), then each attack (`refuses ..., with: "<refusal text>"`). Each block returns the result of `fail2zig ...`.
+- Write the accepted case first. Return the complete command result. `accepts` requires exit 0. Pair `without:` with `with:` to identify the expected content in that same read. `refuses` requires the reason in `with:` and exit 1 by default. Specify `exit_code:` for validation (2) or connection (3) failures. Use `holds` for compound observations and check each command's outcome.
 - Leave the host as it was: create directories with `scratch_dir` and stand-in listeners with `listen`; both are removed when the proof ends.
-- Add the script to `index.yaml` with its control, boundaries, threats, needs and case names.
+- Add the script to `index.yaml` with its control, boundaries, threats, needs and exact case names. Give each iteration of a parameterized case its own name.

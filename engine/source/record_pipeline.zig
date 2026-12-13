@@ -41,13 +41,6 @@ pub const Prepared = struct {
     context: ?*anyopaque,
     publish: *const fn (?*anyopaque) void,
     release: *const fn (?*anyopaque) void,
-
-    fn malformedBody(self: *const Prepared) bool {
-        if (self.native_detection) |value| return value.kind == .malformed_body;
-        const values = self.native_detections orelse return false;
-        // Why: A malformed body is the detector's fallback when it produced no other outcome for the record.
-        return values.len == 1 and values[0].kind == .malformed_body;
-    }
 };
 pub const Restored = struct {
     context: ?*anyopaque,
@@ -59,6 +52,32 @@ pub const Processor = struct {
     prepare: *const fn (records.Record, ?*anyopaque) anyerror!Prepared,
     prepare_restore: *const fn (?[]const u8, ?*anyopaque) anyerror!Restored,
 };
+// Holds: The jail owns these totals across session rebuilds, including a commit whose response was lost.
+pub const JailTotals = struct {
+    failures: u64 = 0,
+    ignored: u64 = 0,
+    decisions: u64 = 0,
+    evictions: u64 = 0,
+    unreported_evictions: u64 = 0,
+    warned_us: ?i64 = null,
+    pending: ?durable.RecordDelta = null,
+
+    const eviction_warn_interval_us = 60 * std.time.us_per_s;
+
+    fn add(self: *JailTotals, jail: []const u8, delta: durable.RecordDelta) void {
+        self.failures +|= delta.failures;
+        self.ignored +|= delta.ignored;
+        self.decisions +|= delta.decisions;
+        if (delta.evictions == 0) return;
+        self.evictions +|= delta.evictions;
+        self.unreported_evictions +|= delta.evictions;
+        if (self.warned_us) |last| if (delta.last_eviction_us - last < eviction_warn_interval_us) return;
+        std.log.warn("native: jail={f} tracking pool full: evicted {d} idle subjects", .{ shared.types.fmtEscapes(jail), self.unreported_evictions });
+        self.unreported_evictions = 0;
+        self.warned_us = delta.last_eviction_us;
+    }
+};
+
 pub const Pipeline = struct {
     store: *durable.Store,
     jail: []const u8,
@@ -70,9 +89,18 @@ pub const Pipeline = struct {
     receipts: ?ReceiptAdmission = null,
     // Does:  The receipt key and time chosen for the record being admitted, kept so a retry of that record reuses the same time.
     candidate_receipt: ?CandidateReceipt = null,
-    // Does:  Detection decisions this pipeline's commits made durable: bans placed and log-only records.
-    decisions: u64 = 0,
+    totals: *JailTotals,
     unreported_malformed: u64 = 0,
+
+    // Why: Only the restored revision can distinguish a lost commit response from a rollback.
+    fn settleIntake(self: *Pipeline) void {
+        const delta = self.totals.pending orelse return;
+        self.totals.pending = null;
+        if (delta.revision != self.revision) return;
+        self.totals.add(self.jail, delta);
+        self.unreported_malformed +|= delta.malformed;
+        if (self.gate) |gate| gate.committed(delta.records);
+    }
 
     pub fn admit(self: *Pipeline) !void {
         try self.admitClock(false);
@@ -192,13 +220,12 @@ pub const Pipeline = struct {
         if (try self.store.revision(self.jail) != checkpoint.revision) return error.StaleCheckpoint;
         staged.publish(staged.context);
         self.revision = checkpoint.revision;
+        self.settleIntake();
         if (self.gate) |gate| self.recovery_generation = gate.snapshot().generation;
         self.ready = true;
     }
 
-    pub fn commitBlocked(cause: anyerror) bool {
-        return cause == error.ReserveBackpressure or cause == error.RetryCapacity or cause == error.StorageCapacity;
-    }
+    pub const commitBlocked = @import("source_repair.zig").commitBlocked;
 
     pub fn sourceLocalIntervention(cause: anyerror) bool {
         return cause == error.OutsideTimezoneCoverage;
@@ -215,7 +242,7 @@ pub const Pipeline = struct {
     }
 
     fn retainsAdmission(cause: anyerror) bool {
-        return cause == error.ConsumerExpired or cause == error.ConsumerPending or cause == error.EffectExpired or cause == error.RetryInFreshTransaction or commitBlocked(cause) or sourceLocalIntervention(cause);
+        return cause == error.ConsumerExpired or cause == error.ConsumerPending or cause == error.EffectExpired or commitBlocked(cause) or sourceLocalIntervention(cause);
     }
 
     pub fn acknowledgeBatch(batch: []const records.Record, acknowledged: *usize, context: ?*anyopaque) anyerror!void {
@@ -224,12 +251,10 @@ pub const Pipeline = struct {
         if (batch.len == 0) return;
         try self.admit();
         self.beginDiagnostics();
-        while (acknowledged.* < batch.len) {
-            self.acknowledgeFrame(batch[acknowledged.*..], acknowledged) catch |failure| {
-                if (self.gate != null and !retainsAdmission(failure)) self.park();
-                return failure;
-            };
-        }
+        self.acknowledgeFrame(batch, acknowledged) catch |failure| {
+            if (self.gate != null and !retainsAdmission(failure)) self.park();
+            return failure;
+        };
     }
 
     fn acknowledgeFrame(self: *Pipeline, batch: []const records.Record, acknowledged: *usize) !void {
@@ -241,31 +266,27 @@ pub const Pipeline = struct {
             return failure;
         };
         var staged: usize = 0;
-        var malformed: u64 = 0;
         const refusal: ?anyerror = for (batch) |record| {
-            self.stageInFrame(&frame, record, &malformed) catch |cause| break cause;
+            self.stageInFrame(&frame, record) catch |cause| break cause;
             staged += 1;
         } else null;
-        if (staged == 0) {
-            self.store.rollback();
-            if (refusal) |cause| return cause;
-            return;
-        }
         if (frame.cause) |broken| {
             self.store.rollback();
             const first = refusal orelse broken;
             return self.frameFailed(if (retainsAdmission(first)) broken else first);
         }
-        const decided = self.store.ban_counts.decided;
-        self.store.commitBatch(&frame) catch |failure| return self.frameFailed(failure);
-        self.unreported_malformed +|= malformed;
-        self.decisions +|= self.store.ban_counts.decided -| decided;
-        acknowledged.* += staged;
-        if (self.gate) |gate| for (0..frame.records) |_| gate.committed();
-        if (refusal) |cause| if (cause != error.RetryInFreshTransaction) return cause;
+        if (staged == 0 and !frame.pending_receipt) {
+            self.store.rollback();
+            if (refusal) |cause| return cause;
+            return;
+        }
+        self.store.commitBatch(&frame, &self.totals.pending) catch |failure| return self.frameFailed(failure);
+        self.settleIntake();
+        acknowledged.* = staged;
+        if (refusal) |cause| return cause;
     }
 
-    fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, record: records.Record, malformed: *u64) !void {
+    fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, record: records.Record) !void {
         if (try self.alreadyAdmitted(record)) return;
         self.store.openBatchRecord(frame) catch |failure| {
             self.failed(failure);
@@ -274,6 +295,7 @@ pub const Pipeline = struct {
         errdefer self.store.dropBatchRecord(frame);
         var observed = record;
         var receipt: ?durable.Receipt = null;
+        var new_receipt = false;
         if (self.receipts) |admission| if (record.kind == .data) {
             const identity = self.receiptIdentity(record, admission);
             const key = receiptKey(identity);
@@ -289,10 +311,18 @@ pub const Pipeline = struct {
                 return cause;
             };
             observed.receipt_time = reserved.time;
+            new_receipt = reserved.reserved;
             receipt = .{ .time = reserved.time, .generation = admission.generation };
             try self.admitClock(true);
         };
         const prepared = self.processor.prepare(observed, self.processor.context) catch |failure| {
+            // Why: A context can expire during a restart, so keep the first receipt before any record or checkpoint write.
+            if (failure == error.ContextCapacity and new_receipt) {
+                frame.release(self.store, .receipt) catch |err| {
+                    self.failed(err);
+                    return err;
+                };
+            }
             self.prepareFailed(failure, observed.receipt_time);
             return failure;
         };
@@ -310,7 +340,7 @@ pub const Pipeline = struct {
         }
         self.candidate_receipt = null;
         self.revision += 1;
-        malformed.* += @intFromBool(prepared.malformedBody());
+        // Why: The next record can finish a correlation started by this one, before the outer commit.
         prepared.publish(prepared.context);
     }
 
@@ -345,22 +375,19 @@ pub const Pipeline = struct {
         };
         defer prepared.release(prepared.context);
         try self.admit();
-        const decided = self.store.ban_counts.decided;
-        const result = self.store.commitRecord(self.storeRecord(record, prepared, receipt)) catch |err| {
+        const result = self.store.commitRecord(self.storeRecord(record, prepared, receipt), &self.totals.pending) catch |err| {
             if (err == error.StaleCheckpoint or err == error.StaleConsumerCheckpoint) self.ready = false;
             self.failed(err);
             return err;
         };
-        self.decisions +|= self.store.ban_counts.decided -| decided;
         if (result == .already_committed) {
             self.ready = false;
             self.failed(error.ConcurrentWriter);
             return error.ConcurrentWriter;
         }
         self.revision += 1;
-        self.unreported_malformed +|= @intFromBool(prepared.malformedBody());
         prepared.publish(prepared.context);
-        if (self.gate) |gate| gate.committed();
+        self.settleIntake();
     }
 
     fn storeRecord(self: *const Pipeline, record: records.Record, prepared: Prepared, receipt: ?durable.Receipt) durable.Record {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Compiles a native JSON rule into a bounded program and evaluates one record against it to a match outcome.
-// Holds: Evaluating a record spends from a work budget of at most 16384 units and allocates only from a 32 KiB scratch, else ResourceLimit.
+// Holds: A record that exceeds the rule's work or scratch budget gets a rejection from that rule.
 
 const std = @import("std");
 pub const Ip = @import("shared").IpAddress;
@@ -124,6 +124,8 @@ pub const Reason = enum {
     invalid_record,
     invalid_subject,
     incomplete_record,
+    record_too_large,
+    resource_limit,
     context_stored,
     context_missing,
     context_expired,
@@ -338,20 +340,16 @@ pub const Program = struct {
         @memcpy(source.bytes[0..source.len], self.parsed.value.source);
         return .{ .kind = kind, .reason = reason, .rule = rule, .source = source };
     }
-    pub fn evaluate(self: *const Program, input: Input, scratch: *Scratch) !Outcome {
-        if (self.parsed.value.correlation != null) return error.CorrelationRequired;
-        return (try self.analyze(input, scratch)).outcome;
-    }
-    pub fn analyze(self: *const Program, input: Input, scratch: *Scratch) !Observation {
+    pub fn analyze(self: *const Program, input: Input, scratch: *Scratch) Observation {
         if (!std.mem.eql(u8, input.source, self.parsed.value.source)) return .{ .outcome = self.result(.no_match, .source_mismatch) };
         if (!input.complete) return .{ .outcome = self.result(.rejected, .incomplete_record) };
-        if (input.record.len > self.limits.record_bytes) return error.RecordTooLarge;
+        if (input.record.len > self.limits.record_bytes) return .{ .outcome = self.result(.rejected, .record_too_large) };
         var budget: Budget = .{ .remaining = self.limits.work };
         var out = self.analyzeInner(input.record, scratch, &budget) catch |err| switch (err) {
-            error.ResourceLimit => return error.ResourceLimit,
+            error.ResourceLimit => Observation{ .outcome = self.result(.rejected, .resource_limit) },
             error.TemplateMismatch => Observation{ .outcome = self.result(.no_match, .template_mismatch) },
             error.InvalidSubject => Observation{ .outcome = withField(self.result(.rejected, .invalid_subject), self.parsed.value.subject) },
-            else => Observation{ .outcome = self.result(.rejected, .invalid_record) },
+            error.InvalidRecord, error.ValueTooLong => Observation{ .outcome = self.result(.rejected, .invalid_record) },
         };
         out.outcome.work_used = self.limits.work - budget.remaining;
         return out;

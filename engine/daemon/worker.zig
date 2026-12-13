@@ -201,7 +201,7 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             for (self.jails) |*jail| {
                 if (jail.retiring) continue;
-                const admitted = jail.session.?.poll() catch |failure| {
+                jail.session.?.poll() catch |failure| {
                     if (failure == error.SourceRepairPending or failure == error.SourceInterventionRequired) {
                         try self.publishSource(jail);
                         continue;
@@ -231,7 +231,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     continue;
                 };
                 try self.publishSource(jail);
-                if (admitted != 0) try self.publishJail(jail);
             }
             // Why: Natural expiries run after this turn's admissions and confirmations, one group per turn, so they never delay a new ban.
             if (self.effects) |manager| if (try manager.expireGroup()) {

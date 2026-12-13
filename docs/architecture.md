@@ -32,9 +32,9 @@ a group:
 - the source is acknowledged for those records only after the `COMMIT` returns, so a
   `kill -9` at any point never loses or re-reads an acknowledged record.
 
-There is no latency floor: a lone record commits in its own turn without waiting for
-company. A refused record is rolled back to its own savepoint, alone; the records before
-it commit, and its cause is shown. Journal sources keep one commit per record. Every
+One record can commit in its own turn. A refusal leaves earlier records free to
+commit and reports its cause. A [correlation wait](#admission-and-backpressure)
+keeps the waiting record's first receipt. Journal sources keep one commit per record. Every
 commit uses `synchronous=FULL`, and one storage worker writes them all.
 
 SQLite stores source checkpoints and receipts beside the four forms of ban state:
@@ -576,23 +576,43 @@ is reported in status.
 
 ### Admission and backpressure
 
-Admission reserves room for every live ban to expire, be released or be confirmed, so
-terminal transitions never meet a row limit. A request that would break that reserve, or
-that needs retry room the tracking pool cannot make (below), is refused as retryable
-backpressure:
+A record that needs a new active ban waits with `RetryCapacity` when all
+16,384 active slots are in use. A full tracking pool can still accept a
+partial count by replacing its oldest entry. `StorageCapacity` means the
+write would exceed the [page budget](#state-file-pages), which reserves
+room to confirm, release or expire existing bans.
 
-- the source keeps its receipt;
-- the jail reports its source unhealthy with the cause (`ReserveBackpressure` or
-  `RetryCapacity`) in `status` and `jails`;
-- ingestion resumes once expiry or retirement frees space.
+Each record in a batch has a savepoint. On refusal the store rolls back
+that record and can commit the records before it. When all eight keys of
+a correlation rule are live, a start for another key waits with
+`ContextCapacity`. At this point only its receipt has been written. The
+store keeps that receipt in the same transaction, even when the start
+is first in the batch. Reusing the time after restart keeps the original
+deadline. The source advances only through the completed records.
+A failed rollback or outer commit leaves the whole batch unacknowledged.
+
+The next record can finish a correlation started earlier in the batch.
+The worker makes that context available as soon as the first record
+succeeds. It adds the batch's counts to the jail totals only after commit.
+If the commit result is uncertain, the worker reopens the store and
+compares the restored checkpoint with the batch's target revision. A match
+confirms the counts. Otherwise the reader can retry from the restored
+position. Recovery rebuilds the processor and its correlation contexts
+before the reader resumes.
+
+While a source waits, `status` reports degraded protection and `jails`
+shows the cause. Reading resumes at the blocked record when room returns.
 
 ### The tracking pool
 
 A failure with no live ban can occupy a detection evidence row. The
-tracking pool has 16,384 slots across all jails. At the limit, admission
-looks for an idle candidate to evict among the 16 oldest. Active placements
-are outside the tracking pool. If there is no eligible candidate, intake
-reports `RetryCapacity` and preserves the failure's receipt.
+tracking pool has 16,384 slots across all jails. When the pool is full, a
+new partial count replaces the row with the earliest processing time.
+The lowest rowid breaks a tie. SQLite maintains this order in an index.
+The replacement and source progress commit together. A detection ban
+consumes its evidence row. The jail admitting the new count reports the
+eviction, even when the displaced count belonged to another jail. Active
+placements have their own pool.
 
 ### Escalation and history
 
@@ -607,14 +627,21 @@ strikes marks them forgiven and keeps the history. See the
 
 ### State file pages
 
-The state file has two page limits:
+The state file uses 4,096-byte pages with no space reserved at the end of
+each page. The daemon and offline writers check the layout and set the page
+limit on each new connection before enabling WAL. The read-only
+[`upgrade-check`](guides/upgrading.md#check-before-you-install) checks the
+same limits. An incompatible layout stops admission with
+`UnsupportedPageLayout`.
 
-- **Capacity: 262,144 used pages** (1 GiB of 4 KiB pages), where used pages are the
-  file's pages minus the free pages SQLite keeps for reuse. A file at or past the
-  capacity starts.
-- **SQLite's own limit, `max_page_count`:** 16,384 pages above the capacity, 278,528
-  pages, so the file can reach 1 GiB plus 64 MiB on disk, besides its WAL. Startup
-  refuses a file already past it with `StorageLimit`.
+The two limits serve different purposes.
+
+- **Capacity of 262,144 used pages** (1 GiB). Used pages are the file's
+  pages minus the free pages SQLite keeps for reuse. Reaching this line
+  stops new work and still allows startup, expiry and unban.
+- **Allocation limit of 278,528 pages** (1 GiB plus 64 MiB, excluding the
+  WAL). SQLite's `max_page_count` includes reusable pages. A file already
+  past this limit fails to open for writing with `StorageLimit`.
 
 The daemon runs no VACUUM and does not enable `auto_vacuum`, so the file does not
 shrink; rows removed by cleanup free pages for reuse inside it. `status` and `/metrics`
@@ -624,9 +651,9 @@ Every write is admitted by its class:
 
 - New work, called intake: a record frame, a manual ban, a `banip` addition, a new reload, `ignore add` and migration activation.
   Intake is admitted only while used pages, plus the pages already owed to work admitted
-  earlier, plus a fixed bound for the operation fit in the capacity. Owed pages are
-  counted for live bans, bans not yet confirmed in the kernel and unsettled actions,
-  from counters the state file keeps.
+  earlier, plus a fixed bound for the operation fit in the capacity. The store
+  calculates the pages it owes from the active ban count and the space each
+  ban can still need for confirmation, retirement and closure.
 - Work already promised (settlement, expiry, unban, the outcome of an admin command, an
   accepted reload, startup) and work that frees space (deletes,
   eviction, shedding) are not refused at the capacity; they are bounded by SQLite's
@@ -634,7 +661,7 @@ Every write is admitted by its class:
 
 ### When intake reaches the capacity
 
-Sources wait with the cause `StorageCapacity` and keep their position without pausing.
+Sources wait with the cause `StorageCapacity` and keep their committed position.
 A manual ban, `ignore add` and a new reload are rejected with that cause, and `banip`
 applies its removals and keeps its additions pending. The daemon stays ready: rules
 already in the kernel stay enforced, expiry and unban are recorded, and cleanup keeps

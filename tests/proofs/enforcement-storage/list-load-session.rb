@@ -14,6 +14,23 @@ Proof.run "CTL-125" do
   File.write config, File.read(config).sub("[global]\n", "[global]\nstanding_ceiling = #{ceiling}\n")
   require_success(daemon.fetch(:launch).call(unit), "start the load-session fixture")
   members = -> { Integer(fixture_sql(state, "SELECT count(*) FROM membership;").strip) }
+  membership = lambda do |id|
+    sql = "SELECT count(*) FILTER (WHERE placement=#{Integer(id)}), count(*) FROM membership;"
+    fixture_sql(state, sql).strip.split("|").map { |count| Integer(count) }
+  end
+  # Why: Abandonment closes the load immediately, but worker turns reclaim its accepted chunks after the reply.
+  wait_retired = lambda do |id, before, accepted|
+    first = nil
+    wait_until(15, "load #{id} to release #{accepted} staged entries and leave #{before} members") do
+      staged, total = membership.call(id)
+      first ||= staged
+      unless staged.between?(0, accepted) && total == before + staged
+        raise "load #{id} holds #{staged} of #{accepted} accepted entries, #{total} total, expected #{before} other members"
+      end
+      staged.zero?
+    end
+    first
+  end
   kernel = -> { standing_kernel(daemon) }
   names = -> { list_rows(daemon).fetch("items").map { |row| row.fetch("name") }.sort }
   hosts = ->(base, count) { Array.new(count) { |i| "#{base}.#{i / 254 + 1}.#{i % 254 + 1}" } }
@@ -168,36 +185,56 @@ Proof.run "CTL-125" do
   holds "refused: a chunk of 513 entries or past 16 KiB is a 400 and leaves the load open" do
     before = members.call
     id = open_load.call("sized", 600)
-    staged = -> { Integer(fixture_sql(state, "SELECT count(*) FROM membership WHERE placement=#{Integer(id)};").strip) }
     many = chunk_request(daemon, id, 0, hosts.call("198.20", 513))
     heavy = chunk_request(daemon, id, 0, Array.new(400) { |i| format("2001:0db8:0000:0000:0000:0000:0000:%04x", i) })
     open_still = list_row(daemon, "sized")&.dig("load", "state") == "loading"
     exact = chunk_request(daemon, id, 0, hosts.call("198.20", 512))
-    received = staged.call
+    received = membership.call(id).first
     aborted = load_abort(daemon, id)
-    # Why: Abort retires this edition. Its membership rows leave in worker turns after the reply.
-    wait_until(15, "aborted load #{id} to release its 512 staged members") { staged.call.zero? && members.call == before }
+    wait_retired.call(id, before, 512)
     [many.code == 400 && heavy.code == 400 && open_still && exact.code.zero? && exact.body["received"] == 512 &&
        received == 512 && aborted.code.zero? && aborted.body["changed"] == true,
      "513 entries #{many.code}; 400 long entries #{heavy.code}; load open=#{open_still}; #{received} staged and reclaimed; membership back to #{before}"]
   end
 
+  published = lambda do
+    row = list_row(daemon, "alpha")
+    unless row.values_at("state", "entries") == ["loaded", alpha.size]
+      raise "expected alpha with #{alpha.size} entries, got #{row.values_at('state', 'entries').inspect}"
+    end
+    [row.fetch("load_id"), kernel.call.fetch("hosts4")]
+  end
   {
-    "a chunk that takes the total past the count declared" => [3, [4], nil, "count_mismatch"],
-    "a commit that claims more entries than were received" => [3, [3], 4, "count_mismatch"],
-    "a commit that claims the declared count after fewer entries arrived" => [3, [2], 3, "count_mismatch"]
-  }.each do |label, (declared, chunks, claimed, word)|
+    "a chunk that takes the total past the count declared" => [4, nil],
+    "a commit that claims more entries than were received" => [3, 4],
+    "a commit that claims the declared count after fewer entries arrived" => [2, 3]
+  }.each do |label, (sent, claimed)|
     holds "refused: #{label}" do
-      before = [members.call, list_row(daemon, "alpha").fetch("entries")]
-      entries = hosts.call("198.21", chunks.sum)
-      id = open_load.call("mismatch", declared, entries: entries)
-      last = nil
-      chunks.each_with_index { |size, index| last = chunk_request(daemon, id, index, entries.shift(size)) }
-      reply = claimed ? load_commit(daemon, id, claimed) : last
-      follow = chunk_request(daemon, id, chunks.size, ["198.21.9.9"])
-      done = stated.call(reply, 409, "rejected", word) && stated.call(follow, 404, "absent", "no_load") && ended.call("mismatch", word)
-      [done && [members.call, list_row(daemon, "alpha").fetch("entries")] == before,
-       "reply #{reply.code} #{reply.refusal.inspect}; the next chunk #{follow.code} #{follow.refusal.inspect}; row #{list_row(daemon, 'mismatch')&.dig('load', 'refusal').inspect}"]
+      before = members.call
+      baseline = published.call
+      entries = hosts.call("198.21", sent)
+      id = open_load.call("mismatch", 3, entries: entries)
+      reply = chunk_request(daemon, id, 0, entries)
+      if claimed
+        counts = membership.call(id)
+        unless reply.code.zero? && reply.body.values_at("load_id", "chunk", "received") == [id, 0, sent] && counts == [sent, before + sent]
+          raise "load #{id} expected #{sent} staged entries, got #{reply.code} #{reply.text}, membership #{counts.inspect}"
+        end
+        reply = load_commit(daemon, id, claimed)
+      end
+      follow = chunk_request(daemon, id, 1, ["198.21.9.9"])
+      row = list_row(daemon, "mismatch")
+      terminal = [row.fetch("state"), row.dig("load", "state"), row.dig("load", "refusal")]
+      current = published.call
+      observed = "load #{id} sent #{sent}, claimed #{claimed.inspect}, reply #{reply.code} #{reply.outcome} #{reply.refusal}, " \
+                 "next chunk #{follow.code} #{follow.outcome} #{follow.refusal}, row #{terminal.inspect}, published state unchanged=#{current == baseline}"
+      unless stated.call(reply, 409, "rejected", "count_mismatch") && stated.call(follow, 404, "absent", "no_load") &&
+             terminal == %w[none failed count_mismatch] && current == baseline
+        raise observed
+      end
+      first = wait_retired.call(id, before, claimed ? sent : 0)
+      kept = published.call == baseline
+      [kept, "#{observed}, staged #{first} -> 0, total #{before}, alpha #{alpha.size}, unchanged after cleanup=#{kept}"]
     end
   end
 
@@ -229,10 +266,13 @@ Proof.run "CTL-125" do
 
   holds "accepted: a load idle for 60 s is abandoned, and until then it holds the one slot" do
     entries = hosts.call("198.22", 4)
-    before = [members.call, list_row(daemon, "alpha").fetch("entries")]
+    before = members.call
+    baseline = published.call
     id = open_load.call("idle", 4, entries: entries)
     sent = chunk_request(daemon, id, 0, entries.first(2))
     began = Time.now.to_r
+    raise "idle load #{id} did not stage two entries" unless sent.code.zero? && membership.call(id) == [2, before + 2]
+
     sleep 30
     blocked = load_begin(daemon, "other", 1)
     row = nil
@@ -245,10 +285,12 @@ Proof.run "CTL-125" do
     free = load_begin(daemon, "other", 1)
     load_abort(daemon, free.body["load_id"]) if free.code.zero?
     logged = journal(unit).include?("list idle: load not completed (idle)")
-    [sent.code.zero? && stated.call(blocked, 409, "rejected", "load_running") && row.dig("load", "refusal") == "idle" && idle_s.between?(59, 62) &&
-       stated.call(late, 404, "absent", "no_load") && free.code.zero? && logged && [members.call, list_row(daemon, "alpha").fetch("entries")] == before,
+    kept = row.fetch("state") == "none" && published.call == baseline
+    first = wait_retired.call(id, before, 2)
+    [stated.call(blocked, 409, "rejected", "load_running") && row.dig("load", "refusal") == "idle" && idle_s.between?(59, 62) &&
+       stated.call(late, 404, "absent", "no_load") && free.code.zero? && logged && kept && published.call == baseline,
      "second load at 30 s #{blocked.refusal.inspect}; abandoned #{idle_s.to_f.round(2)} s after its last chunk (accepted 59 to 62); late chunk #{late.refusal.inspect}; " \
-     "slot free=#{free.code.zero?}; journal line=#{logged}"]
+     "slot free=#{free.code.zero?}, journal line=#{logged}, unpublished=#{kept}, staged #{first} -> 0, total #{before}"]
   end
 
   stopped_fixture(daemon, unit)

@@ -94,8 +94,7 @@ pub const Source = union(enum) {
         };
     }
     const ingest_burst = 4;
-    pub fn poll(self: Source) !usize {
-        var admitted: usize = 0;
+    pub fn poll(self: Source) !void {
         var turns: usize = 0;
         while (turns < ingest_burst) : (turns += 1) {
             const delivered = switch (self) {
@@ -112,21 +111,13 @@ pub const Source = union(enum) {
             };
             if (delivered == 0) break;
             if (comptime build_options.diag) if (self == .journal) diag_mod.count(.journal_records, delivered);
-            admitted += delivered;
         }
         if (comptime build_options.diag) if (turns == ingest_burst) diag_mod.count(.ingest_full_bursts, 1);
-        return admitted;
     }
     pub fn verify(self: Source) !bool {
         return switch (self) {
             .file => |source| try source.verifyRecoverySourcesTurn(),
             .journal => |source| try source.verifyRecoverySourcesTurn(),
-        };
-    }
-    pub fn decisions(self: Source) u64 {
-        return switch (self) {
-            .file => |source| source.pipe.decisions,
-            .journal => |source| source.pipe.decisions,
         };
     }
     pub fn healthy(self: Source) bool {
@@ -223,9 +214,7 @@ pub const Jail = struct {
     removal_withdrawal: effect_runtime.JailRetirementWithdrawalCursor = .{},
     removal_max_rows: u8 = 64,
     removal_bans_lifted: u32 = 0,
-    failures_carried: u64 = 0,
-    ignored_carried: u64 = 0,
-    decisions_carried: u64 = 0,
+    totals: @import("../source/record_pipeline.zig").JailTotals = .{},
     manual_bans: u64 = 0,
     config_bans: u64 = 0,
     reservation: ?resource.Token = null,
@@ -1497,13 +1486,6 @@ pub const Coordinator = struct {
         return null;
     }
     pub const GenerationMode = enum { planned, legacy };
-    pub fn sessionProcessor(jail: *const Jail) ?*const @import("../source/source_processor.zig").Processor {
-        const source = jail.session orelse return null;
-        return switch (source) {
-            .file => |value| &value.processor,
-            .journal => |value| &value.processor,
-        };
-    }
     pub fn capacityWaiting(jail: *const Jail) bool {
         const cause = jail.source_error orelse return false;
         return cause == error.StorageCapacity;

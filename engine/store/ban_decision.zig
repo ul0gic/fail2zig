@@ -43,7 +43,10 @@ pub fn Methods(comptime Store: type) type {
             const next = try retry.advanceWithEvidence(admission.policy, previous, subject, attempt, now, record.retry_evidence);
             if (next.disposition == .duplicate) return;
             if (next.decision == null) {
-                if (previous == null) try admitEvidence(self, record.jail, now);
+                if (previous == null and try admitEvidence(self)) {
+                    self.ban_delta.intake.evictions += 1;
+                    self.ban_delta.intake.last_eviction_us = now;
+                }
                 try writeEvidence(self, record.jail, subject, next.state);
                 return self.fault(.after_retry_state);
             }
@@ -54,7 +57,7 @@ pub fn Methods(comptime Store: type) type {
             const match = record.retry_evidence.text;
             if (!admission.enforces()) {
                 try self.appendLogOnly(placer, host, match, now);
-                self.ban_delta.decided +|= 1;
+                self.ban_delta.intake.decisions += 1;
                 return;
             }
             const standing_held = std.math.cast(u64, self.currentBanCounts().standing) orelse return error.InvalidRetryState;
@@ -64,7 +67,7 @@ pub fn Methods(comptime Store: type) type {
                     _ = try self.placeStanding(.{ .origin = .detection, .placer = placer, .scope = host, .strike = decided.strike, .match = match }, now);
                     if (comptime build_options.diag) diag.limit(.standing_entries, standing_held + 1, self.standing.ceiling);
                     self.standing.owed = true;
-                    self.ban_delta.decided +|= 1;
+                    self.ban_delta.intake.decisions += 1;
                     return self.fault(.after_retry_decision);
                 },
                 .none => return error.InvalidRetryState,
@@ -88,7 +91,7 @@ pub fn Methods(comptime Store: type) type {
                 .deadline_us = deadline_us,
                 .match = match,
             }, now);
-            self.ban_delta.decided +|= 1;
+            self.ban_delta.intake.decisions += 1;
             if (active.held) |room| {
                 const others = if (self.ban_delta.held) |prior| prior.others +| 1 else 0;
                 self.ban_delta.held = .{ .address = hostAddress(subject), .cause = room, .at_us = now, .others = others };
@@ -129,21 +132,21 @@ pub fn Methods(comptime Store: type) type {
             try row.done();
         }
 
-        // Does:  Makes room for one new evidence row: below the pool bound it counts the row, at the bound it evicts the stalest row.
+        // Does:  Makes room for one new evidence row and reports whether it displaced the oldest row.
         // Holds: The pool never holds more than retry.max_pool_subjects rows that this path admitted.
-        pub fn admitEvidence(self: *Store, jail: []const u8, now_us: i64) Error!void {
+        pub fn admitEvidence(self: *Store) Error!bool {
             const tracked = self.currentBanCounts().tracked;
             if (comptime build_options.diag) diag.limit(.retry_rows, std.math.lossyCast(u64, tracked), retry.max_pool_subjects);
             if (tracked < retry.max_pool_subjects) {
                 self.ban_delta.tracked += 1;
-                return;
+                return false;
             }
             // Why: No evidence row outlives the ban of its address, so every row is idle and the stalest is always the one to evict.
             var oldest = try self.statement("DELETE FROM detection_evidence WHERE rowid=(SELECT rowid FROM detection_evidence ORDER BY last_processed_us,rowid LIMIT 1);");
             defer oldest.deinit();
             try oldest.done();
             if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
-            try self.retry_evictions.note(jail, now_us);
+            return true;
         }
 
         fn deleteEvidence(self: *Store, jail: []const u8, subject: detection.Subject) Error!void {

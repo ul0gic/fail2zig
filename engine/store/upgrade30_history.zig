@@ -37,14 +37,15 @@ pub fn trackingPage(self: *Store, cursor: i64, instant_us: i64) Error!upgrade.Pa
         if (attempts.len == 0) continue;
         var policy = try retry.Policy.decodeWithSubjectLimit(try rows.bytes(7), limits.upgrade_source_cap);
         const last_processed_us = try rows.signed(4);
-        if (last_processed_us +| policy.window_us <= instant_us) continue;
+        if (retry.trackingLapsed(last_processed_us, instant_us, policy.window_us)) continue;
         policy.max_subjects = @min(policy.max_subjects, limits.active_cap);
         var state = retry.State{ .last_processed_us = last_processed_us };
         try state.decodeAttempts(attempts, policy);
         const jail = try rows.boundedBytes(1, 64);
         _ = Name.init(jail) catch return error.InvalidRetryState;
         const subject = try self.decodeRetrySubject(&rows, 2, 3);
-        try ban_decision.admitEvidence(self, jail, instant_us);
+        // Why: Conversion reports the difference between eligible and carried rows in its own summary.
+        _ = try ban_decision.admitEvidence(self);
         try ban_decision.writeEvidence(self, jail, subject, state);
         eligible += 1;
     }

@@ -79,10 +79,6 @@ pub const Processor = struct {
     } = null,
     retry_policy: ?retry.Policy = null,
     retry_decay: retry.EscalationDecay = .{},
-    failures_counted: u64 = 0,
-    ignored_detections: u64 = 0,
-    staged_failures: u64 = 0,
-    staged_ignored: u64 = 0,
     retry_enforcement_suppressed: bool = false,
     paused: bool = false,
 
@@ -235,19 +231,10 @@ pub const Processor = struct {
         self.encode(counters);
         self.in_flight = true;
     }
-    fn stageDetection(self: *Processor, kind: detection.Kind, vetoed: bool) void {
-        switch (kind) {
-            .candidate => self.staged_failures += @intFromBool(self.retry_policy != null and !vetoed),
-            .ignored => self.staged_ignored += 1,
-            else => {},
-        }
-    }
     fn publish(context: ?*anyopaque) void {
         const self: *Processor = @ptrCast(@alignCast(context.?));
         if (self.consumer_stage) |stage_value| stage_value.publish(stage_value.context);
         self.encoding_replaced = self.staged_encoding_replaced;
-        self.failures_counted +|= self.staged_failures;
-        self.ignored_detections +|= self.staged_ignored;
         if (self.restoring) self.reported_encoding_replaced = self.encoding_replaced;
         // Why: Staged counters were validated when decoded or advanced, so Health.init cannot fail here.
         if (self.restoring) self.health = policy.Health.init(self.staged_counters) catch unreachable else self.health.publish(self.staged_counters);
@@ -435,10 +422,6 @@ pub const Processor = struct {
                 consumer_batch = prepared.consumers;
             }
         }
-        self.staged_failures = 0;
-        self.staged_ignored = 0;
-        if (detected) |value| self.stageDetection(value.kind, paused_veto);
-        if (detections) |values| for (values) |value| self.stageDetection(value.kind, paused_veto);
         self.stage(counters, false, replaced_count);
         return .{
             .checkpoint = &self.staged_bytes,
