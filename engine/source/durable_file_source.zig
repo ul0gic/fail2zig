@@ -906,37 +906,33 @@ pub const FileSource = struct {
             }
             self.oversized = null;
         }
-        var line = std.array_list.Managed(u8).init(self.allocator);
-        defer line.deinit();
-        var offset = r.offset;
-        var chunk: [4096]u8 = undefined;
-        var native_payload_len: ?usize = null;
-        while (true) {
-            const remaining = self.max_record_bytes -| line.items.len;
-            const count = f.readPositional(shared.runtime.io(), &.{chunk[0..@min(chunk.len, remaining)]}, offset) catch |err| {
+        var scratch: [4096]u8 = undefined;
+        var storage: std.heap.BufferFirstAllocator = .init(&scratch, self.allocator);
+        const allocator = storage.allocator();
+        var line: std.ArrayList(u8) = try .initCapacity(allocator, scratch.len);
+        defer line.deinit(allocator);
+        const frame: native_text.Frame = while (true) {
+            const want = @min(scratch.len, self.max_record_bytes - line.items.len);
+            try line.ensureUnusedCapacity(allocator, want);
+            const dest = line.unusedCapacitySlice()[0..want];
+            const count = f.readPositional(shared.runtime.io(), &.{dest}, r.offset + line.items.len) catch |err| {
                 self.health = .read_failed;
                 return err;
             };
-            try line.appendSlice(chunk[0..count]);
-            if (line.items.len == 0) {
+            if (count == 0) {
+                if (line.items.len != 0) self.in_operation = true;
                 self.health = .healthy;
                 return false;
             }
+            line.items.len += count;
             if (self.native_encoding) |encoding| {
                 const framed = native_text.frame(encoding, line.items, r.offset) catch |err| {
                     self.health = .malformed_record;
                     return err;
                 };
-                if (framed) |result| {
-                    native_payload_len = result.payload.len;
-                    line.shrinkRetainingCapacity(result.consumed);
-                    offset = r.offset + result.consumed;
-                    break;
-                }
+                if (framed) |result| break result;
             } else if (recordEnd(self.framing, line.items, r.offset)) |end| {
-                line.shrinkRetainingCapacity(end);
-                offset = r.offset + end;
-                break;
+                break .{ .consumed = end, .payload = stripTerminator(self.framing, line.items[0..end]) };
             }
             if (line.items.len >= self.max_record_bytes) {
                 self.oversized = .{ .observed = .from(stat) };
@@ -946,18 +942,12 @@ pub const FileSource = struct {
                 self.health = .healthy;
                 return false;
             }
-            if (count == 0) {
-                self.in_operation = true;
-                self.health = .healthy;
-                return false;
-            }
-            offset += count;
-        }
+        };
 
+        const raw = line.items[0..frame.consumed];
         var hash: [32]u8 = undefined;
-        Sha256.hash(line.items, &hash, .{});
-        const message = if (native_payload_len) |length| line.items[0..length] else stripTerminator(self.framing, line.items);
-        return self.acknowledgeLine(f, r, .{ .end = offset, .prefix = line.items, .hash = hash, .message = message }, callback, userdata);
+        Sha256.hash(raw, &hash, .{});
+        return self.acknowledgeLine(f, r, .{ .end = r.offset + raw.len, .prefix = raw, .hash = hash, .message = frame.payload }, callback, userdata);
     }
 
     fn rebaseInitialTail(self: *FileSource, file: std.Io.File, stat: std.Io.File.Stat) !bool {
