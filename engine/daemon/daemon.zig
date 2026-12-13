@@ -665,7 +665,6 @@ pub const Coordinator = struct {
             return out;
         }
     };
-    pub const AdminPhase = enum { staged, executing, awaiting, done };
     pub const StandingWait = union(enum) { publish: i64, retire: @import("../ban/scope.zig").Scope };
     pub const AdminRequest = struct {
         request_id: [32]u8,
@@ -678,7 +677,8 @@ pub const Coordinator = struct {
         all: bool = false,
         expected_generation: [32]u8,
         expected_revision: u64,
-        phase: AdminPhase = .staged,
+        phase: union(enum) { staged, held, done: AdminOutcomeView } = .staged,
+        // Holds: Only the worker uses this deadline, after execution has deferred the outcome for settlement.
         deadline_ms: u64 = 0,
         scope_key: [32]u8 = @as([32]u8, @splat(0)),
         expect_absent: bool = false,
@@ -686,7 +686,6 @@ pub const Coordinator = struct {
         mutation_committed: bool = false,
         committed_count: u64 = 0,
         disable_revision: u64 = 0,
-        outcome: ?AdminOutcomeView = null,
         deadline_replied: bool = false,
         ticket: ?ipc.Ticket = null,
         peer_uid: u32 = 0,
@@ -725,12 +724,10 @@ pub const Coordinator = struct {
     const AdminMethods = @import("admin.zig").Methods(@This());
     pub const max_listed_bans = AdminMethods.max_listed_bans;
     pub const freeAdminRequest = AdminMethods.freeAdminRequest;
-    pub const adminWorkLocked = AdminMethods.adminWorkLocked;
     pub const completeAdmin = AdminMethods.completeAdmin;
     pub const adminDetail = AdminMethods.adminDetail;
     pub const adminScope = AdminMethods.adminScope;
     pub const executeAdmin = AdminMethods.executeAdmin;
-    pub const executeAdminInner = AdminMethods.executeAdminInner;
     pub const executeRepairSource = AdminMethods.executeRepairSource;
     pub const withdrawFirewall = AdminMethods.withdrawFirewall;
     pub const advanceDisabledJails = AdminMethods.advanceDisabledJails;
@@ -1544,11 +1541,11 @@ pub const Coordinator = struct {
         self.stop();
         // Why: reload_request is only ever a request that reload_active also holds, so freeing the active one frees both.
         if (self.reload_active) |request| {
-            if (!request.done) std.log.warn("native reload: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
+            std.log.warn("native reload: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
             self.freeRequest(request);
         }
         if (self.admin_request) |request| {
-            if (request.phase != .done) std.log.warn("native admin: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
+            std.log.warn("native admin: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
             self.freeAdminRequest(request);
         }
         if (self.history_reader) |*reader| reader.close();
@@ -1756,7 +1753,12 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
         diag_mod.handOff();
     }
     try coordinator.start();
-    defer coordinator.stop();
+    defer {
+        coordinator.stop();
+        // Why: A worker completion can outlive the last loop wake. Audit it without replying on a stopped loop.
+        coordinator.reply_server = null;
+        Coordinator.ReplyMethods.finishRequests(coordinator);
+    }
     const backend_name = if (coordinator.startup_backend) |selected| @tagName(selected) else "none";
     std.log.info(
         "fail2zig {s} running; backend={s}; native SQLite ingestion; protection admission pending; ipc={s}; http={s}",

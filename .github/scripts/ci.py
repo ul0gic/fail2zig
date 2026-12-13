@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig contributors
 # Does:  Runs each CI part (select, lint, workflows, website, build, contract) the same way on a GitHub runner and on a development host.
-# Holds: Every check in a part runs even after an earlier one fails, and the part exits non-zero when any check failed.
+# Holds: A failed check fails its part, and the build records the executable's digest only after all its checks pass.
 
 import argparse
 import hashlib
@@ -145,7 +145,7 @@ def workflow_tools():
         return code | subprocess.run([zizmor, "--min-severity", "medium", ".github/workflows/", ".github/actions/"]).returncode
 
 
-# Does:  Fails unless the executable is a stripped, statically linked ELF for the target, and the runnable one reports the in-tree version.
+# Does:  Checks the target ELF's machine, static linkage and stripping, and the native build's --version status and output.
 def release_shape(binary, target):
     def readelf(flag):
         return subprocess.run(["readelf", flag, "-W", str(binary)], capture_output=True, text=True, check=True).stdout
@@ -159,11 +159,13 @@ def release_shape(binary, target):
         problems.append("needs a shared library")
     if ".symtab" in readelf("-S"):
         problems.append("not stripped")
-    # Why: Only the host's own architecture can run here, and the version proves the binary was built from this tree.
+    # Why: Only the native build can run here, and its embedded version and the package version are declared separately.
     if target.startswith("x86_64-"):
-        found = subprocess.run([str(binary), "--version"], capture_output=True, text=True).stdout.strip()
-        if found != f"fail2zig {version()}":
-            problems.append(f"reports {found!r}, the tree is {version()}")
+        result = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
+        expected = f"fail2zig {version()}"
+        found = result.stdout.strip()
+        if result.returncode != 0 or found != expected:
+            problems.append(f"--version returned {result.returncode} with {found!r}, expected 0 with {expected!r}")
     for problem in problems:
         print(f"{binary}: {problem}")
     return 1 if problems else 0

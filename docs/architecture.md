@@ -411,12 +411,13 @@ One event loop thread serves the socket, the HTTP endpoints, timers and signals;
 storage worker owns the SQLite connection and every transaction. An administrative
 command or a reload, from the socket or from `SIGHUP`, is checked and parsed on the
 loop, handed to the worker, and the loop goes back to serving. It never waits for the
-worker. When the worker finishes, it wakes the loop through an eventfd and the loop
-writes the reply.
+worker. When the worker finishes, it wakes the loop through an eventfd. The loop
+records the outcome and replies if the caller is still waiting.
 
-One administrative command and one reload are in flight at a time; another is rejected
-with `administration already in progress` or `reload already in progress` until the
-first has its reply. Each has a reply deadline kept by a loop timer:
+The daemon has one slot for an administrative command and one for a reload.
+A `pending` reply leaves the slot occupied until the request finishes. A second
+request for an occupied slot gets `administration already in progress` or
+`reload already in progress`. A loop timer sets each reply deadline.
 
 | Request                                         | Reply deadline |
 | ----------------------------------------------- | -------------- |
@@ -452,6 +453,9 @@ the outcome and `request=<id>`.
 - A request answered `pending` writes a line with `outcome=pending` at its deadline and
   a second line with the same id and the final outcome when the worker finishes it, so a
   late outcome links to the request that started it.
+- On orderly shutdown, the daemon waits for the worker to exit and records any
+  completed outcomes the loop missed. If work remains unfinished, the daemon logs
+  `stopped before completion` with the request id and leaves the outcome open.
 - This covers `firewall withdraw`, the activation and rollback steps of
   `fail2zig migrate` (`migrate activate`, `migrate rollback`) and a raw `setting_batch`
   request (`setting batch`, always rejected); these four carry `target=-`, as `reload`

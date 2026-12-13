@@ -21,7 +21,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const AdminRequest = Coordinator.AdminRequest;
         const monotonic = Coordinator.monotonic;
 
-        pub fn activateMigration(self: *Coordinator, request: *AdminRequest, base: AdminOutcomeView, now: i64) !AdminOutcomeView {
+        pub fn activateMigration(self: *Coordinator, request: *AdminRequest, base: AdminOutcomeView, now: i64) !?AdminOutcomeView {
             const run_id = request.run_id orelse return error.AdminRunIdRequired;
             const manager = self.effects orelse return self.adminDetail(
                 request,
@@ -99,11 +99,10 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.store.finishMigrationStep(run_id, seq, .success, "", .activating, self.clock.wallUs());
             request.verify_seq = try self.store.beginMigrationStep(run_id, .verify_protection, "", self.clock.wallUs());
             request.scope_key = @as([32]u8, @splat(0));
-            request.phase = .awaiting;
             request.deadline_ms = monotonic(self) + 5000;
-            return base;
+            return null;
         }
-        pub fn rollbackMigration(self: *Coordinator, request: *AdminRequest, base: AdminOutcomeView, now: i64) !AdminOutcomeView {
+        pub fn rollbackMigration(self: *Coordinator, request: *AdminRequest, now: i64) !?AdminOutcomeView {
             const run_id = request.run_id orelse return error.AdminRunIdRequired;
             if (self.effects == null) return self.adminDetail(
                 request,
@@ -132,9 +131,8 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             if (self.effects) |manager| manager.standing_retire = 0;
             request.scope_key = @as([32]u8, @splat(0));
-            request.phase = .awaiting;
             request.deadline_ms = monotonic(self) + 5000;
-            return base;
+            return null;
         }
         // Does:  Decides whether this destination's policy for a jail excludes an imported scope: its host addresses or its ignore list.
         // Holds: A scope that overlaps an excluded address, or whose exclusion cannot be decided now, is excluded and never made live.

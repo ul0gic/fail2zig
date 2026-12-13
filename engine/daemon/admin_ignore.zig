@@ -206,7 +206,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (finished.outcome == recorded) finished.outcome = reported;
             return finished;
         }
-        pub fn executeIgnoreAdd(self: *Coordinator, request: *AdminRequest) !AdminOutcomeView {
+        pub fn executeIgnoreAdd(self: *Coordinator, request: *AdminRequest) !?AdminOutcomeView {
             const ignore_state = request.ignore.?;
             const entry = request.ignore_entry.?;
             const name = request.jailName();
@@ -311,9 +311,8 @@ pub fn Methods(comptime Coordinator: type) type {
             if (ignore_state.lifting) {
                 request.expect_absent = true;
                 request.scope_key = @as([32]u8, @splat(0));
-                request.phase = .awaiting;
                 request.deadline_ms = monotonic(self) + ignore_lift_settle_ms;
-                return .{ .outcome = .applied, .kind = request.kind, .generation = self.published_generation };
+                return null;
             }
             return self.finishIgnoreAdd(request);
         }

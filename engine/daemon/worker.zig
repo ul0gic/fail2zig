@@ -59,14 +59,16 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.applyReload(request);
                     self.mutex.lockUncancelable(shared.runtime.io());
                 }
-                if (self.adminWorkLocked()) |work_item| {
+                if (self.admin_request) |request| admin: {
+                    const first = switch (request.phase) {
+                        .staged => true,
+                        .held => false,
+                        .done => break :admin,
+                    };
+                    if (first) request.phase = .held;
                     self.mutex.unlock(shared.runtime.io());
                     const diag_span = if (comptime build_options.diag) diag_mod.enter(.admin) else {};
-                    switch (work_item.phase) {
-                        .executing => self.executeAdmin(work_item.request),
-                        .awaiting => self.settleAdmin(work_item.request),
-                        .staged, .done => {},
-                    }
+                    if (first) self.executeAdmin(request) else self.settleAdmin(request);
                     if (comptime build_options.diag) diag_mod.leave(diag_span);
                     self.mutex.lockUncancelable(shared.runtime.io());
                 }
