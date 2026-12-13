@@ -16,7 +16,7 @@ pub const version: u16 = 3;
 const legacy_version: u16 = 2;
 pub const Body = enum { whole, syslog };
 pub const Options = struct {
-    filter: []const u8,
+    entry: registry.Entry,
     body: Body,
     ignore: []const []const u8 = &.{},
     ignores: ?*const *const ignore_set.EffectiveIgnore = null,
@@ -50,12 +50,7 @@ pub const Detector = struct {
 
     pub fn init(allocator: std.mem.Allocator, options: Options) !Detector {
         if (options.max_decoded_bytes == 0 or options.max_decoded_bytes > @import("../source/source_text.zig").max_record_bytes) return error.InvalidDetectorLimit;
-        const patterns = registry.get(options.filter) orelse return error.UnknownFilter;
-        const entry = for (registry.entries) |entry| {
-            if (entry.patterns.ptr == patterns.ptr) break entry;
-        } else unreachable;
-        // Why: recidive counts the daemon's own confirmed bans (recurrence.zig), never log lines.
-        if (std.mem.eql(u8, entry.name, "recidive")) return error.InternalEventsRequired;
+        const body: Body = if (options.entry.whole_record) .whole else options.body;
         if (options.ignore.len > options.ignore_capacity) return error.IgnoreCapacityExceeded;
         const cidrs = try allocator.alloc(Cidr, options.ignore.len);
         defer allocator.free(cidrs);
@@ -74,27 +69,27 @@ pub const Detector = struct {
             owned_cell = cell;
         }
         return .{
-            .entry = entry,
-            .body = options.body,
+            .entry = options.entry,
+            .body = body,
             .ignores = options.ignores orelse owned_cell.?,
             .owned_cell = owned_cell,
             .max_decoded_bytes = options.max_decoded_bytes,
-            .generation = digest(entry.name, options, version, null),
+            .generation = digest(options, body, version, null),
             // Why: The version 2 generation also hashed the static ignore CIDRs; version 3 leaves them out.
-            .legacy_generation = digest(entry.name, options, legacy_version, encoded),
+            .legacy_generation = digest(options, body, legacy_version, encoded),
         };
     }
 
-    fn digest(name: []const u8, options: Options, version_value: u16, encoded: ?[]const u8) [32]u8 {
+    fn digest(options: Options, body: Body, version_value: u16, encoded: ?[]const u8) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("fail2zig-native-builtin\x00");
         var numbers: [6]u8 = undefined;
         std.mem.writeInt(u16, numbers[0..2], version_value, .little);
         std.mem.writeInt(u32, numbers[2..6], options.max_decoded_bytes, .little);
         hash.update(&numbers);
-        hash.update(name);
+        hash.update(options.entry.name);
         hash.update(&.{0});
-        hash.update(@tagName(options.body));
+        hash.update(@tagName(body));
         if (encoded) |list| hash.update(list);
         var out: [32]u8 = undefined;
         hash.final(&out);

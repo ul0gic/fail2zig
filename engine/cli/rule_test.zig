@@ -110,14 +110,13 @@ pub const Error = error{
     InputTooLarge,
     InputUnreadable,
     UnknownService,
-    InternalEventsRequired,
+    RetiredFilter,
     RuleFileNotFound,
     RuleFileTooLarge,
     RuleFileInvalid,
     ConfigNotFound,
     ConfigInvalid,
     JailNotFound,
-    TimestampRequired,
     TimezoneUnavailable,
     InvalidIgnore,
     DnsServerRequired,
@@ -161,14 +160,13 @@ fn describe(err: anyerror) []const u8 {
         error.InputTooLarge => "input exceeds 64 MiB",
         error.InputUnreadable => "input could not be read",
         error.UnknownService => "unknown service name",
-        error.InternalEventsRequired => "service consumes internal events, not log lines",
+        error.RetiredFilter => registry.retired_reason,
         error.RuleFileNotFound => "rule file not found",
         error.RuleFileTooLarge => "rule file exceeds 4096 bytes",
         error.RuleFileInvalid => "rule file rejected by the native rule grammar",
         error.ConfigNotFound => "config not found",
         error.ConfigInvalid => "config rejected",
         error.JailNotFound => "no jail in config selects this rule",
-        error.TimestampRequired => "timestamp format required (--timestamp or --config)",
         error.TimezoneUnavailable => "named time zone could not be loaded",
         error.InvalidIgnore => "invalid ignore entry",
         error.DnsServerRequired => "--identity dns requires --dns-server <ip:port>",
@@ -340,7 +338,6 @@ const Session = struct {
     report: *Report,
     evaluator: Evaluator,
     time_source: TimeSource,
-    body: builtin_detector.Body,
     zone: ?*timezone.Zone,
     now: time.Timestamp,
     scratch: []u8,
@@ -422,12 +419,25 @@ fn openSession(allocator: std.mem.Allocator, options: Options, report: *Report) 
     var timezone_root = options.timezone_root;
     if (options.config) |path| try resolveFromConfig(report.arena.allocator(), path, options, &resolved, &timezone_root);
 
-    const evaluator: Evaluator = switch (options.rule) {
+    const timestamp: TimestampKind = if (options.input == .journal) .undated else resolved.timestamp orelse switch (options.rule) {
+        .service => |name| defaultTimestamp(name),
+        .rule_file => .undated,
+    };
+    var evaluator: Evaluator = switch (options.rule) {
         .service => |name| blk: {
-            if (registry.get(name) == null) return error.UnknownService;
+            const entry = registry.get(name) orelse return if (registry.isRetired(name)) error.RetiredFilter else error.UnknownService;
             report.rule_name = name;
-            if (resolved.timestamp == null) resolved.timestamp = defaultTimestamp(name);
-            break :blk .{ .service = undefined };
+            const detector = builtin_detector.Detector.init(allocator, .{
+                .entry = entry,
+                .body = if (timestamp == .iso8601 or timestamp == .syslog) .syslog else .whole,
+                .ignore = resolved.ignore,
+                .ignore_capacity = 128,
+                .max_decoded_bytes = max_line_bytes,
+            }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidStaticIgnore, error.IgnoreCapacityExceeded, error.InvalidDetectorLimit => error.InvalidIgnore,
+            };
+            break :blk .{ .service = detector };
         },
         .rule_file => |path| blk: {
             const bytes = std.Io.Dir.cwd().readFileAlloc(shared.runtime.io(), path, allocator, .limited(4096 + 1)) catch |err| return switch (err) {
@@ -441,19 +451,15 @@ fn openSession(allocator: std.mem.Allocator, options: Options, report: *Report) 
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.RuleFileInvalid,
             };
+            errdefer program.destroy();
             report.rule_name = try report.arena.allocator().dupe(u8, program.metadata().id);
-            if (resolved.timestamp == null) resolved.timestamp = .undated;
             break :blk .{ .rule = program };
         },
     };
-    var evaluator_owned = evaluator;
-    errdefer switch (evaluator_owned) {
+    errdefer switch (evaluator) {
         .rule => |p| p.destroy(),
-        .service => {},
+        .service => |*d| d.deinit(allocator),
     };
-
-    const timestamp: TimestampKind = if (options.input == .journal) .undated else resolved.timestamp orelse return error.TimestampRequired;
-    const body: builtin_detector.Body = if (options.rule == .service and !registry.requiresWholeRecord(options.rule.service) and options.input != .journal and (timestamp == .iso8601 or timestamp == .syslog)) .syslog else .whole;
 
     var zone: ?*timezone.Zone = null;
     errdefer if (zone) |z| {
@@ -489,23 +495,6 @@ fn openSession(allocator: std.mem.Allocator, options: Options, report: *Report) 
         },
     }
 
-    if (evaluator_owned == .service) {
-        evaluator_owned.service = builtin_detector.Detector.init(allocator, .{
-            .filter = options.rule.service,
-            .body = body,
-            .ignore = resolved.ignore,
-            .ignore_capacity = 128,
-            .max_decoded_bytes = max_line_bytes,
-        }) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.InternalEventsRequired => error.InternalEventsRequired,
-            error.UnknownFilter => error.UnknownService,
-            error.InvalidStaticIgnore, error.IgnoreCapacityExceeded => error.InvalidIgnore,
-            else => error.InvalidIgnore,
-        };
-    }
-    errdefer if (evaluator_owned == .service) evaluator_owned.service.deinit(allocator);
-
     var resolver: ?Resolver = null;
     if (options.identity == .dns) {
         const spec = options.dns_server orelse return error.DnsServerRequired;
@@ -522,9 +511,8 @@ fn openSession(allocator: std.mem.Allocator, options: Options, report: *Report) 
         .allocator = allocator,
         .options = options,
         .report = report,
-        .evaluator = evaluator_owned,
+        .evaluator = evaluator,
         .time_source = time_source,
-        .body = body,
         .zone = zone,
         .now = now,
         .scratch = scratch,

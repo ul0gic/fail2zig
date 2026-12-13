@@ -75,6 +75,11 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: *std.I
         stderr.writeAll("migrate cutover: the plan has blockers; resolve them and plan again\n") catch {};
         return .rejected;
     }
+    // Why: Resume can skip plan validation, while status and rollback must still be able to read this plan.
+    if (loaded.compatibility_blocker) |reason| {
+        stderr.print("migrate cutover: {s}, plan again\n", .{reason}) catch {};
+        return .rejected;
+    }
     snapshot.verifyStagingDir(options.staging_dir) catch |err| {
         stderr.print("migrate cutover: staging dir {s}: {s}\n", .{ options.staging_dir, @errorName(err) }) catch {};
         return .usage;

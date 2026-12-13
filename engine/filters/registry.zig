@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Maps built-in filter names to their pattern lists and to whether their matcher needs the whole record.
+// Does:  Maps runnable service names to built-in matchers and recognizes the retired repeat-offender filter for diagnostics.
 // Holds: Every name is unique, lowercase and free of `_`, so a lookup that reads `_` as `-` resolves to at most one entry.
 
 const types = @import("types.zig");
@@ -11,16 +11,22 @@ const mail = @import("mail.zig");
 const misc = @import("misc.zig");
 const portsentry = @import("portsentry.zig");
 
-pub const PatternDef = types.PatternDef;
+const retired_name = "recidive";
+pub const retired_reason = retired_name ++ " was replaced by the strike system";
+pub const retired_blocker = "retired-filter:" ++ retired_name;
+
+pub fn isRetired(name: []const u8) bool {
+    return namesEqual(retired_name, name);
+}
 
 pub const Entry = struct {
     name: []const u8,
-    patterns: []const PatternDef,
+    patterns: []const types.PatternDef,
     // Does:  True when the matcher must get the full line with its timestamp, not the syslog message body alone.
     whole_record: bool = false,
 };
 
-pub const entries = [_]Entry{
+const entries = [_]Entry{
     .{ .name = "apache-auth", .patterns = &apache.auth_patterns },
     .{ .name = "apache-badbots", .patterns = &apache.badbots_patterns },
     .{ .name = "apache-overflows", .patterns = &apache.overflows_patterns },
@@ -34,32 +40,15 @@ pub const entries = [_]Entry{
     .{ .name = "postfix", .patterns = &mail.postfix_patterns },
     .{ .name = "portsentry", .patterns = &portsentry.patterns, .whole_record = true },
     .{ .name = "proftpd", .patterns = &misc.proftpd_patterns },
-    .{ .name = "recidive", .patterns = &misc.recidive_patterns },
     .{ .name = "sshd", .patterns = &sshd.patterns },
     .{ .name = "vsftpd", .patterns = &misc.vsftpd_patterns },
 };
 
-pub fn get(name: []const u8) ?[]const PatternDef {
-    for (entries) |e| {
-        if (namesEqual(e.name, name)) return e.patterns;
+pub fn get(name: []const u8) ?Entry {
+    for (entries) |entry| {
+        if (namesEqual(entry.name, name)) return entry;
     }
     return null;
-}
-
-pub fn requiresWholeRecord(name: []const u8) bool {
-    for (entries) |entry| {
-        if (namesEqual(entry.name, name)) return entry.whole_record;
-    }
-    return false;
-}
-
-pub const FilterMatcher = struct {
-    patterns: []const PatternDef,
-};
-
-pub fn matcherForFilter(name: []const u8) ?FilterMatcher {
-    const patterns = get(name) orelse return null;
-    return .{ .patterns = patterns };
 }
 
 // Does:  Compares names with `_` read as `-`, so nginx_http_auth selects nginx-http-auth.

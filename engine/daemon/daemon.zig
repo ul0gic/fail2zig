@@ -28,7 +28,6 @@ const native_banip = @import("../config/banip.zig");
 const sessions = @import("../source/file_session.zig");
 const journal_projection = @import("../config/journal_detection.zig");
 const journal_profile = @import("../config/journal_profile.zig");
-const filter_registry = @import("../filters/registry.zig");
 const files = @import("../source/durable_file_source.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 
@@ -976,7 +975,6 @@ pub const Coordinator = struct {
         for (cfg.jails) |jail| {
             if (!jail.enabled) continue;
             const source = resolvedSource(cfg, &jail);
-            if (config.filterSupportsInternal(jail.filter)) return error.NativeInternalEventsRequired;
             selected[index] = source;
             index += 1;
             if (jail.rule_files.len != 0) custom += 1;
@@ -1343,7 +1341,7 @@ pub const Coordinator = struct {
                 if (timestamp != .syslog and selected.timezone_offset_minutes != null) return error.UnusedTimezoneOffset;
                 var settings = projection.Settings{
                     .timestamp = undefined,
-                    .body = if (assets == null and !filter_registry.requiresWholeRecord(selected.filter) and (timestamp == .iso8601 or timestamp == .syslog)) .syslog else .whole,
+                    .body = if (assets == null and (timestamp == .iso8601 or timestamp == .syslog)) .syslog else .whole,
                     .start = if (timestamp == .undated) .tail else .head,
                     .max_sources = max_sources_per_jail,
                     .ignore_capacity = 128,

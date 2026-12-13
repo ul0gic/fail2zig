@@ -78,12 +78,6 @@ pub const LogSource = enum { auto, file, journald, internal };
 
 pub const TruncationPolicy = enum { refuse, restart };
 
-pub const internal_filter: []const u8 = "recidive";
-
-pub fn filterSupportsInternal(filter: []const u8) bool {
-    return std.mem.eql(u8, filter, internal_filter);
-}
-
 pub const BantimeFormula = enum { linear, exponential };
 pub const BantimeScope = enum { per_jail, overall };
 pub const BantimeKind = enum { finite, permanent };

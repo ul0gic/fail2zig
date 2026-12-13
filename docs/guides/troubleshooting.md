@@ -133,7 +133,7 @@ service to create a new socket.
 | `NativeMemoryAdmission` | The configured jails need more memory than `native_memory_ceiling_mb` allows (default 512). | Raise `native_memory_ceiling_mb`, or enable fewer jails. |
 | `NativeFdAdmission` | The configured sources need more file descriptors than `native_fd_ceiling` or the process limit allows. | Raise `native_fd_ceiling` and the unit's `LimitNOFILE`, or watch fewer files. |
 | `NativeJailLimit` | No jail is enabled, or more jails are enabled than the daemon supports. | Enable at least one jail; reduce the count. |
-| `NativeInternalEventsRequired` | A filter that reads fail2zig's own events is not on `source = "internal"`, more than one such jail exists, or it was given a `logpath`, `journal_executables` or `rule_files`. | Give that jail `source = "internal"` and none of those keys. |
+| `RetiredFilter` | An enabled jail selects `filter = "recidive"`. The strike system handles repeat offenders. | Remove the obsolete jail or disable it. Keep a file or journal jail with a supported filter for each service you want to protect. |
 | `HostnameResolutionRequired` | A custom rule produces host names and no resolver is configured. | Set `dns_server`, or change the rule to capture addresses. |
 | `ConsumerSourceMismatch` | The rule files of one jail name different sources. | Put rules for different sources in different jails. |
 

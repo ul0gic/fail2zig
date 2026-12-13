@@ -610,8 +610,9 @@ PortSentry recreates its history file at every start; choose the jail's
 
 ### Repeat offenders
 
-The strike ladder applies across jails. The loader ignores jails selecting
-the former internal repeat-offender source.
+The strike ladder applies across jails. It replaced the `recidive` filter.
+`rule-test --service recidive` reports the replacement and exits with status 1.
+The loader warns and ignores jails selecting the former internal source.
 
 ## Summary table
 

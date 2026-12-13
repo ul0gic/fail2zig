@@ -7,6 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const sys = shared.sys;
 const inspect = @import("inspect.zig");
+const registry = @import("../filters/registry.zig");
 const fail2ban = @import("../config/fail2ban.zig");
 const snapshot = @import("sqlite_snapshot.zig");
 const db = @import("fail2ban_db.zig");
@@ -85,6 +86,8 @@ pub const Plan = struct {
     arena: std.heap.ArenaAllocator,
     doc: Document,
     plan_fp: ?[32]u8,
+    // Why: A mapping can lose support while the saved document and its digest stay the same.
+    compatibility_blocker: ?[]const u8 = null,
 
     pub fn deinit(self: *Plan) void {
         self.arena.deinit();
@@ -438,7 +441,25 @@ pub fn readPlanFile(allocator: std.mem.Allocator, path: []const u8) Error!Plan {
     if (doc.schema_version < oldest_readable_schema_version or doc.schema_version > schema_version) return error.PlanInvalid;
     const expected = try computeDigest(a, &doc);
     if (!std.mem.eql(u8, expected, doc.digest)) return error.PlanTampered;
-    return .{ .arena = arena_state, .doc = doc, .plan_fp = fp };
+    return .{ .arena = arena_state, .doc = doc, .plan_fp = fp, .compatibility_blocker = try compatibilityBlocker(&doc) };
+}
+
+fn compatibilityBlocker(doc: *const Document) Error!?[]const u8 {
+    if (doc.schema_version != schema_version or doc.blockers.len != 0) return null;
+    if (doc.manifest != .object) return error.PlanInvalid;
+    const groups = doc.manifest.object.get("groups") orelse return error.PlanInvalid;
+    if (groups != .array) return error.PlanInvalid;
+    for (groups.array.items) |group| {
+        if (group != .object) return error.PlanInvalid;
+        const enabled = group.object.get("enabled") orelse return error.PlanInvalid;
+        if (enabled != .bool) return error.PlanInvalid;
+        if (!enabled.bool) continue;
+        const mapping = group.object.get("mapping") orelse return error.PlanInvalid;
+        if (mapping != .object) return error.PlanInvalid;
+        const name = jsonString(mapping.object, "builtin_filter") orelse continue;
+        if (registry.isRetired(name)) return registry.retired_blocker;
+    }
+    return null;
 }
 
 // Does:  Lists each classified filter or action, found or absent at planning, whose files no longer match its digest; empty means none.
@@ -579,7 +600,8 @@ pub fn validate(allocator: std.mem.Allocator, p: *const Plan, options: ValidateO
     }
 
     for (d.blockers) |b| try reasons.append(a, try std.fmt.allocPrint(a, "blocked:{s}:{s}", .{ b.group, b.reason }));
+    if (p.compatibility_blocker) |reason| try reasons.append(a, reason);
 
-    const outcome: Outcome = if (stale) .stale else if (drifted) .drifted else if (d.blockers.len > 0) .blocked else .valid;
+    const outcome: Outcome = if (stale) .stale else if (drifted) .drifted else if (reasons.items.len > 0) .blocked else .valid;
     return .{ .outcome = outcome, .reasons = try reasons.toOwnedSlice(a), .arena = arena_state };
 }

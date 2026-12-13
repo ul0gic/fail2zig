@@ -16,6 +16,12 @@ prove equivalent detection, and unsupported enabled protection blocks activation
 Use the current release's executable and retain the fail2ban source installation
 for its migration rollback. Rollback to any pre-v0.4.7 fail2zig release is unsupported.
 
+An enabled jail using the retired `recidive` filter blocks migration.
+`migrate inspect` reports `retired-filter:recidive`. The strike system handles
+repeat offenders across jails. Review which services the remaining jails cover
+before changing the source configuration and rebuilding the plan.
+`--import-config` keeps the jail disabled and warns about the replacement.
+
 The legacy same-named Fail2ban `portsentry` filter does not map to the new
 PortSentry v2.0.7 history integration. Set it up separately using the
 [qualified recipe](portsentry.md). Upgrading an existing native fail2zig

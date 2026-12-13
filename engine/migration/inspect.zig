@@ -375,7 +375,6 @@ const Builder = struct {
         // Why: A fail2ban filter named portsentry does not show the log holds the PortSentry 2.0.7 history the built-in filter parses.
         if (std.mem.eql(u8, filter_name, "portsentry"))
             try self.addReason(&reasons, &kind, .blocker, "portsentry-history-format-unverified");
-        if (builtin == null) try self.addReason(&reasons, &kind, .blocker, try std.fmt.allocPrint(a, "custom-filter:{s}", .{filter_name}));
         _ = try self.inspectAsset(.filter, filter_name, builtin != null, &reasons, &kind);
         if (eff.get("failregex") != null or eff.get("ignoreregex") != null or eff.get("prefregex") != null) {
             try self.addReason(&reasons, &kind, .blocker, "inline-regex-override");
@@ -539,6 +538,9 @@ const Builder = struct {
     }
 
     fn inspectAsset(self: *Builder, asset_kind: AssetKind, name: []const u8, recognized: bool, reasons: *std.ArrayListUnmanaged([]const u8), kind: *DispositionKind) Error!bool {
+        const retired = asset_kind == .filter and registry.isRetired(name);
+        if (asset_kind == .filter and !recognized)
+            try self.addReason(reasons, kind, .blocker, if (retired) registry.retired_blocker else try std.fmt.allocPrint(self.a, "custom-filter:{s}", .{name}));
         const loaded = loadAsset(self.a, self.options.source_dir, asset_kind, name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -566,7 +568,9 @@ const Builder = struct {
         const label = @tagName(asset_kind);
         var asset_reasons = std.ArrayListUnmanaged([]const u8).empty;
         var asset_kind_disposition: DispositionKind = .supported;
-        if (!recognized) {
+        if (retired) {
+            try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, registry.retired_blocker);
+        } else if (!recognized) {
             const prefix: []const u8 = if (present) "custom" else "unknown";
             try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, try std.fmt.allocPrint(self.a, "{s}-{s}", .{ prefix, label }));
         } else if (state == .modified or state == .unknown) {

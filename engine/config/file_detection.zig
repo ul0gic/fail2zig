@@ -7,6 +7,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const processing = @import("../source/source_processor.zig");
 const detector = @import("../detect/builtin_detector.zig");
+const registry = @import("../filters/registry.zig");
 const session = @import("../source/file_session.zig");
 const files = @import("../source/durable_file_source.zig");
 const durable = @import("../store/store.zig");
@@ -92,7 +93,7 @@ pub const Plan = struct {
             allocator.destroy(cell);
         };
         var detection: ?detector.Detector = if (settings.custom) null else try detector.Detector.init(allocator, .{
-            .filter = jail.filter,
+            .entry = registry.get(jail.filter) orelse return error.UnknownFilter,
             .body = settings.body,
             .ignore = literals,
             .ignores = ignore_cell,

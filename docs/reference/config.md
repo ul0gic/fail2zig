@@ -434,6 +434,9 @@ value `"permanent"`. It also ignores these former escalation keys:
 
 Startup, `--test-config` and `upgrade-check` report the ignored settings.
 The loader also ignores jails using the former internal repeat-offender feed.
+An enabled file or journal jail with `filter = "recidive"` fails validation
+with `RetiredFilter`. A disabled jail can retain the setting. The jail's name
+alone does not select this filter.
 
 ## `[jails.<name>]`
 
