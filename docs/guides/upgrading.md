@@ -18,17 +18,24 @@ release.
 ### Starting from 0.5.0 or 0.5.1
 
 Keep a coherent offline backup with the old executable and configuration.
-On first start the daemon adds a missing index for ordering up to 16,384
-tracked addresses. It can reuse free pages inside the database. The schema
-version stays at 30. The read-only `upgrade-check` does not build the index
-or establish that it will fit.
+On first start the daemon adds any missing indexes for ordering partial
+counts by age and clearing them by address. The indexes cover at most
+16,384 rows. SQLite can reuse free pages inside the database. The schema
+version stays at 30. The read-only `upgrade-check` does not build these
+indexes or establish that they will fit.
 
-If the index would take space reserved for cleanup, startup stops with
+If the indexes would take space reserved for cleanup, startup stops with
 `StorageCapacity`. A full database or disk can produce `StorageFull`.
 The transaction rolls back. Check disk space and the previous version's
 reported used pages. If necessary, return to the previous version and allow
 normal cleanup to free pages before retrying. Keep the database and its
 WAL together.
+
+Startup clears partial counts that overlap bans still present in the
+state, including a ban that expired while the daemon was stopped. A count
+started after expiry survives. Once an older release has removed a ban's
+membership, startup cannot reliably tell which counts overlapped it.
+See [the tracking pool](../architecture.md#the-tracking-pool).
 
 ## Check before you install
 
@@ -65,8 +72,10 @@ before creating a backup or touching kernel rules. The database contents
 stay unchanged. SQLite may create shared memory and an empty WAL.
 
 Excess tracked addresses do not stop the upgrade. The new tracking pool has
-16,384 slots. Eligible addresses that do not fit start counting failures again
-when they next appear. The check reports the expected number and the first
+16,384 slots. The check excludes counts covered by a live ban when you
+run it. Conversion applies the same rule at the saved upgrade instant.
+Eligible addresses that do not fit start counting failures again when
+they next appear. The check reports the expected number and the first
 start reports the actual number. Upgrading carries existing permanent bans
 even when they put standing entries above the ceiling. Admission for new
 standing entries resumes when there is room.
@@ -114,7 +123,10 @@ old retained records. Carried records with no old end show `not recorded`.
 ## Resume an interrupted first start
 
 After the schema change commits, the next start resumes at the last
-committed page and uses the original upgrade instant.
+committed page and uses the original upgrade instant. If a previous release
+copied partial counts under live bans, startup removes those counts before
+admitting further rows. It cannot restore counts that the earlier release
+already evicted.
 
 ### If the start was killed between the rename and the commit
 

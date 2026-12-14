@@ -30,7 +30,7 @@ const overflow_bytes: u64 = page_bytes - 4;
 // Why: Without overflow, balance() leaves a page alone while at least a third of it is in use (sqlite3.c:81902).
 const fill_divisor: u64 = 3;
 // Why: Charge each product tree once for splits, including sqlite_sequence and the implicit indexes on keys.
-const schema_trees: u64 = 47 + 25;
+const schema_trees: u64 = 47 + 26;
 // Why: Covers the payload-size, rowid and header-size varints and the 2-byte cell pointer.
 const cell_overhead: u64 = 20;
 // Why: Serial types up to 2 x 16 MiB + 13 fit a 4-byte varint.
@@ -103,7 +103,7 @@ const record_hour = entry(2, 2 * int);
 const cause = entry(4, 2 * int + scope_key + ban_records.max_match_bytes).plus(index(1, scope_key));
 const record_row = entry(18, scope_key + hash + 16 * int);
 const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts)
-    .plus(index(3, record_jail + int + subject)).plus(index(1, int));
+    .plus(index(3, record_jail + int + subject)).plus(index(1, int)).plus(index(2, int + subject));
 
 // Does:  Placing one active ban, an intake write: its placer, placement, membership, evidence claim, hour count and matched text.
 const active_ban = placer.plus(placement_row).plus(membership).plus(active_evidence).plus(ban_hour).plus(cause);

@@ -616,12 +616,23 @@ Other jails still get their turns.
 
 ### The tracking pool
 
-A failure with no live ban can occupy a detection evidence row. The
-tracking pool has 16,384 slots across all jails. When the pool is full, a
+Each partial count belongs to one jail and one address. A live ban covers
+the address across all jails. Placing a host or range ban clears every
+partial count it covers in the same transaction. A blocklist does this
+when its new edition takes effect. A log-only decision clears just the
+deciding jail's count.
+
+The daemon advances the source past failures it processes under coverage
+without saving a partial count. Once the last covering ban ends, the full
+threshold applies again. A delayed failure first processed after expiry
+can start that count if its timestamp is still inside the jail's window.
+[Strike history](#escalation-and-history) has its own lifetime.
+
+The tracking pool has 16,384 slots across all jails. When the pool is full, a
 new partial count replaces the row with the earliest processing time.
-The lowest rowid breaks a tie. SQLite maintains this order in an index.
-The replacement and source progress commit together. A detection ban
-consumes its evidence row. The jail admitting the new count reports the
+The lowest rowid breaks a tie. SQLite indexes the rows by age for eviction
+and by address family and address for placement. The replacement and
+source progress commit together. The jail admitting the new count reports the
 eviction, even when the displaced count belonged to another jail. Active
 placements have their own pool.
 

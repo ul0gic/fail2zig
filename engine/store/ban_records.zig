@@ -11,9 +11,23 @@ const placement = @import("../ban/placement.zig");
 const ban_strike = @import("../ban/strike.zig");
 const limits = @import("../ban/limits.zig");
 const detection = @import("../detect/detection_record.zig");
+const retry = @import("../detect/retry.zig");
+const setBit = @import("list_load.zig").setBit;
 const history = @import("history_retention.zig");
 const Error = store.Error;
 pub const Scope = ban_scope.Scope;
+
+pub const Coverage = union(enum) {
+    live: i64,
+    loading: struct { edition: i64, sets: u4 },
+};
+
+pub fn hostScope(subject: detection.Subject) Scope {
+    return Scope.host(switch (subject) {
+        .v4 => |bytes| .{ .ipv4 = std.mem.readInt(u32, &bytes, .big) },
+        .v6 => |bytes| .{ .ipv6 = std.mem.readInt(u128, &bytes, .big) },
+    });
+}
 
 const us_per_s: i64 = 1_000_000;
 const us_per_hour: i64 = 3_600 * us_per_s;
@@ -174,6 +188,32 @@ pub fn Methods(comptime Store: type) type {
             return id;
         }
 
+        // Holds: A placement takes the tracking slots of every jail in its scope in the same transaction.
+        fn placeScope(self: *Store, id: i64, scope: Scope, encoded: []const u8) Error!void {
+            {
+                var row = try self.statement("INSERT INTO membership(scope,placement) VALUES(?1,?2);");
+                defer row.deinit();
+                try row.blob(1, encoded);
+                try row.int(2, id);
+                try row.done();
+            }
+            if (self.currentBanCounts().tracked == 0) return;
+            var erase = try self.statement("DELETE FROM detection_evidence WHERE family=?1 AND subject BETWEEN ?2 AND ?3;");
+            defer erase.deinit();
+            const width: usize = if (scope.ipv4()) 4 else 16;
+            var last = scope.addr;
+            if (scope.range()) {
+                const byte = scope.prefix / 8;
+                last[byte] |= @as(u8, 0xff) >> @intCast(scope.prefix % 8);
+                @memset(last[byte + 1 .. width], 0xff);
+            }
+            try erase.int(1, if (scope.ipv4()) 4 else 6);
+            try erase.blob(2, scope.addr[0..width]);
+            try erase.blob(3, last[0..width]);
+            try erase.done();
+            self.ban_delta.tracked -= self.api.changes(self.db);
+        }
+
         // Does:  Writes one active placement with its membership, adds its claim to the scope's evidence and counts it in its hour.
         // Holds: Runs inside the caller's write transaction, so the placement and its claim commit together or not at all.
         pub fn placeActive(self: *Store, ban: ActiveBan, now_us: i64) Error!i64 {
@@ -200,13 +240,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
                 break :id id;
             };
-            {
-                var row = try self.statement("INSERT INTO membership(scope,placement) VALUES(?1,?2);");
-                defer row.deinit();
-                try row.blob(1, scope);
-                try row.int(2, id);
-                try row.done();
-            }
+            try placeScope(self, id, ban.scope, scope);
             {
                 var row = try self.statement("INSERT INTO active_evidence(scope,wanted_rev,confirmed_rev,confirmed_present) VALUES(?1,1,0,0) " ++
                     "ON CONFLICT(scope) DO UPDATE SET wanted_rev=wanted_rev+1;");
@@ -241,13 +275,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.done();
                 break :id id;
             };
-            {
-                var row = try self.statement("INSERT INTO membership(scope,placement) VALUES(?1,?2);");
-                defer row.deinit();
-                try row.blob(1, scope);
-                try row.int(2, id);
-                try row.done();
-            }
+            try placeScope(self, id, ban.scope, scope);
             if (rangeSet(ban.scope)) |set| try raiseWantedGen(self, set);
             try notePlacementHour(self, now_us, ban.placer);
             if (ban.match) |text| try history.writeMatch(self, id, scope, ban.placer orelse return error.InvalidEffect, text);
@@ -357,25 +385,95 @@ pub fn Methods(comptime Store: type) type {
             try row.done();
         }
 
-        // Does:  Tells whether a live placement covers a host: one in force in standing, or an active one before its deadline.
+        // Does:  Looks up a host in the live placements at an instant or in one list edition about to enter force.
         // Holds: Each prefix length is one membership probe of the scope containing the host, never a walk.
-        pub fn covered(self: *Store, host: Scope, now_us: i64) Error!bool {
-            var row = try self.statement("SELECT p.state,p.deadline_us FROM membership m LEFT JOIN placement p ON p.id=m.placement WHERE m.scope=?1;");
+        pub fn covered(self: *Store, host: Scope, target: Coverage) Error!bool {
+            var row = try self.statement(switch (target) {
+                .live => "SELECT p.state,p.deadline_us FROM membership m LEFT JOIN placement p ON p.id=m.placement WHERE m.scope=?1;",
+                .loading => "SELECT 1 FROM membership WHERE scope=?1 AND placement=?2;",
+            });
             defer row.deinit();
             var prefix = host.prefix;
             while (true) : (prefix -= 1) {
+                const scope = host.containing(prefix);
+                if (target == .loading and target.loading.sets & setBit(scope.set) == 0) {
+                    if (scope.range()) return false;
+                    continue;
+                }
                 var encoded: [18]u8 = undefined;
-                try row.blob(1, host.containing(prefix).encode(&encoded));
+                try row.blob(1, scope.encode(&encoded));
+                if (target == .loading) try row.int(2, target.loading.edition);
                 while (try row.row()) {
+                    if (target == .loading) return true;
                     const state = try decodeEnum(placement.State, try row.optionalSigned(0) orelse return error.InvalidEffect);
                     switch (state) {
                         .standing_pending, .standing => return true,
-                        .active => if ((try row.optionalSigned(1) orelse return error.InvalidEffect) > now_us) return true,
+                        .active => if ((try row.optionalSigned(1) orelse return error.InvalidEffect) > target.live) return true,
                         .loading, .retiring => {},
                     }
                 }
                 try row.reset();
                 if (prefix == 0) return false;
+                // Why: A host-only store can rule out all shorter prefixes with one seek in the membership key.
+                if (target == .live and prefix == host.prefix) {
+                    const kind = host.containing(prefix - 1).set;
+                    var ranges = try self.statement("SELECT 1 FROM membership WHERE scope>=?1 AND scope<?2 LIMIT 1;");
+                    defer ranges.deinit();
+                    try ranges.blob(1, &.{@backingInt(kind)});
+                    try ranges.blob(2, &.{@backingInt(kind) + 1});
+                    if (!try ranges.row()) return false;
+                }
+            }
+        }
+
+        // Holds: The sole writer collects matches in read pages and deletes them before yielding to another writer.
+        pub fn coveredRows(self: *Store, target: Coverage) Error!std.ArrayListUnmanaged(i64) {
+            var ids = std.ArrayListUnmanaged(i64).empty;
+            errdefer ids.deinit(self.allocator);
+            const tracked = self.currentBanCounts().tracked;
+            if (tracked < 0 or tracked > retry.max_pool_subjects) return error.InvalidRetryState;
+            var left = tracked;
+            var first: i64 = std.math.minInt(i64);
+            while (left > 0) {
+                try self.beginRead();
+                errdefer self.rollback();
+                var rows = try self.statement("SELECT rowid,family,subject,last_processed_us FROM detection_evidence WHERE rowid>=?1 ORDER BY rowid LIMIT ?2;");
+                defer rows.deinit();
+                try rows.int(1, first);
+                try rows.int(2, count_page_rows);
+                const before = left;
+                while (try rows.row()) {
+                    const id = try rows.signed(0);
+                    const host = hostScope(try self.decodeRetrySubject(&rows, 1, 2));
+                    // Why: An old count can predate a ban that expired while stopped, but conversion classified it at the upgrade instant.
+                    const check: Coverage = switch (target) {
+                        .live => |floor| .{ .live = @max(floor, try rows.signed(3)) },
+                        .loading => target,
+                    };
+                    if (try covered(self, host, check)) try ids.append(self.allocator, id);
+                    left -= 1;
+                    if (left < 0) return error.InvalidRetryState;
+                    if (left == 0) break;
+                    first = std.math.add(i64, id, 1) catch return error.InvalidRetryState;
+                    if (self.work_remaining < store.Limits.work_callbacks / 2) break;
+                }
+                if (left == before) return error.InvalidRetryState;
+                try rows.reset();
+                try self.commitTransaction();
+            }
+            return ids;
+        }
+
+        pub fn clearCoveredRows(self: *Store, ids: []const i64) Error!void {
+            if (ids.len == 0) return;
+            var erase = try self.statement("DELETE FROM detection_evidence WHERE rowid=?1;");
+            defer erase.deinit();
+            for (ids) |id| {
+                try erase.int(1, id);
+                try erase.done();
+                if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
+                self.ban_delta.tracked -= 1;
+                try erase.reset();
             }
         }
 
@@ -384,8 +482,8 @@ pub fn Methods(comptime Store: type) type {
             return self.ban_counts.plus(self.ban_delta);
         }
 
-        // Does:  Reads the counts from rows, validating every active claim and every active evidence row in pages on the way.
-        // Holds: Runs outside any transaction, so the counts are the committed state and no open change is counted twice.
+        // Does:  Restores the counts and removes partial counts left under placements by earlier writers.
+        // Holds: Runs before intake and outside any transaction, so no open change is counted twice.
         pub fn readBanCounts(self: *Store) Error!void {
             var claims: [count_page_rows]ActiveClaim = undefined;
             var active: i64 = 0;
@@ -424,6 +522,17 @@ pub fn Methods(comptime Store: type) type {
             }
             self.ban_counts = held;
             self.ban_delta = .{};
+            if (held.tracked != 0 and (held.active != 0 or held.standing != 0)) {
+                const instant = try self.integer("SELECT coalesce(max(instant_us),0) FROM upgrade_state;");
+                var ids = try coveredRows(self, .{ .live = instant });
+                defer ids.deinit(self.allocator);
+                if (ids.items.len != 0) {
+                    try self.beginWrite();
+                    errdefer self.rollback();
+                    try clearCoveredRows(self, ids.items);
+                    try self.commitTransaction();
+                }
+            }
         }
 
         // Does:  Adds one page of placements after the id to the standing counts; returns the last id read, null after the last page.

@@ -138,6 +138,9 @@ pub fn Methods(comptime Store: type) type {
         // Holds: One transaction; each range family the new edition touches, and both when one is replaced, gains a wanted_gen.
         pub fn commitListLoad(self: *Store, edition: i64, placer: i64, staged: u64, sets: u4, now_us: i64) Error!Commit {
             if (staged == 0 or sets == 0) return error.InvalidEffect;
+            const records = ban_records.Methods(Store);
+            var ids = try records.coveredRows(self, .{ .loading = .{ .edition = edition, .sets = sets } });
+            defer ids.deinit(self.allocator);
             try self.beginWrite();
             errdefer self.rollback();
             var commit = Commit{};
@@ -165,6 +168,7 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(4, sets);
                 try row.done();
             }
+            try records.clearCoveredRows(self, ids.items);
             self.ban_delta.standing += @as(i64, @intCast(staged)) - @as(i64, @intCast(declared));
             self.ban_delta.pending += 1;
             // Why: Replacing an edition rebuilds both range families, so what the kernel holds never rests on a stored content_sets mask.

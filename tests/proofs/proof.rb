@@ -855,7 +855,7 @@ class Proof
       PRAGMA page_size;
       SELECT type, count(*) FROM sqlite_schema WHERE rootpage > 0 GROUP BY type ORDER BY type;
     SQL
-    raise "review the storage page budget for this schema: #{shape.inspect}" unless shape == ["4096", "index|25", "table|47"]
+    raise "review the storage page budget for this schema: #{shape.inspect}" unless shape == ["4096", "index|26", "table|47"]
   end
 
   def fixture_file_committed?(state, jail, path)

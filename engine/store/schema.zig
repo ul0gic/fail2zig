@@ -31,22 +31,22 @@ pub fn Methods(comptime Store: type) type {
             try self.requireCurrentSchemaReady();
             if (try self.integer("SELECT count(*) FROM pending_receipts;") > options.maximum_pending) return error.ReceiptLimit;
             _ = try self.readReceiptClock();
-            if (schema != 0) try ensureTrackingAgeIndex(self);
+            if (schema != 0) try ensureTrackingIndexes(self);
             self.schema_version = latest_schema;
             self.receipt_limit = options.maximum_pending;
             if (try self.integer("SELECT EXISTS(SELECT 1 FROM upgrade_state WHERE phase=6);") == 0) try self.readBanCounts();
         }
 
-        // Does:  Adds age order to an existing schema 30 before the first admission.
+        // Does:  Adds missing tracking indexes to an existing schema 30 before the first admission.
         // Holds: A failed build leaves the previous evidence intact and the reclamation reserve available.
-        fn ensureTrackingAgeIndex(self: *Store) Error!void {
-            if (try self.integer("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='detection_evidence' AND name='" ++
-                current_schema.tracking_age_index ++ "');") != 0) return;
+        fn ensureTrackingIndexes(self: *Store) Error!void {
+            if (try self.integer("SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='detection_evidence' AND name IN ('" ++
+                current_schema.tracking_age_index ++ "','" ++ current_schema.tracking_scope_index ++ "');") == 2) return;
             try self.beginWrite();
             errdefer self.rollback();
             const over_cap = std.fmt.comptimePrint("SELECT EXISTS(SELECT 1 FROM detection_evidence LIMIT 1 OFFSET {d});", .{retry.max_pool_subjects});
             if (try self.integer(over_cap) != 0) return error.InvalidRetryState;
-            try self.exec(current_schema.tracking_age_ddl);
+            try self.exec(current_schema.tracking_indexes);
             if (try self.usedPages() > budget.limit_pages - budget.reclamation_pages) return error.StorageCapacity;
             try self.commitTransaction();
         }

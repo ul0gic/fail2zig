@@ -44,10 +44,13 @@ pub fn trackingPage(self: *Store, cursor: i64, instant_us: i64) Error!upgrade.Pa
         const jail = try rows.boundedBytes(1, 64);
         _ = Name.init(jail) catch return error.InvalidRetryState;
         const subject = try self.decodeRetrySubject(&rows, 2, 3);
-        // Why: Conversion reports the difference between eligible and carried rows in its own summary.
-        _ = try ban_decision.admitEvidence(self);
-        try ban_decision.writeEvidence(self, jail, subject, state);
-        eligible += 1;
+        if (!try self.covered(records.hostScope(subject), .{ .live = instant_us })) {
+            // Why: Conversion reports the difference between eligible and carried rows in its own summary.
+            _ = try ban_decision.admitEvidence(self);
+            try ban_decision.writeEvidence(self, jail, subject, state);
+            eligible += 1;
+        }
+        if (result.resumeAfterWork(self.work_remaining)) break;
     }
     if (eligible != 0) {
         var summary = try self.statement("UPDATE upgrade_tracking SET eligible=eligible+?1 WHERE id=1;");

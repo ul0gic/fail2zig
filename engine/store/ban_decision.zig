@@ -4,12 +4,11 @@
 // Holds: Runs inside the record's transaction, so evidence, placement or record commits with the record's receipt and source position.
 
 const std = @import("std");
-const shared = @import("shared");
 const build_options = @import("build_options");
 const diag = @import("../diag/diag.zig");
 const detection = @import("../detect/detection_record.zig");
 const retry = @import("../detect/retry.zig");
-const ban_scope = @import("../ban/scope.zig");
+const records = @import("ban_records.zig");
 const placement = @import("../ban/placement.zig");
 const strike = @import("../ban/strike.zig");
 const limits = @import("../ban/limits.zig");
@@ -29,7 +28,7 @@ pub fn Methods(comptime Store: type) type {
         }
 
         // Does:  Counts one candidate failure of a jail's address; at maxretry it places a ban, or a record when the jail does not enforce.
-        // Holds: A decision deletes the address's evidence row, and an address a live placement covers gets no ban and no strike.
+        // Holds: A covered address gets no tracking slot, decision or strike.
         fn commitCandidate(self: *Store, record: *const Record, detected: detection.Outcome, admission: retry.Admission, occurrence: *?[32]u8) Error!void {
             if (detected.kind != .candidate) return;
             const outcome = record.native_time_outcome orelse return error.InvalidRecord;
@@ -40,7 +39,14 @@ pub fn Methods(comptime Store: type) type {
             const key = occurrence.* orelse retry.occurrenceKey(record.source, record.occurrence);
             occurrence.* = key;
             const attempt = retry.Attempt{ .at_us = outcome.eligible.timestamp.us, .occurrence = key };
-            switch (try retry.advance(admission.policy, previous, subject, attempt, now, record.retry_evidence)) {
+            const next = try retry.advance(admission.policy, previous, subject, attempt, now, record.retry_evidence);
+            const host = records.hostScope(subject);
+            // Why: Every placement clears all counts it covers, so only a new count needs a membership lookup.
+            if (previous == null) {
+                const held = self.currentBanCounts();
+                if ((held.active != 0 or held.standing != 0) and try self.covered(host, .{ .live = now })) return;
+            }
+            switch (next) {
                 .duplicate => return,
                 .tracked => |state| {
                     if (previous == null and try admitEvidence(self)) {
@@ -50,19 +56,18 @@ pub fn Methods(comptime Store: type) type {
                     try writeEvidence(self, record.jail, subject, state);
                     return self.fault(.after_retry_state);
                 },
-                .threshold => if (previous != null) try deleteEvidence(self, record.jail, subject),
+                .threshold => {},
             }
-            const host = hostScope(subject);
-            if (try self.covered(host, now)) return;
             const placer = try self.placerId(.jail, record.jail);
             const match = record.retry_evidence.text;
             if (!admission.enforces()) {
+                if (previous != null) try deleteEvidence(self, record.jail, subject);
                 try self.appendLogOnly(placer, host, match, now);
                 self.ban_delta.intake.decisions += 1;
                 return;
             }
             const standing_held = std.math.cast(u64, self.currentBanCounts().standing) orelse return error.InvalidRetryState;
-            const active = switch (strike.decide((try self.strikeCount(host, now)).count, false, self.standing.room(standing_held))) {
+            const active = switch (strike.decide((try self.strikeCount(host, now)).count, self.standing.room(standing_held))) {
                 .active => |value| value,
                 .standing => |decided| {
                     _ = try self.placeStanding(.{ .origin = .detection, .placer = placer, .scope = host, .strike = decided.strike, .match = match }, now);
@@ -71,7 +76,6 @@ pub fn Methods(comptime Store: type) type {
                     self.ban_delta.intake.decisions += 1;
                     return self.fault(.after_retry_decision);
                 },
-                .none => return error.InvalidRetryState,
             };
             const held = self.currentBanCounts().active;
             if (comptime build_options.diag) diag.limit(.banned_subjects, std.math.lossyCast(u64, held), limits.active_cap);
@@ -95,7 +99,7 @@ pub fn Methods(comptime Store: type) type {
             self.ban_delta.intake.decisions += 1;
             if (active.held) |room| {
                 const others = if (self.ban_delta.held) |prior| prior.others +| 1 else 0;
-                self.ban_delta.held = .{ .address = hostAddress(subject), .cause = room, .at_us = now, .others = others };
+                self.ban_delta.held = .{ .address = host.address(), .cause = room, .at_us = now, .others = others };
             }
             try self.fault(.after_retry_decision);
         }
@@ -160,22 +164,4 @@ pub fn Methods(comptime Store: type) type {
             self.ban_delta.tracked -= 1;
         }
     };
-}
-
-fn hostAddress(subject: detection.Subject) shared.IpAddress {
-    return switch (subject) {
-        .v4 => |bytes| .{ .ipv4 = std.mem.readInt(u32, &bytes, .big) },
-        .v6 => |bytes| .{ .ipv6 = std.mem.readInt(u128, &bytes, .big) },
-    };
-}
-
-fn hostScope(subject: detection.Subject) ban_scope.Scope {
-    var addr: [16]u8 = @splat(0);
-    switch (subject) {
-        .v4 => |address| {
-            @memcpy(addr[0..4], &address);
-            return .{ .set = .ipv4_host, .addr = addr, .prefix = 32 };
-        },
-        .v6 => |address| return .{ .set = .ipv6_host, .addr = address, .prefix = 128 },
-    }
 }

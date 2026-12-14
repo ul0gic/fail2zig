@@ -64,7 +64,10 @@ pub const retention_ddl =
 
 // Why: A conversion started by an earlier binary already has this index and can resume with either binary.
 pub const tracking_age_index = "detection_evidence_upgrade_age";
-pub const tracking_age_ddl = "CREATE INDEX " ++ tracking_age_index ++ " ON detection_evidence(last_processed_us);";
+pub const tracking_scope_index = "detection_evidence_scope";
+pub const tracking_indexes =
+    "CREATE INDEX IF NOT EXISTS " ++ tracking_age_index ++ " ON detection_evidence(last_processed_us);" ++
+    "CREATE INDEX IF NOT EXISTS " ++ tracking_scope_index ++ " ON detection_evidence(family,subject);";
 
 pub const ban_records_ddl =
     \\CREATE TABLE placer(id INTEGER PRIMARY KEY AUTOINCREMENT,kind INTEGER NOT NULL,name TEXT NOT NULL,retired_seq INTEGER,UNIQUE(kind,name)) STRICT;
@@ -85,7 +88,7 @@ pub const ban_records_ddl =
     \\CREATE TABLE ban_hours(hour INTEGER NOT NULL,placer INTEGER NOT NULL,placed INTEGER NOT NULL,confirmed INTEGER NOT NULL,confirm_ms INTEGER NOT NULL,slowest_ms INTEGER NOT NULL,PRIMARY KEY(hour,placer)) STRICT,WITHOUT ROWID;
     \\CREATE TABLE record_hours(hour INTEGER PRIMARY KEY,first_seq INTEGER NOT NULL) STRICT;
     \\CREATE TABLE upgrade_state(id INTEGER PRIMARY KEY CHECK(id=1),phase INTEGER NOT NULL,cursor INTEGER NOT NULL,instant_us INTEGER NOT NULL) STRICT;
-++ tracking_age_ddl;
+++ tracking_indexes;
 
 pub const standing_seed = "INSERT INTO standing_evidence(set_id,wanted_gen,built_gen,live_slot,probe) VALUES(?1,0,0,0,?2);";
 

@@ -14,6 +14,7 @@ const backup = @import("upgrade30_backup.zig");
 const count = @import("upgrade30_count.zig");
 const owners = @import("upgrade30_owners.zig");
 const history = @import("upgrade30_history.zig");
+const records = @import("ban_records.zig").Methods(Store);
 const limits = @import("../ban/limits.zig");
 const retry = @import("../detect/retry.zig");
 const escalation = @import("../effect/escalation.zig");
@@ -55,8 +56,9 @@ pub fn prepare(self: *Store, options: store.SchemaReadyOptions) Error!bool {
         try create(self, options);
     }
     var progress = try readProgress(self) orelse return false;
-    if (progress.phase == .done or progress.phase == .standing) return false;
-    if (progress.phase == .tracking) self.ban_counts.tracked = try self.integer("SELECT count(*) FROM detection_evidence;");
+    if (progress.phase == .done) return false;
+    if (progress.phase != .owners) try restoreTracking(self, progress.instant_us);
+    if (progress.phase == .standing) return false;
     const total = try remainingRows(self, progress);
     var last_report = timerSample();
     var pages: u64 = 0;
@@ -82,6 +84,23 @@ pub fn prepare(self: *Store, options: store.SchemaReadyOptions) Error!bool {
         telemetry(@tagName(phase), started, phase_pages, 0);
     }
     return true;
+}
+
+// Why: A previous writer could commit covered counts before the saved cursor and leave them competing for the next slot.
+fn restoreTracking(self: *Store, instant_us: i64) Error!void {
+    self.ban_counts.tracked = try self.integer("SELECT count(*) FROM detection_evidence;");
+    var ids = try records.coveredRows(self, .{ .live = instant_us });
+    defer ids.deinit(self.allocator);
+    if (ids.items.len == 0) return;
+    try self.beginWrite();
+    errdefer self.rollback();
+    try records.clearCoveredRows(self, ids.items);
+    var summary = try self.statement("UPDATE upgrade_tracking SET eligible=eligible-?1,carried=carried-?1 WHERE id=1 AND eligible>=?1;");
+    defer summary.deinit();
+    try summary.int(1, @intCast(ids.items.len));
+    try summary.done();
+    if (self.api.changes(self.db) != 1) return error.InvalidRecord;
+    try self.commitTransaction();
 }
 
 pub fn finishStore(self: *Store) Error!void {
