@@ -6,21 +6,21 @@ import { html } from '@lightstart/light/html/core';
 const reasons = [
   {
     title: 'Confirmed in the kernel',
-    text: 'A ban counts only when the kernel confirms it. Until then fail2zig lists it as pending, never as installed. Status shows what the kernel holds.',
+    text: 'A ban stays pending until the kernel confirms it. Status shows how recently fail2zig checked the firewall.',
     href: '#pipeline-title',
     link: 'How a ban is confirmed',
   },
   {
-    title: 'Survives a power cut',
-    text: 'Its place in each log, its failure counts and its bans are saved together. After a crash or power loss it resumes from there and puts its bans back.',
+    title: 'Resumes after a crash',
+    text: 'fail2zig saves log positions, failure counts and bans together. On restart it checks the firewall and restores missing bans that still apply.',
     href: '/why/#decisions-title',
     link: 'Why it is built this way',
   },
   {
     title: 'On record',
-    text: 'It keeps what it banned, why and how often, for 90 days by default. Look up one address, read the totals or export them.',
-    href: '#after-ban-title',
-    link: 'What it records',
+    text: 'By default, fail2zig aims to keep each record for 90 days after the ban ends. It can remove older records sooner to make room in the state file.',
+    href: '/docs/reference/config/#state-and-resource-limits',
+    link: 'History and storage limits',
   },
   {
     title: 'No interpreter',

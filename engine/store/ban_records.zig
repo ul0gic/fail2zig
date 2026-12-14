@@ -32,7 +32,7 @@ pub fn hostScope(subject: detection.Subject) Scope {
 const us_per_s: i64 = 1_000_000;
 const us_per_hour: i64 = 3_600 * us_per_s;
 pub const max_match_bytes = 2_048;
-// Why: D-1 defines an active claim as an active placement, or a promoted one whose standing entry is not yet published.
+// Why: A promotion must keep its active claim until the kernel confirms the standing entry.
 const active_claim = "(p.state=1 OR (p.state=2 AND p.promoted_us IS NOT NULL))";
 // Does:  The scopes one page of the active evidence read takes, a quarter of examine_rows so the joined claims fit the statement budget.
 pub const active_page_rows = limits.examine_rows / 4;

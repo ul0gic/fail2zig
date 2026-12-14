@@ -197,7 +197,7 @@ pub const Program = struct {
         };
         if (spec.correlation) |c| {
             if (spec.format != .json or !validName(c.key) or !validName(c.phase) or
-                c.key.len == 0 or std.mem.eql(u8, c.key, spec.subject) or
+                std.mem.eql(u8, c.key, spec.subject) or
                 std.mem.eql(u8, c.phase, spec.subject) or std.mem.eql(u8, c.key, c.phase) or
                 c.start.len == 0 or c.finish.len == 0 or c.start.len > 64 or c.finish.len > 64 or
                 std.mem.eql(u8, c.start, c.finish) or c.ttl_seconds == 0 or c.ttl_seconds > 300) return error.InvalidRule;

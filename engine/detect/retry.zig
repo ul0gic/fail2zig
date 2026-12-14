@@ -16,7 +16,6 @@ pub const max_evidence_text_bytes = 2 * 1024;
 pub const Error = escalation_policy.Error || error{ InvalidRetryPolicy, InvalidRetryState, InvalidRetryEvidence, RetryClockReversed };
 pub const Duration = lease_policy.Duration;
 pub const Escalation = escalation_policy.Policy;
-pub const EscalationDecay = escalation_policy.EscalationDecay;
 
 pub const HashForm = enum { identity, stored };
 
@@ -106,7 +105,6 @@ pub const Admission = struct {
     policy: Policy,
     processing_us: ?i64 = null,
     suppress_enforcement: bool = false,
-    decay: EscalationDecay = .{},
 
     pub fn enforces(self: Admission) bool {
         return self.policy.enforce and !self.suppress_enforcement;

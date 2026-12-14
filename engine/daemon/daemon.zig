@@ -204,7 +204,6 @@ pub const Jail = struct {
     source_status: []SourceStatus = &.{},
     source_status_arena: ?std.heap.ArenaAllocator = null,
     source_signature: SourceSignature = .{},
-    decay: retry.EscalationDecay = .{},
     banlist_pending: bool = true,
     banlist_waiting: u32 = 0,
     banlist_retry_ms: u64 = 0,
@@ -799,12 +798,6 @@ pub const Coordinator = struct {
         jail_paused: bool = false,
     };
 
-    pub fn bindDecay(jail: *Jail) void {
-        if (jail.session) |source| switch (source) {
-            .file => |value| value.processor.retry_decay = jail.decay,
-            .journal => |value| value.processor.retry_decay = jail.decay,
-        };
-    }
     pub fn setJailPaused(jail: *Jail, paused: bool) void {
         if (jail.session) |source| switch (source) {
             .file => |value| value.processor.paused = paused,
@@ -1410,14 +1403,9 @@ pub const Coordinator = struct {
         };
         errdefer plan.deinit(a);
         const resolved = config.resolveJailFromConfig(jail_cfg, cfg.defaults);
-        const decay = try decayWindow(resolved.bantime_increment_decay);
         if (assets != null) self.custom_jails += 1;
         _ = self.metrics_state.registerJail(selected.name);
-        return .{ .name = selected.name, .plan = plan, .policy = policy, .zone = zone, .custom_plan = assets, .on_truncation = resolved.on_truncation, .decay = decay };
-    }
-    pub fn decayWindow(seconds: shared.Duration) !retry.EscalationDecay {
-        const signed = std.math.cast(i64, seconds) orelse return error.InvalidEscalationInput;
-        return .{ .window_us = std.math.mul(i64, signed, std.time.us_per_s) catch return error.InvalidEscalationInput };
+        return .{ .name = selected.name, .plan = plan, .policy = policy, .zone = zone, .custom_plan = assets, .on_truncation = resolved.on_truncation };
     }
     pub fn resolvedSource(cfg: *const config.Config, jail: *const config.JailConfig) config.LogSource {
         const source = if (jail.source == .auto) cfg.defaults.source else jail.source;

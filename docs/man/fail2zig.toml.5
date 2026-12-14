@@ -396,8 +396,9 @@ Minimum: 1. Default: 600.
 Integer. Number of failures within
 .B findtime
 required to trigger a ban. Minimum: 1. Default: 5.
-The daemon shares separate pools of 16,384 active bans and 16,384 tracked
-addresses across jails. Standing bans use their own ceiling.
+All jails share separate pools of 16,384 active bans and 16,384 partial
+failure counts. Each count belongs to one jail and one address.
+Standing bans use their own ceiling.
 
 .TP
 .B banaction

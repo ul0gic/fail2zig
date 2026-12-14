@@ -7,7 +7,7 @@ const ladder = [
   { term: '1 hour', note: 'The first ban.' },
   { term: '1 day', note: 'The second, if the address returns within 30 days of the first ending.' },
   { term: '7 days', note: 'The third, and the longest a temporary ban runs.' },
-  { term: 'Permanent', note: 'The fourth. It stays until you release it.' },
+  { term: 'Permanent', note: 'The fourth if a standing slot is available. Otherwise, another 7 days.' },
 ] as const;
 
 // Why: 203.0.113.0/24 is reserved for documentation (RFC 5737, section 3), so the example names no real host.
@@ -79,7 +79,11 @@ export function afterBan() {
                   `,
                 )}
               </ol>
-              <p>It holds more than a million permanent bans. In our measurement, 1,048,576 of them added about 3 MiB of memory.</p>
+              <p>
+                On Debian 13 with nftables, the idle daemon used 28,896 KiB of resident memory (RSS) with no standing
+                entries and 32,036 KiB with 1,048,576. The
+                <a href="/docs/architecture/#measured-cost">3.07 MiB difference</a> excludes kernel memory.
+              </p>
               <a class="text-link" href="/docs/reference/cli-fail2zig-client/#active-bans-standing-bans-and-strikes">
                 The strike ladder <span aria-hidden="true">→</span>
               </a>

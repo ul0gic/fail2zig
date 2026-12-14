@@ -129,8 +129,8 @@ These carry no labels and are all gauges.
 | `fail2zig_pool_sample_available`          | `1` when a tracking-pool sample has been published.           |
 | `fail2zig_pool_sample_pending`            | `1` while a new sample is being taken.                        |
 | `fail2zig_pool_sample_as_of_seconds`      | Time of the sample, in seconds since the Unix epoch.          |
-| `fail2zig_pool_tracked`                   | Addresses tracked in the shared pool.                         |
-| `fail2zig_pool_banned`                    | Banned addresses in the shared pool.                          |
+| `fail2zig_pool_tracked`                   | Partial failure counts across jails, one per jail and address. |
+| `fail2zig_pool_banned`                    | Active ban slots in use.                                      |
 | `fail2zig_pool_tracking_limit`            | Tracking capacity, 16,384.                                    |
 | `fail2zig_pool_ban_limit`                 | Active ban capacity, 16,384.                                         |
 
@@ -356,4 +356,4 @@ counters accumulate from daemon start and reset on restart.
 | `accepted_readbacks`, `dump_interruptions`, `acknowledged_batches`                      | Kernel readbacks and install batches since start.             |
 | `events_applied`, `events_dropped`, `view_rebuilds`, `view_restarts`, `incremental_updates` | How the view was kept current.                             |
 | `expiry_batches`, `expiries_prepared`                                                   | Ban expiry work.                                              |
-| `retirement_batches`, `retry_subjects_retired`, `retry_subjects_examined`, `retirement_pinned_state`, `retirement_pinned_effect`, `retirement_refused` | Cleanup of tracked addresses whose bans ended. |
+| `retirement_batches`, `retry_subjects_retired`, `retry_subjects_examined`, `retirement_pinned_state`, `retirement_pinned_effect`, `retirement_refused` | Cleanup of partial failure counts whose windows have elapsed. |

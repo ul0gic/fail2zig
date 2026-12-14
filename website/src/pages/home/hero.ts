@@ -12,8 +12,8 @@ export function hero() {
           <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>A fail2ban replacement for Linux</p>
           <h1 id="hero-title">Bans you can verify.<br /><span class="hero-accent">One static binary.</span></h1>
           <p class="hero-summary">
-            fail2zig reads your service logs and bans addresses that keep failing. Each ban is confirmed in the kernel,
-            survives a power cut and stays on record.
+            fail2zig reads your service logs and bans addresses that keep failing. You can see which bans the kernel
+            has confirmed and which are still pending.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="/docs/operations/installation/">Install fail2zig <span aria-hidden="true">→</span></a>

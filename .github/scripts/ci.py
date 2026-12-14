@@ -159,7 +159,7 @@ def release_shape(binary, target):
         problems.append("needs a shared library")
     if ".symtab" in readelf("-S"):
         problems.append("not stripped")
-    # Why: Only the native build can run here, and its embedded version and the package version are declared separately.
+    # Why: Only the native executable can report its version on this runner.
     if target.startswith("x86_64-"):
         result = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
         expected = f"fail2zig {version()}"
@@ -191,7 +191,7 @@ def select(_args):
 def lint(args):
     yamllint_templates = "{extends: .yamllint, rules: {line-length: disable}}"
     return [
-        ("formatting", [zig(), "fmt", "--check", "build.zig", "build.zig.zon", "engine/", "client/", "shared/", "tests/"]),
+        ("formatting", [zig(), "fmt", "--check", "build.zig", "build.zig.zon", "engine/", "client/", "shared/", "tests/", "scripts/"]),
         ("whitespace", ["git", "diff", "--check", args.base, "--"]),
         ("workflow YAML", ["yamllint", "-c", ".yamllint", ".github/workflows/", ".github/actions/"]),
         ("issue template YAML", ["yamllint", "-d", yamllint_templates, ".github/ISSUE_TEMPLATE/"]),

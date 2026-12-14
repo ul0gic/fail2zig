@@ -9,7 +9,7 @@ const lease = @import("lease.zig");
 pub const encoded_bytes: usize = 40;
 pub const Formula = enum(u8) { linear = 1, exponential = 2 };
 pub const Scope = enum(u8) { per_jail = 1, overall = 2 };
-pub const Error = error{ InvalidEscalationPolicy, InvalidEscalationInput };
+pub const Error = error{InvalidEscalationPolicy};
 
 pub const Policy = struct {
     enabled: bool = false,
@@ -57,5 +57,3 @@ pub const Policy = struct {
         return result;
     }
 };
-
-pub const EscalationDecay = struct { window_us: i64 = 0 };

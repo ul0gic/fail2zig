@@ -268,7 +268,7 @@ fn writeWrappedChunk(writer: *std.Io.Writer, chunk: []const u8, width: usize, co
     column.* += chunk.len;
 }
 
-// Does:  Holds writes in a buffer and passes the buffered bytes and the next write to the wrapped writer in one call per fill.
+// Why: The client's stdout is unbuffered, so batching cells and padding avoids a write for each one.
 pub const Forwarding = struct {
     out: *std.Io.Writer,
     interface: std.Io.Writer,
@@ -441,7 +441,6 @@ pub fn formatQuery(
                 return;
             };
             defer parsed.deinit();
-            // Why: Rows go out a cell and a padding byte at a time and stdout has no buffer, so without this each one is its own write.
             var buffer: [4096]u8 = undefined;
             var forwarding = Forwarding.init(writer, &buffer);
             const out = &forwarding.interface;

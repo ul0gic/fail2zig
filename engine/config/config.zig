@@ -134,7 +134,6 @@ pub const JailDefaults = struct {
     ignoreip: []const []const u8 = &.{},
     banip: []const []const u8 = &.{},
     ignoreself: bool = true,
-    bantime_increment_decay: shared.Duration = 30 * 86_400,
     ignoretime: ?shared.Duration = null,
     bantime_increment: BanTimeIncrement = .{},
     source: LogSource = .auto,
@@ -164,7 +163,6 @@ pub const JailConfig = struct {
     ignoreip: ?[]const []const u8 = null,
     banip: ?[]const []const u8 = null,
     ignoreself: ?bool = null,
-    bantime_increment_decay: ?shared.Duration = null,
     ignoretime: ?shared.Duration = null,
     bantime_increment: BanTimeIncrement = .{},
     bantime_increment_explicit: bool = false,
@@ -203,7 +201,6 @@ pub const ResolvedJailConfig = struct {
     on_truncation: TruncationPolicy,
     banip: []const []const u8,
     ignoreself: bool,
-    bantime_increment_decay: shared.Duration,
     ignoretime_s: ?u64,
 };
 
@@ -233,7 +230,6 @@ pub fn resolveJailFromConfig(j: *const JailConfig, defaults: JailDefaults) Resol
         .on_truncation = j.on_truncation orelse .refuse,
         .banip = j.banip orelse defaults.banip,
         .ignoreself = j.ignoreself orelse defaults.ignoreself,
-        .bantime_increment_decay = j.bantime_increment_decay orelse defaults.bantime_increment_decay,
         .ignoretime_s = resolvedIgnoretime(j, defaults),
     };
 }

@@ -25,7 +25,7 @@ export const questionEntries = [
   {
     question: 'What happens during a large attack?',
     answer:
-      'It holds up to 16,384 temporary bans and more than a million permanent ones, and never drops a ban to make room. When it is full it says so, keeps its place in the logs and carries on when room frees. Its memory limit is set at startup, and it does not grow past it.',
+      'When the tracking pool fills, a new partial failure count replaces the oldest one. If all 16,384 temporary ban slots are in use, a jail that needs one keeps its place in the log and retries. At startup fail2zig checks its planned memory use. SQLite has a separate heap limit. Neither check caps total process memory or the memory the kernel uses for firewall rules.',
     link: { href: '/docs/architecture/memory-model/', label: 'Memory model' },
   },
   {
@@ -35,9 +35,9 @@ export const questionEntries = [
     link: { href: '/docs/operations/installation/', label: 'Installation and release targets' },
   },
   {
-    question: 'Why Zig and not Rust?',
+    question: 'Why Zig?',
     answer:
-      'Most of its work is talking to the kernel and to SQLite, both C interfaces. Zig calls C directly, so there are no bindings or wrapper libraries in between. SQLite is the only third-party code in the executable.',
+      'Zig lets us call embedded SQLite through its C ABI and build Netlink messages for nftables in buffers we own. Releases link musl statically. Journal input uses journalctl, and the iptables and ipset backends use the corresponding host tools.',
     link: undefined,
   },
 ] as const;

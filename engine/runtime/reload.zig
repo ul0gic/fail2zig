@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Classifies a proposed configuration against the running one as no-op, live, restart-required or rejected.
-// Holds: Rejected outranks restart-required, which outranks live; both return with the policy, ignore, jail, banip and decay lists empty.
+// Holds: Rejection and restart override live changes and clear all jail change lists, with rejection taking precedence.
 
 const std = @import("std");
 const config = @import("../config/config.zig");
@@ -57,8 +57,6 @@ pub const Classification = struct {
     jails: JailDelta = .{},
     banip_jails: [max_jails][]const u8 = undefined,
     banip_count: u8 = 0,
-    decay_jails: [max_jails][]const u8 = undefined,
-    decay_count: u8 = 0,
     reasons: [max_reasons]Reason = undefined,
     reason_count: u8 = 0,
 
@@ -92,9 +90,6 @@ pub const Classification = struct {
     }
     pub fn banipSlice(self: *const Classification) []const []const u8 {
         return self.banip_jails[0..self.banip_count];
-    }
-    pub fn decaySlice(self: *const Classification) []const []const u8 {
-        return self.decay_jails[0..self.decay_count];
     }
     fn listJail(self: *Classification, list: [][]const u8, count: *u8, jail: []const u8, comptime what: []const u8) void {
         for (list[0..count.*]) |listed| if (std.mem.eql(u8, listed, jail)) return;
@@ -229,8 +224,6 @@ pub fn classifyWithRuntime(current: *const config.Config, proposed: *const confi
             out.listJail(&out.ignore_jails, &out.ignore_count, jail.name, "ignoreip");
         if (!sliceEqual([]const u8, before.banip, after.banip))
             out.listJail(&out.banip_jails, &out.banip_count, jail.name, "banip");
-        if (before.bantime_increment_decay != after.bantime_increment_decay)
-            out.listJail(&out.decay_jails, &out.decay_count, jail.name, "bantime_increment_decay");
         if (before.banaction != after.banaction) out.restart("jails.{s}.banaction", .{jail.name});
         if (before.findtime != after.findtime) out.restart("jails.{s}.findtime: bound to the source plan window", .{jail.name});
         const policy_changed = before.maxretry != after.maxretry or before.bantime != after.bantime or before.bantime_kind != after.bantime_kind or !std.meta.eql(
@@ -259,7 +252,6 @@ pub fn classifyWithRuntime(current: *const config.Config, proposed: *const confi
         out.ignore_count = 0;
         out.jails = .{};
         out.banip_count = 0;
-        out.decay_count = 0;
     }
     return out;
 }

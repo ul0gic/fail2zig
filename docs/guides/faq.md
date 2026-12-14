@@ -13,8 +13,9 @@ Each answer links to the page that holds the detail.
 
 ### How many bans can fail2zig hold?
 
-The daemon holds 16,384 active bans and tracks failures for up to
-16,384 addresses. Standing entries have a separate `standing_ceiling`,
+The daemon holds up to 16,384 active bans. A separate [tracking pool](../architecture.md#the-tracking-pool)
+holds 16,384 partial failure counts. The same address in two jails can use
+two tracking slots. Standing entries have a separate `standing_ceiling`,
 1,048,576 by default. See the
 [configuration reference](../reference/config.md#global).
 

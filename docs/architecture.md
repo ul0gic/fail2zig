@@ -559,17 +559,17 @@ health instead of silently losing protection.
 
 ### Defaults
 
-The default configuration admits:
+The following limits apply alongside the configured memory and descriptor budgets.
 
 - at most 64 enabled jails;
 - eight file incarnations per jail;
-- separate pools of 16,384 active bans and 16,384 tracked addresses across all
-  enabled jails;
+- separate pools of 16,384 active bans and 16,384 [partial failure counts](#the-tracking-pool)
+  shared across enabled jails, with one count per jail and address;
 - 1,048,576 standing entries, before a `standing_ceiling` override.
 
-Native reservation checks cover configured memory and descriptor budgets. SQLite uses a
-separate bounded heap (64 MiB, counted in the admission figure) with a 32 MiB page cache
-inside it and a page limit; required history and recovery anchors remain pinned.
+SQLite has a separate 64 MiB heap limit and a 32 MiB page-cache target within it.
+The native admission figure excludes this heap. The [page budget](#state-file-pages)
+limits the database file. Required history and recovery anchors remain pinned.
 
 ### Cleaning up spent records
 

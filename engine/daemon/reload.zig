@@ -25,8 +25,6 @@ pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const ReloadOutcome = Coordinator.ReloadOutcome;
         const ReloadRequest = Coordinator.ReloadRequest;
-        const bindDecay = Coordinator.bindDecay;
-        const decayWindow = Coordinator.decayWindow;
         const findConfigJail = Coordinator.findConfigJail;
         const ignoreCell = Coordinator.ignoreCell;
         const includeJail = Coordinator.includeJail;
@@ -276,11 +274,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 else
                     try self.effectiveIgnore(proposed, jail.name, fresh_own, .read, now);
             }
-            var decays: [max_jails]retry.EscalationDecay = undefined;
-            for (classification.decaySlice(), 0..) |name, i| {
-                const jail_cfg = findConfigJail(proposed, name) orelse return error.UnknownJail;
-                decays[i] = try decayWindow(config.resolveJailFromConfig(jail_cfg, proposed.defaults).bantime_increment_decay);
-            }
             const base = self.jails.len;
             var created: usize = 0;
             errdefer for (self.jail_storage[base..][0..created]) |*jail| {
@@ -301,7 +294,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     next_lists[base + created - 1] = try self.effectiveIgnoreWithDeadlines(proposed, jail.name, fresh_own, next_deadlines[base + created - 1].?.literals, now);
                 }
             }
-            const changes = count + refreshed + ignore_changes + classification.banipSlice().len + classification.decaySlice().len + classification.jails.added_count + removed.len +
+            const changes = count + refreshed + ignore_changes + classification.banipSlice().len + classification.jails.added_count + removed.len +
                 @intFromBool(classification.retention_changed) + @intFromBool(classification.standing_ceiling_changed) + @intFromBool(classification.log_level != null);
             if (changes == 0) {
                 outcome.kind = .noop;
@@ -390,10 +383,6 @@ pub fn Methods(comptime Coordinator: type) type {
             self.published_health = self.gate.snapshot();
             self.published_generation = generation;
             self.mutex.unlock(shared.runtime.io());
-            for (classification.decaySlice(), 0..) |name, i| if (self.findJail(name)) |jail| {
-                jail.decay = decays[i];
-                bindDecay(jail);
-            };
             for (classification.banipSlice()) |name| if (self.findJail(name)) |jail| {
                 jail.banlist_pending = true;
             };

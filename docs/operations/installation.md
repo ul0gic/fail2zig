@@ -649,6 +649,8 @@ Zig 0.17.1 is required. A ReleaseSafe build puts the combined executable in
 zig build -Doptimize=ReleaseSafe
 ```
 
-Release maintainers use `make release-all` to build both targets before the
-[release workflow](../../.github/workflows/release.yml) verifies and publishes
-them. A cross-build alone does not qualify live kernel enforcement.
+Use `make release-all` to rehearse both builds locally. The
+[release workflow](releases.md#publish-a-release) builds its own executables
+from the merged commit on `main`. It runs the contract tests on the x86_64
+executable and checks the AArch64 executable without running it, then publishes
+both. A cross-build alone does not qualify live kernel enforcement.

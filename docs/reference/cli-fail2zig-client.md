@@ -161,8 +161,10 @@ The other capacity lines include:
 - `Used pages: <used_pages> of <pages> allocated`: pages in use, excluding the free
   pages the file keeps for reuse. A new record waits if the pages in use, the
   reserve for active bans and the write together would exceed 262,144 pages.
-- `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned`, against
-  separate shared pools of 16,384 tracked addresses and 16,384 active bans.
+- `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned` shows
+  two pools of 16,384 slots each. A tracking slot holds a partial failure count
+  for one address in one jail. An active ban uses a slot until the daemon
+  processes its expiry, retires it or confirms its promotion to standing.
 
 A source that needs attention gets its own row:
 
@@ -238,7 +240,7 @@ also adds:
 | --- | --- |
 | `missing (FileNotFound)` | A healthy state: the log is absent and reading resumes when it appears. |
 | `waiting (ContextCapacity)` | A [correlation rule](custom-rules.md#correlation) holds eight live keys. The jail retries the next start with its original receipt time as keys expire. |
-| `waiting (RetryCapacity)` | The record needs a new active ban and all active slots are in use. Reading resumes when a slot opens. A full tracking pool can still replace its oldest partial count. |
+| `waiting (RetryCapacity)` | The record needs a new active ban and all active slots are in use. The jail retries with the original receipt time, so the failure can age out while it waits. A full tracking pool can still replace its oldest partial count. |
 | `waiting (StorageCapacity)` | The next write and the space reserved for existing work exceed the state file's page budget. Rules stay enforced and reading resumes at the blocked record when room returns. |
 | `waiting (DnsUnresolved: <resolver cause>, held <age>)` | The jail holds a log line until a DNS lookup for an allowlist host name is answered. JSON adds `dns_held`, `dns_cause` and `dns_held_ms`, and plain output keeps its 11 columns. |
 | `broken (<cause>; exit=<code>)` or `broken (<cause>; signal=<number>)` | For a journal source, how `journalctl` failed, with `; stderr` when it wrote to standard error. JSON carries `source_exit_code`, `source_signal` and `source_stderr_present`. |
@@ -877,13 +879,16 @@ sudo fail2zig reload
 ```
 
 Reload validates a complete proposed generation before publishing it. An invalid
-proposal leaves the running generation intact. Outcomes are `noop`, `applied`,
-`rejected` or `restart_required`, with reasons identifying the boundary;
-`rejected` and `restart_required` exit 1, and `rejected` means nothing was
-committed. Three outcomes leave work to check:
+proposal leaves the running generation intact. A successful reload reports
+`noop` or `applied`. If any edit requires a restart, the daemon reports
+`restart_required` and applies none of the edits. Both `rejected` and
+`restart_required` exit 1 without committing changes.
 
-- `partial` (exit 4): the generation committed, but the mutation revision was not
-  read back; restart fail2zig before changing bans.
+- `partial` (exit 4) means changes took effect with a problem. Check the
+  reasons. If the daemon could not read back the mutation revision after
+  commit, restart fail2zig before changing bans. If it could not rebuild the
+  global ignore list, standing bans follow the previous list until the daemon
+  rebuilds it.
 - `uncertain` (exit 5): the commit or its rollback failed, so whether the new
   generation landed is unknown; storage reopens before the next change. Run
   `fail2zig status` to see the generation in force.
@@ -908,11 +913,13 @@ failure or needs intervention, the reload is rejected at once, without waiting.
 
 | Live changes                                                                                                                                                                                                                           | Require restart                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-jail maxretry; literal `ignoreip` and `banip` entries and their durations; `ignoreself` and `ignoretime`; `history_max_matches`; adding or removing a jail; global log level, retention and standing ceiling; a custom jail's ignore file | Jail `enabled`, findtime, `enforce`/`banaction`, source/filter/log paths, `on_truncation`, timestamp/timezone settings, journal executable list, rule files, and other `[global]` keys besides live settings listed in the configuration reference |
+| Per-jail `maxretry`, literal `ignoreip` and `banip` entries and their durations, `ignoreself` and `ignoretime`. Global and per-jail `history_max_matches`. Global log level, retention and standing ceiling. Adding or removing a jail and editing a custom jail's ignore file. | Jail `enabled`, findtime, `enforce`/`banaction`, source/filter/log paths, `on_truncation`, timestamp/timezone settings, journal executable list, rule files, and other `[global]` keys besides live settings listed in the configuration reference |
 
 The [configuration reference](config.md#what-a-reload-applies) lists every key.
-An `ignoreip` edit applies from the next event and never alters an existing ban;
-a `banip` edit bans or lifts at once. An added enabled jail starts in the same
+An `ignoreip` edit applies from the next event and leaves existing bans alone.
+The daemon reconciles `banip` changes after accepting the configuration. Entries
+can wait for capacity. Log-only jails do not enforce them.
+An added enabled jail starts in the same
 reload. A removed jail's bans are lifted and its elements removed last, after
 every other change has committed; its history is kept, so `history --jail <name>`
 still shows it. One jail that fails validation rejects the whole reload with a

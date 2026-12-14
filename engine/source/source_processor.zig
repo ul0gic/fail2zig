@@ -78,7 +78,6 @@ pub const Processor = struct {
         release: *const fn (?*anyopaque) void,
     } = null,
     retry_policy: ?retry.Policy = null,
-    retry_decay: retry.EscalationDecay = .{},
     retry_enforcement_suppressed: bool = false,
     paused: bool = false,
 
@@ -442,7 +441,6 @@ pub const Processor = struct {
                 .policy = value,
                 .processing_us = processing_us,
                 .suppress_enforcement = self.retry_enforcement_suppressed,
-                .decay = self.retry_decay,
             } else null,
             .retry_suspended = paused_veto,
             .retry_evidence = retry_evidence,

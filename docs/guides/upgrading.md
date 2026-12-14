@@ -71,11 +71,12 @@ outside that count. The check and the daemon both refuse an over-cap upgrade
 before creating a backup or touching kernel rules. The database contents
 stay unchanged. SQLite may create shared memory and an empty WAL.
 
-Excess tracked addresses do not stop the upgrade. The new tracking pool has
-16,384 slots. The check excludes counts covered by a live ban when you
-run it. Conversion applies the same rule at the saved upgrade instant.
-Eligible addresses that do not fit start counting failures again when
-they next appear. The check reports the expected number and the first
+Excess partial failure counts do not stop the upgrade. The new tracking pool
+has 16,384 slots, one per jail and address. The check excludes counts covered
+by a live ban when you run it. Conversion applies the same rule at the saved
+upgrade instant.
+If an eligible count does not fit, that jail starts a fresh count on the
+address's next failure. The check reports the expected number and the first
 start reports the actual number. Upgrading carries existing permanent bans
 even when they put standing entries above the ceiling. Admission for new
 standing entries resumes when there is room.

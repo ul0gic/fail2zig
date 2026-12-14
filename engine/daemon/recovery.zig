@@ -30,7 +30,6 @@ const preflightBackend = daemon.preflightBackend;
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const monotonic = Coordinator.monotonic;
-        const bindDecay = Coordinator.bindDecay;
         const setJailPaused = Coordinator.setJailPaused;
         const wallClock = Coordinator.wallClock;
         const journalFailureDetail = Coordinator.journalFailureDetail;
@@ -425,7 +424,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     jail.session = next;
                     jail.rekeyed = false;
                     setJailPaused(jail, !jail.admin_enabled or jail.admin_paused);
-                    bindDecay(jail);
                     if (jail.consumer != null) {
                         self.consumer_cursor_len = 0;
                         self.consumer_scan_revision = null;

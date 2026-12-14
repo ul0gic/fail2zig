@@ -191,9 +191,9 @@ pub fn Methods(comptime Store: type) type {
                 try stmt.text(3, record.occurrence);
                 try stmt.blob(4, &record.raw_hash);
                 try stmt.blob(5, record.cursor);
+                // Why: Both time buffers must outlive the insert because SQLite borrows their bytes (sqlite3.h, SQLITE_STATIC).
                 var time_bits: [8]u8 = undefined;
                 if (record.event_time) |time| {
-                    // Why: event_time is stored as the 8 big-endian bytes of the f64 bit pattern.
                     std.mem.writeInt(u64, &time_bits, @bitCast(time), .big);
                     try stmt.blob(6, &time_bits);
                 } else try self.check(self.api.bind_null(stmt.ptr, 6));
