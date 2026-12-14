@@ -70,7 +70,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 out.reason_count = 2;
                 return out;
             };
-            _ = Coordinator.enabledJailCount(proposed) catch return ReloadOutcome.single(.rejected, "config: enable between 1 and {d} jails", .{max_jails});
+            _ = proposed.enabledJailCount() catch return ReloadOutcome.single(.rejected, "config: " ++ config.enabled_jail_hint, .{});
             var collision: paths.Collision = .{};
             paths.checkCollisions(arena.allocator(), proposed, &collision) catch |err| return if (err == error.NativePathAlias)
                 ReloadOutcome.single(.rejected, "config: {s} and {s}{s} are the same file", .{ collision.first, collision.second, collision.suffix })

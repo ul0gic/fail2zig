@@ -124,6 +124,8 @@ pub const GlobalConfig = struct {
 };
 
 pub const max_configured_jails: usize = 256;
+pub const max_enabled_jails = 64;
+pub const enabled_jail_hint = std.fmt.comptimePrint("enable between 1 and {d} jails", .{max_enabled_jails});
 
 pub const JailDefaults = struct {
     bantime: shared.Duration = 600,
@@ -256,6 +258,17 @@ pub const Config = struct {
     ignored: []const IgnoredSetting = &.{},
     diag: Diagnostic = .{},
     legacy_banaction_used: bool = false,
+
+    // Why: Import can write a disabled draft for review even when the daemon cannot run it.
+    pub fn enabledJailCount(self: *const Config) error{ NoEnabledJails, TooManyEnabledJails }!usize {
+        var count: usize = 0;
+        for (self.jails) |jail| if (jail.enabled) {
+            count += 1;
+        };
+        if (count == 0) return error.NoEnabledJails;
+        if (count > max_enabled_jails) return error.TooManyEnabledJails;
+        return count;
+    }
 
     pub fn loadFile(arena: std.mem.Allocator, path: []const u8) Error!Config {
         var scratch: Diagnostic = .{};

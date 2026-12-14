@@ -117,6 +117,8 @@ Load and validate the configuration, print the result and exit without starting
 sources, touching the firewall or writing state.
 .B \-\-test\-config
 is an alias.
+Both commands exit 2 unless 1 to 64 jails are enabled.
+Disabled jails and ignored internal jails do not count.
 .TP
 .BI \-\-import\-config " [source-dir]"
 Translate a fail2ban configuration tree (default
@@ -1452,8 +1454,9 @@ daemon exits 3. See
 .
 .SH UPGRADE CHECK
 .BI "fail2zig upgrade-check" " [--config path]"
-reads the selected configuration and native SQLite state offline. The default
-configuration is /etc/fail2zig/config.toml. Run the new executable as root or
+checks for 1 to 64 enabled jails before reading native SQLite state offline.
+The default configuration is /etc/fail2zig/config.toml.
+Run the new executable as root or
 the state owner. It uses no daemon socket, creates no backup and leaves the
 database unchanged. SQLite can create shared memory and an empty WAL file.
 .PP

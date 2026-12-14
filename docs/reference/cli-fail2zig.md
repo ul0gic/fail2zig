@@ -36,6 +36,9 @@ fail2zig --version
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
 ```
 
+`--validate-config` and `--test-config` exit 2 unless the configuration has
+[1 to 64 enabled jails](config.md#file-format-and-permissions). The summary includes disabled jails.
+
 `--version` reports the executable on disk, for example `fail2zig 0.4.9`. Use
 `fail2zig version` to query the running daemon; replacing a file on disk does not
 upgrade a process already running.
@@ -250,9 +253,10 @@ sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml
 sudo ./fail2zig upgrade-check --output json
 ```
 
-`--config` defaults to `/etc/fail2zig/config.toml`. The command loads the
-selected configuration, reads its state file and checks whether the backend can
-hold standing bans. You can run it while the old service is running. It opens no
+`--config` defaults to `/etc/fail2zig/config.toml`. The command checks the
+configuration, including the enabled jail count, before reading the state file.
+It then checks whether the backend can hold standing bans. You can run it
+while the old service is running. It opens no
 daemon socket, creates no backup and leaves the database unchanged. SQLite may
 create a shared-memory file and an empty WAL beside the database.
 

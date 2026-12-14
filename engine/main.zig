@@ -265,6 +265,10 @@ pub fn main(init: std.process.Init) !void {
 
     warnIfVolatileStateDir(cfg.global.state_file);
     if (is_validate_only) {
+        _ = cfg.enabledJailCount() catch {
+            try stderr.writeAll(jail_limit_error);
+            std.process.exit(shared.ExitClass.usage.code());
+        };
         try printValidateSummary(stdout, &cfg);
         return;
     }
@@ -273,6 +277,8 @@ pub fn main(init: std.process.Init) !void {
         std.log.warn("SQLite page allocator unavailable, using the default allocator: {s}", .{@errorName(err)});
     try runDaemon(heap, &cfg, opts.config_path);
 }
+
+pub const jail_limit_error = "config: validation failed: NativeJailLimit; " ++ config_mod.enabled_jail_hint ++ "\n";
 
 pub fn printConfigLoadError(
     w: *std.Io.Writer,

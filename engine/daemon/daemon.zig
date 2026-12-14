@@ -59,7 +59,7 @@ const sd_notify = @import("../platform/sd_notify.zig");
 const log_target = @import("../platform/log_target.zig");
 const metrics_mod = @import("../diag/metrics.zig");
 const source_repair = @import("../store/source_repair.zig");
-pub const max_jails = 64;
+pub const max_jails = config.max_enabled_jails;
 // Why: Live owners outside the configured jails are imports or bans of jails a prior configuration held, at most max_jails names.
 pub const max_sources_per_jail = 8;
 pub const max_source_status_per_jail = 2 * max_sources_per_jail + 1;
@@ -1045,15 +1045,6 @@ pub const Coordinator = struct {
         self.resource_reservation = null;
     }
 
-    pub fn enabledJailCount(cfg: *const config.Config) error{NativeJailLimit}!usize {
-        var count: usize = 0;
-        for (cfg.jails) |jail| if (jail.enabled) {
-            count += 1;
-        };
-        if (count == 0 or count > max_jails) return error.NativeJailLimit;
-        return count;
-    }
-
     // Holds: Locks and the read-only backend probe precede the store open; startup admission commits only once recovery reaches ownership.
     pub fn create(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const u8, progress: ?*sd_notify.Progress) !*Coordinator {
         try config.validate(cfg);
@@ -1065,7 +1056,7 @@ pub const Coordinator = struct {
             if (jail.enabled and jail.ignore_file != null and jail.rule_files.len == 0) return error.NativeConsumerRuntimeNotAdmitted;
         }
         if (cfg.global.compatibility_pending) return error.CompatibilityNotAdmitted;
-        const count = try enabledJailCount(cfg);
+        const count = cfg.enabledJailCount() catch return error.NativeJailLimit;
         const requested_enforcing = for (cfg.jails) |jail| {
             if (jail.enabled and jail.effectiveBanaction(cfg.defaults) != .@"log-only") break true;
         } else false;

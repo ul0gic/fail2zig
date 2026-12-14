@@ -38,7 +38,7 @@ const MutexCounter = struct {
 
 const Counter = if (@bitSizeOf(usize) >= 64) AtomicCounter else MutexCounter;
 
-pub const max_jails: usize = 64;
+pub const max_jails: usize = @import("../config/config.zig").max_enabled_jails;
 
 pub const max_jail_name_len: usize = 64;
 

@@ -640,6 +640,11 @@ into service.
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
 ```
 
+Both validation commands and `upgrade-check` require 1 to 64 enabled jails.
+Disabled jails and ignored internal jails do not count. Import can still write
+a draft with every jail disabled. Enable a file or journal jail before using it.
+The daemon checks available resources separately at startup.
+
 Diagnostics identify file, line, column, section and key when available. Unreadable
 files and permission failures can be positionless. Validation summarizes configured
 sources and prints `on_truncation=<value>` for each file jail; an `auto` source is

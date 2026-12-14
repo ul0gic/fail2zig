@@ -88,16 +88,16 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
         try stderr.print("config: validation failed: {s}; {s}\n", .{ @errorName(failure), validation.render(&detail) });
         return .usage;
     };
-    for (cfg.jails) |jail| {
-        if (jail.enabled) break;
-    } else {
-        for (cfg.ignored) |setting| {
+    _ = cfg.enabledJailCount() catch |err| {
+        if (err == error.NoEnabledJails) for (cfg.ignored) |setting| {
             if (std.mem.eql(u8, setting.section, "jails")) {
                 try stderr.writeAll("config: repeat-offender jails are replaced by the strike system. Enable a file or journal jail before upgrading.\n");
                 return .usage;
             }
-        }
-    }
+        };
+        try stderr.writeAll(main.jail_limit_error);
+        return .usage;
+    };
     var result = Result{ .state = .{ .path = cfg.global.state_file }, .config_permanent = banip.permanentCount(&cfg), .ceiling = cfg.global.standing_ceiling };
     readState(arena.allocator(), &cfg, &result) catch |failure| {
         result.verdict = .unknown;

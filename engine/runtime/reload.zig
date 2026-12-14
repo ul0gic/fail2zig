@@ -12,7 +12,7 @@ const shared = @import("shared");
 
 pub const max_reasons = 32;
 pub const max_reason_bytes = 240;
-pub const max_jails = 64;
+pub const max_jails = config.max_enabled_jails;
 
 pub const RuntimeCount = struct { jail: []const u8, runtime_only: u16 };
 
@@ -50,7 +50,7 @@ pub const Classification = struct {
     log_level: ?config.LogLevel = null,
     retention_changed: bool = false,
     standing_ceiling_changed: bool = false,
-    policies: [64]PolicyChange = undefined,
+    policies: [max_jails]PolicyChange = undefined,
     policy_count: u8 = 0,
     ignore_jails: [max_jails][]const u8 = undefined,
     ignore_count: u8 = 0,
