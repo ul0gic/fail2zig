@@ -215,7 +215,7 @@ pub const Jail = struct {
     totals: @import("../source/record_pipeline.zig").JailTotals = .{},
     manual_bans: u64 = 0,
     config_bans: u64 = 0,
-    reservation: ?resource.Token = null,
+    budget: resource.Plan,
 };
 
 pub const OwnerRange = struct { start: usize = 0, len: usize = 0 };
@@ -474,9 +474,6 @@ pub const Coordinator = struct {
     retirement_namespace_only: bool = false,
     effects: ?*effect_runtime.Manager = null,
     dns: ?*consumer_runtime.DnsRuntime = null,
-    dns_generation: [32]u8 = @as([32]u8, @splat(0)),
-    dns_server: ?std.Io.net.IpAddress = null,
-    custom_jails: usize = 0,
     published_effects: ?effect_runtime.Health = null,
     published_view: PublishedView = .{},
     published_standing: ?@import("../runtime/standing_check.zig").View = null,
@@ -559,12 +556,12 @@ pub const Coordinator = struct {
     consumer_cursor_len: usize = 0,
     consumer_scan_revision: ?u64 = null,
     resources: resource.Ledger,
-    resource_reservation: ?resource.Token = null,
+    budget: RuntimeBudget,
     firewall_observation_cache: ?*firewall_observation.Cache = null,
     firewall_observation_unavailable: query_v1.FirewallUnavailableReason = .no_manager,
     config_path: []const u8 = "",
     live_cfg: *const config.Config,
-    live_arena: ?*std.heap.ArenaAllocator = null,
+    live_arena: ?ReloadArena = null,
     reload_request: ?*ReloadRequest = null,
     reload_active: ?*ReloadRequest = null,
     admin_request: ?*AdminRequest = null,
@@ -619,10 +616,21 @@ pub const Coordinator = struct {
             return self.reasons[0..self.reason_count];
         }
     };
+    pub const ReloadArena = struct {
+        memory: *std.heap.ArenaAllocator,
+        reservation: resource.Token,
+
+        pub fn release(self: ReloadArena, owner: *Coordinator) void {
+            self.memory.deinit();
+            owner.allocator.destroy(self.memory);
+            owner.resources.release(self.reservation) catch |failure| std.log.err("native: configuration release failed: {s}", .{@errorName(failure)});
+        }
+    };
+
     pub const ReloadRequest = struct {
         config_digest: [32]u8,
         proposed: *const config.Config,
-        arena: ?*std.heap.ArenaAllocator,
+        arena: ?ReloadArena,
         outcome: ?ReloadOutcome = null,
         done: bool = false,
         deadline_replied: bool = false,
@@ -953,47 +961,33 @@ pub const Coordinator = struct {
         const escalation = try policy.escalationBytes();
         return effect.hashParts("fail2zig-native-recidive-source-v1", &.{ jail, &base, &escalation });
     }
-    fn resourceRequirements(cfg: *const config.Config, selected: []config.LogSource) !resource.OptionalRequirements {
-        const environment = try resource.currentEnvironment();
-        try resource.FdContext.raiseSoftLimit(cfg.global.native_fd_ceiling);
-        const descriptors = try resource.FdContext.observe(cfg.global.native_fd_ceiling, 32);
+    fn fixedBudget(cfg: *const config.Config, enforcing: bool, environment: resource.Environment) !resource.Plan {
         var plan: resource.Plan = .{};
         try plan.include(resource.storeWorkspace());
         try plan.include(try resource.controlCost(cfg.global.metrics_enabled, 2 * shared.protocol.max_payload_size));
         try plan.include(.{ .live = try @import("query.zig").queryCaptureCost().plus(.{ .bytes = max_jails * @sizeOf(JailListRow) }) });
-        try plan.include(.{ .live = .{ .bytes = try std.math.add(usize, cfg.retained_capacity, 16 * resource.mib), .allocations = 2, .fds = 2 } });
-        var custom: usize = 0;
-        var enforcing = false;
-        var index: usize = 0;
-        for (cfg.jails) |jail| {
-            if (!jail.enabled) continue;
-            const source = resolvedSource(cfg, &jail);
-            selected[index] = source;
-            index += 1;
-            if (jail.rule_files.len != 0) custom += 1;
-            try includeJail(&plan, &jail, source, environment);
-            enforcing = enforcing or jail.effectiveBanaction(cfg.defaults) != .@"log-only";
+        try plan.include(.{ .live = .{ .bytes = try std.math.add(usize, cfg.retained_capacity, resource.worker_stack_bytes), .allocations = 2, .fds = 2 } });
+        // Why: The coordinator owns the embedded ledger, all jail slots and capacity for one outstanding reload.
+        try plan.include(.{ .live = resource.publicationCost(@sizeOf(Coordinator) + max_jails * @sizeOf(Jail) + @sizeOf(ReloadRequest)) });
+        if (enforcing) {
+            try plan.include(.{ .live = .{
+                .bytes = try std.math.mul(usize, ban_limits.active_cap, 2 * (@sizeOf(OperatorOwner) + @sizeOf(bool))),
+                .allocations = 4,
+            } });
+            try plan.include(try resource.effectCost(environment));
         }
-        try plan.includeDetached(resource.publicationCost(@sizeOf(Coordinator) + selected.len * @sizeOf(Jail)));
-        if (enforcing) try plan.includeDetached(.{
-            .bytes = try std.math.mul(usize, ban_limits.active_cap, 2 * (@sizeOf(OperatorOwner) + @sizeOf(bool))),
-            .allocations = 4,
-        });
-        const dns_server = if (cfg.global.dns_server) |server| shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat else null;
-        if (custom != 0) try plan.include(try resource.dnsCost(.{
-            .generation = try resolverGeneration(dns_server),
-            .server = dns_server,
-            .capacity = 1024,
-            .max_sources = custom * max_sources_per_jail,
-            .max_owned_bytes = @as(usize, cfg.global.native_memory_ceiling_mb) * resource.mib,
-            .clock = .{ .context = null, .read_us = wallClock, .read_ms = monotonic },
-        }));
-        if (enforcing) try plan.include(try resource.effectCost(environment));
-        const limits = resource.Limits{ .zig_bytes = @as(usize, cfg.global.native_memory_ceiling_mb) * resource.mib, .descriptors = cfg.global.native_fd_ceiling };
-        if (!enforcing) return .{ .requirements = try plan.finish(limits, descriptors), .admitted = false };
-        return resource.finishWithOptional(plan, try resource.firewallObservationCost(firewall_observation.Cache, firewall_observation.Page), limits, descriptors);
+        return plan;
     }
-    pub fn includeJail(plan: *resource.Plan, jail: *const config.JailConfig, source: config.LogSource, environment: resource.Environment) !void {
+
+    pub const JailAdmission = struct {
+        config: *const config.JailConfig,
+        source: config.LogSource,
+        budget: resource.Plan,
+    };
+
+    pub fn selectJail(cfg: *const config.Config, jail: *const config.JailConfig, environment: resource.Environment) !JailAdmission {
+        const source = resolvedSource(cfg, jail);
+        var plan: resource.Plan = .{};
         const capacity: usize = if (source == .journald) 1 else max_sources_per_jail;
         switch (source) {
             .file => try plan.include(try resource.fileCost(.{ .source_capacity = capacity, .spec_count = jail.logpath.len, .max_record_bytes = 2048, .max_decoded_bytes = 2048 })),
@@ -1007,7 +1001,10 @@ pub const Coordinator = struct {
             },
             .auto, .internal => return error.NativeInternalEventsRequired,
         }
-        const projection_bytes = @sizeOf(Plan) + @sizeOf(journal_projection.Plan) + jail.logpath.len * @sizeOf(sessions.Spec) + 128 * @sizeOf(@import("../detect/cidr.zig").Cidr);
+        const projection_bytes = 128 * @sizeOf(@import("../detect/cidr.zig").Cidr) + if (source == .file)
+            jail.logpath.len * @sizeOf(sessions.Spec)
+        else
+            @as(usize, @sizeOf(journal_projection.Plan));
         var input_bytes = jail.name.len;
         if (source == .file) for (jail.logpath) |path| {
             input_bytes += path.len;
@@ -1023,6 +1020,45 @@ pub const Coordinator = struct {
             try plan.include(.{ .live = .{ .bytes = prepared, .allocations = 32 }, .workspace = .{ .bytes = prepared, .allocations = 32, .fds = 1 }, .workspace_kind = .configuration });
             try plan.include(try resource.consumerCost(try consumer_runtime.JailRuntime.capacityPlan(jail.rule_files.len, capacity), 64 + capacity * (8 + jail.rule_files.len * 2)));
         }
+        return .{ .config = jail, .source = source, .budget = plan };
+    }
+
+    const RuntimeBudget = struct {
+        fixed: resource.Plan,
+        dns_server: ?std.Io.net.IpAddress,
+        dns_generation: [32]u8,
+        limit_bytes: usize,
+
+        pub fn dnsOptions(self: *const RuntimeBudget, custom: usize, owner: ?*Coordinator) ?consumer_runtime.DnsOptions {
+            if (custom == 0) return null;
+            return .{
+                .generation = self.dns_generation,
+                .server = self.dns_server,
+                .capacity = 1024,
+                .max_sources = custom * max_sources_per_jail,
+                .max_owned_bytes = self.limit_bytes,
+                .clock = .{ .context = owner, .read_us = wallClock, .read_ms = monotonic },
+            };
+        }
+
+        // Holds: A jail contributes through retirement, even after its name leaves the configuration.
+        pub fn cost(self: *const RuntimeBudget, jails: []const Jail, additions: []const JailAdmission) !resource.Cost {
+            var plan = self.fixed;
+            for (jails) |*jail| try plan.merge(&jail.budget);
+            var custom = customJailCount(jails);
+            for (additions) |*entry| {
+                try plan.merge(&entry.budget);
+                if (entry.config.rule_files.len != 0) custom += 1;
+            }
+            if (self.dnsOptions(custom, null)) |options| try plan.include(try resource.dnsCost(options));
+            return plan.total();
+        }
+    };
+
+    pub fn customJailCount(jails: []const Jail) usize {
+        var count: usize = 0;
+        for (jails) |*jail| count += @intFromBool(jail.custom_plan != null);
+        return count;
     }
     const ReloadMethods = @import("reload.zig").Methods(@This());
     pub const stageReload = ReloadMethods.stageReload;
@@ -1031,20 +1067,12 @@ pub const Coordinator = struct {
     pub const applyReloadInner = ReloadMethods.applyReloadInner;
     pub const hasAllowlistFiles = ReloadMethods.hasAllowlistFiles;
     pub const inspectPublicationLocked = ReloadMethods.inspectPublicationLocked;
-    pub const replaceLiveConfigLocked = ReloadMethods.replaceLiveConfigLocked;
     pub const ignoreFilePath = ReloadMethods.ignoreFilePath;
     pub const auditReload = ReloadMethods.auditReload;
     pub const reloadSubmit = ReloadMethods.reloadSubmit;
     pub const reloadReply = ReloadMethods.reloadReply;
     pub const newRequestId = ReloadMethods.newRequestId;
     pub const reload_wait_ms = ReloadMethods.reload_wait_ms;
-    fn releaseResources(self: *Coordinator) void {
-        if (self.resource_reservation) |reservation| self.resources.release(reservation) catch |failure| {
-            std.log.err("native resource reservation release failed: {s}", .{@errorName(failure)});
-        };
-        self.resource_reservation = null;
-    }
-
     fn freeOwnerBuffers(self: *Coordinator) void {
         self.allocator.free(self.owner_scratch);
         self.allocator.free(self.owner_active);
@@ -1159,9 +1187,28 @@ pub const Coordinator = struct {
             namespace_lock.?.close(shared.runtime.io());
             namespace_lock = null;
         }
-        var selected_sources: [max_jails]config.LogSource = undefined;
-        const observation_admission = try resourceRequirements(cfg, selected_sources[0..count]);
-        const requirements = observation_admission.requirements;
+        const environment = try resource.currentEnvironment();
+        try resource.FdContext.raiseSoftLimit(cfg.global.native_fd_ceiling);
+        const descriptors = try resource.FdContext.observe(cfg.global.native_fd_ceiling, 32);
+        const dns_server = if (cfg.global.dns_server) |server|
+            shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat
+        else
+            null;
+        const budget = RuntimeBudget{
+            .fixed = try fixedBudget(cfg, requested_enforcing, environment),
+            .dns_server = dns_server,
+            .dns_generation = try resolverGeneration(dns_server),
+            .limit_bytes = @as(usize, cfg.global.native_memory_ceiling_mb) * resource.mib,
+        };
+        var admissions: [max_jails]JailAdmission = undefined;
+        var index: usize = 0;
+        for (cfg.jails) |*jail| if (jail.enabled) {
+            admissions[index] = try selectJail(cfg, jail, environment);
+            index += 1;
+        };
+        const cost = try budget.cost(&.{}, admissions[0..count]);
+        var ledger = resource.Ledger{ .limit_bytes = budget.limit_bytes, .limit_fds = descriptors };
+        _ = try ledger.setRuntime(cost);
         const self = try a.create(Coordinator);
         errdefer a.destroy(self);
         var coordinator_clock = try clock_mod.Clock.init();
@@ -1185,17 +1232,23 @@ pub const Coordinator = struct {
         }, .backend_failure = switch (backend_admission) {
             .unavailable => |failure| failure,
             .not_needed, .selected => null,
-        }, .preflight_schema_version = snapshot.schema_version, .preflight_installation = snapshot.installation, .suppress_enforcement = requested_enforcing and !runtime_enforcing, .authority_lock = authority_lock, .namespace_lock = namespace_lock, .start_us = start_us, .resources = .{ .limit_bytes = @as(usize, cfg.global.native_memory_ceiling_mb) * resource.mib, .limit_fds = requirements.descriptor_capacity } };
+        }, .preflight_schema_version = snapshot.schema_version, .preflight_installation = snapshot.installation, .suppress_enforcement = requested_enforcing and !runtime_enforcing, .authority_lock = authority_lock, .namespace_lock = namespace_lock, .start_us = start_us, .budget = budget, .resources = ledger };
         self.startup_progress = progress;
         authority_lock = null;
         namespace_lock = null;
         errdefer if (self.namespace_lock) |file| file.close(shared.runtime.io());
         errdefer if (self.authority_lock) |file| file.close(shared.runtime.io());
         self.worker_observation = health.WorkerObservation.init(observationMs(), self.observationWall());
-        self.resource_reservation = try self.resources.reserve(.other, requirements.cost);
-        errdefer self.releaseResources();
-        if (runtime_enforcing) self.initializeObservationCache(observation_admission.admitted, self.startup_installation.?);
         errdefer if (self.firewall_observation_cache) |cache| a.destroy(cache);
+        if (runtime_enforcing) {
+            const optional = try resource.firewallObservationCost(firewall_observation.Cache, firewall_observation.Page);
+            const both = try cost.plus(optional);
+            self.initializeObservationCache(try both.chargedBytes() <= budget.limit_bytes, self.startup_installation.?);
+            if (self.firewall_observation_cache != null) {
+                try self.budget.fixed.include(.{ .live = optional });
+                _ = try self.resources.setRuntime(both);
+            }
+        }
         errdefer self.freeOwnerBuffers();
         if (runtime_enforcing) {
             self.owner_scratch = try a.alloc(OperatorOwner, ban_limits.active_cap);
@@ -1205,17 +1258,11 @@ pub const Coordinator = struct {
         }
         self.jail_storage = try a.alloc(Jail, max_jails);
         errdefer a.free(self.jail_storage);
-        if (cfg.global.dns_server) |server| {
-            self.dns_server = shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat;
-            self.dns_generation = try resolverGeneration(self.dns_server);
-        }
         self.gate = health.Gate.init(.{ .context = self, .read = monotonic });
         self.published_health = self.gate.snapshot();
         errdefer for (self.jails) |*jail| self.releaseJail(jail);
-        for (cfg.jails) |*jail_cfg| {
-            if (!jail_cfg.enabled) continue;
-            const i = self.jails.len;
-            self.jail_storage[i] = try self.createJail(cfg, jail_cfg, selected_sources[i]);
+        for (admissions[0..count], 0..) |*entry, i| {
+            self.jail_storage[i] = try self.createJail(cfg, entry);
             self.jails = self.jail_storage[0 .. i + 1];
         }
         if (self.authority_lock == null) self.authority_lock = path_guard.lockAbsentState(cfg.global.state_file) catch |err| {
@@ -1263,7 +1310,7 @@ pub const Coordinator = struct {
         try self.store.beginStartupAdmission();
         errdefer self.store.abortStartupAdmission();
         for (self.jails) |*jail| if (jail.custom_plan != null) {
-            if (try custom_rebind.migrate(a, &self.store, jail, if (self.dns_server != null) self.dns_generation else null, try self.plannedGeneration(jail, .planned), .{ .context = self, .report = customRebindProgress, .monotonic_ms = monotonic })) {
+            if (try custom_rebind.migrate(a, &self.store, jail, if (self.budget.dns_server != null) self.budget.dns_generation else null, try self.plannedGeneration(jail, .planned), .{ .context = self, .report = customRebindProgress, .monotonic_ms = monotonic })) {
                 self.maintenance_validation = .{};
                 self.maintenance_validated = false;
             }
@@ -1301,7 +1348,9 @@ pub const Coordinator = struct {
         return self;
     }
 
-    pub fn createJail(self: *Coordinator, cfg: *const config.Config, jail_cfg: *const config.JailConfig, source: config.LogSource) !Jail {
+    pub fn createJail(self: *Coordinator, cfg: *const config.Config, entry: *const JailAdmission) !Jail {
+        const jail_cfg = entry.config;
+        const source = entry.source;
         const a = self.allocator;
         const policy = try retry_config.fromJail(jail_cfg, cfg.defaults, retry.max_pool_subjects);
         var selected = jail_cfg.*;
@@ -1310,7 +1359,7 @@ pub const Coordinator = struct {
         selected.source = source;
         var selected_cfg = cfg.*;
         selected_cfg.jails = @constCast((&selected)[0..1]);
-        const assets = if (selected.rule_files.len != 0) try consumer_plan.Prepared.create(a, &selected_cfg, 0, self.dns_generation) else null;
+        const assets = if (selected.rule_files.len != 0) try consumer_plan.Prepared.create(a, &selected_cfg, 0, self.budget.dns_generation) else null;
         errdefer if (assets) |value| value.destroy();
         const parent_generation = if (assets) |value| value.parent_generation else @as([32]u8, @splat(0));
         if (selected.timezone != null and (selected.source != .file or selected.timestamp != .syslog or selected.timezone_offset_minutes != null)) return error.InvalidNativeTimezone;
@@ -1393,9 +1442,8 @@ pub const Coordinator = struct {
         };
         errdefer plan.deinit(a);
         const resolved = config.resolveJailFromConfig(jail_cfg, cfg.defaults);
-        if (assets != null) self.custom_jails += 1;
         _ = self.metrics_state.registerJail(selected.name);
-        return .{ .name = selected.name, .plan = plan, .policy = policy, .zone = zone, .custom_plan = assets, .on_truncation = resolved.on_truncation };
+        return .{ .name = selected.name, .plan = plan, .policy = policy, .zone = zone, .custom_plan = assets, .on_truncation = resolved.on_truncation, .budget = entry.budget };
     }
     pub fn resolvedSource(cfg: *const config.Config, jail: *const config.JailConfig) config.LogSource {
         const source = if (jail.source == .auto) cfg.defaults.source else jail.source;
@@ -1445,10 +1493,7 @@ pub const Coordinator = struct {
     }
 
     pub fn freeRequest(self: *Coordinator, request: *ReloadRequest) void {
-        if (request.arena) |arena| {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
+        if (request.arena) |arena| arena.release(self);
         self.allocator.destroy(request);
     }
     pub fn jailEnforces(self: *const Coordinator, jail: *const Jail) bool {
@@ -1529,17 +1574,13 @@ pub const Coordinator = struct {
         if (self.firewall_observation_cache) |cache| self.allocator.destroy(cache);
         self.destroyRuntime();
         for (self.jails) |*jail| self.releaseJail(jail);
-        if (self.live_arena) |arena| {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
+        if (self.live_arena) |arena| arena.release(self);
         if (self.self_addresses) |*list| list.deinit(self.allocator);
         self.freeOwnerBuffers();
         if (self.store_open) self.store.close();
         if (self.authority_lock) |file| file.close(shared.runtime.io());
         if (self.namespace_lock) |file| file.close(shared.runtime.io());
         self.allocator.free(self.jail_storage);
-        self.releaseResources();
         self.allocator.destroy(self);
     }
     pub const JailListRow = struct {

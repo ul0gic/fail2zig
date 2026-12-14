@@ -11,6 +11,7 @@ pub const JailId = types.JailId;
 pub const Duration = types.Duration;
 
 pub const max_payload_size: u32 = 1 << 20;
+pub const max_success_payload = max_payload_size - responseBodySize(.{ .ok = .{ .payload = "" } });
 pub const max_request_body: u32 = 16 * 1024;
 pub const request_id_bytes = 32;
 // Why: No other reply uses 429, so a client tells a connection refused for want of a slot from a refused request by the code alone.

@@ -47,9 +47,18 @@ for other sizes, when all slots are occupied, or when the platform cannot
 support this layout. A failed discard also sends new allocations to the original
 allocator. OS page rounding and allocator bookkeeping contribute to process RSS.
 
-Adding sources or native rules can change the admitted plan. A syntactically valid
-configuration can still fail runtime admission; inspect the reported cause rather
-than raising every limit without understanding the workload.
+The `memory_admission_bytes` field in `status --details` includes the space
+for all 64 jail slots, even when only one is in use. Each running jail adds
+its own state and recovery allowance. For work the worker does one jail at
+a time, the plan uses the largest workspace needed in each category.
+
+A live reload needs room for the proposed configuration while the current
+one is still in use. The daemon keeps the startup configuration for its
+lifetime. Adding a jail must fit alongside every jail still retiring.
+After retirement, the daemon releases the jail’s share when it drops the
+old runtime and shared resolver. A reload that exceeds either budget leaves
+the running configuration in place. A configuration can fit at startup
+and still need more headroom to reload.
 
 ## Durable state is part of the budget
 

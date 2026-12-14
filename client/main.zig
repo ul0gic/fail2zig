@@ -771,11 +771,40 @@ const StatusHead = struct { generation: []const u8 = "", mutation_revision: u64 
 
 pub const AdminSent = union(enum) {
     response: shared.Response,
-    // Does:  Nothing reached the daemon's admin path; the reason is printed and this is the exit code.
+    // Does:  The caller can exit without printing any further diagnostic.
     exit: ExitCode,
-    // Does:  Contact was lost while the admin frame was sent, so its outcome is unknown; the caller's buffer holds why, unprinted.
+    // Does:  The caller's buffer holds the transport diagnostic so a list operation can give its own recovery advice.
     lost,
 };
+
+fn sendChange(client: *socket.SocketClient, comptime tag: shared.protocol.CommandId, body: shared.Command.Body, lost: *socket.DiagBuf, stderr: *std.Io.Writer, output: format.OutputFormat) AdminSent {
+    var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
+    shared.runtime.io().random(&request_id);
+    const cmd = @unionInit(shared.Command, @tagName(tag), .{ .request_id = request_id, .body = body });
+    const resp = client.sendCommand(cmd) catch |failure| {
+        if (failure == error.ReplyLost) {
+            unknownOutcome(lost, request_id, client.errorMessage());
+        } else lost.set("{s}", .{client.errorMessage()});
+        return .lost;
+    };
+    // Why: A handler error can follow a committed change when rendering the reply fails.
+    if (resp == .err and resp.err.code == 500) {
+        defer resp.deinit(client.allocator);
+        unknownOutcome(lost, request_id, resp.err.message);
+        format.formatError(stderr, resp.err.code, lost.message(), output, .{ .enabled = false }) catch {};
+        return .{ .exit = adminExit(resp) };
+    }
+    return .{ .response = resp };
+}
+
+fn unknownOutcome(diag: *socket.DiagBuf, id: [shared.protocol.request_id_bytes]u8, reason: []const u8) void {
+    const text = "Outcome unknown. Check the daemon audit for request=";
+    const advice = " and verify state before repeating. ";
+    const hex = std.fmt.bytesToHex(id, .lower);
+    const available = diag.buf.len - text.len - hex.len - advice.len;
+    const detail = if (reason.len == 0) "No usable reply." else reason;
+    diag.set(text ++ "{s}" ++ advice ++ "{s}", .{ &hex, detail[0..@min(available, detail.len)] });
+}
 
 // Does:  Reads the generation and mutation revision from status, then sends one admin_v1 request with its own fresh request id.
 pub fn sendAdmin(allocator: std.mem.Allocator, globals: args.Globals, stderr: *std.Io.Writer, spec: AdminSpec, lost: *socket.DiagBuf) AdminSent {
@@ -834,13 +863,7 @@ pub fn sendAdmin(allocator: std.mem.Allocator, globals: args.Globals, stderr: *s
         &stream,
     ) catch return .{ .exit = .client_error };
     const body = shared.Command.Body.init(stream.buffered()) catch return .{ .exit = .client_error };
-    var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
-    shared.runtime.io().random(&request_id);
-    const resp = client.sendCommand(.{ .admin_v1 = .{ .request_id = request_id, .body = body } }) catch {
-        lost.set("{s}", .{client.errorMessage()});
-        return .lost;
-    };
-    return .{ .response = resp };
+    return sendChange(&client, .admin_v1, body, lost, stderr, globals.output);
 }
 
 pub fn doAdmin(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer, spec: AdminSpec) ExitCode {
@@ -1066,8 +1089,6 @@ fn writeOutcomeLine(writer: *std.Io.Writer, label: []const u8, value: []const u8
 }
 
 fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.Writer, stderr: *std.Io.Writer) ExitCode {
-    var request_id: [shared.protocol.request_id_bytes]u8 = undefined;
-    shared.runtime.io().random(&request_id);
     const body = shared.Command.Body.init("{\"schema_version\":1}") catch return .client_error;
     var diag: socket.DiagBuf = .{};
     var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
@@ -1075,9 +1096,13 @@ fn doReload(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io
         return .connection_failed;
     };
     defer client.close();
-    const resp = client.sendCommand(.{ .reload_v1 = .{ .request_id = request_id, .body = body } }) catch {
-        stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
-        return .connection_failed;
+    const resp = switch (sendChange(&client, .reload_v1, body, &diag, stderr, globals.output)) {
+        .response => |response| response,
+        .exit => |code| return code,
+        .lost => {
+            stderr.print("error: {s}\n", .{diag.message()}) catch {};
+            return .connection_failed;
+        },
     };
     defer resp.deinit(allocator);
     const payload: []const u8 = switch (resp) {

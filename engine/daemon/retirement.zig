@@ -132,7 +132,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn retireUnusedSharedDns(self: *Coordinator) !void {
-            if (self.custom_jails != 0) return;
+            if (Coordinator.customJailCount(self.jails) != 0) return;
             if (self.dns) |resolver| {
                 if (resolver.count != 0) return error.ConsumerBusy;
                 resolver.destroy();
@@ -206,7 +206,6 @@ pub fn Methods(comptime Coordinator: type) type {
             const removed = &self.jails[index];
             if (removed.source_snapshot) |value| value.destroy();
             removed.source_snapshot = null;
-            if (removed.custom_plan != null) self.custom_jails -= 1;
             self.mutex.lockUncancelable(shared.runtime.io());
             var gone = removed.*;
             std.mem.copyForwards(Jail, self.jails[index..], self.jails[index + 1 ..]);
@@ -284,10 +283,6 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn releaseJail(self: *Coordinator, jail: *Jail) void {
-            if (jail.reservation) |token| self.resources.release(token) catch |failure| {
-                std.log.err("native: jail={f} reservation release failed: {s}", .{ shared.types.fmtEscapes(jail.name), @errorName(failure) });
-            };
-            jail.reservation = null;
             if (jail.custom_plan) |value| value.destroy();
             jail.plan.deinit(self.allocator);
             destroyZone(self.allocator, jail.zone);

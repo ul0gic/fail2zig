@@ -293,7 +293,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .policy = jail.policy,
                 .custom = jail.custom_plan != null,
             };
-            self.store.validateRuntimeAdmissions(admissions[0..self.jails.len], if (self.custom_jails != 0 and self.dns_server != null) self.dns_generation else null) catch |err| {
+            self.store.validateRuntimeAdmissions(admissions[0..self.jails.len], if (Coordinator.customJailCount(self.jails) != 0 and self.budget.dns_server != null) self.budget.dns_generation else null) catch |err| {
                 if (err == error.RetryGenerationMismatch) std.log.err(
                     "native: source/profile or policy differs from saved state; restore the previous source configuration and SSH executable layout before restarting; retain the database",
                     .{},
@@ -318,8 +318,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     .journal => |value| &value.profile,
                 };
                 settings.monotonic_ms = monotonic;
-                settings.authority_revision = if (self.dns_server != null) 1 else 0;
-                registry.generation = try consumer_bridge.generationFromPolicy(settings, assets.programs, assets.initial_ignore, if (self.dns_server != null) self.dns_generation else null);
+                settings.authority_revision = if (self.budget.dns_server != null) 1 else 0;
+                registry.generation = try consumer_bridge.generationFromPolicy(settings, assets.programs, assets.initial_ignore, if (self.budget.dns_server != null) self.budget.dns_generation else null);
             }
             var scratch: [2048]u8 = undefined;
             return switch (jail.plan) {

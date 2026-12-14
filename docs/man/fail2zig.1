@@ -236,6 +236,9 @@ A request answered
 writes a second line with the same
 .B request
 and its final outcome when the daemon finishes it.
+If the client reports an unknown outcome after sending a change, use the
+printed request ID to find the audit entry and check the current state before
+repeating the command. A missing final entry leaves the outcome unknown.
 With
 .B log_format = \(dqjson\(dq
 the same keys are fields of the line's JSON object.
@@ -268,10 +271,11 @@ The machine-readable
 counts first kernel confirmations of active placements since the daemon started.
 It resets on restart.
 .B memory_admission_bytes
-is the memory the daemon planned and admitted against
-.BR native_memory_ceiling_mb ;
-it grows when a reload adds a jail and shrinks when a reload removes one,
-and it is not the resident size.
+reports the plan admitted against
+.BR native_memory_ceiling_mb .
+It includes all 64 jail slots and the configurations held during reload.
+The daemon releases a removed jail's share after retirement and runtime
+teardown. Resident memory is measured separately.
 Plain output prints it after
 .BR paused_sources ,
 and
@@ -862,8 +866,12 @@ Use 1 through 256 rows per page and the returned cursor for the next page.
 .TP
 .BI export " --out path|\- [--since time] [--until time]"
 Write JSON Lines with a header, ban records and an end line. Dates use
-YYYY-MM-DD or UTC timestamps YYYY-MM-DDTHH:MM:SSZ. The bounds default to the
-oldest held record and the start of the command. The half-open interval includes
+YYYY-MM-DD or UTC timestamps YYYY-MM-DDTHH:MM:SSZ. By default the export covers
+all available history up to the start of the command. Without
+.B \-\-since
+the header gives zero for
+.BR since_us .
+The half-open interval includes
 the start and excludes the end. Open placements can be followed by their
 closed records under the same ID. Take the last record for each ID.
 A missing end line means the export is incomplete. A named file is created

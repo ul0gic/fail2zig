@@ -36,7 +36,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const findConfigJail = Coordinator.findConfigJail;
 
         pub fn start(self: *Coordinator) !void {
-            self.thread = try std.Thread.spawn(.{ .stack_size = 16 * resource.mib }, work, .{self});
+            self.thread = try std.Thread.spawn(.{ .stack_size = resource.worker_stack_bytes }, work, .{self});
         }
 
         fn work(self: *Coordinator) void {

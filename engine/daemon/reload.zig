@@ -27,17 +27,8 @@ pub fn Methods(comptime Coordinator: type) type {
         const ReloadRequest = Coordinator.ReloadRequest;
         const findConfigJail = Coordinator.findConfigJail;
         const ignoreCell = Coordinator.ignoreCell;
-        const includeJail = Coordinator.includeJail;
-        const resolvedSource = Coordinator.resolvedSource;
         const wallClockEffect = Coordinator.wallClockEffect;
         const IgnoreMethods = @import("ignore.zig").Methods(Coordinator);
-        pub fn jailReservationCost(jail: *const config.JailConfig, source: config.LogSource) !resource.Cost {
-            var plan: resource.Plan = .{ .live = .{} };
-            try includeJail(&plan, jail, source, try resource.currentEnvironment());
-            var cost = try plan.live.plus(plan.restore_overlap);
-            for (plan.workspaces) |workspace| cost = try cost.plus(workspace);
-            return cost;
-        }
         pub const ReloadOrigin = struct { request_id: [32]u8, ticket: ?ipc.Ticket, peer_uid: u32 };
         pub const Staged = union(enum) { finished: ReloadOutcome, staged };
         // Does:  Reads and classifies the configuration, then hands a live or unchanged one to the worker; the outcome is delivered later.
@@ -88,23 +79,32 @@ pub fn Methods(comptime Coordinator: type) type {
             }, .generation = current_generation, .reasons = classification.reasons, .reason_count = classification.reason_count };
             // Why: The worker re-reads the host addresses and each custom jail's ignore_file, so an unchanged configuration goes there too.
             if (classification.kind != .live and classification.kind != .noop) return out;
-            const request = self.allocator.create(ReloadRequest) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
-            request.* = .{ .config_digest = digest, .proposed = proposed, .arena = arena, .request_id = origin.request_id, .ticket = origin.ticket, .peer_uid = origin.peer_uid };
-            keep_arena = true;
             self.mutex.lockUncancelable(shared.runtime.io());
-            if (self.reload_active != null) {
-                self.mutex.unlock(shared.runtime.io());
-                self.freeRequest(request);
-                return ReloadOutcome.single(.rejected, "reload already in progress", .{});
-            }
+            defer self.mutex.unlock(shared.runtime.io());
+            if (self.reload_active != null) return ReloadOutcome.single(.rejected, "reload already in progress", .{});
+            const request = self.allocator.create(ReloadRequest) catch return ReloadOutcome.single(.rejected, "out of memory", .{});
+            const token = self.resources.reserve(.configuration, .{
+                .bytes = arena.queryCapacity() + @sizeOf(std.heap.ArenaAllocator),
+                .allocations = 2,
+            }) catch |failure| {
+                self.allocator.destroy(request);
+                return ReloadOutcome.single(.rejected, "config: not admitted: {s}; nothing was applied", .{@errorName(failure)});
+            };
+            request.* = .{
+                .config_digest = digest,
+                .proposed = proposed,
+                .arena = .{ .memory = arena, .reservation = token },
+                .request_id = origin.request_id,
+                .ticket = origin.ticket,
+                .peer_uid = origin.peer_uid,
+            };
+            keep_arena = true;
             self.reload_reply_timer = self.armReplyDeadline(reload_wait_ms, Coordinator.onReloadDeadline) catch |failure| {
-                self.mutex.unlock(shared.runtime.io());
                 self.freeRequest(request);
                 return ReloadOutcome.single(.rejected, "reply deadline timer unavailable: {s}; no state was changed", .{@errorName(failure)});
             };
             self.reload_active = request;
             self.reload_request = request;
-            self.mutex.unlock(shared.runtime.io());
             return null;
         }
         pub const reload_wait_ms: u64 = 2000;
@@ -185,19 +185,24 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             if (try self.standingBanListRefusal(proposed, classification.banipSlice(), classification.jails.addedSlice())) |refusal| return refusal;
             const removed = classification.jails.removedSlice();
-            var reservations: [max_jails]?resource.Token = @as([max_jails]?resource.Token, @splat(null));
-            var reserved: usize = 0;
-            defer for (reservations[0..reserved]) |pending| if (pending) |token| self.resources.release(token) catch |failure| {
-                std.log.err("native reload: jail reservation release failed: {s}", .{@errorName(failure)});
-            };
-            for (classification.jails.addedSlice()) |name| {
-                const jail_cfg = findConfigJail(proposed, name) orelse return error.UnknownJail;
-                if (!jail_cfg.enabled) continue;
-                const cost = try jailReservationCost(jail_cfg, resolvedSource(proposed, jail_cfg));
-                reservations[reserved] = self.resources.reserve(.configuration, cost) catch |failure|
-                    return ReloadOutcome.single(.rejected, "jails.{s}: not admitted: {s}; nothing was applied", .{ name, @errorName(failure) });
-                reserved += 1;
+            var additions: [max_jails]Coordinator.JailAdmission = undefined;
+            var added: usize = 0;
+            if (classification.jails.added_count != 0) {
+                const environment = try resource.currentEnvironment();
+                for (classification.jails.addedSlice()) |name| {
+                    const jail_cfg = findConfigJail(proposed, name) orelse return error.UnknownJail;
+                    if (!jail_cfg.enabled) continue;
+                    if (self.jails.len + added == max_jails) return error.NativeJailLimit;
+                    additions[added] = try Coordinator.selectJail(proposed, jail_cfg, environment);
+                    added += 1;
+                }
             }
+            // Why: The worker owns the plan until commit, including every old jail that must finish retirement.
+            const previous_cost = if (added == 0) null else self.resources.setRuntime(try self.budget.cost(self.jails, additions[0..added])) catch |failure|
+                return ReloadOutcome.single(.rejected, "jails: not admitted: {s}; nothing was applied", .{@errorName(failure)});
+            errdefer if (previous_cost) |cost| {
+                _ = self.resources.setRuntime(cost) catch |failure| std.log.err("native reload: budget rollback failed: {s}", .{@errorName(failure)});
+            };
             var transitions: [max_jails]durable.Store.PolicyTransition = undefined;
             var digests: [max_jails]durable.Store.ConfigGenerationJail = undefined;
             var count: usize = 0;
@@ -276,17 +281,9 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             const base = self.jails.len;
             var created: usize = 0;
-            errdefer for (self.jail_storage[base..][0..created]) |*jail| {
-                if (jail.custom_plan != null) self.custom_jails -= 1;
-                self.releaseJail(jail);
-            };
-            for (classification.jails.addedSlice()) |name| {
-                const jail_cfg = findConfigJail(proposed, name) orelse return error.UnknownJail;
-                if (!jail_cfg.enabled) continue;
-                if (base + created == max_jails) return error.NativeJailLimit;
-                self.jail_storage[base + created] = try self.createJail(proposed, jail_cfg, resolvedSource(proposed, jail_cfg));
-                self.jail_storage[base + created].reservation = reservations[created];
-                reservations[created] = null;
+            errdefer for (self.jail_storage[base..][0..created]) |*jail| self.releaseJail(jail);
+            for (additions[0..added]) |*entry| {
+                self.jail_storage[base + created] = try self.createJail(proposed, entry);
                 created += 1;
                 const jail = &self.jail_storage[base + created - 1];
                 next_deadlines[base + created - 1] = try self.previewIgnoreDeadlines(proposed, jail.name, now);
@@ -362,12 +359,11 @@ pub fn Methods(comptime Coordinator: type) type {
                 jail.rekeyed = !std.mem.eql(u8, &change.generation, &change.next_generation);
             };
             if (classification.log_level) |level| log_level.set(std.meta.stringToEnum(std.log.Level, @tagName(level)) orelse .info);
-            const old_arena = self.replaceLiveConfigLocked(request.arena, proposed);
-            // Why: The classification borrows names from the old configuration, so its arena is freed only when this function returns.
-            defer if (old_arena) |arena| {
-                arena.deinit();
-                self.allocator.destroy(arena);
-            };
+            const old_arena = self.live_arena;
+            // Why: The classification borrows names from the old configuration through the last use of this proposal.
+            defer if (old_arena) |arena| arena.release(self);
+            self.live_arena = request.arena;
+            self.live_cfg = proposed;
             request.arena = null;
             self.jails = self.jail_storage[0 .. base + created];
             // Why: A newly configured name can already hold a carried ban in the published owner rows.
@@ -482,12 +478,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 .generation = self.published_generation,
                 .classification = reload_mod.classifyWithRuntime(self.live_cfg, input.proposed, retry.max_pool_subjects, counts[0..self.jails.len]),
             };
-        }
-        pub fn replaceLiveConfigLocked(self: *Coordinator, arena: ?*std.heap.ArenaAllocator, proposed: *const config.Config) ?*std.heap.ArenaAllocator {
-            const old = self.live_arena;
-            self.live_arena = arena;
-            self.live_cfg = proposed;
-            return old;
         }
         pub fn ignoreFilePath(self: *Coordinator, name: []const u8) ?[]const u8 {
             for (self.live_cfg.jails) |*jail| if (std.mem.eql(u8, jail.name, name)) return jail.ignore_file;

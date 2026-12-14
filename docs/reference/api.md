@@ -217,8 +217,9 @@ to 64. A response with more rows carries `next_cursor`; pass it back with
 - A void cursor returns code 409, `cursor expired or observation changed; restart
   pagination without a cursor`. Start again without `--cursor`.
 
-A response is at most 1 MiB. A page that would exceed it returns code 413,
-`response exceeds 1 MiB`; lower `--limit`.
+The 1 MiB socket response body includes a one-byte success tag and a four-byte
+length. That leaves 1,048,571 bytes for the JSON page. If the page is larger,
+the daemon returns code 413, `response exceeds 1 MiB`. Lower `--limit`.
 
 ### Protection status
 
@@ -271,6 +272,10 @@ microseconds since the Unix epoch.
 
 `export` writes a `type: "header"` object with `schema_version`, `product`,
 `version`, `since_us`, `until_us`, `exported_us` and `records_since_us`.
+The header gives the bounds sent to the daemon. Without `--since`, `since_us`
+is zero, even for an empty export. The separate `records_since_us` is the
+end time of the first closed record still held in journal order, or null
+when none remain. A later entry can have an earlier end time.
 Each placement has `type: "record"`. An export closes with
 `{"type":"end","records":1904}`, where `records` counts the record lines.
 The closed scan includes bans ended in `[since, until)`. The open scan includes

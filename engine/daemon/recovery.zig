@@ -31,7 +31,6 @@ pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const monotonic = Coordinator.monotonic;
         const setJailPaused = Coordinator.setJailPaused;
-        const wallClock = Coordinator.wallClock;
         const journalFailureDetail = Coordinator.journalFailureDetail;
         const logJournalFailure = Coordinator.logJournalFailure;
         const verify_interval_ns = Coordinator.verify_interval_ns;
@@ -342,22 +341,17 @@ pub fn Methods(comptime Coordinator: type) type {
                     } else {
                         if (self.dns) |value| value.destroy();
                         self.dns = null;
+                        // Why: Only now have all borrowers and the former shared resolver released the retired jail's capacity.
+                        _ = try self.resources.setRuntime(try self.budget.cost(self.jails, &.{}));
                         self.restore_jail = 0;
                         self.rebuild_phase = .resolver;
                     }
                 },
                 .resolver => {
-                    if (self.custom_jails != 0) {
-                        if (self.dns == null) self.dns = try consumer_runtime.DnsRuntime.create(self.allocator, &self.store, .{
-                            .generation = self.dns_generation,
-                            .server = self.dns_server,
-                            .capacity = 1024,
-                            .max_sources = self.custom_jails * max_sources_per_jail,
-                            .max_owned_bytes = @as(usize, self.cfg.global.native_memory_ceiling_mb) * 1024 * 1024,
-                            .clock = .{ .context = self, .read_us = wallClock, .read_ms = monotonic },
-                        });
-                        if (!try self.dns.?.restoreTurn()) return;
-                    }
+                    if (self.dns == null) if (self.budget.dnsOptions(Coordinator.customJailCount(self.jails), self)) |options| {
+                        self.dns = try consumer_runtime.DnsRuntime.create(self.allocator, &self.store, options);
+                    };
+                    if (self.dns) |resolver| if (!try resolver.restoreTurn()) return;
                     self.rebuild_phase = .owners;
                 },
                 .owners => {

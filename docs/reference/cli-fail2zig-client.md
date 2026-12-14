@@ -66,6 +66,11 @@ write an `audit` line to the daemon log with the command, target, caller UID,
 outcome and `request=<id>`. A request answered `pending` writes a second line with
 the same id and its final outcome when the daemon finishes it.
 
+If the client reports `Outcome unknown` after sending a change, use the
+printed `request=<id>` to find the audit entry. Check the current state before
+repeating the command. A missing final entry leaves the outcome unknown.
+Running the command again sends a new request with a new ID.
+
 Every command has a help page: `fail2zig help <command>` or `<command> --help`,
 the offline tools included. `fail2zig <typo>` exits 2 and suggests the nearest
 command when one is close; `help <typo>` exits 2 and points to `fail2zig help`. The daemon's `--help` and the client's `help` list the same commands.
@@ -731,8 +736,9 @@ strike three or held at strike four as a 7-day active ban.
 
 `export` writes JSON Lines to a new mode-0600 file, or to stdout with
 `--out -`. Supply UTC dates (`YYYY-MM-DD`) or UTC timestamps
-(`YYYY-MM-DDTHH:MM:SSZ`). The defaults are the oldest available record and
-the time the command starts. See the [export format](api.md#ban-records)
+(`YYYY-MM-DDTHH:MM:SSZ`). By default the export includes all available history
+up to the time the command starts. The header uses `since_us = 0` when you omit
+`--since`. See the [export format](api.md#ban-records)
 for the meaning of the range, the closing line and duplicate IDs. A file
 with no closing line is incomplete. Exit 1 covers refusal or records shed
 during the export, exit 2 covers usage errors, and exit 3 covers losing the
@@ -785,7 +791,10 @@ with a default of 64.
 Closed records preserve the original reason and the recorded times for placement,
 kernel confirmation and removal. The retention target is **90 days after a ban
 ends** by default. Set `history_retention` to a value between 30 and 365 days,
-expressed in seconds. State-file pressure can remove older closed records sooner.
+expressed in seconds. Cleanup works from the front of the journal. A ban that
+ended earlier but closed later can stay past the target while a record ahead
+of it is still within the window. State-file pressure can remove older closed
+records sooner.
 Use `status` to see the retained coverage and `export` to save a copy of the
 records that are still available. For current protection, use `lookup` for the
 address or `firewall show` for the latest inspection of the owned rules.
