@@ -1045,6 +1045,13 @@ pub const Coordinator = struct {
         self.resource_reservation = null;
     }
 
+    fn freeOwnerBuffers(self: *Coordinator) void {
+        self.allocator.free(self.owner_scratch);
+        self.allocator.free(self.owner_active);
+        self.allocator.free(self.owner_scratch_confirmed);
+        self.allocator.free(self.owner_confirmed);
+    }
+
     // Holds: Locks and the read-only backend probe precede the store open; startup admission commits only once recovery reaches ownership.
     pub fn create(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const u8, progress: ?*sd_notify.Progress) !*Coordinator {
         try config.validate(cfg);
@@ -1189,35 +1196,27 @@ pub const Coordinator = struct {
         errdefer self.releaseResources();
         if (runtime_enforcing) self.initializeObservationCache(observation_admission.admitted, self.startup_installation.?);
         errdefer if (self.firewall_observation_cache) |cache| a.destroy(cache);
+        errdefer self.freeOwnerBuffers();
         if (runtime_enforcing) {
             self.owner_scratch = try a.alloc(OperatorOwner, ban_limits.active_cap);
-            errdefer a.free(self.owner_scratch);
             self.owner_active = try a.alloc(OperatorOwner, ban_limits.active_cap);
-            errdefer a.free(self.owner_active);
             self.owner_scratch_confirmed = try a.alloc(bool, ban_limits.active_cap);
-            errdefer a.free(self.owner_scratch_confirmed);
             self.owner_confirmed = try a.alloc(bool, ban_limits.active_cap);
-            errdefer a.free(self.owner_confirmed);
         }
         self.jail_storage = try a.alloc(Jail, max_jails);
         errdefer a.free(self.jail_storage);
-        self.jails = self.jail_storage[0..count];
         if (cfg.global.dns_server) |server| {
             self.dns_server = shared.IpAddress.parseSocketAddress(server, cfg.global.dns_port) orelse return error.InvalidIPAddressFormat;
             self.dns_generation = try resolverGeneration(self.dns_server);
         }
         self.gate = health.Gate.init(.{ .context = self, .read = monotonic });
         self.published_health = self.gate.snapshot();
-        var prepared: usize = 0;
-        errdefer for (self.jails[0..prepared]) |*jail| {
-            jail.plan.deinit(a);
-            if (jail.custom_plan) |value| value.destroy();
-            destroyZone(a, jail.zone);
-        };
+        errdefer for (self.jails) |*jail| self.releaseJail(jail);
         for (cfg.jails) |*jail_cfg| {
             if (!jail_cfg.enabled) continue;
-            self.jails[prepared] = try self.createJail(cfg, jail_cfg, selected_sources[prepared]);
-            prepared += 1;
+            const i = self.jails.len;
+            self.jail_storage[i] = try self.createJail(cfg, jail_cfg, selected_sources[i]);
+            self.jails = self.jail_storage[0 .. i + 1];
         }
         if (self.authority_lock == null) self.authority_lock = path_guard.lockAbsentState(cfg.global.state_file) catch |err| {
             std.log.err(
@@ -1535,10 +1534,7 @@ pub const Coordinator = struct {
             self.allocator.destroy(arena);
         }
         if (self.self_addresses) |*list| list.deinit(self.allocator);
-        if (self.owner_scratch.len != 0) self.allocator.free(self.owner_scratch);
-        if (self.owner_active.len != 0) self.allocator.free(self.owner_active);
-        if (self.owner_scratch_confirmed.len != 0) self.allocator.free(self.owner_scratch_confirmed);
-        if (self.owner_confirmed.len != 0) self.allocator.free(self.owner_confirmed);
+        self.freeOwnerBuffers();
         if (self.store_open) self.store.close();
         if (self.authority_lock) |file| file.close(shared.runtime.io());
         if (self.namespace_lock) |file| file.close(shared.runtime.io());
