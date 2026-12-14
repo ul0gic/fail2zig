@@ -113,6 +113,7 @@ pub const Error = retry.Error || consumers.Error || effects.Error || error{
     RetryGenerationMismatch,
     RetryMigrationRequired,
     RetryCapacity,
+    RetryTimeOverflow,
     ReceiptClockReversed,
     HistoryResetStorageRequired,
     InvalidHistoryReset,

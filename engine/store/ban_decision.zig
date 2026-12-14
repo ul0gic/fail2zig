@@ -40,17 +40,18 @@ pub fn Methods(comptime Store: type) type {
             const key = occurrence.* orelse retry.occurrenceKey(record.source, record.occurrence);
             occurrence.* = key;
             const attempt = retry.Attempt{ .at_us = outcome.eligible.timestamp.us, .occurrence = key };
-            const next = try retry.advanceWithEvidence(admission.policy, previous, subject, attempt, now, record.retry_evidence);
-            if (next.disposition == .duplicate) return;
-            if (next.decision == null) {
-                if (previous == null and try admitEvidence(self)) {
-                    self.ban_delta.intake.evictions += 1;
-                    self.ban_delta.intake.last_eviction_us = now;
-                }
-                try writeEvidence(self, record.jail, subject, next.state);
-                return self.fault(.after_retry_state);
+            switch (try retry.advance(admission.policy, previous, subject, attempt, now, record.retry_evidence)) {
+                .duplicate => return,
+                .tracked => |state| {
+                    if (previous == null and try admitEvidence(self)) {
+                        self.ban_delta.intake.evictions += 1;
+                        self.ban_delta.intake.last_eviction_us = now;
+                    }
+                    try writeEvidence(self, record.jail, subject, state);
+                    return self.fault(.after_retry_state);
+                },
+                .threshold => if (previous != null) try deleteEvidence(self, record.jail, subject),
             }
-            if (previous != null) try deleteEvidence(self, record.jail, subject);
             const host = hostScope(subject);
             if (try self.covered(host, now)) return;
             const placer = try self.placerId(.jail, record.jail);
