@@ -45,12 +45,15 @@ Proof.run "CTL-006" do
             "iptables" => firewall_kernel(fixture, "iptables-save").lines.reject { |line| line.start_with?("#") }.map(&:strip) }
         end
       end
-      # Why: Startup places the standing marker and the host's own addresses in the kernel after launch, so the baseline waits for the sets.
-      wait_until(15, "the six standing sets to confirm before taking the kernel baseline") do
+      # Why: A range's final old-slot flush can advance the marker after every family reports confirmed.
+      baseline = nil
+      wait_until(15, "the six standing sets confirmed and the kernel baseline stable across polls") do
         sets = firewall_status(fixture).fetch("standing").fetch("sets")
-        sets.size == 6 && sets.all? { |set| set.fetch("confirmed") }
+        confirmed = sets.size == 6 && sets.all? { |set| set.fetch("confirmed") }
+        previous = baseline
+        baseline = confirmed ? snapshot.call : nil
+        baseline && baseline == previous
       end
-      baseline = snapshot.call
       scope = "198.51.100.0/24"
       peer = "198.51.100.17"
       duration = fixture.fetch(:short_seconds)
