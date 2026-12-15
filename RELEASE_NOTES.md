@@ -16,6 +16,8 @@ and a firewall entry could outlive the last enforcing jail that owned it.
   `StorageCapacity` or `StorageFull`, follow the
   [space recovery steps](docs/guides/upgrading.md#starting-from-050-or-051).
 - From v0.4.14, first start converts schema 29 and writes a verified backup.
+  Existing bans from the retired internal jail follow the same
+  [deadline rules](docs/guides/upgrading.md) as other carried bans.
   For older state, upgrade to v0.4.14 first.
 - Check that 1 to 64 jails are enabled. Disable any jail using the retired
   `recidive` filter and review which services the remaining jails cover.
@@ -49,9 +51,15 @@ exports and client replies.
 
 ## Verification scope
 
-The [release procedure](docs/operations/releases.md) describes the build
-and contract checks. The [control register](docs/security/control-register.md)
-dates each installed proof and identifies the version it exercised.
+Before merge, the x86_64 candidate passed all 37 contract cases and all
+831 cases in the [installed proof suite](docs/security/control-register.md).
+The same executable passed upgrades from v0.4.14 with default and custom
+paths, and from v0.5.0 and v0.5.1. Rerunning the installer recovered a
+[partial installation](docs/operations/installation.md) from v0.5.1.
+
+The AArch64 build passed static checks. We did not run it on an AArch64
+host. The [release workflow](docs/operations/releases.md) builds both
+downloads and runs the contract suite on its x86_64 executable.
 
 # fail2zig v0.5.1
 
