@@ -13,6 +13,51 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.5.2 — 2026-12-15
+
+**Keep reading at tracking capacity and finish removing a jail's firewall entries**
+
+A full tracking pool could stop log processing when a new address appeared.
+The daemon now replaces the oldest partial count without scanning the pool.
+Removing the last enforcing jail also leaves a record of any firewall work
+that still needs to finish. Read the [upgrade guide](docs/guides/upgrading.md)
+before restarting. The first start can need extra database space.
+
+### Fixed {fix}
+
+- `tracking` A new partial count can displace the oldest of 16,384 entries
+  without interrupting a batch. A ban clears partial counts for the addresses
+  it covers across all jails. After expiry, a full threshold applies again.
+- `logs` A record held for an active ban slot keeps its first receipt time
+  across restarts. Restarting cannot give it a fresh detection window.
+  A full correlation rule holds the affected record and lets earlier
+  completed records commit.
+- `reload` The daemon verifies outstanding firewall changes even after the
+  last enforcing jail leaves the configuration. Other jails' claims on a
+  shared address survive. Memory stays charged until retirement finishes.
+- `client` A lost reply after sending a change can leave the outcome unknown.
+  The client prints the request ID so you can check the audit before retrying.
+  Oversized JSON pages return 413. Reduce `--limit` and try again.
+- `export` Without `--since`, the JSON header reports the actual lower bound
+  of zero, including for empty exports. `records_since_us` still describes
+  the retained history.
+- `rule-test` A line that needs a correlation partner reports a miss with
+  reason `correlation_required`. Only the running daemon pairs records.
+- `upgrade` A partial count exactly at the end of its detection window
+  remains eligible during the upgrade check and conversion, as it does
+  during normal operation.
+
+### Changed {feat}
+
+- `configuration` Validation and the upgrade check require 1 to 64 enabled
+  jails. An enabled file or journal jail using the retired `recidive` filter
+  fails validation. Migration reports it as unsupported and configuration
+  import leaves it disabled.
+- `iptables` The backend requires both `iptables-restore` and
+  `ip6tables-restore` under `/usr/sbin` to accept new bans.
+- `storage` The first start can build two indexes over the partial counts.
+  The schema stays at 30. Keep an offline backup and check free space.
+
 ## 0.5.1 — 2026-12-12
 
 **A source check before a migration is staged, and stricter reads of stored ban records**
