@@ -37,6 +37,13 @@ block the install; when the installer cannot read a matching process's mount
 namespace, it refuses. It names the unit or PID; stop that service or process and run
 it again.
 
+The installer writes files in sequence. If a later write fails, the new
+executable may already be in place. Keep the service stopped, correct the
+reported problem and rerun the installer with the same version and paths.
+Check the installed version and configuration before starting the service.
+To return to the earlier release, follow the
+[rollback procedure](../guides/upgrading.md#roll-back).
+
 To use a locally built binary, run this from the checkout:
 
 ```bash
