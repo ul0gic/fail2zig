@@ -1,28 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Provides the POSIX calls the daemon uses that the standard library no longer wraps, over the platform's system layer.
+// Does:  Wraps Linux system calls for file, process, socket and event handling.
 // Holds: Wrappers carried over from Zig 0.14.1 std.posix keep its errno mappings and EINTR handling.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const mem = std.mem;
-const fs = std.fs;
-const maxInt = std.math.maxInt;
 const assert = std.debug.assert;
-const native_os = builtin.os.tag;
 const linux = std.os.linux;
-// Why: The bodies keep std's branches for other systems; those are never analyzed on Linux and only need these names to resolve.
-const windows = std.os.windows;
-const wasi = std.os.wasi;
 const system = posix.system;
 const errno = posix.errno;
 const unexpectedErrno = posix.unexpectedErrno;
 const UnexpectedError = posix.UnexpectedError;
 const toPosixPath = posix.toPosixPath;
-const lfs64_abi = native_os == .linux and builtin.link_libc and (builtin.abi.isGnu() or builtin.abi.isAndroid());
+const lfs64_abi = builtin.link_libc and (builtin.abi.isGnu() or builtin.abi.isAndroid());
 const E = posix.E;
-const F = posix.F;
 const O = posix.O;
 const AT = posix.AT;
 const SOL = posix.SOL;
@@ -38,29 +31,11 @@ const clockid_t = posix.clockid_t;
 const winsize = posix.winsize;
 const S = posix.S;
 const SO = posix.SO;
-const F_OK = posix.F_OK;
-const R_OK = posix.R_OK;
-const W_OK = posix.W_OK;
-const openat = posix.openat;
-const FD_CLOEXEC = posix.FD_CLOEXEC;
-const iovec_const = posix.iovec_const;
-const timestamp_t = posix.timestamp_t;
 const OpenError = posix.OpenError;
 const SyncError = posix.SyncError;
 const GetSockNameError = posix.GetSockNameError;
 
-const max_path_bytes = fs.max_path_bytes;
-
-const cast = std.math.cast;
-
 pub fn close(fd: fd_t) void {
-    if (native_os == .windows) {
-        return windows.CloseHandle(fd);
-    }
-    if (native_os == .wasi and !builtin.link_libc) {
-        _ = std.os.wasi.fd_close(fd);
-        return;
-    }
     switch (errno(system.close(fd))) {
         .BADF => unreachable,
         .INTR => return,
@@ -107,9 +82,7 @@ pub const FChmodAtError = FChmodError || error{
 };
 
 pub inline fn fchmodat(dirfd: fd_t, path: []const u8, mode: mode_t, flags: u32) FChmodAtError!void {
-    const skip_fchmodat_fallback = native_os != .linux or
-        std.c.versionCheck(.{ .major = 2, .minor = 32, .patch = 0 }) or
-        flags == 0;
+    const skip_fchmodat_fallback = std.c.versionCheck(.{ .major = 2, .minor = 32, .patch = 0 }) or flags == 0;
 
     if (skip_fchmodat_fallback)
         return fchmodat1(dirfd, path, mode, flags);
@@ -260,40 +233,8 @@ pub const WriteError = error{
 
 pub fn write(fd: fd_t, bytes: []const u8) WriteError!usize {
     if (bytes.len == 0) return 0;
-    if (native_os == .windows) {
-        return windows.WriteFile(fd, bytes, null);
-    }
 
-    if (native_os == .wasi and !builtin.link_libc) {
-        const ciovs = [_]iovec_const{iovec_const{
-            .base = bytes.ptr,
-            .len = bytes.len,
-        }};
-        var nwritten: usize = undefined;
-        switch (wasi.fd_write(fd, &ciovs, ciovs.len, &nwritten)) {
-            .SUCCESS => return nwritten,
-            .INTR => unreachable,
-            .INVAL => unreachable,
-            .FAULT => unreachable,
-            .AGAIN => unreachable,
-            .BADF => return error.NotOpenForWriting,
-            .DESTADDRREQ => unreachable,
-            .DQUOT => return error.DiskQuota,
-            .FBIG => return error.FileTooBig,
-            .IO => return error.InputOutput,
-            .NOSPC => return error.NoSpaceLeft,
-            .PERM => return error.AccessDenied,
-            .PIPE => return error.BrokenPipe,
-            .NOTCAPABLE => return error.AccessDenied,
-            else => |err| return unexpectedErrno(err),
-        }
-    }
-
-    const max_count = switch (native_os) {
-        .linux => 0x7ffff000,
-        .macos, .ios, .watchos, .tvos, .visionos => maxInt(i32),
-        else => maxInt(isize),
-    };
+    const max_count = 0x7ffff000;
     while (true) {
         const rc = system.write(fd, bytes.ptr, @min(bytes.len, max_count));
         switch (errno(rc)) {
@@ -321,22 +262,11 @@ pub fn write(fd: fd_t, bytes: []const u8) WriteError!usize {
 }
 
 pub fn open(file_path: []const u8, flags: O, perm: mode_t) OpenError!fd_t {
-    if (native_os == .windows) {
-        @compileError("Windows does not support POSIX; use Windows-specific API or cross-platform std.fs API");
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return openat(AT.FDCWD, file_path, flags, perm);
-    }
     const file_path_c = try toPosixPath(file_path);
     return openZ(&file_path_c, flags, perm);
 }
 
 pub fn openZ(file_path: [*:0]const u8, flags: O, perm: mode_t) OpenError!fd_t {
-    if (native_os == .windows) {
-        @compileError("Windows does not support POSIX; use Windows-specific API or cross-platform std.fs API");
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return open(mem.sliceTo(file_path, 0), flags, perm);
-    }
-
     const open_sym = if (lfs64_abi) system.open64 else system.open;
     while (true) {
         const rc = open_sym(file_path, flags, perm);
@@ -362,19 +292,12 @@ pub fn openZ(file_path: [*:0]const u8, flags: O, perm: mode_t) OpenError!fd_t {
             .PERM => return error.AccessDenied,
             .EXIST => return error.PathAlreadyExists,
             .BUSY => return error.DeviceBusy,
-            .ILSEQ => |err| if (native_os == .wasi)
-                return error.InvalidUtf8
-            else
-                return unexpectedErrno(err),
             else => |err| return unexpectedErrno(err),
         }
     }
 }
 
 pub fn getenv(key: []const u8) ?[:0]const u8 {
-    if (native_os == .windows) {
-        @compileError("std.posix.getenv is unavailable for Windows because environment strings are in WTF-16 format. See std.process.getEnvVarOwned for a cross-platform API or std.process.getenvW for a Windows-specific API.");
-    }
     if (builtin.link_libc) {
         var ptr = std.c.environ;
         while (ptr[0]) |line| : (ptr += 1) {
@@ -387,9 +310,6 @@ pub fn getenv(key: []const u8) ?[:0]const u8 {
             return mem.sliceTo(line + line_i + 1, 0);
         }
         return null;
-    }
-    if (native_os == .wasi) {
-        @compileError("std.posix.getenv is unavailable for WASI. See std.process.getEnvMap or std.process.getEnvVarOwned for a cross-platform API.");
     }
     if (std.start.simplified_logic) return null;
     for (std.os.environ) |ptr| {
@@ -429,27 +349,12 @@ pub const RenameError = error{
 } || UnexpectedError;
 
 pub fn rename(old_path: []const u8, new_path: []const u8) RenameError!void {
-    if (native_os == .wasi and !builtin.link_libc) {
-        return renameat(AT.FDCWD, old_path, AT.FDCWD, new_path);
-    } else if (native_os == .windows) {
-        const old_path_w = try windows.sliceToPrefixedFileW(null, old_path);
-        const new_path_w = try windows.sliceToPrefixedFileW(null, new_path);
-        return renameW(old_path_w.span().ptr, new_path_w.span().ptr);
-    } else {
-        const old_path_c = try toPosixPath(old_path);
-        const new_path_c = try toPosixPath(new_path);
-        return renameZ(&old_path_c, &new_path_c);
-    }
+    const old_path_c = try toPosixPath(old_path);
+    const new_path_c = try toPosixPath(new_path);
+    return renameZ(&old_path_c, &new_path_c);
 }
 
 pub fn renameZ(old_path: [*:0]const u8, new_path: [*:0]const u8) RenameError!void {
-    if (native_os == .windows) {
-        const old_path_w = try windows.cStrToPrefixedFileW(null, old_path);
-        const new_path_w = try windows.cStrToPrefixedFileW(null, new_path);
-        return renameW(old_path_w.span().ptr, new_path_w.span().ptr);
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return rename(mem.sliceTo(old_path, 0), mem.sliceTo(new_path, 0));
-    }
     switch (errno(system.rename(old_path, new_path))) {
         .SUCCESS => return,
         .ACCES => return error.AccessDenied,
@@ -470,17 +375,8 @@ pub fn renameZ(old_path: [*:0]const u8, new_path: [*:0]const u8) RenameError!voi
         .NOTEMPTY => return error.PathAlreadyExists,
         .ROFS => return error.ReadOnlyFileSystem,
         .XDEV => return error.RenameAcrossMountPoints,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
         else => |err| return unexpectedErrno(err),
     }
-}
-
-pub fn renameW(old_path: [*:0]const u16, new_path: [*:0]const u16) RenameError!void {
-    const flags = windows.MOVEFILE_REPLACE_EXISTING | windows.MOVEFILE_WRITE_THROUGH;
-    return windows.MoveFileExW(old_path, new_path, flags);
 }
 
 pub fn renameat(
@@ -489,52 +385,10 @@ pub fn renameat(
     new_dir_fd: fd_t,
     new_path: []const u8,
 ) RenameError!void {
-    if (native_os == .windows) {
-        const old_path_w = try windows.sliceToPrefixedFileW(old_dir_fd, old_path);
-        const new_path_w = try windows.sliceToPrefixedFileW(new_dir_fd, new_path);
-        return renameatW(old_dir_fd, old_path_w.span(), new_dir_fd, new_path_w.span(), windows.TRUE);
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        const old: RelativePathWasi = .{ .dir_fd = old_dir_fd, .relative_path = old_path };
-        const new: RelativePathWasi = .{ .dir_fd = new_dir_fd, .relative_path = new_path };
-        return renameatWasi(old, new);
-    } else {
-        const old_path_c = try toPosixPath(old_path);
-        const new_path_c = try toPosixPath(new_path);
-        return renameatZ(old_dir_fd, &old_path_c, new_dir_fd, &new_path_c);
-    }
+    const old_path_c = try toPosixPath(old_path);
+    const new_path_c = try toPosixPath(new_path);
+    return renameatZ(old_dir_fd, &old_path_c, new_dir_fd, &new_path_c);
 }
-
-fn renameatWasi(old: RelativePathWasi, new: RelativePathWasi) RenameError!void {
-    switch (wasi.path_rename(old.dir_fd, old.relative_path.ptr, old.relative_path.len, new.dir_fd, new.relative_path.ptr, new.relative_path.len)) {
-        .SUCCESS => return,
-        .ACCES => return error.AccessDenied,
-        .PERM => return error.AccessDenied,
-        .BUSY => return error.FileBusy,
-        .DQUOT => return error.DiskQuota,
-        .FAULT => unreachable,
-        .INVAL => unreachable,
-        .ISDIR => return error.IsDir,
-        .LOOP => return error.SymLinkLoop,
-        .MLINK => return error.LinkQuotaExceeded,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOTDIR => return error.NotDir,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .EXIST => return error.PathAlreadyExists,
-        .NOTEMPTY => return error.PathAlreadyExists,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .XDEV => return error.RenameAcrossMountPoints,
-        .NOTCAPABLE => return error.AccessDenied,
-        .ILSEQ => return error.InvalidUtf8,
-        else => |err| return unexpectedErrno(err),
-    }
-}
-
-const RelativePathWasi = struct {
-    dir_fd: fd_t,
-    relative_path: []const u8,
-};
 
 pub fn renameatZ(
     old_dir_fd: fd_t,
@@ -542,14 +396,6 @@ pub fn renameatZ(
     new_dir_fd: fd_t,
     new_path: [*:0]const u8,
 ) RenameError!void {
-    if (native_os == .windows) {
-        const old_path_w = try windows.cStrToPrefixedFileW(old_dir_fd, old_path);
-        const new_path_w = try windows.cStrToPrefixedFileW(new_dir_fd, new_path);
-        return renameatW(old_dir_fd, old_path_w.span(), new_dir_fd, new_path_w.span(), windows.TRUE);
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return renameat(old_dir_fd, mem.sliceTo(old_path, 0), new_dir_fd, mem.sliceTo(new_path, 0));
-    }
-
     switch (errno(system.renameat(old_dir_fd, old_path, new_dir_fd, new_path))) {
         .SUCCESS => return,
         .ACCES => return error.AccessDenied,
@@ -570,108 +416,7 @@ pub fn renameatZ(
         .NOTEMPTY => return error.PathAlreadyExists,
         .ROFS => return error.ReadOnlyFileSystem,
         .XDEV => return error.RenameAcrossMountPoints,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
         else => |err| return unexpectedErrno(err),
-    }
-}
-
-pub fn renameatW(
-    old_dir_fd: fd_t,
-    old_path_w: []const u16,
-    new_dir_fd: fd_t,
-    new_path_w: []const u16,
-    ReplaceIfExists: windows.BOOLEAN,
-) RenameError!void {
-    const src_fd = windows.OpenFile(old_path_w, .{
-        .dir = old_dir_fd,
-        .access_mask = windows.SYNCHRONIZE | windows.GENERIC_WRITE | windows.DELETE,
-        .creation = windows.FILE_OPEN,
-        .filter = .any,
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
-        error.WouldBlock => unreachable,
-        else => |e| return e,
-    };
-    defer windows.CloseHandle(src_fd);
-
-    var need_fallback = true;
-    var rc: windows.NTSTATUS = undefined;
-    if (builtin.target.os.isAtLeast(.windows, .win10_rs5) orelse false) {
-        const struct_buf_len = @sizeOf(windows.FILE_RENAME_INFORMATION_EX) + (max_path_bytes - 1);
-        var rename_info_buf: [struct_buf_len]u8 align(@alignOf(windows.FILE_RENAME_INFORMATION_EX)) = undefined;
-        const struct_len = @sizeOf(windows.FILE_RENAME_INFORMATION_EX) - 1 + new_path_w.len * 2;
-        if (struct_len > struct_buf_len) return error.NameTooLong;
-
-        const rename_info: *windows.FILE_RENAME_INFORMATION_EX = @ptrCast(&rename_info_buf);
-        var io_status_block: windows.IO_STATUS_BLOCK = undefined;
-
-        var flags: windows.ULONG = windows.FILE_RENAME_POSIX_SEMANTICS | windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
-        if (ReplaceIfExists == windows.TRUE) flags |= windows.FILE_RENAME_REPLACE_IF_EXISTS;
-        rename_info.* = .{
-            .Flags = flags,
-            .RootDirectory = if (fs.path.isAbsoluteWindowsWTF16(new_path_w)) null else new_dir_fd,
-            .FileNameLength = @intCast(new_path_w.len * 2),
-            .FileName = undefined,
-        };
-        @memcpy((&rename_info.FileName).ptr, new_path_w);
-        rc = windows.ntdll.NtSetInformationFile(
-            src_fd,
-            &io_status_block,
-            rename_info,
-            @intCast(struct_len),
-            .FileRenameInformationEx,
-        );
-        switch (rc) {
-            .SUCCESS => return,
-            .INVALID_PARAMETER => {},
-            else => need_fallback = false,
-        }
-    }
-
-    if (need_fallback) {
-        const struct_buf_len = @sizeOf(windows.FILE_RENAME_INFORMATION) + (max_path_bytes - 1);
-        var rename_info_buf: [struct_buf_len]u8 align(@alignOf(windows.FILE_RENAME_INFORMATION)) = undefined;
-        const struct_len = @sizeOf(windows.FILE_RENAME_INFORMATION) - 1 + new_path_w.len * 2;
-        if (struct_len > struct_buf_len) return error.NameTooLong;
-
-        const rename_info: *windows.FILE_RENAME_INFORMATION = @ptrCast(&rename_info_buf);
-        var io_status_block: windows.IO_STATUS_BLOCK = undefined;
-
-        rename_info.* = .{
-            .Flags = ReplaceIfExists,
-            .RootDirectory = if (fs.path.isAbsoluteWindowsWTF16(new_path_w)) null else new_dir_fd,
-            .FileNameLength = @intCast(new_path_w.len * 2),
-            .FileName = undefined,
-        };
-        @memcpy((&rename_info.FileName).ptr, new_path_w);
-
-        rc =
-            windows.ntdll.NtSetInformationFile(
-                src_fd,
-                &io_status_block,
-                rename_info,
-                @intCast(struct_len),
-                .FileRenameInformation,
-            );
-    }
-
-    switch (rc) {
-        .SUCCESS => {},
-        .INVALID_HANDLE => unreachable,
-        .INVALID_PARAMETER => unreachable,
-        .OBJECT_PATH_SYNTAX_BAD => unreachable,
-        .ACCESS_DENIED => return error.AccessDenied,
-        .OBJECT_NAME_NOT_FOUND => return error.FileNotFound,
-        .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
-        .NOT_SAME_DEVICE => return error.RenameAcrossMountPoints,
-        .OBJECT_NAME_COLLISION => return error.PathAlreadyExists,
-        .DIRECTORY_NOT_EMPTY => return error.PathAlreadyExists,
-        .FILE_IS_A_DIRECTORY => return error.IsDir,
-        .NOT_A_DIRECTORY => return error.NotDir,
-        else => return windows.unexpectedStatus(rc),
     }
 }
 
@@ -692,47 +437,11 @@ pub const ReadLinkError = error{
 } || UnexpectedError;
 
 pub fn readlinkat(dirfd: fd_t, file_path: []const u8, out_buffer: []u8) ReadLinkError![]u8 {
-    if (native_os == .wasi and !builtin.link_libc) {
-        return readlinkatWasi(dirfd, file_path, out_buffer);
-    }
-    if (native_os == .windows) {
-        const file_path_w = try windows.sliceToPrefixedFileW(dirfd, file_path);
-        return readlinkatW(dirfd, file_path_w.span(), out_buffer);
-    }
     const file_path_c = try toPosixPath(file_path);
     return readlinkatZ(dirfd, &file_path_c, out_buffer);
 }
 
-pub fn readlinkatWasi(dirfd: fd_t, file_path: []const u8, out_buffer: []u8) ReadLinkError![]u8 {
-    var bufused: usize = undefined;
-    switch (wasi.path_readlink(dirfd, file_path.ptr, file_path.len, out_buffer.ptr, out_buffer.len, &bufused)) {
-        .SUCCESS => return out_buffer[0..bufused],
-        .ACCES => return error.AccessDenied,
-        .FAULT => unreachable,
-        .INVAL => return error.NotLink,
-        .IO => return error.FileSystem,
-        .LOOP => return error.SymLinkLoop,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOMEM => return error.SystemResources,
-        .NOTDIR => return error.NotDir,
-        .NOTCAPABLE => return error.AccessDenied,
-        .ILSEQ => return error.InvalidUtf8,
-        else => |err| return unexpectedErrno(err),
-    }
-}
-
-pub fn readlinkatW(dirfd: fd_t, file_path: []const u16, out_buffer: []u8) ReadLinkError![]u8 {
-    return windows.ReadLink(dirfd, file_path, out_buffer);
-}
-
 pub fn readlinkatZ(dirfd: fd_t, file_path: [*:0]const u8, out_buffer: []u8) ReadLinkError![]u8 {
-    if (native_os == .windows) {
-        const file_path_w = try windows.cStrToPrefixedFileW(dirfd, file_path);
-        return readlinkatW(dirfd, file_path_w.span(), out_buffer);
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return readlinkat(dirfd, mem.sliceTo(file_path, 0), out_buffer);
-    }
     const rc = system.readlinkat(dirfd, file_path, out_buffer.ptr, out_buffer.len);
     switch (errno(rc)) {
         .SUCCESS => return out_buffer[0..@bitCast(rc)],
@@ -745,51 +454,24 @@ pub fn readlinkatZ(dirfd: fd_t, file_path: [*:0]const u8, out_buffer: []u8) Read
         .NOENT => return error.FileNotFound,
         .NOMEM => return error.SystemResources,
         .NOTDIR => return error.NotDir,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
         else => |err| return unexpectedErrno(err),
     }
 }
 
 pub fn isatty(handle: fd_t) bool {
-    if (native_os == .windows) {
-        if (fs.File.isCygwinPty(.{ .handle = handle }))
-            return true;
-
-        var out: windows.DWORD = undefined;
-        return windows.kernel32.GetConsoleMode(handle, &out) != 0;
-    }
     if (builtin.link_libc) {
         return system.isatty(handle) != 0;
     }
-    if (native_os == .wasi) {
-        var statbuf: wasi.fdstat_t = undefined;
-        const err = wasi.fd_fdstat_get(handle, &statbuf);
-        if (err != .SUCCESS)
-            return false;
-
-        if (statbuf.fs_filetype != .CHARACTER_DEVICE)
-            return false;
-        if (statbuf.fs_rights_base.FD_SEEK or statbuf.fs_rights_base.FD_TELL)
-            return false;
-
-        return true;
-    }
-    if (native_os == .linux) {
-        while (true) {
-            var wsz: winsize = undefined;
-            const fd: usize = @bitCast(@as(isize, handle));
-            const rc = linux.syscall3(.ioctl, fd, linux.T.IOCGWINSZ, @intFromPtr(&wsz));
-            switch (linux.E.init(rc)) {
-                .SUCCESS => return true,
-                .INTR => continue,
-                else => return false,
-            }
+    while (true) {
+        var wsz: winsize = undefined;
+        const fd: usize = @bitCast(@as(isize, handle));
+        const rc = linux.syscall3(.ioctl, fd, linux.T.IOCGWINSZ, @intFromPtr(&wsz));
+        switch (linux.E.init(rc)) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            else => return false,
         }
     }
-    return system.isatty(handle) != 0;
 }
 
 pub const SocketError = error{
@@ -811,47 +493,9 @@ pub const SocketError = error{
 } || UnexpectedError;
 
 pub fn socket(domain: u32, socket_type: u32, protocol: u32) SocketError!socket_t {
-    if (native_os == .windows) {
-        const filtered_sock_type = socket_type & ~@as(u32, SOCK.NONBLOCK | SOCK.CLOEXEC);
-        const flags: u32 = if ((socket_type & SOCK.CLOEXEC) != 0)
-            windows.ws2_32.WSA_FLAG_NO_HANDLE_INHERIT
-        else
-            0;
-        const rc = try windows.WSASocketW(
-            @bitCast(domain),
-            @bitCast(filtered_sock_type),
-            @bitCast(protocol),
-            null,
-            0,
-            flags,
-        );
-        errdefer windows.closesocket(rc) catch unreachable;
-        if ((socket_type & SOCK.NONBLOCK) != 0) {
-            var mode: c_ulong = 1;
-            if (windows.ws2_32.SOCKET_ERROR == windows.ws2_32.ioctlsocket(rc, windows.ws2_32.FIONBIO, &mode)) {
-                switch (windows.ws2_32.WSAGetLastError()) {
-                    else => unreachable,
-                }
-            }
-        }
-        return rc;
-    }
-
-    const have_sock_flags = !builtin.target.os.tag.isDarwin() and native_os != .haiku;
-    const filtered_sock_type = if (!have_sock_flags)
-        socket_type & ~@as(u32, SOCK.NONBLOCK | SOCK.CLOEXEC)
-    else
-        socket_type;
-    const rc = system.socket(domain, filtered_sock_type, protocol);
+    const rc = system.socket(domain, socket_type, protocol);
     switch (errno(rc)) {
-        .SUCCESS => {
-            const fd: fd_t = @intCast(rc);
-            errdefer close(fd);
-            if (!have_sock_flags) {
-                try setSockFlags(fd, socket_type);
-            }
-            return fd;
-        },
+        .SUCCESS => return @intCast(rc),
         .ACCES => return error.PermissionDenied,
         .AFNOSUPPORT => return error.AddressFamilyNotSupported,
         .INVAL => return error.ProtocolFamilyNotAvailable,
@@ -894,46 +538,25 @@ pub const BindError = error{
 } || UnexpectedError;
 
 pub fn bind(sock: socket_t, addr: *const sockaddr, len: socklen_t) BindError!void {
-    if (native_os == .windows) {
-        const rc = windows.bind(sock, addr, len);
-        if (rc == windows.ws2_32.SOCKET_ERROR) {
-            switch (windows.ws2_32.WSAGetLastError()) {
-                .WSANOTINITIALISED => unreachable,
-                .WSAEACCES => return error.AccessDenied,
-                .WSAEADDRINUSE => return error.AddressInUse,
-                .WSAEADDRNOTAVAIL => return error.AddressNotAvailable,
-                .WSAENOTSOCK => return error.FileDescriptorNotASocket,
-                .WSAEFAULT => unreachable,
-                .WSAEINVAL => return error.AlreadyBound,
-                .WSAENOBUFS => return error.SystemResources,
-                .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                else => |err| return windows.unexpectedWSAError(err),
-            }
-            unreachable;
-        }
-        return;
-    } else {
-        const rc = system.bind(sock, addr, len);
-        switch (errno(rc)) {
-            .SUCCESS => return,
-            .ACCES, .PERM => return error.AccessDenied,
-            .ADDRINUSE => return error.AddressInUse,
-            .BADF => unreachable,
-            .INVAL => unreachable,
-            .NOTSOCK => unreachable,
-            .AFNOSUPPORT => return error.AddressFamilyNotSupported,
-            .ADDRNOTAVAIL => return error.AddressNotAvailable,
-            .FAULT => unreachable,
-            .LOOP => return error.SymLinkLoop,
-            .NAMETOOLONG => return error.NameTooLong,
-            .NOENT => return error.FileNotFound,
-            .NOMEM => return error.SystemResources,
-            .NOTDIR => return error.NotDir,
-            .ROFS => return error.ReadOnlyFileSystem,
-            else => |err| return unexpectedErrno(err),
-        }
+    const rc = system.bind(sock, addr, len);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRINUSE => return error.AddressInUse,
+        .BADF => unreachable,
+        .INVAL => unreachable,
+        .NOTSOCK => unreachable,
+        .AFNOSUPPORT => return error.AddressFamilyNotSupported,
+        .ADDRNOTAVAIL => return error.AddressNotAvailable,
+        .FAULT => unreachable,
+        .LOOP => return error.SymLinkLoop,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOMEM => return error.SystemResources,
+        .NOTDIR => return error.NotDir,
+        .ROFS => return error.ReadOnlyFileSystem,
+        else => |err| return unexpectedErrno(err),
     }
-    unreachable;
 }
 
 pub const ListenError = error{
@@ -953,33 +576,14 @@ pub const ListenError = error{
 } || UnexpectedError;
 
 pub fn listen(sock: socket_t, backlog: u31) ListenError!void {
-    if (native_os == .windows) {
-        const rc = windows.listen(sock, backlog);
-        if (rc == windows.ws2_32.SOCKET_ERROR) {
-            switch (windows.ws2_32.WSAGetLastError()) {
-                .WSANOTINITIALISED => unreachable,
-                .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                .WSAEADDRINUSE => return error.AddressInUse,
-                .WSAEISCONN => return error.AlreadyConnected,
-                .WSAEINVAL => return error.SocketNotBound,
-                .WSAEMFILE, .WSAENOBUFS => return error.SystemResources,
-                .WSAENOTSOCK => return error.FileDescriptorNotASocket,
-                .WSAEOPNOTSUPP => return error.OperationNotSupported,
-                .WSAEINPROGRESS => unreachable,
-                else => |err| return windows.unexpectedWSAError(err),
-            }
-        }
-        return;
-    } else {
-        const rc = system.listen(sock, backlog);
-        switch (errno(rc)) {
-            .SUCCESS => return,
-            .ADDRINUSE => return error.AddressInUse,
-            .BADF => unreachable,
-            .NOTSOCK => return error.FileDescriptorNotASocket,
-            .OPNOTSUPP => return error.OperationNotSupported,
-            else => |err| return unexpectedErrno(err),
-        }
+    const rc = system.listen(sock, backlog);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .ADDRINUSE => return error.AddressInUse,
+        .BADF => unreachable,
+        .NOTSOCK => return error.FileDescriptorNotASocket,
+        .OPNOTSUPP => return error.OperationNotSupported,
+        else => |err| return unexpectedErrno(err),
     }
 }
 
@@ -1015,117 +619,27 @@ pub fn accept(
     addr_size: ?*socklen_t,
     flags: u32,
 ) AcceptError!socket_t {
-    const have_accept4 = !(builtin.target.os.tag.isDarwin() or native_os == .windows or native_os == .haiku);
     assert(0 == (flags & ~@as(u32, SOCK.NONBLOCK | SOCK.CLOEXEC)));
 
-    const accepted_sock: socket_t = while (true) {
-        const rc = if (have_accept4)
-            system.accept4(sock, addr, addr_size, flags)
-        else if (native_os == .windows)
-            windows.accept(sock, addr, addr_size)
-        else
-            system.accept(sock, addr, addr_size);
-
-        if (native_os == .windows) {
-            if (rc == windows.ws2_32.INVALID_SOCKET) {
-                switch (windows.ws2_32.WSAGetLastError()) {
-                    .WSANOTINITIALISED => unreachable,
-                    .WSAECONNRESET => return error.ConnectionResetByPeer,
-                    .WSAEFAULT => unreachable,
-                    .WSAEINVAL => return error.SocketNotListening,
-                    .WSAEMFILE => return error.ProcessFdQuotaExceeded,
-                    .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                    .WSAENOBUFS => return error.FileDescriptorNotASocket,
-                    .WSAEOPNOTSUPP => return error.OperationNotSupported,
-                    .WSAEWOULDBLOCK => return error.WouldBlock,
-                    else => |err| return windows.unexpectedWSAError(err),
-                }
-            } else {
-                break rc;
-            }
-        } else {
-            switch (errno(rc)) {
-                .SUCCESS => break @intCast(rc),
-                .INTR => continue,
-                .AGAIN => return error.WouldBlock,
-                .BADF => unreachable,
-                .CONNABORTED => return error.ConnectionAborted,
-                .FAULT => unreachable,
-                .INVAL => return error.SocketNotListening,
-                .NOTSOCK => unreachable,
-                .MFILE => return error.ProcessFdQuotaExceeded,
-                .NFILE => return error.SystemFdQuotaExceeded,
-                .NOBUFS => return error.SystemResources,
-                .NOMEM => return error.SystemResources,
-                .OPNOTSUPP => unreachable,
-                .PROTO => return error.ProtocolFailure,
-                .PERM => return error.BlockedByFirewall,
-                else => |err| return unexpectedErrno(err),
-            }
-        }
-    };
-
-    errdefer switch (native_os) {
-        .windows => windows.closesocket(accepted_sock) catch unreachable,
-        else => close(accepted_sock),
-    };
-    if (!have_accept4) {
-        try setSockFlags(accepted_sock, flags);
-    }
-    return accepted_sock;
-}
-
-fn setSockFlags(sock: socket_t, flags: u32) !void {
-    if ((flags & SOCK.CLOEXEC) != 0) {
-        if (native_os == .windows) {} else {
-            var fd_flags = fcntl(sock, F.GETFD, 0) catch |err| switch (err) {
-                error.FileBusy => unreachable,
-                error.Locked => unreachable,
-                error.PermissionDenied => unreachable,
-                error.DeadLock => unreachable,
-                error.LockedRegionLimitExceeded => unreachable,
-                else => |e| return e,
-            };
-            fd_flags |= FD_CLOEXEC;
-            _ = fcntl(sock, F.SETFD, fd_flags) catch |err| switch (err) {
-                error.FileBusy => unreachable,
-                error.Locked => unreachable,
-                error.PermissionDenied => unreachable,
-                error.DeadLock => unreachable,
-                error.LockedRegionLimitExceeded => unreachable,
-                else => |e| return e,
-            };
-        }
-    }
-    if ((flags & SOCK.NONBLOCK) != 0) {
-        if (native_os == .windows) {
-            var mode: c_ulong = 1;
-            if (windows.ws2_32.ioctlsocket(sock, windows.ws2_32.FIONBIO, &mode) == windows.ws2_32.SOCKET_ERROR) {
-                switch (windows.ws2_32.WSAGetLastError()) {
-                    .WSANOTINITIALISED => unreachable,
-                    .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                    .WSAENOTSOCK => return error.FileDescriptorNotASocket,
-                    else => |err| return windows.unexpectedWSAError(err),
-                }
-            }
-        } else {
-            var fl_flags = fcntl(sock, F.GETFL, 0) catch |err| switch (err) {
-                error.FileBusy => unreachable,
-                error.Locked => unreachable,
-                error.PermissionDenied => unreachable,
-                error.DeadLock => unreachable,
-                error.LockedRegionLimitExceeded => unreachable,
-                else => |e| return e,
-            };
-            fl_flags |= 1 << @bitOffsetOf(O, "NONBLOCK");
-            _ = fcntl(sock, F.SETFL, fl_flags) catch |err| switch (err) {
-                error.FileBusy => unreachable,
-                error.Locked => unreachable,
-                error.PermissionDenied => unreachable,
-                error.DeadLock => unreachable,
-                error.LockedRegionLimitExceeded => unreachable,
-                else => |e| return e,
-            };
+    while (true) {
+        const rc = system.accept4(sock, addr, addr_size, flags);
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .AGAIN => return error.WouldBlock,
+            .BADF => unreachable,
+            .CONNABORTED => return error.ConnectionAborted,
+            .FAULT => unreachable,
+            .INVAL => return error.SocketNotListening,
+            .NOTSOCK => unreachable,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOBUFS => return error.SystemResources,
+            .NOMEM => return error.SystemResources,
+            .OPNOTSUPP => unreachable,
+            .PROTO => return error.ProtocolFailure,
+            .PERM => return error.BlockedByFirewall,
+            else => |err| return unexpectedErrno(err),
         }
     }
 }
@@ -1217,31 +731,16 @@ pub fn eventfd(initval: u32, flags: u32) EventFdError!i32 {
 }
 
 pub fn getsockname(sock: socket_t, addr: *sockaddr, addrlen: *socklen_t) GetSockNameError!void {
-    if (native_os == .windows) {
-        const rc = windows.getsockname(sock, addr, addrlen);
-        if (rc == windows.ws2_32.SOCKET_ERROR) {
-            switch (windows.ws2_32.WSAGetLastError()) {
-                .WSANOTINITIALISED => unreachable,
-                .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                .WSAEFAULT => unreachable,
-                .WSAENOTSOCK => return error.FileDescriptorNotASocket,
-                .WSAEINVAL => return error.SocketNotBound,
-                else => |err| return windows.unexpectedWSAError(err),
-            }
-        }
-        return;
-    } else {
-        const rc = system.getsockname(sock, addr, addrlen);
-        switch (errno(rc)) {
-            .SUCCESS => return,
-            else => |err| return unexpectedErrno(err),
+    const rc = system.getsockname(sock, addr, addrlen);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        else => |err| return unexpectedErrno(err),
 
-            .BADF => unreachable,
-            .FAULT => unreachable,
-            .INVAL => unreachable,
-            .NOTSOCK => return error.FileDescriptorNotASocket,
-            .NOBUFS => return error.SystemResources,
-        }
+        .BADF => unreachable,
+        .FAULT => unreachable,
+        .INVAL => unreachable,
+        .NOTSOCK => return error.FileDescriptorNotASocket,
+        .NOBUFS => return error.SystemResources,
     }
 }
 
@@ -1272,31 +771,6 @@ pub const ConnectError = error{
 } || UnexpectedError;
 
 pub fn connect(sock: socket_t, sock_addr: *const sockaddr, len: socklen_t) ConnectError!void {
-    if (native_os == .windows) {
-        const rc = windows.ws2_32.connect(sock, sock_addr, @intCast(len));
-        if (rc == 0) return;
-        switch (windows.ws2_32.WSAGetLastError()) {
-            .WSAEADDRINUSE => return error.AddressInUse,
-            .WSAEADDRNOTAVAIL => return error.AddressNotAvailable,
-            .WSAECONNREFUSED => return error.ConnectionRefused,
-            .WSAECONNRESET => return error.ConnectionResetByPeer,
-            .WSAETIMEDOUT => return error.ConnectionTimedOut,
-            .WSAEHOSTUNREACH,
-            .WSAENETUNREACH,
-            => return error.NetworkUnreachable,
-            .WSAEFAULT => unreachable,
-            .WSAEINVAL => unreachable,
-            .WSAEISCONN => unreachable,
-            .WSAENOTSOCK => unreachable,
-            .WSAEWOULDBLOCK => return error.WouldBlock,
-            .WSAEACCES => unreachable,
-            .WSAENOBUFS => return error.SystemResources,
-            .WSAEAFNOSUPPORT => return error.AddressFamilyNotSupported,
-            else => |err| return windows.unexpectedWSAError(err),
-        }
-        return;
-    }
-
     while (true) {
         switch (errno(system.connect(sock, sock_addr, len))) {
             .SUCCESS => return,
@@ -1526,31 +1000,11 @@ pub const AccessError = error{
 } || UnexpectedError;
 
 pub fn access(path: []const u8, mode: u32) AccessError!void {
-    if (native_os == .windows) {
-        const path_w = windows.sliceToPrefixedFileW(null, path) catch |err| switch (err) {
-            error.AccessDenied => return error.PermissionDenied,
-            else => |e| return e,
-        };
-        _ = try windows.GetFileAttributesW(path_w.span().ptr);
-        return;
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return faccessat(AT.FDCWD, path, mode, 0);
-    }
     const path_c = try toPosixPath(path);
     return accessZ(&path_c, mode);
 }
 
 pub fn accessZ(path: [*:0]const u8, mode: u32) AccessError!void {
-    if (native_os == .windows) {
-        const path_w = windows.cStrToPrefixedFileW(null, path) catch |err| switch (err) {
-            error.AccessDenied => return error.PermissionDenied,
-            else => |e| return e,
-        };
-        _ = try windows.GetFileAttributesW(path_w.span().ptr);
-        return;
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return access(mem.sliceTo(path, 0), mode);
-    }
     switch (errno(system.access(path, mode))) {
         .SUCCESS => return,
         .ACCES => return error.PermissionDenied,
@@ -1565,67 +1019,16 @@ pub fn accessZ(path: [*:0]const u8, mode: u32) AccessError!void {
         .FAULT => unreachable,
         .IO => return error.InputOutput,
         .NOMEM => return error.SystemResources,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
         else => |err| return unexpectedErrno(err),
     }
 }
 
 pub fn faccessat(dirfd: fd_t, path: []const u8, mode: u32, flags: u32) AccessError!void {
-    if (native_os == .windows) {
-        const path_w = try windows.sliceToPrefixedFileW(dirfd, path);
-        return faccessatW(dirfd, path_w.span().ptr);
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        const resolved: RelativePathWasi = .{ .dir_fd = dirfd, .relative_path = path };
-
-        const st = blk: {
-            break :blk std.os.fstatat_wasi(dirfd, path, .{
-                .SYMLINK_FOLLOW = (flags & AT.SYMLINK_NOFOLLOW) == 0,
-            });
-        } catch |err| switch (err) {
-            error.AccessDenied => return error.PermissionDenied,
-            else => |e| return e,
-        };
-
-        if (mode != F_OK) {
-            var directory: wasi.fdstat_t = undefined;
-            if (wasi.fd_fdstat_get(resolved.dir_fd, &directory) != .SUCCESS) {
-                return error.PermissionDenied;
-            }
-
-            var rights: wasi.rights_t = .{};
-            if (mode & R_OK != 0) {
-                if (st.filetype == .DIRECTORY) {
-                    rights.FD_READDIR = true;
-                } else {
-                    rights.FD_READ = true;
-                }
-            }
-            if (mode & W_OK != 0) {
-                rights.FD_WRITE = true;
-            }
-
-            const rights_int: u64 = @bitCast(rights);
-            const inheriting_int: u64 = @bitCast(directory.fs_rights_inheriting);
-            if ((rights_int & inheriting_int) != rights_int) {
-                return error.PermissionDenied;
-            }
-        }
-        return;
-    }
     const path_c = try toPosixPath(path);
     return faccessatZ(dirfd, &path_c, mode, flags);
 }
 
 pub fn faccessatZ(dirfd: fd_t, path: [*:0]const u8, mode: u32, flags: u32) AccessError!void {
-    if (native_os == .windows) {
-        const path_w = try windows.cStrToPrefixedFileW(dirfd, path);
-        return faccessatW(dirfd, path_w.span().ptr);
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        return faccessat(dirfd, mem.sliceTo(path, 0), mode, flags);
-    }
     switch (errno(system.faccessat(dirfd, path, mode, flags))) {
         .SUCCESS => return,
         .ACCES => return error.PermissionDenied,
@@ -1640,46 +1043,7 @@ pub fn faccessatZ(dirfd: fd_t, path: [*:0]const u8, mode: u32, flags: u32) Acces
         .FAULT => unreachable,
         .IO => return error.InputOutput,
         .NOMEM => return error.SystemResources,
-        .ILSEQ => |err| if (native_os == .wasi)
-            return error.InvalidUtf8
-        else
-            return unexpectedErrno(err),
         else => |err| return unexpectedErrno(err),
-    }
-}
-
-pub fn faccessatW(dirfd: fd_t, sub_path_w: [*:0]const u16) AccessError!void {
-    if (sub_path_w[0] == '.' and sub_path_w[1] == 0) {
-        return;
-    }
-    if (sub_path_w[0] == '.' and sub_path_w[1] == '.' and sub_path_w[2] == 0) {
-        return;
-    }
-
-    const path_len_bytes = cast(u16, mem.sliceTo(sub_path_w, 0).len * 2) orelse return error.NameTooLong;
-    var nt_name = windows.UNICODE_STRING{
-        .Length = path_len_bytes,
-        .MaximumLength = path_len_bytes,
-        .Buffer = @constCast(sub_path_w),
-    };
-    var attr = windows.OBJECT_ATTRIBUTES{
-        .Length = @sizeOf(windows.OBJECT_ATTRIBUTES),
-        .RootDirectory = if (fs.path.isAbsoluteWindowsW(sub_path_w)) null else dirfd,
-        .Attributes = 0,
-        .ObjectName = &nt_name,
-        .SecurityDescriptor = null,
-        .SecurityQualityOfService = null,
-    };
-    var basic_info: windows.FILE_BASIC_INFORMATION = undefined;
-    switch (windows.ntdll.NtQueryAttributesFile(&attr, &basic_info)) {
-        .SUCCESS => return,
-        .OBJECT_NAME_NOT_FOUND => return error.FileNotFound,
-        .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
-        .OBJECT_NAME_INVALID => unreachable,
-        .INVALID_PARAMETER => unreachable,
-        .ACCESS_DENIED => return error.PermissionDenied,
-        .OBJECT_PATH_SYNTAX_BAD => unreachable,
-        else => |rc| return windows.unexpectedStatus(rc),
     }
 }
 
@@ -1701,55 +1065,15 @@ pub fn pipe() PipeError![2]fd_t {
 }
 
 pub fn pipe2(flags: O) PipeError![2]fd_t {
-    if (@TypeOf(system.pipe2) != void) {
-        var fds: [2]fd_t = undefined;
-        switch (errno(system.pipe2(&fds, flags))) {
-            .SUCCESS => return fds,
-            .INVAL => unreachable,
-            .FAULT => unreachable,
-            .NFILE => return error.SystemFdQuotaExceeded,
-            .MFILE => return error.ProcessFdQuotaExceeded,
-            else => |err| return unexpectedErrno(err),
-        }
+    var fds: [2]fd_t = undefined;
+    switch (errno(system.pipe2(&fds, flags))) {
+        .SUCCESS => return fds,
+        .INVAL => unreachable,
+        .FAULT => unreachable,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        else => |err| return unexpectedErrno(err),
     }
-
-    const fds: [2]fd_t = try pipe();
-    errdefer {
-        close(fds[0]);
-        close(fds[1]);
-    }
-
-    if (@as(u32, @bitCast(flags)) == 0)
-        return fds;
-
-    if (flags.CLOEXEC) {
-        for (fds) |fd| {
-            switch (errno(system.fcntl(fd, F.SETFD, @as(u32, FD_CLOEXEC)))) {
-                .SUCCESS => {},
-                .INVAL => unreachable,
-                .BADF => unreachable,
-                else => |err| return unexpectedErrno(err),
-            }
-        }
-    }
-
-    const new_flags: u32 = f: {
-        var new_flags = flags;
-        new_flags.CLOEXEC = false;
-        break :f @bitCast(new_flags);
-    };
-    if (new_flags != 0) {
-        for (fds) |fd| {
-            switch (errno(system.fcntl(fd, F.SETFL, new_flags))) {
-                .SUCCESS => {},
-                .INVAL => unreachable,
-                .BADF => unreachable,
-                else => |err| return unexpectedErrno(err),
-            }
-        }
-    }
-
-    return fds;
 }
 
 pub const FcntlError = error{
@@ -1785,23 +1109,6 @@ pub const ClockGetTimeError = error{UnsupportedClock} || UnexpectedError;
 
 pub fn clock_gettime(clock_id: clockid_t) ClockGetTimeError!timespec {
     var tp: timespec = undefined;
-
-    if (native_os == .windows) {
-        @compileError("Windows does not support POSIX; use Windows-specific API or cross-platform std.time API");
-    } else if (native_os == .wasi and !builtin.link_libc) {
-        var ts: timestamp_t = undefined;
-        switch (system.clock_time_get(clock_id, 1, &ts)) {
-            .SUCCESS => {
-                tp = .{
-                    .sec = @intCast(ts / std.time.ns_per_s),
-                    .nsec = @intCast(ts % std.time.ns_per_s),
-                };
-            },
-            .INVAL => return error.UnsupportedClock,
-            else => |err| return unexpectedErrno(err),
-        }
-        return tp;
-    }
 
     switch (errno(system.clock_gettime(clock_id, &tp))) {
         .SUCCESS => return tp,
@@ -1859,32 +1166,6 @@ pub fn sendto(
     dest_addr: ?*const sockaddr,
     addrlen: socklen_t,
 ) SendToError!usize {
-    if (native_os == .windows) {
-        switch (windows.sendto(sockfd, buf.ptr, buf.len, flags, dest_addr, addrlen)) {
-            windows.ws2_32.SOCKET_ERROR => switch (windows.ws2_32.WSAGetLastError()) {
-                .WSAEACCES => return error.AccessDenied,
-                .WSAEADDRNOTAVAIL => return error.AddressNotAvailable,
-                .WSAECONNRESET => return error.ConnectionResetByPeer,
-                .WSAEMSGSIZE => return error.MessageTooBig,
-                .WSAENOBUFS => return error.SystemResources,
-                .WSAENOTSOCK => return error.FileDescriptorNotASocket,
-                .WSAEAFNOSUPPORT => return error.AddressFamilyNotSupported,
-                .WSAEDESTADDRREQ => unreachable,
-                .WSAEFAULT => unreachable,
-                .WSAEHOSTUNREACH => return error.NetworkUnreachable,
-                .WSAEINVAL => unreachable,
-                .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                .WSAENETRESET => return error.ConnectionResetByPeer,
-                .WSAENETUNREACH => return error.NetworkUnreachable,
-                .WSAENOTCONN => return error.SocketNotConnected,
-                .WSAESHUTDOWN => unreachable,
-                .WSAEWOULDBLOCK => return error.WouldBlock,
-                .WSANOTINITIALISED => unreachable,
-                else => |err| return windows.unexpectedWSAError(err),
-            },
-            else => |rc| return @intCast(rc),
-        }
-    }
     while (true) {
         const rc = system.sendto(sockfd, buf.ptr, buf.len, flags, dest_addr, addrlen);
         switch (errno(rc)) {
@@ -1973,54 +1254,25 @@ pub fn recvfrom(
 ) RecvFromError!usize {
     while (true) {
         const rc = system.recvfrom(sockfd, buf.ptr, buf.len, flags, src_addr, addrlen);
-        if (native_os == .windows) {
-            if (rc == windows.ws2_32.SOCKET_ERROR) {
-                switch (windows.ws2_32.WSAGetLastError()) {
-                    .WSANOTINITIALISED => unreachable,
-                    .WSAECONNRESET => return error.ConnectionResetByPeer,
-                    .WSAEINVAL => return error.SocketNotBound,
-                    .WSAEMSGSIZE => return error.MessageTooBig,
-                    .WSAENETDOWN => return error.NetworkSubsystemFailed,
-                    .WSAENOTCONN => return error.SocketNotConnected,
-                    .WSAEWOULDBLOCK => return error.WouldBlock,
-                    .WSAETIMEDOUT => return error.ConnectionTimedOut,
-                    else => |err| return windows.unexpectedWSAError(err),
-                }
-            } else {
-                return @intCast(rc);
-            }
-        } else {
-            switch (errno(rc)) {
-                .SUCCESS => return @intCast(rc),
-                .BADF => unreachable,
-                .FAULT => unreachable,
-                .INVAL => unreachable,
-                .NOTCONN => return error.SocketNotConnected,
-                .NOTSOCK => unreachable,
-                .INTR => continue,
-                .AGAIN => return error.WouldBlock,
-                .NOMEM => return error.SystemResources,
-                .CONNREFUSED => return error.ConnectionRefused,
-                .CONNRESET => return error.ConnectionResetByPeer,
-                .TIMEDOUT => return error.ConnectionTimedOut,
-                else => |err| return unexpectedErrno(err),
-            }
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .BADF => unreachable,
+            .FAULT => unreachable,
+            .INVAL => unreachable,
+            .NOTCONN => return error.SocketNotConnected,
+            .NOTSOCK => unreachable,
+            .INTR => continue,
+            .AGAIN => return error.WouldBlock,
+            .NOMEM => return error.SystemResources,
+            .CONNREFUSED => return error.ConnectionRefused,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .TIMEDOUT => return error.ConnectionTimedOut,
+            else => |err| return unexpectedErrno(err),
         }
     }
 }
 
 pub fn fsync(fd: fd_t) SyncError!void {
-    if (native_os == .windows) {
-        if (windows.kernel32.FlushFileBuffers(fd) != 0)
-            return;
-        switch (windows.GetLastError()) {
-            .SUCCESS => return,
-            .INVALID_HANDLE => unreachable,
-            .ACCESS_DENIED => return error.AccessDenied,
-            .UNEXP_NET_ERR => return error.InputOutput,
-            else => return error.InputOutput,
-        }
-    }
     const rc = system.fsync(fd);
     switch (errno(rc)) {
         .SUCCESS => return,
