@@ -23,7 +23,7 @@ Proof.run "CTL-024" do
     raise "fixture needs two GiB of free space" if Integer(available) < 2 * 1024**3
 
     initial = used_pages.call
-    raise "fixture expects 4 KiB pages" unless Integer(fixture_sql(state, "PRAGMA page_size;")) == 4096
+    assert_capacity_layout(state)
     ballast = <<~SQL
       PRAGMA journal_mode=DELETE;
       PRAGMA synchronous=OFF;

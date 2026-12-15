@@ -18,8 +18,6 @@ const decodeStrike = ban_records.decodeStrike;
 
 const us_per_s: i64 = 1_000_000;
 const us_per_hour: i64 = 3_600 * us_per_s;
-// Why: The writer refuses a matched text longer than this, so a longer stored one is malformed.
-const max_match_bytes = 2_048;
 
 pub const RecordState = enum { active, standing, closed };
 
@@ -114,7 +112,8 @@ const record_match = 19;
 // Why: Text shows only while the current policy keeps some for the record's jail, so a limit reloaded to zero hides it at once.
 const visible_match = "(SELECT max_matches FROM retention_policy WHERE id=1)>0 " ++
     "AND NOT EXISTS(SELECT 1 FROM history_jail_limits l WHERE l.jail=c.name AND l.max_matches=0)";
-const match_join = " LEFT JOIN cause_detail d ON d.id=r.id AND " ++ visible_match;
+// Why: A rejected jail must advance the cursor without looking up the record's matched line.
+const match_join = " LEFT JOIN cause_detail d ON d.id=CASE WHEN ?4 IS NULL OR c.id IS NOT NULL THEN r.id END AND " ++ visible_match;
 const history_selects = [2][2][:0]const u8{
     .{ historySelect(false, false), historySelect(false, true) },
     .{ historySelect(true, false), historySelect(true, true) },
@@ -124,7 +123,7 @@ const history_selects = [2][2][:0]const u8{
 fn historySelect(comptime by_host: bool, comptime details: bool) [:0]const u8 {
     // Why: record_scope leaves out log-only records, so a read by address uses it only with the same condition.
     return "SELECT " ++ record_columns ++ (if (details) ",d.match" else "") ++ " FROM record r" ++ (if (by_host) " INDEXED BY record_scope" else "") ++
-        " LEFT JOIN placer c ON c.id=r.placer" ++ (if (details) match_join else "") ++
+        " LEFT JOIN placer c ON c.id=r.placer AND (?4 IS NULL OR (c.kind=?5 AND c.name=?4))" ++ (if (details) match_join else "") ++
         (if (by_host) " WHERE r.scope=?1 AND r.end_reason<>11 AND r.seq<?2" else " WHERE r.seq<?2") ++ " ORDER BY r.seq DESC LIMIT ?3;";
 }
 
@@ -133,37 +132,40 @@ pub fn Methods(comptime Store: type) type {
         const Evidence = standing_evidence.Methods(Store);
 
         // Does:  Reads closed records newest first below the cursor's seq, of a host or a jail when given, the text copied into details.
+        // Holds: The single SELECT owns the read snapshot until the page ends or the statement is reset.
         pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, details: ?std.mem.Allocator, out: []Record) Error!HistoryPage {
             if (out.len == 0) return error.InvalidEffect;
-            try self.beginRead();
-            errdefer self.rollback();
-            const page: HistoryPage = page: {
-                var row = try self.statement(history_selects[@intFromBool(host != null)][@intFromBool(details != null)]);
-                defer row.deinit();
-                var encoded: [18]u8 = undefined;
-                if (host) |scope| try row.blob(1, scope.encode(&encoded));
-                try row.int(2, before orelse std.math.maxInt(i64));
-                try row.int(3, limits.examine_rows);
-                var count: usize = 0;
-                var examined: usize = 0;
-                var last: i64 = 0;
-                while (try row.row()) {
-                    if (count == out.len) break :page .{ .count = count, .next = last };
-                    examined += 1;
-                    last = try row.signed(0);
-                    if (jail) |name| if (!try placedByJail(&row, record_placer, name)) continue;
-                    out[count] = try decodeRecord(&row);
-                    if (details) |allocator| {
-                        const text = try row.boundedBytes(record_match, max_match_bytes);
-                        // Why: The writer never stores empty text, so an empty column is the join's null: none kept or hidden.
-                        if (text.len != 0) out[count].match = try allocator.dupe(u8, text);
-                    }
-                    count += 1;
+            var row = try self.statement(history_selects[@intFromBool(host != null)][@intFromBool(details != null)]);
+            defer row.deinit();
+            var encoded: [18]u8 = undefined;
+            if (host) |scope| try row.blob(1, scope.encode(&encoded));
+            try row.int(2, before orelse std.math.maxInt(i64));
+            try row.int(3, limits.examine_rows);
+            if (jail) |name| {
+                try row.text(4, name);
+                try row.int(5, @backingInt(placement.PlacerKind.jail));
+            }
+            var count: usize = 0;
+            var examined: usize = 0;
+            var last: i64 = 0;
+            while (try row.row()) {
+                if (count == out.len) {
+                    // Why: Lookahead stops before SQLITE_DONE, so reset reports any error ending the read (sqlite3.c:91071).
+                    try row.reset();
+                    return .{ .count = count, .next = last };
                 }
-                break :page .{ .count = count, .next = if (examined == limits.examine_rows) last else null };
-            };
-            try self.commitTransaction();
-            return page;
+                examined += 1;
+                last = try row.signed(0);
+                if (jail != null and try row.optionalSigned(record_placer) == null) continue;
+                out[count] = try decodeRecord(&row);
+                if (details) |allocator| {
+                    const text = try row.boundedBytes(record_match, ban_records.max_match_bytes);
+                    // Why: The writer never stores empty text, so an empty column is the join's null: none kept or hidden.
+                    if (text.len != 0) out[count].match = try allocator.dupe(u8, text);
+                }
+                count += 1;
+            }
+            return .{ .count = count, .next = if (examined == limits.examine_rows) last else null };
         }
 
         // Does:  Reads one export page in the three parts of the export, starting a new export when no cursor is given.
@@ -367,7 +369,7 @@ pub fn Methods(comptime Store: type) type {
             defer row.deinit();
             try row.int(1, id);
             if (!try row.row()) return null;
-            const text = try allocator.dupe(u8, try row.boundedBytes(0, max_match_bytes));
+            const text = try allocator.dupe(u8, try row.boundedBytes(0, ban_records.max_match_bytes));
             try row.done();
             return text;
         }
@@ -577,11 +579,6 @@ pub fn Methods(comptime Store: type) type {
             const value = try self.integer("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='" ++ table ++ "'),0);");
             if (value < 0) return error.InvalidEffect;
             return value;
-        }
-
-        fn placedByJail(row: *store.Stmt, column: c_int, name: []const u8) Error!bool {
-            const kind = try row.optionalSigned(column) orelse return false;
-            return kind == @backingInt(placement.PlacerKind.jail) and std.mem.eql(u8, try row.bytes(column + 1), name);
         }
     };
 }

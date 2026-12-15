@@ -16,6 +16,7 @@ const frame_max_bytes = 4 + 1 + shared.protocol.request_id_bytes + 4 + shared.pr
 pub const ClientError = error{
     DaemonUnreachable,
     DaemonBusy,
+    ReplyLost,
     PermissionDenied,
     Timeout,
     ProtocolError,
@@ -66,7 +67,11 @@ pub const SocketClient = struct {
             }
             return self.mapSendErr(e);
         };
-        return self.receive();
+        // Why: Only a complete frame can run, and a busy reply means the daemon refused the connection before dispatch.
+        return self.receive() catch |failure| {
+            if (failure != error.DaemonBusy and (cmd == .admin_v1 or cmd == .reload_v1)) return error.ReplyLost;
+            return failure;
+        };
     }
 
     fn receive(self: *SocketClient) ClientError!shared.Response {

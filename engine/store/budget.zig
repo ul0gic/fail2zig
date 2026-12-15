@@ -20,34 +20,35 @@ pub const reclamation_pages: u64 = 2_048;
 pub const hysteresis_pages: u64 = 1_024;
 pub const owed_work_schema: i64 = 29;
 
-// Why: SQLITE_DEFAULT_PAGE_SIZE is 4096 (vendor/sqlite/sqlite3.c:14904) and the store never sets page_size.
+// Holds: Every writer requires this many usable bytes per page before it can change the database.
 pub const page_bytes: u64 = 4096;
 pub const cache_kib = 32 * 1024;
-// Why: A table leaf keeps at most the usable size less 35 bytes of payload before spilling to overflow pages (sqlite3.c:76668).
+// Why: A table leaf keeps at most the usable size less 35 bytes of payload before spilling to overflow pages (sqlite3.c:76200).
 const max_local_bytes: u64 = page_bytes - 35;
-// Why: Each overflow page carries the usable size less its 4-byte next-page pointer (sqlite3.c:74664).
+// Why: Each overflow page carries the usable size less its 4-byte next-page pointer (sqlite3.c:77936).
 const overflow_bytes: u64 = page_bytes - 4;
-// Why: balance() leaves a page alone while at least a third of it is in use (sqlite3.c:82368).
+// Why: Without overflow, balance() leaves a page alone while at least a third of it is in use (sqlite3.c:81902).
 const fill_divisor: u64 = 3;
-// Why: SQLite limits cell size so at least four cells fit on a page (sqlite3.c:72278).
-const min_fanout: u64 = 4;
-// Why: balance_nonroot turns at most three siblings into five (sqlite3.c:81492); balance_deeper adds the root's page.
-const pages_per_level: u64 = 2;
-// Why: Schema version 30 creates 71 b-trees, the sqlite_schema rows with a root page: 47 tables with sqlite_sequence and 24 indexes.
-const schema_trees: u64 = 71;
+// Why: Charge each product tree once for splits, including sqlite_sequence and the implicit indexes on keys.
+const schema_trees: u64 = 47 + 26;
 // Why: Covers the payload-size, rowid and header-size varints and the 2-byte cell pointer.
 const cell_overhead: u64 = 20;
 // Why: Serial types up to 2 x 16 MiB + 13 fit a 4-byte varint.
 const column_header: u64 = 4;
 
-const max_depth: u64 = blk: {
-    var depth: u64 = 1;
-    var reach: u64 = min_fanout;
-    while (reach < limit_pages) : (depth += 1) reach *= min_fanout;
-    break :blk depth;
+// Why: Balancing can add two sibling pages per level and one page to deepen the root (sqlite3.c:81026,81808).
+fn splitPages(levels: u64) u64 {
+    return schema_trees * (2 * levels + 1);
+}
+
+// Why: SQLite models two children at the root and three below, giving 3^(levels-1) pages per tree (sqlite3.c:72174).
+const transaction_pages: u64 = blk: {
+    var levels: u64 = 1;
+    var pages: u64 = schema_trees;
+    while (pages < limit_pages) : (levels += 1) pages *= 3;
+    // Why: Allow one level of growth above the rounded average for intake; staging must also fit at SQLite's depth limit.
+    break :blk splitPages(levels + 1);
 };
-const split_pages: u64 = pages_per_level * max_depth + 1;
-const transaction_pages: u64 = schema_trees * split_pages;
 
 pub const Cost = struct {
     cell_bytes: u64 = 0,
@@ -101,7 +102,8 @@ const ban_hour = entry(6, 6 * int);
 const record_hour = entry(2, 2 * int);
 const cause = entry(4, 2 * int + scope_key + ban_records.max_match_bytes).plus(index(1, scope_key));
 const record_row = entry(18, scope_key + hash + 16 * int);
-const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts).plus(index(3, record_jail + int + subject));
+const detection_evidence = entry(5, record_jail + subject + 3 * int + attempts)
+    .plus(index(3, record_jail + int + subject)).plus(index(1, int)).plus(index(2, int + subject));
 
 // Does:  Placing one active ban, an intake write: its placer, placement, membership, evidence claim, hour count and matched text.
 const active_ban = placer.plus(placement_row).plus(membership).plus(active_evidence).plus(ban_hour).plus(cause);
@@ -142,9 +144,11 @@ pub fn activationPages(owners: u64) u64 {
 }
 
 comptime {
-    if (capacity_pages + record_pages > limit_pages - reclamation_pages) @compileError("a record staged above the capacity line must fit below the reclamation reserve");
+    // Why: A cursor descending beyond BTCURSOR_MAX_DEPTH fails with SQLITE_CORRUPT (sqlite3.c:72180,78219).
+    const room = limit_pages - reclamation_pages - capacity_pages - splitPages(20);
+    if (record.pages() > room) @compileError("a record staged above the capacity line must fit below the reclamation reserve");
     // Why: A retiring placement has left the held count owed work multiplies, so a whole cap retired at once closes within the margin.
-    if (capacity_pages + close.times(limits.active_cap).pages() > limit_pages - reclamation_pages) @compileError("closing every active ban must fit below the reclamation reserve");
+    if (close.times(limits.active_cap).pages() > room) @compileError("closing every active ban must fit below the reclamation reserve");
 }
 
 pub fn Methods(comptime Store: type) type {

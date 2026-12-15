@@ -31,18 +31,18 @@ pub fn Methods(comptime Store: type) type {
             if (record.native_detection) |*value| return @as(*const [1]detection.Outcome, @ptrCast(value));
             return &.{};
         }
-        pub fn commitRecord(self: *Store, record: Record) Error!CommitResult {
+        pub fn commitRecord(self: *Store, record: Record, pending: *?store.RecordDelta) Error!CommitResult {
             try self.usable();
             const detections = try validateRecord(&record);
             try self.beginIntakeWrite(budget.record_pages);
             errdefer self.rollback();
-            const result = self.commitRecordStep(&record, detections) catch |cause| return store.recordRefusal(cause, false);
+            const result = try self.commitRecordStep(&record, detections);
             if (result == .already_committed) {
                 try self.commitTransaction();
                 return .already_committed;
             }
             if (try self.previousRange(&record)) |range| try self.releasePreviousRecords(range);
-            try self.commitRecordTransaction();
+            try self.commitRecordTransaction(pending);
             return .committed;
         }
         pub fn validateRecord(record: *const Record) Error![]const detection.Outcome {
@@ -93,6 +93,12 @@ pub fn Methods(comptime Store: type) type {
                 if (schema < 8 and @backingInt(value.kind) >= 7) return error.DetectionStorageRequired;
                 const outcome = record.native_time_outcome orelse return error.InvalidRecord;
                 value.validate(outcome) catch return error.InvalidRecord;
+                switch (value.kind) {
+                    .candidate => self.ban_delta.intake.failures += @intFromBool(record.native_retry != null and !record.retry_suspended),
+                    .ignored => self.ban_delta.intake.ignored += 1,
+                    .malformed_body => self.ban_delta.intake.malformed += @intFromBool(detections.len == 1),
+                    else => {},
+                }
             }
             if (self.schema_version >= 3) {
                 if (record.receipt) |receipt| {
@@ -185,9 +191,9 @@ pub fn Methods(comptime Store: type) type {
                 try stmt.text(3, record.occurrence);
                 try stmt.blob(4, &record.raw_hash);
                 try stmt.blob(5, record.cursor);
+                // Why: Both time buffers must outlive the insert because SQLite borrows their bytes (sqlite3.h, SQLITE_STATIC).
                 var time_bits: [8]u8 = undefined;
                 if (record.event_time) |time| {
-                    // Why: event_time is stored as the 8 big-endian bytes of the f64 bit pattern.
                     std.mem.writeInt(u64, &time_bits, @bitCast(time), .big);
                     try stmt.blob(6, &time_bits);
                 } else try self.check(self.api.bind_null(stmt.ptr, 6));
@@ -272,6 +278,8 @@ pub fn Methods(comptime Store: type) type {
                 if (schema < 11) return error.EffectStorageRequired;
                 _ = try self.commitEffectClock(clock);
             }
+            self.ban_delta.intake.revision = record.expected_revision + 1;
+            self.ban_delta.intake.records += 1;
             return .committed;
         }
     };

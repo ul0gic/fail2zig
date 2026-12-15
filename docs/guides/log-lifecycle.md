@@ -22,10 +22,18 @@ lost. Records written after the committed offset and then removed from the file
 before they were read were never read; the policies below record that loss, they
 do not recover those records.
 
-On first attachment an undated file source starts at EOF if the file ends in a
-newline. If the last line is unfinished, it starts immediately after the last
-complete newline, or at byte zero if the file contains none. It reads the
-unfinished line once its writer completes it. A restart uses the saved boundary.
+On the first scan of a log path at startup, the daemon skips complete lines
+in undated files without a saved position. If the last line is unfinished,
+it starts immediately after the last complete newline, or at byte zero if
+the file contains none. It reads the line once its writer completes it.
+Files with saved positions resume there.
+
+On later scans, the running daemon reads a newly matched file from the
+beginning. A jail waiting for an active ban slot or a correlation key
+retries the held record before it checks sibling files and discovers new
+ones. If the daemon restarts before it saves a new file's position, the
+first scan can skip complete undated lines written during that wait.
+This includes a new file at a rotated log's original path.
 
 File records have a 2,048-byte limit including the encoded newline. The reader
 scans a longer line in bounded chunks and keeps its checkpoint at the start of
@@ -180,7 +188,7 @@ relying on `reload`, which is not a confirmed way to clear the pause.
 | ----------------- | ------------------------------------------------------------------------------ |
 | `ok`              | Reading at the committed offset.                                               |
 | `missing (cause)` | No file at the path; healthy, resumes when one appears. JSON `source_missing`. |
-| `waiting (cause)` | Waiting for room, for example `RetryCapacity` when the tracking pool is full or `StorageCapacity` when the state file is at its page capacity; resumes by itself. |
+| `waiting (cause)` | `ContextCapacity` means a correlation rule holds eight live keys. `RetryCapacity` means the record needs an active ban slot. `StorageCapacity` means the state file needs room for the write and its reserve. Reading resumes automatically at the blocked record. |
 | `paused (cause)`  | Status gives the cause and the command for a repairable loss. A changed prefix requires investigation. For a [refused path](#refused-paths), fix the path and restart the daemon. |
 | `broken (cause)`  | The source failed; the cause in parentheses names why.                         |
 

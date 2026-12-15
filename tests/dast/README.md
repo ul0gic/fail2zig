@@ -1,9 +1,8 @@
-# Runtime attack testing
+# Planned runtime attack testing
 
-Hostile, generated input against a running daemon through its real interfaces:
+This directory contains no runnable suite. The planned cases cover
 malformed and stalled control-socket clients, forged and oversized DNS replies,
-log floods and crafted records. Each run checks that the daemon stays up, keeps
-its limits and leaves protection unchanged.
+log floods and crafted records. Each run would check that the daemon stays
+up, keeps its limits and leaves protection unchanged.
 
-These runs need the installed daemon and run on the lab target, like
-`../proofs/`.
+The planned runs require an installed daemon on a lab host.

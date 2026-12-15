@@ -30,7 +30,7 @@ pub fn run(allocator: std.mem.Allocator, globals: args.Globals, stdout: *std.Io.
         .globals = globals,
         .stderr = stderr,
         .color = .{ .enabled = format.shouldColor(globals.color) },
-        .since_us = request.since_us,
+        .since_us = request.since_us orelse 0,
         .until_us = until_us,
         .exported_us = started_us,
     };
@@ -75,7 +75,7 @@ const Walk = struct {
     globals: args.Globals,
     stderr: *std.Io.Writer,
     color: format.Color,
-    since_us: ?i64,
+    since_us: i64,
     until_us: i64,
     exported_us: i64,
     records: u64 = 0,
@@ -107,7 +107,7 @@ const Walk = struct {
     }
 
     fn fetch(self: *Walk, arena: std.mem.Allocator, cursor: ?[]const u8, page_number: usize) !Page {
-        const command = main.queryCommand(.{ .kind = "records", .since_us = self.since_us orelse 0, .until_us = self.until_us, .limit = page_rows, .cursor = cursor }) catch
+        const command = main.queryCommand(.{ .kind = "records", .since_us = self.since_us, .until_us = self.until_us, .limit = page_rows, .cursor = cursor }) catch
             return self.stop(.client_error, "error: could not encode the records request\n", .{});
         var diag: socket.DiagBuf = .{};
         var client = socket.connect(self.allocator, self.globals.socket_path, self.globals.timeout_ms, &diag) catch
@@ -158,7 +158,7 @@ const Walk = struct {
             .schema_version = @as(u32, 1),
             .product = "fail2zig",
             .version = build_options.version,
-            .since_us = self.since_us orelse records_since_us,
+            .since_us = self.since_us,
             .until_us = self.until_us,
             .exported_us = self.exported_us,
             .records_since_us = records_since_us,

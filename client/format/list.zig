@@ -75,7 +75,6 @@ fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writ
             defer parsed.deinit();
 
             const now = shared.clock.timestamp();
-            // Why: Rows go out a cell and a padding byte at a time and stdout has no buffer, so without this each one is its own write.
             var buffer: [4096]u8 = undefined;
             var forwarding = Forwarding.init(writer, &buffer);
             const out = &forwarding.interface;

@@ -28,6 +28,20 @@ Proof.run "CTL-130" do
      "exit=#{result.status.exitstatus}; verdict=#{document['verdict']}; counts=#{counts.inspect}; active=#{active.inspect}; state unchanged=#{before == after}; socket absent=#{!File.exist?(good.fetch(:socket))}; backup absent=#{!upgrade_backup?(good)}"]
   end
 
+  holds "refused: an incompatible page size leaves the old state untouched" do
+    fixture = upgrade_fixture("small-0414")
+    state = fixture.fetch(:state)
+    fixture_write(state, "PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM;")
+    raise "fixture did not change page size" unless Integer(fixture_sql(state, "PRAGMA page_size;")) == 8192
+    before = Digest::SHA256.file(state).hexdigest
+    result = command_check.call(fixture)
+    document = upgrade_json(result)
+    unchanged = before == Digest::SHA256.file(state).hexdigest
+    [result.status.exitstatus == 1 && document.fetch("verdict") == "refuse" &&
+       document.fetch("refusals") == ["unsupported_page_layout"] && unchanged && !upgrade_backup?(fixture) && !File.exist?(fixture.fetch(:socket)),
+     "exit=#{result.status.exitstatus}, refusals=#{document['refusals'].inspect}, state unchanged=#{unchanged}"]
+  end
+
   holds "refused: unreadable state returns unknown and does not report proceed" do
     before = Digest::SHA256.file(unreadable.fetch(:state)).hexdigest
     result = command_check.call(unreadable)

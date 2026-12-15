@@ -56,8 +56,8 @@ export function banTrace() {
         <pre class="trace-terminal"><code>${command}${wide}${narrow}</code></pre>
       </div>
       <figcaption>
-        Each ban is written to SQLite before the firewall changes, shows as confirmed only once the kernel holds it, and
-        stays in place across restarts.
+        fail2zig saves the ban in SQLite before changing the firewall. If it restarts before this ban expires, it
+        checks whether the kernel still holds it.
       </figcaption>
     </figure>
   `;

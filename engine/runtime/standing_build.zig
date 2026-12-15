@@ -43,7 +43,7 @@ pub fn Methods(comptime Manager: type) type {
 
         // Does:  Runs one step of a family's queued work: true when it did one, false when it has none or waits for the ignore list.
         // Holds: A cursor moves past a page only after its batch and transaction committed, so a refused page is read again.
-        pub fn standingFamilyStep(self: *Manager, index: usize, now_us: i64) !bool {
+        pub fn standingFamilyStep(self: *Manager, index: usize, now_us: i64, authority: @import("effect_runtime.zig").RetirementAuthority) !bool {
             const state = &self.standing_state;
             if (state.families[index].work == null) return false;
             const work = &state.families[index].work.?;
@@ -92,6 +92,7 @@ pub fn Methods(comptime Manager: type) type {
                 },
                 .fill => if (standing_check.setKind(tag)) |kind| {
                     const page = try WalkMethods.standingWalkPage(self.store, kind, work.after, work.last, self.standing_scopes, true);
+                    if (page.kept != 0 and authority == .withdraw_only) return error.EffectReconciliationRequired;
                     if (!try fillPage(self, index, page.kept)) return true;
                     work.after = page.next;
                     if (page.done) try finishBuild(self, index, now_us);

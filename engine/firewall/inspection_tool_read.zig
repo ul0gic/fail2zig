@@ -4,6 +4,7 @@
 // Holds: An iptables chain reads as owned only with its marked RETURN rule and one marked jump that is the first INPUT rule.
 
 const std = @import("std");
+const tools = @import("backend.zig").tools;
 const shared = @import("shared");
 const mem = @import("std").mem;
 const Scope = @import("../ban/scope.zig").Scope;
@@ -149,7 +150,7 @@ pub fn fixedScopedMetadata(tokens: Tokens, chain: []const u8, v6: bool) Error!?S
     var subject_buf: [64]u8 = undefined;
     var comment_buf: [scoped_comment_bytes]u8 = undefined;
     // Why: Only the arguments after the chain are compared, so this binary path never reaches the comparison.
-    const expected = try buildFixedScopedArgv(&argv, &subject_buf, &comment_buf, if (v6) "/usr/sbin/ip6tables" else "/usr/sbin/iptables", chain, metadata, .delete);
+    const expected = try buildFixedScopedArgv(&argv, &subject_buf, &comment_buf, tools.frontends[@intFromBool(v6)], chain, metadata, .delete);
     if (tokens.count != expected.len - 3 or !mem.eql(u8, tokens.values[0], "-A") or !mem.eql(u8, tokens.values[1], chain)) return error.ForeignState;
     for (tokens.values[2..tokens.count], expected[5..]) |actual, wanted| if (!mem.eql(u8, actual, wanted)) return error.ForeignState;
     return metadata;
@@ -178,12 +179,12 @@ pub const FixedScopedVariants = struct {
 pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_seen: *u32) Error!bool {
     if (output.len == 0 or output[output.len - 1] != '\n') return error.Incomplete;
     var name_buf: [28]u8 = undefined;
-    const name = builder.installation.name(&name_buf);
+    const name = builder.inspector.installation.name(&name_buf);
     var chain_buf: [28]u8 = undefined;
     const standing_chain = standing.toolChain(name, &chain_buf);
     var next_rule: usize = 0;
     var marker_buf: [44]u8 = undefined;
-    const marker = builder.installation.marker(&marker_buf);
+    const marker = builder.inspector.installation.marker(&marker_buf);
     var chain = false;
     var mark = false;
     var jump_count: usize = 0;
@@ -191,7 +192,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_s
     var policy_seen = [_]bool{ false, false, false };
     var lookup = false;
     var input_rules: usize = 0;
-    var scoped = std.array_list.Managed(ScopedGroup).init(builder.allocator);
+    var scoped = std.array_list.Managed(ScopedGroup).init(builder.inspector.allocator);
     defer scoped.deinit();
     var lines = mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
@@ -245,7 +246,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_s
                 try collectScopedGroup(&scoped, metadata, builder.limits);
                 continue;
             }
-            if (builder.installation.transport == .iptables) {
+            if (builder.inspector.installation.transport == .iptables) {
                 if (t.count != 6 or !mem.eql(u8, t.values[2], "-s") or !mem.eql(u8, t.values[4], "-j") or !mem.eql(u8, t.values[5], "DROP")) return error.ForeignState;
                 try builder.add(.{ .address = try hostAddress(t.values[3], v6) });
             } else {
@@ -280,7 +281,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_s
         return false;
     }
     if (!mark or jump_count != 1) return error.ForeignState;
-    if (builder.installation.transport == .ipset and !lookup) return error.ForeignState;
+    if (builder.inspector.installation.transport == .ipset and !lookup) return error.ForeignState;
     try finishScopedGroups(builder, scoped.items);
     builder.topology.update(marker);
     return true;
@@ -307,7 +308,7 @@ const terse_header = "Header:";
 pub fn parseStandingTerse(builder: *Builder, output: []const u8, standing_seen: *u32) Error!void {
     if (output.len != 0 and output[output.len - 1] != '\n') return error.Incomplete;
     var name_buf: [28]u8 = undefined;
-    const name = builder.installation.name(&name_buf);
+    const name = builder.inspector.installation.name(&name_buf);
     var current: ?usize = null;
     var typed = false;
     var lines = mem.splitScalar(u8, output, '\n');
@@ -392,7 +393,7 @@ pub fn parseIpset(builder: *Builder, output: []const u8, v6: bool) Error!bool {
     if (output.len != 0 and output[output.len - 1] != '\n') return error.Incomplete;
     var name_buf: [28]u8 = undefined;
     var set_buf: [31]u8 = undefined;
-    const name = try setName(builder.installation.name(&name_buf), v6, &set_buf);
+    const name = try setName(builder.inspector.installation.name(&name_buf), v6, &set_buf);
     var created = false;
     var lines = mem.splitScalar(u8, output, '\n');
     var count: usize = 0;
@@ -442,7 +443,7 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
     defer self.live_bytes = 0;
     var presence: [2]bool = undefined;
     var standing_seen: u32 = 0;
-    for ([_][]const u8{ self.iptables_path, self.ip6tables_path }, 0..) |binary, index| {
+    for (tools.frontends, 0..) |binary, index| {
         self.live_bytes = builder.entries.capacity * @sizeOf(Entry);
         const result = try self.run(&.{ binary, "-w", "1", "-S" }, timer);
         defer result.deinit(self.allocator);
@@ -454,7 +455,7 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
     // Why: A save of every set carries every standing element, 28.5 MB at 1,048,576 entries against the tool output cap.
     if (self.installation.transport == .ipset or self.standing_available) {
         self.live_bytes = builder.entries.capacity * @sizeOf(Entry);
-        const listed = try self.run(&.{ self.ipset_path, "list", "-terse" }, timer);
+        const listed = try self.run(&.{ tools.ipset, "list", "-terse" }, timer);
         defer listed.deinit(self.allocator);
         builder.transient_bytes = listed.stdout.len + listed.stderr.len;
         defer builder.transient_bytes = 0;
@@ -468,7 +469,7 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
                 if (listsSet(listed.stdout, set) != presence[index]) return error.ForeignState;
                 if (!presence[index]) continue;
                 self.live_bytes = builder.entries.capacity * @sizeOf(Entry);
-                const saved = try self.run(&.{ self.ipset_path, "save", set }, timer);
+                const saved = try self.run(&.{ tools.ipset, "save", set }, timer);
                 defer saved.deinit(self.allocator);
                 builder.transient_bytes = listed.stdout.len + listed.stderr.len + saved.stdout.len + saved.stderr.len;
                 if (!try parseIpset(builder, saved.stdout, index == 1)) return error.ForeignState;

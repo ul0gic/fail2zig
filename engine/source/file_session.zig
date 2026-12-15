@@ -195,7 +195,7 @@ pub const Session = struct {
         return processor;
     }
 
-    pub fn createDeferred(allocator: std.mem.Allocator, store: *durable.Store, options: Options, specs: []const Spec) !*Session {
+    pub fn createDeferred(allocator: std.mem.Allocator, store: *durable.Store, options: Options, specs: []const Spec, totals: *pipeline.JailTotals) !*Session {
         const admitted = store.receipt_limit orelse return error.ReceiptStorageRequired;
         if (store.schema_version < 4 or store.schema_version > durable.latest_schema) return error.NativeTimeStorageRequired;
         if (options.detection != null and store.schema_version < 6) return error.DetectionStorageRequired;
@@ -244,7 +244,7 @@ pub const Session = struct {
         self.processor.monotonic_clock = .{ .read = monotonic, .context = self };
         self.discovery_repair = try repair.Repair.init(try repair.Binding.init(self.processor.generation, self.sources.jail), self.nowMs());
         receipt_clock.generation = self.processor.generation;
-        self.pipe = .{ .store = store, .jail = self.sources.jail, .processor = self.processor.adapter(), .gate = options.gate, .receipts = receipt_clock };
+        self.pipe = .{ .store = store, .jail = self.sources.jail, .processor = self.processor.adapter(), .gate = options.gate, .receipts = receipt_clock, .totals = totals };
         try self.pipe.restore(allocator);
         return self;
     }
@@ -453,8 +453,8 @@ pub const Session = struct {
         const domain = state.failed(cause, self.nowMs()) catch |failure| return failure;
         self.last_failure_domain = domain;
         self.blocked_cause = if (pipeline.Pipeline.commitBlocked(cause)) cause else null;
-        self.sources.health = switch (cause) {
-            error.SourceRepairPending, error.ReserveBackpressure, error.RetryCapacity, error.StorageCapacity => .waiting,
+        self.sources.health = if (self.blocked_cause != null) .waiting else switch (cause) {
+            error.SourceRepairPending => .waiting,
             error.FileNotFound => .missing,
             error.AccessDenied => .permission_denied,
             error.ResumeLost, error.RotatedIncarnationLost, error.PendingRecordMismatch, error.PendingRecordUnavailable => .resume_lost,

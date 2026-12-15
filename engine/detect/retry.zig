@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Counts a subject's attempts over a sliding window and decides a lease when they reach maxretry.
-// Holds: A decision needs maxretry distinct occurrences inside the window; a repeat never counts twice and a decision clears the count.
+// Does:  Counts a subject's attempts in a sliding window and reports when the count reaches maxretry.
+// Holds: Only distinct occurrences inside the window count, and only a partial count returns evidence to save.
 
 const std = @import("std");
 const detection = @import("detection_record.zig");
@@ -13,11 +13,9 @@ pub const max_pool_subjects: u32 = ban_limits.active_cap;
 pub const attempt_bytes = 40;
 pub const policy_bytes = 32;
 pub const max_evidence_text_bytes = 2 * 1024;
-pub const Error = lease_policy.Error || escalation_policy.Error || error{ InvalidRetryPolicy, InvalidRetryState, InvalidRetryEvidence, RetryClockReversed, RetryTimeOverflow };
+pub const Error = escalation_policy.Error || error{ InvalidRetryPolicy, InvalidRetryState, InvalidRetryEvidence, RetryClockReversed };
 pub const Duration = lease_policy.Duration;
-pub const Lease = lease_policy.Lease;
 pub const Escalation = escalation_policy.Policy;
-pub const EscalationDecay = escalation_policy.EscalationDecay;
 
 pub const HashForm = enum { identity, stored };
 
@@ -107,7 +105,6 @@ pub const Admission = struct {
     policy: Policy,
     processing_us: ?i64 = null,
     suppress_enforcement: bool = false,
-    decay: EscalationDecay = .{},
 
     pub fn enforces(self: Admission) bool {
         return self.policy.enforce and !self.suppress_enforcement;
@@ -125,21 +122,12 @@ pub const Evidence = struct {
 };
 pub const State = struct {
     last_processed_us: i64,
-    lease: Lease = .absent,
-    decisions: u64 = 0,
     attempts: [max_attempts]Attempt = undefined,
     count: u16 = 0,
 
     pub fn validate(self: *const State, policy: Policy) Error!void {
         try policy.validate();
-        if (self.count >= policy.maxretry or self.decisions > std.math.maxInt(i64)) return error.InvalidRetryState;
-        switch (self.lease) {
-            .absent => {},
-            .finite => |expiry| {
-                if (self.decisions == 0 or self.count != 0 or expiry <= self.last_processed_us) return error.InvalidRetryState;
-            },
-            .permanent => if (self.decisions == 0 or self.count != 0) return error.InvalidRetryState,
-        }
+        if (self.count >= policy.maxretry) return error.InvalidRetryState;
         const cutoff = @as(i128, self.last_processed_us) - policy.window_us;
         for (self.attempts[0..self.count], 0..) |attempt, i| {
             if (attempt.at_us > self.last_processed_us or attempt.at_us < cutoff) return error.InvalidRetryState;
@@ -166,10 +154,7 @@ pub const State = struct {
         try self.validate(policy);
     }
 };
-pub const Decision = struct { subject: detection.Subject, decided_us: i64, lease: Lease, ordinal: u64, enforce: bool };
-pub const Disposition = enum { counted, duplicate, active };
-pub const Transition = struct { state: State, decision: ?Decision = null, disposition: Disposition = .counted };
-pub const PruneResult = struct { state: State, changed: bool };
+pub const Transition = union(enum) { duplicate, tracked: State, threshold };
 
 pub fn occurrenceKey(source: []const u8, occurrence: []const u8) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -183,32 +168,29 @@ pub fn occurrenceKey(source: []const u8, occurrence: []const u8) [32]u8 {
     return hash.finalResult();
 }
 
-pub fn prune(policy: Policy, previous: State, now_us: i64) Error!PruneResult {
+pub fn trackingLapsed(last_processed_us: i64, now_us: i64, window_us: i64) bool {
+    return last_processed_us < now_us -| window_us;
+}
+
+fn prune(policy: Policy, previous: State, now_us: i64) Error!State {
     try previous.validate(policy);
     if (now_us < previous.last_processed_us) return error.RetryClockReversed;
     var next = previous;
     next.last_processed_us = now_us;
-    var changed = now_us != previous.last_processed_us;
-    if (next.lease == .finite and !next.lease.live(now_us)) {
-        next.lease = .absent;
-        changed = true;
-    }
     var count: u16 = 0;
     const cutoff = @as(i128, now_us) - policy.window_us;
     for (next.attempts[0..next.count]) |retained| {
-        if (@as(i128, retained.at_us) < cutoff) {
-            changed = true;
-            continue;
-        }
+        if (@as(i128, retained.at_us) < cutoff) continue;
         next.attempts[count] = retained;
         count += 1;
     }
     next.count = count;
     try next.validate(policy);
-    return .{ .state = next, .changed = changed };
+    return next;
 }
 
-pub fn advance(policy: Policy, previous: ?State, subject: detection.Subject, attempt: Attempt, now_us: i64) Error!Transition {
+pub fn advance(policy: Policy, previous: ?State, subject: detection.Subject, attempt: Attempt, now_us: i64, evidence: Evidence) Error!Transition {
+    try evidence.validate();
     try policy.validate();
     subject.validate() catch return error.InvalidRetryState;
     if (subject.unenforceable()) return error.InvalidRetryState;
@@ -219,34 +201,15 @@ pub fn advance(policy: Policy, previous: ?State, subject: detection.Subject, att
         for (prior.attempts[0..prior.count]) |retained| {
             if (!std.mem.eql(u8, &retained.occurrence, &attempt.occurrence)) continue;
             if (retained.at_us != attempt.at_us) return error.InvalidRetryState;
-            return .{ .state = prior, .disposition = .duplicate };
+            return .duplicate;
         }
     }
-    var next = if (previous) |prior| (try prune(policy, prior, now_us)).state else State{ .last_processed_us = now_us };
-    // Why: Attempts during a live lease are not counted, so no second decision is made while a ban holds.
-    if (next.lease != .absent) {
-        if (!next.lease.live(now_us)) return error.InvalidRetryState;
-        return .{ .state = next, .disposition = .active };
-    }
-    const count = next.count;
-    next.count = count + 1;
-    var index: usize = count;
+    var next = if (previous) |prior| try prune(policy, prior, now_us) else State{ .last_processed_us = now_us };
+    var index: usize = next.count;
+    next.count += 1;
+    if (next.count == policy.maxretry) return .threshold;
     while (index > 0 and next.attempts[index - 1].at_us > attempt.at_us) : (index -= 1)
         next.attempts[index] = next.attempts[index - 1];
     next.attempts[index] = attempt;
-    if (next.count < policy.maxretry) return .{ .state = next };
-    if (next.decisions == std.math.maxInt(i64)) return error.RetryTimeOverflow;
-    const lease = policy.duration.lease(now_us) catch |err| return switch (err) {
-        error.TimeOverflow => error.RetryTimeOverflow,
-        else => error.InvalidRetryPolicy,
-    };
-    next.decisions += 1;
-    next.lease = lease;
-    next.count = 0;
-    return .{ .state = next, .decision = .{ .subject = subject, .decided_us = now_us, .lease = lease, .ordinal = next.decisions, .enforce = policy.enforce } };
-}
-
-pub fn advanceWithEvidence(policy: Policy, previous: ?State, subject: detection.Subject, attempt: Attempt, now_us: i64, evidence: Evidence) Error!Transition {
-    try evidence.validate();
-    return advance(policy, previous, subject, attempt, now_us);
+    return .{ .tracked = next };
 }

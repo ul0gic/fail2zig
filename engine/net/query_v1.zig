@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Validates a version 1 read-only query and renders one bounded JSON page of the requested kind.
-// Holds: A monitor peer gets no ban, record or firewall items and only redacted configuration; no response exceeds 1 MiB.
+// Holds: A monitor gets no ban, record or firewall items and only redacted configuration; every page fits a success frame.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -13,7 +13,7 @@ const standing_check = @import("../runtime/standing_check.zig");
 const list_table = @import("../runtime/list_table.zig");
 
 pub const schema_version: u32 = 1;
-pub const max_response_bytes: usize = 1 << 20;
+pub const max_response_bytes: usize = shared.protocol.max_payload_size;
 pub const max_items_per_page: u32 = 256;
 pub const max_records_per_page: u32 = 1_024;
 // Why: A list entries page keeps only rows it read, so its limit is the rows one page may read.
@@ -387,9 +387,9 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
     const arena = arena_state.allocator();
     const limit = query.limit;
 
-    var out = std.array_list.Managed(u8).init(allocator);
-    errdefer out.deinit();
-    var sink = BoundedSink{ .list = &out };
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    var sink = ByteSink{ .out = &out, .allocator = allocator, .limit = shared.protocol.max_success_payload };
     const writer = sink.writer();
     const generation_hex = std.fmt.bytesToHex(generation, .lower);
 
@@ -408,43 +408,19 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
     outcome catch |raw| {
         // Why: The writer interface reports only WriteFailed, so the sink's recorded cause stands in for it.
         const err: RenderError = sink.failure orelse raw;
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ResponseTooLarge => {
-                out.deinit();
-                return fail(413, "response exceeds 1 MiB");
-            },
-            error.SourceUnavailable => {
-                out.deinit();
-                return fail(503, "query source is not available");
-            },
-            error.UnknownJail => {
-                out.deinit();
-                return fail(404, "unknown jail");
-            },
-            error.BadCursor => {
-                out.deinit();
-                return fail(400, "cursor is malformed");
-            },
-            error.InvalidatedCursor => {
-                out.deinit();
-                return fail(409, conflictMessage(query.cursor != null));
-            },
-            error.SourceFailed => {
-                out.deinit();
-                return fail(500, "query source failed");
-            },
-            error.NoList => {
-                out.deinit();
-                return fail(404, no_list_reply);
-            },
-            error.ListReplaced => {
-                out.deinit();
-                return fail(409, list_replaced_reply);
-            },
-        }
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ResponseTooLarge => fail(413, "response exceeds 1 MiB"),
+            error.SourceUnavailable => fail(503, "query source is not available"),
+            error.UnknownJail => fail(404, "unknown jail"),
+            error.BadCursor => fail(400, "cursor is malformed"),
+            error.InvalidatedCursor => fail(409, conflictMessage(query.cursor != null)),
+            error.SourceFailed => fail(500, "query source failed"),
+            error.NoList => fail(404, no_list_reply),
+            error.ListReplaced => fail(409, list_replaced_reply),
+        };
     };
-    return .{ .payload = try out.toOwnedSlice() };
+    return .{ .payload = try out.toOwnedSlice(allocator) };
 }
 
 // Does:  The absent and rejected replies of a list entries read, shaped as an admin refusal: outcome, refusal word and its sentence.
@@ -500,33 +476,6 @@ fn fail(code: u16, message: []const u8) Result {
 }
 
 const RenderError = error{ OutOfMemory, ResponseTooLarge, SourceUnavailable, UnknownJail, BadCursor, InvalidatedCursor, SourceFailed, NoList, ListReplaced };
-
-// Does:  Writer that refuses any byte past max_response_bytes.
-pub const BoundedSink = struct {
-    list: *std.array_list.Managed(u8),
-    failure: ?WriteError = null,
-    interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-    const WriteError = error{ OutOfMemory, ResponseTooLarge };
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *BoundedSink = @fieldParentPtr("interface", w);
-        const count = std.Io.Writer.countSplat(data, splat);
-        if (self.list.items.len + count > max_response_bytes) {
-            self.failure = error.ResponseTooLarge;
-            return error.WriteFailed;
-        }
-        // Why: Reserving the cap once keeps the list's capacity from doubling past max_response_bytes.
-        if (self.list.capacity < max_response_bytes) self.list.ensureTotalCapacityPrecise(max_response_bytes) catch {
-            self.failure = error.OutOfMemory;
-            return error.WriteFailed;
-        };
-        for (data[0 .. data.len - 1]) |bytes| self.list.appendSliceAssumeCapacity(bytes);
-        for (0..splat) |_| self.list.appendSliceAssumeCapacity(data[data.len - 1]);
-        return count;
-    }
-    fn writer(self: *BoundedSink) *std.Io.Writer {
-        return &self.interface;
-    }
-};
 
 // Does:  Runs a source callback and parses its JSON; the result must be an object so the envelope can be stamped onto it.
 fn runCallback(arena: std.mem.Allocator, allocator: std.mem.Allocator, callback: Callback) RenderError!std.json.Value {

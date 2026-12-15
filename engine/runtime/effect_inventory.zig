@@ -33,13 +33,11 @@ pub fn Methods(comptime Manager: type) type {
         pub fn keepInventory(self: *Manager, snapshot: firewall.Snapshot, start_us: i64, end_us: i64, start_ns: ?u64) void {
             if (self.inventory) |*held| held.snapshot.deinit();
             self.inventory = .{ .snapshot = snapshot, .start_us = start_us, .end_us = end_us, .start_ns = start_ns };
-            self.inspector.retained_bytes = snapshot.entries.len * @sizeOf(firewall.Entry);
         }
         pub fn dropInventory(self: *Manager) void {
             self.inventory_discontinuity +|= 1;
             if (self.inventory) |*held| held.snapshot.deinit();
             self.inventory = null;
-            self.inspector.retained_bytes = 0;
             for (self.rows[0..self.count]) |*row| row.matched = false;
         }
         // Does:  Reports whether the held inventory stands: read after the last mutation was sent or, with events subscribed, healthy.
@@ -139,7 +137,10 @@ pub fn Methods(comptime Manager: type) type {
                 self.status.ready = false;
                 return .progress;
             }
-            self.keepInventory(snapshot, sampled.prepared_us, (try self.clock()).prepared_us, start_ns);
+            {
+                errdefer snapshot.deinit();
+                self.keepInventory(snapshot, sampled.prepared_us, (try self.clock()).prepared_us, start_ns);
+            }
             const evaluated = evaluated_blk: {
                 const diag_compare = if (comptime build_options.diag) diag_mod.enterContinued(.compare) else {};
                 defer if (comptime build_options.diag) diag_mod.leave(diag_compare);

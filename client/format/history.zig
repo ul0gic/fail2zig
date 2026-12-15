@@ -39,7 +39,6 @@ fn formatHistoryWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer
         if (payload_json.len == 0 or payload_json[payload_json.len - 1] != '\n') try writer.writeAll("\n");
         return;
     }
-    // Why: Rows go out a cell and a padding byte at a time and stdout has no buffer, so without this each one is its own write.
     var buffer: [4096]u8 = undefined;
     var forwarding = Forwarding.init(writer, &buffer);
     const out = &forwarding.interface;

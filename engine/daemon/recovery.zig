@@ -30,10 +30,7 @@ const preflightBackend = daemon.preflightBackend;
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const monotonic = Coordinator.monotonic;
-        const bindDecay = Coordinator.bindDecay;
         const setJailPaused = Coordinator.setJailPaused;
-        const wallClock = Coordinator.wallClock;
-        const sessionProcessor = Coordinator.sessionProcessor;
         const journalFailureDetail = Coordinator.journalFailureDetail;
         const logJournalFailure = Coordinator.logJournalFailure;
         const verify_interval_ns = Coordinator.verify_interval_ns;
@@ -216,7 +213,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (enforcing) return ensureEffects(self);
             const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
             if (!std.meta.eql(@as(?effect.Installation, saved), self.preflight_installation)) return error.InstallationMismatch;
-            switch (preflightBackend(self.allocator, self.live_cfg, true, saved, .{})) {
+            switch (preflightBackend(self.allocator, self.live_cfg, .retire, saved, .{})) {
                 .selected => |selected| {
                     if (!std.meta.eql(selected.installation, saved)) return error.InstallationMismatch;
                     // Why: A start whose jails were all log-only detected no backend, so this is the start's one standing decision.
@@ -284,14 +281,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn dropRuntimeJail(jail: *Jail) void {
-            if (sessionProcessor(jail)) |processor| {
-                jail.failures_carried +|= processor.failures_counted;
-                jail.ignored_carried +|= processor.ignored_detections;
-            }
-            if (jail.session) |value| {
-                jail.decisions_carried +|= value.decisions();
-                value.destroy();
-            }
+            if (jail.session) |value| value.destroy();
             jail.session = null;
             jail.source_signature = .{};
             if (jail.consumer) |value| value.destroy();
@@ -351,22 +341,17 @@ pub fn Methods(comptime Coordinator: type) type {
                     } else {
                         if (self.dns) |value| value.destroy();
                         self.dns = null;
+                        // Why: Only now have all borrowers and the former shared resolver released the retired jail's capacity.
+                        _ = try self.resources.setRuntime(try self.budget.cost(self.jails, &.{}));
                         self.restore_jail = 0;
                         self.rebuild_phase = .resolver;
                     }
                 },
                 .resolver => {
-                    if (self.custom_jails != 0) {
-                        if (self.dns == null) self.dns = try consumer_runtime.DnsRuntime.create(self.allocator, &self.store, .{
-                            .generation = self.dns_generation,
-                            .server = self.dns_server,
-                            .capacity = 1024,
-                            .max_sources = self.custom_jails * max_sources_per_jail,
-                            .max_owned_bytes = @as(usize, self.cfg.global.native_memory_ceiling_mb) * 1024 * 1024,
-                            .clock = .{ .context = self, .read_us = wallClock, .read_ms = monotonic },
-                        });
-                        if (!try self.dns.?.restoreTurn()) return;
-                    }
+                    if (self.dns == null) if (self.budget.dnsOptions(Coordinator.customJailCount(self.jails), self)) |options| {
+                        self.dns = try consumer_runtime.DnsRuntime.create(self.allocator, &self.store, options);
+                    };
+                    if (self.dns) |resolver| if (!try resolver.restoreTurn()) return;
                     self.rebuild_phase = .owners;
                 },
                 .owners => {
@@ -411,7 +396,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                 options.staged_detection = value.stagedConsumer();
                                 options.consumer_sources = value.consumerSources();
                             }
-                            break :blk .{ .file = try sessions.Session.createDeferred(self.allocator, &self.store, options, plan.specs) };
+                            break :blk .{ .file = try sessions.Session.createDeferred(self.allocator, &self.store, options, plan.specs, &jail.totals) };
                         },
                         .journal => |plan| blk: {
                             var options = plan.sessionOptions();
@@ -425,7 +410,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                 options.staged_detection = value.stagedConsumer();
                                 options.consumer_sources = value.consumerSources();
                             }
-                            break :blk .{ .journal = try journal_sessions.Session.createDeferred(self.allocator, &self.store, options) };
+                            break :blk .{ .journal = try journal_sessions.Session.createDeferred(self.allocator, &self.store, options, &jail.totals) };
                         },
                     };
                     errdefer next.destroy();
@@ -433,7 +418,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     jail.session = next;
                     jail.rekeyed = false;
                     setJailPaused(jail, !jail.admin_enabled or jail.admin_paused);
-                    bindDecay(jail);
                     if (jail.consumer != null) {
                         self.consumer_cursor_len = 0;
                         self.consumer_scan_revision = null;

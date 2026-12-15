@@ -4,6 +4,7 @@
 // Holds: A replacement or withdrawal is confined to the admitted installation and its recorded old effects.
 
 const std = @import("std");
+const tools = @import("../firewall/backend.zig").tools;
 const shared = @import("shared");
 const firewall = @import("../firewall/inspection.zig");
 const entries = @import("../firewall/inspection_entries.zig");
@@ -38,23 +39,25 @@ fn inspect(manager: *Manager) !firewall.Snapshot {
 
 pub fn withdraw(manager: *Manager, scopes: []const Scope) !void {
     const inspector = &manager.inspector;
-    var before = try inspect(manager);
-    defer before.deinit();
-    if (inspector.installation.transport == .ipset and !scopes[0].range()) {
-        try withdrawIpset(manager, scopes);
-    } else {
-        var tokens: [firewall.max_withdraw_messages]Token = undefined;
-        var count: usize = 0;
-        for (scopes) |scope| {
-            const token = try dispatch(manager, scope, .ensure_absent);
-            if (try entries.findEntry(before.entries, scope, token.effect_id) == null) continue;
-            tokens[count] = token;
-            count += 1;
-            if (count != tokens.len) continue;
-            try withdrawTokens(manager, &tokens);
-            count = 0;
+    {
+        var before = try inspect(manager);
+        defer before.deinit();
+        if (inspector.installation.transport == .ipset and !scopes[0].range()) {
+            try withdrawIpset(manager, scopes);
+        } else {
+            var tokens: [firewall.max_withdraw_messages]Token = undefined;
+            var count: usize = 0;
+            for (scopes) |scope| {
+                const token = try dispatch(manager, scope, .ensure_absent);
+                if (try entries.findEntry(before.entries, scope, token.effect_id) == null) continue;
+                tokens[count] = token;
+                count += 1;
+                if (count != tokens.len) continue;
+                try withdrawTokens(manager, &tokens);
+                count = 0;
+            }
+            if (count != 0) try withdrawTokens(manager, tokens[0..count]);
         }
-        if (count != 0) try withdrawTokens(manager, tokens[0..count]);
     }
 
     var after = try inspect(manager);
@@ -78,7 +81,7 @@ fn withdrawIpset(manager: *Manager, scopes: []const Scope) !void {
     var timer = try shared.clock.Timer.start();
     var progress = firewall.MutationProgress{};
     inspector.work_messages = 0;
-    try Tools.restore(inspector, &.{ inspector.ipset_path, "restore" }, writer.buffered(), &timer, &progress);
+    try Tools.restore(inspector, &.{ tools.ipset, "restore" }, writer.buffered(), &timer, &progress);
 }
 
 fn withdrawTokens(manager: *Manager, tokens: []const Token) !void {
@@ -141,22 +144,7 @@ pub fn retireLegacyPage(manager: *Manager) !bool {
     const count = try legacyPage(manager, &page);
     const rules = page[0..count];
     if (rules.len == 0) return false;
-    {
-        var baseline = try inspect(manager);
-        defer baseline.deinit();
-        const now_us = (try manager.clock()).prepared_us;
-        var installs: [limits.upgrade_page_rows]Token = undefined;
-        var install_count: usize = 0;
-        for (rules) |rule| {
-            const active = (try manager.store.activeScope(rule.scope)) orelse continue;
-            if (active.wanted != .present) continue;
-            const deadline = active.wanted.present orelse return error.InvalidEffect;
-            if (deadline <= now_us) continue;
-            installs[install_count] = try dispatch(manager, rule.scope, .{ .ensure_present = .{ .finite_deadline_us = deadline } });
-            install_count += 1;
-        }
-        try installHosts(manager, installs[0..install_count], &baseline, now_us);
-    }
+    try installHosts(manager, rules);
 
     {
         var baseline = try inspect(manager);
@@ -203,23 +191,34 @@ pub fn retireLegacyPage(manager: *Manager) !bool {
     return true;
 }
 
-fn installHosts(manager: *Manager, tokens: []const Token, baseline: *const firewall.Snapshot, now_us: i64) !void {
-    var after: ?firewall.Snapshot = null;
-    defer if (after) |*snapshot| snapshot.deinit();
-    var remaining = tokens;
-    while (remaining.len != 0) {
-        const current = if (after) |*snapshot| snapshot else baseline;
-        const outcome = try manager.inspector.installBatch(remaining, .{ .wall_us = now_us }, current);
-        if (after) |*snapshot| snapshot.deinit();
-        after = null;
-        switch (outcome.result) {
+fn installHosts(manager: *Manager, rules: []const ObsoleteRule) !void {
+    var current: ?firewall.Snapshot = try inspect(manager);
+    defer if (current) |*snapshot| snapshot.deinit();
+    const now_us = (try manager.clock()).prepared_us;
+    var installs: [limits.upgrade_page_rows]Token = undefined;
+    var install_count: usize = 0;
+    for (rules) |rule| {
+        const active = (try manager.store.activeScope(rule.scope)) orelse continue;
+        if (active.wanted != .present) continue;
+        const deadline = active.wanted.present orelse return error.InvalidEffect;
+        if (deadline <= now_us) continue;
+        installs[install_count] = try dispatch(manager, rule.scope, .{ .ensure_present = .{ .finite_deadline_us = deadline } });
+        install_count += 1;
+    }
+    var remaining = installs[0..install_count];
+    while (current) |*baseline| {
+        if (remaining.len == 0) break;
+        const outcome = try manager.inspector.installBatch(remaining, .{ .wall_us = now_us }, baseline);
+        baseline.deinit();
+        current = null;
+        const observed = switch (outcome.result) {
             .uncertain => |failure| return failure.cause,
-            .verified => |verified| after = verified.snapshot,
-            .acknowledged => after = try inspect(manager),
-        }
-        const actual = &after.?;
+            .verified => |verified| verified.snapshot,
+            .acknowledged => try inspect(manager),
+        };
+        current = observed;
         for (remaining[0..outcome.consumed]) |token| {
-            if (try entries.findEntry(actual.entries, token.scope, token.effect_id) == null) return error.Changed;
+            if (try entries.findEntry(observed.entries, token.scope, token.effect_id) == null) return error.Changed;
         }
         remaining = remaining[outcome.consumed..];
     }
@@ -269,7 +268,7 @@ pub fn replaceChain(manager: *Manager, instant_us: i64) !void {
         // Why: Declaring the chain under --noflush replaces only that chain in the COMMIT that restores its jump (iptables-restore(8)).
         try writer.print("*filter\n:{s} - [0:0]\n-A {s} -j {s}\n-A {s} -m comment --comment {s} -j RETURN\nCOMMIT\n", .{ name, name, standing_chain, name, marker });
         var count: usize = 0;
-        const binary = if (v6) inspector.ip6tables_path else inspector.iptables_path;
+        const binary = tools.frontends[@intFromBool(v6)];
         for (expected.items) |token| {
             if (token.scope.ipv4() == v6) continue;
             if (count % per_commit == 0) try writer.writeAll("*filter\n");
@@ -290,7 +289,7 @@ pub fn replaceChain(manager: *Manager, instant_us: i64) !void {
         var command_timer = try shared.clock.Timer.start();
         var progress = firewall.MutationProgress{};
         inspector.work_messages = 0;
-        try Tools.restore(inspector, &.{ if (v6) inspector.ip6tables_restore_path else inspector.iptables_restore_path, "--wait=1", "--noflush" }, writer.buffered(), &command_timer, &progress);
+        try Tools.restore(inspector, &.{ tools.restores[@intFromBool(v6)], "--wait=1", "--noflush" }, writer.buffered(), &command_timer, &progress);
     }
     var observed = try inspect(manager);
     defer observed.deinit();

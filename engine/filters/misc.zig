@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Matches BIND query refusals, FTP and database login failures, and internal ban records.
-// Holds: Each external matcher binds an address only inside the corresponding service's connection or login fields.
+// Does:  Matches BIND query refusals and FTP and database login failures.
+// Holds: Each matcher binds an address only inside the corresponding service's connection or login fields.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -120,19 +120,6 @@ pub const named_refused_patterns = [_]PatternDef{
     .{
         .name = "query-refused",
         .match = namedPattern(true),
-    },
-};
-
-fn matchRecidiveBan(line: []const u8) ?parser.ParseResult {
-    const bare = comptime parser.compile("ban: jail='<*>' ip=<IP>");
-    const prefixed = comptime parser.compile("<*> ban: jail='<*>' ip=<IP>");
-    return bare(line) orelse prefixed(line);
-}
-
-pub const recidive_patterns = [_]PatternDef{
-    .{
-        .name = "fail2zig-ban",
-        .match = matchRecidiveBan,
     },
 };
 

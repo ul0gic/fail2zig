@@ -1,9 +1,8 @@
-# Fuzzing
+# Planned parser fuzzing
 
-Fuzz targets for the parsers that read untrusted bytes: log records, DNS
-replies, control-socket frames, the client's reply reader and configuration.
-Each target states the invariant it checks beyond "no crash or hang", for
-example that damaged bytes never yield a peer address.
+This directory contains no runnable fuzz targets. The plan covers parsers for
+log records, DNS replies, control-socket frames, client replies and configuration.
+Each target would check for crashes, hangs and a parser-specific failure
+such as extracting a peer address from damaged input.
 
-Fuzzing runs on a development host against the parsers directly, not against a
-running daemon.
+The targets would exercise the parsers directly on a development host.

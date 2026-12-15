@@ -36,7 +36,7 @@ pub fn Methods(comptime Coordinator: type) type {
         const findConfigJail = Coordinator.findConfigJail;
 
         pub fn start(self: *Coordinator) !void {
-            self.thread = try std.Thread.spawn(.{ .stack_size = 16 * resource.mib }, work, .{self});
+            self.thread = try std.Thread.spawn(.{ .stack_size = resource.worker_stack_bytes }, work, .{self});
         }
 
         fn work(self: *Coordinator) void {
@@ -59,14 +59,16 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.applyReload(request);
                     self.mutex.lockUncancelable(shared.runtime.io());
                 }
-                if (self.adminWorkLocked()) |work_item| {
+                if (self.admin_request) |request| admin: {
+                    const first = switch (request.phase) {
+                        .staged => true,
+                        .held => false,
+                        .done => break :admin,
+                    };
+                    if (first) request.phase = .held;
                     self.mutex.unlock(shared.runtime.io());
                     const diag_span = if (comptime build_options.diag) diag_mod.enter(.admin) else {};
-                    switch (work_item.phase) {
-                        .executing => self.executeAdmin(work_item.request),
-                        .awaiting => self.settleAdmin(work_item.request),
-                        .staged, .done => {},
-                    }
+                    if (first) self.executeAdmin(request) else self.settleAdmin(request);
                     if (comptime build_options.diag) diag_mod.leave(diag_span);
                     self.mutex.lockUncancelable(shared.runtime.io());
                 }
@@ -201,7 +203,7 @@ pub fn Methods(comptime Coordinator: type) type {
             };
             for (self.jails) |*jail| {
                 if (jail.retiring) continue;
-                const admitted = jail.session.?.poll() catch |failure| {
+                jail.session.?.poll() catch |failure| {
                     if (failure == error.SourceRepairPending or failure == error.SourceInterventionRequired) {
                         try self.publishSource(jail);
                         continue;
@@ -231,7 +233,6 @@ pub fn Methods(comptime Coordinator: type) type {
                     continue;
                 };
                 try self.publishSource(jail);
-                if (admitted != 0) try self.publishJail(jail);
             }
             // Why: Natural expiries run after this turn's admissions and confirmations, one group per turn, so they never delay a new ban.
             if (self.effects) |manager| if (try manager.expireGroup()) {

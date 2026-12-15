@@ -64,12 +64,12 @@ pub const Consumer = struct {
         if (!input.complete) return error.IncompleteRecord;
         if (!std.mem.eql(u8, input.source, self.program.metadata().source)) return error.ConsumerSourceMismatch;
         try timing.validate();
-        var outcome: rules.Outcome = undefined;
+        const observation = self.program.analyze(input, &self.scratch);
+        var outcome = observation.outcome;
         if (self.contexts) |*contexts| {
-            const observation = try self.program.analyze(input, &self.scratch);
             self.correlation_stage = try contexts.prepare(observation, timing);
             outcome = self.correlation_stage.?.outcome.?;
-        } else outcome = try self.program.evaluate(input, &self.scratch);
+        }
         errdefer {
             if (self.correlation_stage) |stage| stage.release();
             self.correlation_stage = null;

@@ -117,6 +117,8 @@ Load and validate the configuration, print the result and exit without starting
 sources, touching the firewall or writing state.
 .B \-\-test\-config
 is an alias.
+Both commands exit 2 unless 1 to 64 jails are enabled.
+Disabled jails and ignored internal jails do not count.
 .TP
 .BI \-\-import\-config " [source-dir]"
 Translate a fail2ban configuration tree (default
@@ -234,6 +236,9 @@ A request answered
 writes a second line with the same
 .B request
 and its final outcome when the daemon finishes it.
+If the client reports an unknown outcome after sending a change, use the
+printed request ID to find the audit entry and check the current state before
+repeating the command. A missing final entry leaves the outcome unknown.
 With
 .B log_format = \(dqjson\(dq
 the same keys are fields of the line's JSON object.
@@ -266,10 +271,11 @@ The machine-readable
 counts first kernel confirmations of active placements since the daemon started.
 It resets on restart.
 .B memory_admission_bytes
-is the memory the daemon planned and admitted against
-.BR native_memory_ceiling_mb ;
-it grows when a reload adds a jail and shrinks when a reload removes one,
-and it is not the resident size.
+reports the plan admitted against
+.BR native_memory_ceiling_mb .
+It includes all 64 jail slots and the configurations held during reload.
+The daemon releases a removed jail's share after retirement and runtime
+teardown. Resident memory is measured separately.
 Plain output prints it after
 .BR paused_sources ,
 and
@@ -322,9 +328,11 @@ to work already admitted, reach the capacity of 262,144 pages; see
 .B state_file
 in
 .BR fail2zig.toml (5).
-The tracking pool counts subjects below
-.B maxretry
-and expired bans not yet retired; the banned count is the subjects with a live ban.
+The tracking pool holds up to 16,384 partial failure counts, one per jail and
+address. At capacity a new count replaces the least recently processed one.
+The banned count shows how many of the 16,384 active ban slots are in use.
+Each active placement uses a slot until the daemon processes its expiry,
+retires it or confirms its promotion to standing.
 .PP
 Paused sources. A file source that cannot resume (truncated in place below its
 committed offset, rewritten in place so its first bytes differ from what was read, a
@@ -337,8 +345,9 @@ is degraded, the cause is
 instead of unknown. When a source is unhealthy without being paused, the cause is that
 source's own error, and table output adds a
 .B Waiting:
-row (for a commit held back, such as
-.BR RetryCapacity )
+row for a held record (for example,
+.B RetryCapacity
+when the record needs an active ban slot and all are in use)
 or a
 .B Broken:
 row (any other error) with the jail, source kind and cause; the
@@ -857,8 +866,12 @@ Use 1 through 256 rows per page and the returned cursor for the next page.
 .TP
 .BI export " --out path|\- [--since time] [--until time]"
 Write JSON Lines with a header, ban records and an end line. Dates use
-YYYY-MM-DD or UTC timestamps YYYY-MM-DDTHH:MM:SSZ. The bounds default to the
-oldest held record and the start of the command. The half-open interval includes
+YYYY-MM-DD or UTC timestamps YYYY-MM-DDTHH:MM:SSZ. By default the export covers
+all available history up to the start of the command. Without
+.B \-\-since
+the header gives zero for
+.BR since_us .
+The half-open interval includes
 the start and excludes the end. Open placements can be followed by their
 closed records under the same ID. Take the last record for each ID.
 A missing end line means the export is incomplete. A named file is created
@@ -1086,15 +1099,24 @@ When storage is not accepting changes the command is rejected until
 shows storage healthy.
 .TP
 .B reload
-Propose the current configuration file as a new generation. Outcomes:
-.BR noop ", " applied ", " rejected " or " restart_required
-(the restart-only keys are listed in
-.BR reasons ).
+Propose the current configuration file as a new generation.
+A successful reload reports
+.B noop
+or
+.BR applied .
+If any edit requires a restart, the daemon reports
+.B restart_required
+and applies none of the edits. Both
 .B rejected
-means nothing was committed and the running generation is kept.
+and
+.B restart_required
+exit 1 without committing changes.
 .B partial
-(exit 4) means the generation committed but its mutation revision was not read
-back; restart fail2zig before changing bans.
+(exit 4) means changes took effect with a problem. Check the reasons.
+If the daemon could not read back the mutation revision after commit,
+restart fail2zig before changing bans.
+If it could not rebuild the global ignore list, standing bans follow the
+previous list until the daemon rebuilds it.
 .B uncertain
 (exit 5) means the commit or its rollback failed, so whether the new generation
 landed is unknown; storage reopens before the next change; run
@@ -1165,6 +1187,8 @@ and
 .B ignoretime
 (per jail and in
 .BR [defaults] ),
+.B history_max_matches
+(globally and per jail),
 global
 .BR log_level ,
 .BR history_retention ,
@@ -1173,21 +1197,26 @@ and the contents of a custom jail's
 .BR ignore_file .
 An
 .B ignoreip
-edit applies from the next event after the reload and never alters an existing ban; a
+edit applies from the next event after the reload and leaves existing bans alone.
+The daemon reconciles
 .B banip
-edit bans or lifts at once. The reload reads the host's addresses again for
+changes after accepting the configuration. Entries can wait for capacity.
+Log-only jails do not enforce them. The reload reads the host's addresses again for
 .BR ignoreself .
 .B log_format
 is restart-only.
 Live reload applies supported changes; restart-only settings require a daemon restart.
 .IP
-Adding or removing a jail is a live change. An added enabled jail starts in the same
-reload. A removed jail is withdrawn last, after every other change has committed: its
-bans are lifted, its elements are removed from the shared kernel sets, its retry and source
-state is deleted, and its history is kept, so
+Adding or removing a jail is a live change. An added enabled jail starts in
+the same reload. A reload can succeed before removal finishes. The daemon
+retires the removed jail's active bans and configured standing bans and
+clears its retry and source state. Standing detection bans survive.
+Another claim can keep a shared address blocked.
+The daemon keeps the jail's history, so
 .B history \-\-jail
 .I name
-still shows its bans. The daemon logs one line per removed jail:
+still shows its closed records. When removal finishes, the daemon logs
+one line for the jail.
 .PP
 .nf
 .RS
@@ -1436,17 +1465,21 @@ daemon exits 3. See
 .
 .SH UPGRADE CHECK
 .BI "fail2zig upgrade-check" " [--config path]"
-reads the selected configuration and native SQLite state offline. The default
-configuration is /etc/fail2zig/config.toml. Run the new executable as root or
+checks for 1 to 64 enabled jails before reading native SQLite state offline.
+The default configuration is /etc/fail2zig/config.toml.
+Run the new executable as root or
 the state owner. It uses no daemon socket, creates no backup and leaves the
 database unchanged. SQLite can create shared memory and an empty WAL file.
 .PP
 The check prints the schema, the permanent bans to carry, the bans to shorten,
 the number that keep their deadlines, tracking and active capacity, ignored
 settings, and the standing backend and capacity. The exit status is 0 when the
-upgrade can proceed, including a first install or schema 30. It is 1 for an
-unreadable state, schema below 29, more than 16,384 temporary bans, or permanent
-bans requiring ipset on an iptables backend without usable ipset. Invalid
+upgrade can proceed, including a first install or compatible schema 30.
+The state file must use 4,096-byte pages with no reserved bytes and contain
+at most 278,528 allocated pages. The check exits 1 for either page refusal,
+an unreadable state, schema below 29, an incompatible development layout,
+more than 16,384 temporary bans, or permanent bans requiring ipset on an
+iptables backend without usable ipset. Invalid
 configuration or arguments exit 2. Use
 .B --output json
 or
@@ -1683,7 +1716,7 @@ Counter: detections skipped because the address is on the ignore list.
 Gauge: 0 ok, 1 paused, 2 missing, 3 blocked.
 .TP
 .B fail2zig_jail_pool_evictions_total
-Counter: idle subjects evicted from the tracking pool since the daemon started.
+Number of partial counts displaced to admit a new count in this jail.
 .PP
 Daemon-wide gauges:
 .BR fail2zig_state_file_bytes ,

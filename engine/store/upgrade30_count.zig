@@ -4,6 +4,8 @@
 // Holds: Both counts come from the same bounded read transaction and use the caller's one classification instant.
 
 const durable = @import("store.zig");
+const records = @import("ban_records.zig");
+const Entry = @import("shared").types.IgnoreEntry;
 const limits = @import("../ban/limits.zig");
 const retry = @import("../detect/retry.zig");
 const scope_wire = @import("../firewall/scope.zig");
@@ -37,12 +39,30 @@ pub fn cutDeadline(instant_us: i64) i64 {
     return instant_us +| (@as(i64, limits.max_active_term_s) * std.time.us_per_s);
 }
 
+fn earlier(_: void, a: Entry, b: Entry) bool {
+    return a.order(b) == .lt;
+}
+
+// Why: The old membership key is a digest, so the check keeps the live networks from its owner pass in address order.
+fn disjoint(entries: []Entry) []const Entry {
+    std.mem.sort(Entry, entries, {}, earlier);
+    var kept: usize = 0;
+    for (entries) |entry| {
+        if (kept != 0 and entries[kept - 1].contains(entry.network())) continue;
+        entries[kept] = entry;
+        kept += 1;
+    }
+    return entries[0..kept];
+}
+
 pub fn countUpgradeClasses(self: *durable.Store, now_us: i64) durable.Error!Counts {
     try self.beginRead();
     errdefer self.rollback();
     if (try self.integer("PRAGMA user_version;") != source_schema) return error.UnsupportedSource;
 
     var counts: Counts = .{};
+    var live = std.ArrayListUnmanaged(Entry).empty;
+    defer live.deinit(self.allocator);
     {
         var owners = try self.statement(
             "SELECT o.lease_kind,o.deadline_us,n.canonical_scope,CASE WHEN " ++ owner_removal_owed ++
@@ -59,7 +79,7 @@ pub fn countUpgradeClasses(self: *durable.Store, now_us: i64) durable.Error!Coun
             const deadline = try owners.optionalSigned(1);
             if (lease < 0 or lease > 2 or (lease == 1) != (deadline != null)) return error.InvalidEffect;
             if (lease == 0 and try owners.signed(3) == 0) continue;
-            _ = scope_wire.decode(try owners.bytes(2)) catch return error.InvalidEffect;
+            const scope = scope_wire.decode(try owners.bytes(2)) catch return error.InvalidEffect;
             if (lease == 0) {
                 counts.owed += 1;
             } else switch (classify(lease == 2, deadline, now_us)) {
@@ -68,11 +88,13 @@ pub fn countUpgradeClasses(self: *durable.Store, now_us: i64) durable.Error!Coun
                 .cut => counts.cut += 1,
             }
             if (counts.standing + counts.temporary() > limits.upgrade_source_cap) return error.StorageLimit;
+            if (lease == 2 or (deadline orelse now_us) > now_us) try live.append(self.allocator, scope.ignoreEntry());
         }
     }
     {
+        const networks = disjoint(live.items);
         var tracked = try self.statement(
-            "SELECT s.lease_kind,s.last_processed_us,length(s.attempts),p.policy FROM retry_states s " ++
+            "SELECT s.lease_kind,s.last_processed_us,length(s.attempts),p.policy,s.family,s.subject FROM retry_states s " ++
                 "LEFT JOIN retry_policies p ON p.jail=s.jail LIMIT ?1;",
         );
         defer tracked.deinit();
@@ -83,7 +105,11 @@ pub fn countUpgradeClasses(self: *durable.Store, now_us: i64) durable.Error!Coun
             if (examined > limits.upgrade_source_cap * 2) return error.StorageLimit;
             if (try tracked.signed(0) != 0 or try tracked.signed(2) == 0) continue;
             const policy = try retry.Policy.decodeWithSubjectLimit(try tracked.bytes(3), limits.upgrade_source_cap);
-            if ((try tracked.signed(1)) +| policy.window_us > now_us) counts.tracked += 1;
+            if (retry.trackingLapsed(try tracked.signed(1), now_us, policy.window_us)) continue;
+            const host = records.hostScope(try self.decodeRetrySubject(&tracked, 4, 5));
+            const end = std.sort.upperBound(Entry, networks, host.ignoreEntry(), Entry.order);
+            if (end != 0 and networks[end - 1].contains(host.address())) continue;
+            counts.tracked += 1;
         }
     }
     try self.commitTransaction();

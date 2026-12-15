@@ -92,6 +92,7 @@ pub const Error = retry.Error || consumers.Error || effects.Error || error{
     StorageIo,
     CorruptDatabase,
     StorageLimit,
+    UnsupportedPageLayout,
     Interrupted,
     AccessDenied,
     ReopenRequired,
@@ -112,6 +113,7 @@ pub const Error = retry.Error || consumers.Error || effects.Error || error{
     RetryGenerationMismatch,
     RetryMigrationRequired,
     RetryCapacity,
+    RetryTimeOverflow,
     ReceiptClockReversed,
     HistoryResetStorageRequired,
     InvalidHistoryReset,
@@ -143,20 +145,12 @@ pub const Error = retry.Error || consumers.Error || effects.Error || error{
     SchemaBackupExists,
     IgnoreCapacity,
     InvalidIgnoreEntry,
-    ReserveBackpressure,
-    RetryInFreshTransaction,
     MaintenanceWorkExhausted,
     LiveOwnerCounterInvalid,
     CustomLegacyProofRequired,
     CustomLegacyIdentityMismatch,
     StorageCapacity,
 };
-
-pub fn recordRefusal(cause: Error, has_prefix: bool) Error {
-    // Why: Retrying the first record with the same allowance would repeat its refusal.
-    if (cause == error.RetryInFreshTransaction and !has_prefix) return error.ReserveBackpressure;
-    return cause;
-}
 
 pub const OpenStage = enum {
     path_validation,
@@ -300,10 +294,21 @@ pub const Record = struct {
     effects_clock: ?effects.Clock = null,
 };
 pub const CommitResult = enum { committed, already_committed };
+
+// Holds: These counts describe only the records covered by one outer commit for one jail.
+pub const RecordDelta = struct {
+    revision: u64 = 0,
+    last_eviction_us: i64 = 0,
+    records: u16 = 0,
+    failures: u16 = 0,
+    ignored: u16 = 0,
+    decisions: u16 = 0,
+    evictions: u16 = 0,
+    malformed: u16 = 0,
+};
 pub const EffectInvalidation = struct {
     context: ?*anyopaque,
     invalidate: *const fn (?*anyopaque) void,
-    retirement_pending: ?*const fn (?*anyopaque, effects.Hash, []const effects.Owner, effects.Lease) void = null,
 };
 const statement_cache_slots = 512;
 const CachedStatement = struct { hash: u64 = 0, stmt: ?*Statement = null, in_use: bool = false };
@@ -343,7 +348,6 @@ pub const Store = struct {
     source_header_cursor: i64 = 0,
     source_header_sweep_done: bool = false,
     maintenance_operation: ?@import("../platform/storage_health.zig").MaintenanceOperation = null,
-    retry_evictions: @import("consumer_retry.zig").Evictions = .{},
     diag_changes: if (build_options.diag) i64 else void = if (build_options.diag) 0 else {},
     statement_cache: ?*[statement_cache_slots]CachedStatement = null,
 
@@ -352,16 +356,9 @@ pub const Store = struct {
         const prior = hard_limit(-1);
         _ = hard_limit(if (prior > 0) @min(prior, 64 * 1024 * 1024) else 64 * 1024 * 1024);
     }
-    pub fn configurePageLimit(self: *Store) Error!void {
-        if (try self.integer("PRAGMA page_count;") > budget.limit_pages) return error.StorageLimit;
-        var sql: [80]u8 = undefined;
-        const maximum = std.fmt.bufPrintSentinel(&sql, "PRAGMA max_page_count={d};", .{budget.limit_pages}, 0) catch return error.StorageLimit;
-        if (try self.integer(maximum) != budget.limit_pages) return error.StorageLimit;
-    }
     pub fn configureRuntimeLimits(self: *Store) Error!void {
         configureHeapLimit();
         try self.exec(std.fmt.comptimePrint("PRAGMA cache_size=-{d}; PRAGMA wal_autocheckpoint=0;", .{budget.cache_kib}));
-        try self.configurePageLimit();
         if (self.statement_cache == null) {
             const cache = try self.allocator.create([statement_cache_slots]CachedStatement);
             @memset(cache, .{});
@@ -495,9 +492,14 @@ pub const Store = struct {
     }
 
     // Holds: A record transaction publishes only the ban scopes left noted after savepoint rollback.
-    pub fn commitRecordTransaction(self: *Store) Error!void {
+    pub fn commitRecordTransaction(self: *Store, pending: *?RecordDelta) Error!void {
         // Why: Only a ban decision notes a scope inside a record transaction, so noted scopes mean a placement was just made durable.
         const decided = self.noted_count != 0;
+        // Why: A lost commit response leaves the checkpoint as the authority on whether these counts apply.
+        pending.* = self.ban_delta.intake;
+        errdefer if (!self.reopen_required) {
+            pending.* = null;
+        };
         try self.commitEffectTransaction(decided or self.noted_ambiguous);
         if (comptime build_options.diag) if (decided) diag_mod.stopPoint(.ban_decided);
     }
@@ -662,7 +664,7 @@ pub const Store = struct {
     const StandingWorkMethods = standing_work.Methods(@This());
     pub const standingPublishPage = StandingWorkMethods.standingPublishPage;
     pub const publishStanding = StandingWorkMethods.publishStanding;
-    pub const standingRetirePage = StandingWorkMethods.standingRetirePage;
+    pub const retirementPage = StandingWorkMethods.retirementPage;
     pub const closeStanding = StandingWorkMethods.closeStanding;
     pub const closeStandingNow = StandingWorkMethods.closeStandingNow;
     pub const standingPublished = StandingWorkMethods.standingPublished;
@@ -677,7 +679,7 @@ pub const Store = struct {
     pub const applyBanList = BanOriginsMethods.applyBanList;
     pub const retireJailPlacementsTx = BanOriginsMethods.retireJailPlacementsTx;
     pub const retireDisabledJailPage = BanOriginsMethods.retireDisabledJailPage;
-    pub const jailHoldsActive = BanOriginsMethods.jailHoldsActive;
+    pub const jailHoldsPlacements = BanOriginsMethods.jailHoldsPlacements;
     pub const retireJailConfigStandingTx = @import("standing_config.zig").Methods(@This()).retireJailConfigStandingTx;
     pub const record_reads = @import("record_reads.zig");
     const RecordReadsMethods = record_reads.Methods(@This());
@@ -718,7 +720,6 @@ pub const Store = struct {
     pub const JailRetirementFinishProof = JailLifecycleMethods.JailRetirementFinishProof;
     pub const JailRetirementPage = JailLifecycleMethods.JailRetirementPage;
     pub const jailRetirement = JailLifecycleMethods.jailRetirement;
-    pub const jailRetirementHoldsActive = JailLifecycleMethods.jailRetirementHoldsActive;
     pub const jailRetirements = JailLifecycleMethods.jailRetirements;
     pub const beginJailRetirementTx = JailLifecycleMethods.beginJailRetirementTx;
     pub const beginJailRetirement = JailLifecycleMethods.beginJailRetirement;
@@ -788,7 +789,6 @@ pub const Store = struct {
     pub const validateConsumerOwnership = ConsumerRetryMethods.validateConsumerOwnership;
     pub const validateRetry = ConsumerRetryMethods.validateRetry;
     pub const decodeRetrySubject = ConsumerRetryMethods.decodeRetrySubject;
-    pub const evictionCount = ConsumerRetryMethods.evictionCount;
 
     const ConsumerManifestsMethods = @import("consumer_manifests.zig").Methods(@This());
     pub const ManifestStatus = ConsumerManifestsMethods.ManifestStatus;
@@ -846,6 +846,7 @@ pub const Store = struct {
     pub const finishCustomRebind = CustomRebindMethods.finishCustomRebind;
 
     const OpenMethods = @import("open.zig").Methods(@This());
+    pub const configurePageLimit = OpenMethods.configurePageLimit;
     pub const openExisting = OpenMethods.openExisting;
     pub const openExistingDetailed = OpenMethods.openExistingDetailed;
     pub const openRuntime = OpenMethods.openRuntime;
@@ -870,6 +871,7 @@ pub const Store = struct {
     pub const validateReceiptGeneration = ReceiptsMethods.validateReceiptGeneration;
     pub const beginReceipt = ReceiptsMethods.beginReceipt;
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
+    pub const restoreReceipt = ReceiptsMethods.restoreReceipt;
 
     const RecordCommitMethods = @import("record_commit.zig").Methods(@This());
     pub const commitRecord = RecordCommitMethods.commitRecord;

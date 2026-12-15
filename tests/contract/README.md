@@ -9,6 +9,11 @@ Contract tests run without root, on a development host and in CI on every pull
 request. Behaviour that needs the kernel firewall or the installed service is
 proven in `../proofs/` on the lab target.
 
+Register each script and its exact case names in [the index](index.yaml).
+The runner requires a nonempty selection and a successful exit from every
+script. Each registered case must report a pass exactly once. A wait does
+not count. Missing, duplicate, unexpected or malformed results fail the script.
+
 `operations-protection` starts enforcing jails that find no usable firewall. On a
 host where an enforcing fail2zig already runs, that daemon owns the network
 namespace and the scratch daemon is refused (`NativeNamespaceAlreadyRunning`), so

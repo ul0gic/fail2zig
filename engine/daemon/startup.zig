@@ -70,10 +70,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.carryUpgrade();
             try self.startLists();
             try self.retireUnconfiguredJails();
-            try self.retireUnusedSharedDns();
-            try rekeySavedGenerations(self);
-            try completeGenerationRekeys(self);
-            try self.rebuildIgnoreLists();
+            try self.rebuildIgnoreLists(.apply);
             // Why: The new receipt limit is applied only after the retirements above have removed the old jail population's rows.
             const maximum_pending = self.jails.len * max_sources_per_jail;
             if (try self.store.pendingReceiptCount() > maximum_pending) return error.ReceiptLimit;
@@ -132,7 +129,7 @@ pub fn Methods(comptime Coordinator: type) type {
             }
         }
 
-        fn rekeySavedGenerations(self: *Coordinator) !void {
+        pub fn rekeySavedGenerations(self: *Coordinator) !void {
             var rekeyed_jails: u32 = 0;
             var rekeyed_rows: u32 = 0;
             for (self.jails) |*jail| {
@@ -217,7 +214,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.store.commitTransaction();
         }
 
-        fn completeGenerationRekeys(self: *Coordinator) !void {
+        pub fn completeGenerationRekeys(self: *Coordinator) !void {
             for (self.jails) |*jail| {
                 if (jail.custom_plan) |assets| {
                     const state = try self.store.customIgnoreState(self.allocator, jail.name) orelse continue;
@@ -293,7 +290,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .policy = jail.policy,
                 .custom = jail.custom_plan != null,
             };
-            self.store.validateRuntimeAdmissions(admissions[0..self.jails.len], if (self.custom_jails != 0 and self.dns_server != null) self.dns_generation else null) catch |err| {
+            self.store.validateRuntimeAdmissions(admissions[0..self.jails.len], if (Coordinator.customJailCount(self.jails) != 0 and self.budget.dns_server != null) self.budget.dns_generation else null) catch |err| {
                 if (err == error.RetryGenerationMismatch) std.log.err(
                     "native: source/profile or policy differs from saved state; restore the previous source configuration and SSH executable layout before restarting; retain the database",
                     .{},
@@ -318,8 +315,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     .journal => |value| &value.profile,
                 };
                 settings.monotonic_ms = monotonic;
-                settings.authority_revision = if (self.dns_server != null) 1 else 0;
-                registry.generation = try consumer_bridge.generationFromPolicy(settings, assets.programs, assets.initial_ignore, if (self.dns_server != null) self.dns_generation else null);
+                settings.authority_revision = if (self.budget.dns_server != null) 1 else 0;
+                registry.generation = try consumer_bridge.generationFromPolicy(settings, assets.programs, assets.initial_ignore, if (self.budget.dns_server != null) self.budget.dns_generation else null);
             }
             var scratch: [2048]u8 = undefined;
             return switch (jail.plan) {

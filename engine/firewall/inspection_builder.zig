@@ -7,7 +7,7 @@ const std = @import("std");
 const mem = @import("std").mem;
 const Entry = @import("inspection.zig").Entry;
 const Error = @import("inspection.zig").Error;
-const Installation = @import("inspection.zig").Installation;
+const Inspector = @import("inspection.zig").Inspector;
 const Limits = @import("inspection.zig").Limits;
 const ScopedRuleMetadata = @import("inspection.zig").ScopedRuleMetadata;
 const Snapshot = @import("inspection.zig").Snapshot;
@@ -17,8 +17,7 @@ const entryScope = @import("inspection_entries.zig").entryScope;
 const standing_mod = @import("standing.zig");
 
 pub const Builder = struct {
-    allocator: mem.Allocator,
-    installation: Installation,
+    inspector: *Inspector,
     limits: Limits,
     entries: std.array_list.Managed(Entry),
     present: bool = false,
@@ -26,8 +25,8 @@ pub const Builder = struct {
     standing_seen: u32 = 0,
     transient_bytes: usize = 0,
     topology: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
-    pub fn init(a: mem.Allocator, i: Installation, limits: Limits) Builder {
-        return .{ .allocator = a, .installation = i, .limits = limits, .entries = std.array_list.Managed(Entry).init(a) };
+    pub fn init(inspector: *Inspector, limits: Limits) Builder {
+        return .{ .inspector = inspector, .limits = limits, .entries = std.array_list.Managed(Entry).init(inspector.allocator) };
     }
     pub fn deinit(self: *Builder) void {
         self.entries.deinit();
@@ -68,13 +67,16 @@ pub const Builder = struct {
         self.topology.update(&.{ @intFromBool(self.present), @backingInt(self.standing) });
         var fingerprint: [32]u8 = undefined;
         self.topology.final(&fingerprint);
+        const entries = try self.entries.toOwnedSlice();
+        self.inspector.retained_bytes += entries.len * @sizeOf(Entry);
         return .{
-            .allocator = self.allocator,
-            .installation = self.installation,
+            .inspector = self.inspector,
+            .installation = self.inspector.installation,
             .state = if (self.present) .owned else .absent,
             .standing = self.standing,
             .standing_seen = self.standing_seen,
-            .entries = try self.entries.toOwnedSlice(),
+            .entries = entries,
+            .capacity = entries.len,
             .fingerprint = fingerprint,
             .observed_start_ns = start,
             .observed_end_ns = end,

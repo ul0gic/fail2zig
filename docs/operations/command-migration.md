@@ -206,8 +206,10 @@ needs `--replay-window`, otherwise the plan records a `replay-window-missing` bl
 `validate` and `cutover` refuse a plan that no longer matches its source, including when a
 filter or action file appears after planning, such as a new `filter.d/sshd.local`. See
 [Configuration files must still match the plan](../guides/migration-from-fail2ban.md#configuration-files-must-still-match-the-plan).
-A plan made by an earlier release is refused with `plan-schema-outdated:1`; run `migrate plan`
-again.
+For a schema 1 plan, `plan-schema-outdated:1` means you need to run `migrate plan` again.
+If an older plan selected the retired `recidive` filter, `validate` and `cutover` report
+`retired-filter:recidive` even when the files still match. This also applies to
+resuming cutover. You can still use the saved plan for `status` and `rollback`.
 
 Run preparation and native destination operations as the same UID that will own the native
 daemon store. A root-created destination database is not reopenable by the `fail2zig` service

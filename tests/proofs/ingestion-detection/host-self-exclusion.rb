@@ -63,11 +63,7 @@ Proof.run "CTL-090" do
     wait_until(10, "three records from #{address}") { status.call.fetch("committed_records", 0) >= before + 3 }
   end
 
-  on_exit do
-    command "systemctl", "stop", unit
-    command "systemctl", "reset-failed", unit
-    command "ip", "netns", "delete", netns
-  end
+  on_exit { command "ip", "netns", "delete", netns }
 
   command "ip", "netns", "add", netns
   ip.call "link", "set", "lo", "up"
@@ -76,10 +72,8 @@ Proof.run "CTL-090" do
   ip.call "link", "set", "proof0", "up"
 
   accepts "the daemon reads the namespace's host address at start", with: first_host do
-    command "systemd-run", "--unit=#{unit}", "--property=Type=notify", "--property=NotifyAccess=main",
-            "--property=TimeoutStartSec=8", "--property=User=fail2zig", "--property=Group=fail2zig",
-            "--property=AmbientCapabilities=CAP_DAC_READ_SEARCH", "--property=CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
-            "--property=NetworkNamespacePath=/run/netns/#{netns}", executable, "--config", config
+    started = start_daemon unit, config, capabilities: %w[CAP_DAC_READ_SEARCH], network: "NetworkNamespacePath=/run/netns/#{netns}", startup_timeout: 8
+    require_success(started, "start the daemon")
     command "journalctl", "-u", unit, "--no-pager", "-o", "cat", "--grep", "host addresses read"
   end
 

@@ -5,6 +5,7 @@ RELEASE_TARGET ?= native
 RELEASE_TARGETS := x86_64-linux-musl aarch64-linux-musl
 RELEASE_OPT := ReleaseSafe
 ZIG_JOBS ?= 2
+ZIG_FMT_SOURCES := build.zig build.zig.zon engine/ client/ shared/ tests/ scripts/
 
 PREFIX ?= /usr/local
 
@@ -34,10 +35,10 @@ test:
 	zig build test -Doptimize=ReleaseSafe -j$(ZIG_JOBS)
 
 fmt:
-	zig fmt build.zig build.zig.zon engine/ client/ shared/ tests/
+	zig fmt $(ZIG_FMT_SOURCES)
 
 fmt-check:
-	zig fmt --check build.zig build.zig.zon engine/ client/ shared/ tests/
+	zig fmt --check $(ZIG_FMT_SOURCES)
 
 release:
 	zig build -Dtarget=$(RELEASE_TARGET) -Doptimize=$(RELEASE_OPT) -Dstrip=true

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Provides the POSIX calls the daemon uses that the standard library no longer wraps, over the platform's system layer.
-// Holds: Each function body is the Zig 0.14.1 std.posix implementation unchanged, so errno mapping and EINTR retries are identical.
+// Holds: Wrappers carried over from Zig 0.14.1 std.posix keep its errno mappings and EINTR handling.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1421,7 +1421,7 @@ fn statxTime(value: linux.statx_timestamp) timespec {
 }
 
 // Does:  Calls statx(2), the one file-status call both standard libraries still reach, and converts its result.
-// Holds: Every lookup keeps stat(2) semantics: the caller's flags plus AT_NO_AUTOMOUNT, so no lookup mounts an automount point.
+// Holds: Lookups preserve the caller's flags and suppress automounts on the final path component.
 fn statxRaw(dirfd: fd_t, pathname: [*:0]const u8, flags: u32) struct { code: E, stat: Stat } {
     var raw: linux.Statx = undefined;
     const rc = linux.syscall5(

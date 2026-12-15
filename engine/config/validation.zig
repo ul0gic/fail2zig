@@ -33,6 +33,7 @@ pub const ValidationError = error{
     MemoryCeilingTooHigh,
     InvalidIncrement,
     UnknownFilter,
+    RetiredFilter,
     EmptyJailName,
     InvalidJailName,
     DuplicateJailName,
@@ -114,6 +115,7 @@ pub const ValidationConstraint = enum {
     admitted_compatibility,
     valid_rule_filter,
     builtin_filter,
+    retired_filter,
     ignoretime_invalid,
     ignoretime_rule_files,
     banip_invalid,
@@ -323,6 +325,7 @@ fn validationConstraintText(constraint: ValidationConstraint) []const u8 {
         .admitted_compatibility => "requires admitted compatibility settings",
         .valid_rule_filter => "must identify a valid rule filter",
         .builtin_filter => "must identify a built-in filter",
+        .retired_filter => filter_registry.retired_reason,
         .ignoretime_invalid => "invalid duration",
         .ignoretime_rule_files => "a default ignore duration is not supported with rule_files",
         .banip_invalid => "invalid entry",
@@ -462,9 +465,11 @@ pub fn validateDiag(cfg: *const Config, out: *ValidationDiagnostic) ValidationEr
             return validationFailure(out, .jail, .compatibility_manifest, .admitted_compatibility, j.name, error.CompatibilityNotAdmitted);
         if (j.enabled and cfg.global.compatibility_pending)
             return validationFailure(out, .global, .compatibility_manifest, .admitted_compatibility, null, error.CompatibilityNotAdmitted);
+        if (j.enabled and filter_registry.isRetired(j.filter))
+            return validationFailure(out, .jail, .filter, .retired_filter, j.name, error.RetiredFilter);
         if (j.enabled and j.rule_files.len != 0) _ = @import("../detect/detection_record.zig").Name.init(j.filter) catch
             return validationFailure(out, .jail, .filter, .valid_rule_filter, j.name, error.InvalidNativeRules);
-        if (j.enabled and j.rule_files.len == 0 and filter_registry.matcherForFilter(j.filter) == null) {
+        if (j.enabled and j.rule_files.len == 0 and filter_registry.get(j.filter) == null) {
             return validationFailure(out, .jail, .filter, .builtin_filter, j.name, error.UnknownFilter);
         }
         if ((j.bantime_kind orelse .finite) == .finite) if (j.bantime) |b| if (b == 0 or b > max_ban_duration)

@@ -7,6 +7,7 @@ const std = @import("std");
 const native_time = @import("../time/time.zig");
 const native_record = @import("../time/time_record.zig");
 const store = @import("store.zig");
+const Frame = @import("group_commit.zig").Frame;
 const Error = store.Error;
 const Limits = store.Limits;
 const ReceiptIdentity = store.ReceiptIdentity;
@@ -174,6 +175,18 @@ pub fn Methods(comptime Store: type) type {
             if (try self.hasRecord(identity.jail, identity.source, identity.occurrence, identity.raw_hash)) return error.ReceiptAlreadyCommitted;
             if (try self.pendingReceipt(identity)) |saved| return .{ .time = saved, .reserved = false };
             if (try self.pendingReceiptCount() >= maximum) return error.ReceiptLimit;
+            try writeReservation(self, identity, proposed);
+            return .{ .time = proposed, .reserved = true };
+        }
+
+        pub fn restoreReceipt(self: *Store, frame: *Frame, identity: ReceiptIdentity, first: native_time.Timestamp) Error!void {
+            // Why: Rewinding restores the exact state in which this writer admitted the receipt, including the limit and revision.
+            try frame.rewind(self);
+            try writeReservation(self, identity, first);
+            try frame.release(self, .receipt);
+        }
+
+        fn writeReservation(self: *Store, identity: ReceiptIdentity, proposed: native_time.Timestamp) Error!void {
             {
                 var row = try self.statement("INSERT INTO pending_receipts VALUES(?1,?2,?3,?4,?5,?6,?7);");
                 defer row.deinit();
@@ -186,14 +199,12 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(7, proposed.us);
                 try row.done();
             }
-            if (schema >= 7) {
+            if (self.schema_version >= 7) {
                 var clock = try self.statement("UPDATE receipt_clock SET floor_us=CASE WHEN floor_us IS NULL OR floor_us<?1 THEN ?1 ELSE floor_us END WHERE id=1;");
                 defer clock.deinit();
                 try clock.int(1, proposed.us);
                 try clock.done();
             }
-            self.schema_version = schema;
-            return .{ .time = proposed, .reserved = true };
         }
     };
 }

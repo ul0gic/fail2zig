@@ -92,11 +92,19 @@ Proof.run "CTL-106" do
 
   holds "accepted: a removal writes one audit line" do
     removed = admin_request(daemon, "blocklist_remove", name: "audited")
-    wait_until(30, "the removal of audited") { list_row(daemon, "audited").nil? || list_row(daemon, "audited")["state"] == "none" }
+    raise "remove audited: #{removed.code} #{removed.text}" unless removed.pending?
+
+    # Why: The published edition can be gone while removal still occupies the one list change slot.
+    wait_until(30, "the removal of audited") do
+      row = list_row(daemon, "audited")
+      row.nil? || (row.fetch("state") == "none" && row.fetch("load").nil?)
+    end
     one_line.call("blocklist_remove", removed)
   end
 
   restarting = load_begin(daemon, "restarting", 2, entries: entries.first(2))
+  raise "begin restarting: #{restarting.code} #{restarting.text}" unless restarting.code.zero?
+
   restart_id = restarting.body.fetch("load_id")
   ids[:restart] = restart_id
   chunk_request(daemon, restart_id, 0, entries.first(1))

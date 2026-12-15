@@ -18,7 +18,7 @@ const limits = @import("../ban/limits.zig");
 const usage = std.mem.sliceTo(cli.args.help_upgrade_check, '\n') ++ "\n";
 const Format = enum { table, json, plain };
 const Verdict = enum { proceed, refuse, unknown };
-const Refusal = union(enum) { ipset, unsupported_source, incompatible_development_schema, state_unreadable: anyerror, active_cap };
+const Refusal = union(enum) { ipset, unsupported_source, incompatible_development_schema, unsupported_page_layout, storage_limit, state_unreadable: anyerror, active_cap };
 const Backend = struct {
     name: ?firewall.BackendTag = null,
     ipset_usable: ?bool = null,
@@ -88,16 +88,16 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
         try stderr.print("config: validation failed: {s}; {s}\n", .{ @errorName(failure), validation.render(&detail) });
         return .usage;
     };
-    for (cfg.jails) |jail| {
-        if (jail.enabled) break;
-    } else {
-        for (cfg.ignored) |setting| {
+    _ = cfg.enabledJailCount() catch |err| {
+        if (err == error.NoEnabledJails) for (cfg.ignored) |setting| {
             if (std.mem.eql(u8, setting.section, "jails")) {
                 try stderr.writeAll("config: repeat-offender jails are replaced by the strike system. Enable a file or journal jail before upgrading.\n");
                 return .usage;
             }
-        }
-    }
+        };
+        try stderr.writeAll(main.jail_limit_error);
+        return .usage;
+    };
     var result = Result{ .state = .{ .path = cfg.global.state_file }, .config_permanent = banip.permanentCount(&cfg), .ceiling = cfg.global.standing_ceiling };
     readState(arena.allocator(), &cfg, &result) catch |failure| {
         result.verdict = .unknown;
@@ -139,6 +139,15 @@ fn readState(allocator: std.mem.Allocator, cfg: *const config.Config, result: *R
         result.refusal = .unsupported_source;
         return;
     }
+    state.configurePageLimit() catch |failure| {
+        result.refusal = switch (failure) {
+            error.UnsupportedPageLayout => .unsupported_page_layout,
+            error.StorageLimit => .storage_limit,
+            else => return failure,
+        };
+        result.verdict = .refuse;
+        return;
+    };
     const installation = try state.readInstallation();
     result.backend = inspectBackend(cfg.global.firewall, if (installation) |saved| saved.backend else null);
     if (state.schema_version == upgrade.source_schema) {
@@ -165,11 +174,16 @@ fn inspectBackend(requested: config.FirewallSelection, installed: ?@import("../e
         .ipset => .ipset,
         .iptables => .iptables,
     };
-    const usable = name == .iptables and firewall.standingAvailable(.iptables);
+    if (name != .iptables) return .{ .name = name };
+    const usable = firewall.iptablesStanding() catch |err| return .{
+        .name = name,
+        .ipset_usable = false,
+        .ipset_cause = firewall.causeName(err),
+    };
     return .{
         .name = name,
-        .ipset_usable = if (name == .iptables) usable else null,
-        .ipset_cause = if (name == .iptables and !usable) firewall.causeName(error.IpsetUnavailable) else null,
+        .ipset_usable = usable,
+        .ipset_cause = if (usable) null else firewall.causeName(error.IpsetUnavailable),
     };
 }
 
@@ -265,7 +279,7 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         }
     }
     const refusal_tag = if (result.refusal) |refusal| std.meta.activeTag(refusal) else null;
-    if (refusal_tag != .state_unreadable and refusal_tag != .unsupported_source and refusal_tag != .incompatible_development_schema) {
+    if (result.missing or (result.state.readable and refusal_tag != .unsupported_source)) {
         try w.writeAll("\nStanding\n");
         if (result.backend.name) |backend| {
             if (result.backend.ipset_cause) |cause| {
@@ -285,6 +299,8 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         return;
     }) {
         .unsupported_source => try w.writeAll("\nResult: do not upgrade yet. Upgrade to 0.4.14 first.\n"),
+        .unsupported_page_layout => try w.writeAll("\nResult: refused (UnsupportedPageLayout). The state file needs 4 KiB pages with no reserved bytes. Keep the original file and use a compatible backup.\n"),
+        .storage_limit => try w.writeAll("\nResult: refused (StorageLimit). The state file exceeds the page limit. Keep the original file and use a compatible backup.\n"),
         .incompatible_development_schema => try w.writeAll("\nResult: refused. This development database has an incompatible layout. Use its original build or restore the 0.4.14 backup.\n"),
         .ipset => try w.writeAll("\nResult: do not upgrade yet. Install ipset, then run this check again.\n"),
         .active_cap => {

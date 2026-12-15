@@ -31,42 +31,27 @@ Proof.run "CTL-087" do
     logpath = ["#{logs}/auth.log"]
   TOML
 
-  netns = -> { "/proc/#{command("systemctl", "show", unit, "--property=MainPID", "--value").output.strip}/ns/net" }
-  nft = ->(*args) { command "nsenter", "--net=#{netns.call}", "nft", *args }
-  status = lambda do
-    result = fail2zig "--socket", socket, "status", "--output", "json"
-    result.success? ? JSON.parse(result.output) : {}
-  end
-  listed = -> { fail2zig("--socket", socket, "list").output }
-
-  on_exit do
-    command "systemctl", "stop", unit
-    command "systemctl", "reset-failed", unit
-  end
-
-  # Why: The shipped unit's capabilities let the daemon program nftables; PrivateNetwork gives it a ruleset of its own (systemd.exec(5)).
   accepts "an enforcing daemon starts in its own network namespace" do
-    command "systemd-run", "--unit=#{unit}", "--property=Type=notify", "--property=NotifyAccess=main",
-            "--property=TimeoutStartSec=15", "--property=User=fail2zig", "--property=Group=fail2zig",
-            "--property=AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH",
-            "--property=CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH",
-            "--property=PrivateNetwork=yes", executable, "--config", config
+    start_daemon unit, config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH]
   end
 
-  table = nft.call("list", "tables").output[/^table inet (\S+)$/, 1]
-  fail2zig "--socket", socket, "ban", ours, "--jail", "sshd"
+  pid = Integer(require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read the daemon PID"))
+  nft = ->(*args) { require_success(command("nsenter", "--net=/proc/#{pid}/ns/net", "nft", *args), "nft #{args.first}") }
+  status = -> { proof_json(fail2zig("--socket", socket, "status", "--output", "json"), "read protection status") }
+  table = nft.call("list", "tables")[/^table inet (\S+)$/, 1] or raise "no inet table"
+  require_success(fail2zig("--socket", socket, "ban", ours, "--jail", "sshd"), "place the active ban")
   wait_until(15, "the manual ban to be confirmed") { status.call.fetch("active_bans", 0) == 1 }
 
   holds "accepted: the daemon's ban is in its own inet set" do
-    set = nft.call("list", "set", "inet", table.to_s, "banned_ipv4").output
-    [!table.nil? && set.include?(ours), table ? "table inet #{table}" : "no inet table"]
+    set = nft.call("list", "set", "inet", table, "banned_ipv4")
+    [set.include?(ours), "table inet #{table}"]
   end
 
   # Why: nftables scopes a table by family (nft(8)), so an ip table with the same name and set is a different object.
-  nft.call "add", "table", "ip", table.to_s
-  nft.call "add", "set", "ip", table.to_s, "banned_ipv4", "{ type ipv4_addr; }"
-  nft.call "add", "element", "ip", table.to_s, "banned_ipv4", "{ #{foreign}, #{ours} }"
-  nft.call "delete", "element", "ip", table.to_s, "banned_ipv4", "{ #{ours} }"
+  nft.call "add", "table", "ip", table
+  nft.call "add", "set", "ip", table, "banned_ipv4", "{ type ipv4_addr; }"
+  nft.call "add", "element", "ip", table, "banned_ipv4", "{ #{foreign}, #{ours} }"
+  nft.call "delete", "element", "ip", table, "banned_ipv4", "{ #{ours} }"
   sleep 3
 
   holds "accepted: protection stays active after foreign-family changes" do
@@ -79,36 +64,40 @@ Proof.run "CTL-087" do
     [count == 1, "active_bans=#{count}"]
   end
 
-  accepts "an address added in the foreign table is not reported as a ban", without: foreign do
-    Proof::Result.new(listed.call, nil)
-  end
+  listed = fail2zig "--socket", socket, "list"
+  accepts("an address added in the foreign table is not reported as a ban", with: ours, without: foreign) { listed }
 
   holds "accepted: a delete in the foreign table leaves the daemon's ban in place" do
-    set = nft.call("list", "set", "inet", table.to_s, "banned_ipv4").output
-    [listed.call.include?(ours) && set.include?(ours), set.include?(ours) ? "#{ours} still in inet set" : "#{ours} missing"]
+    set = nft.call("list", "set", "inet", table, "banned_ipv4")
+    [listed.success? && listed.output.include?(ours) && set.include?(ours), set.include?(ours) ? "#{ours} still in inet set" : "#{ours} missing"]
   end
 
   standing_ours = "198.51.100.8"
   standing_foreign = "203.0.113.98"
-  confirmed = -> { status.call.dig("standing", "sets")&.all? { |row| row.fetch("confirmed") } }
-  in_inet = -> { nft.call("list", "set", "inet", table.to_s, "standing_ipv4").output.include?(standing_ours) }
-  fail2zig "--socket", socket, "ban", standing_ours, "--permanent", "--force"
+  confirmed = lambda do
+    sets = status.call.fetch("standing").fetch("sets")
+    !sets.empty? && sets.all? { |row| row.fetch("confirmed") }
+  end
+  in_inet = -> { nft.call("list", "set", "inet", table, "standing_ipv4").include?(standing_ours) }
+  require_success(fail2zig("--socket", socket, "ban", standing_ours, "--permanent", "--force"), "place the standing ban")
   wait_until(15, "the permanent ban in the daemon's standing set") { confirmed.call && in_inet.call }
-  reloads = -> { journal(unit).scan("is not confirmed").size }
+  reloads = -> { require_success(command("journalctl", "-u", unit, "--no-pager", "-o", "cat"), "read the unit journal").scan("is not confirmed").size }
   before_reloads = reloads.call
-  nft.call "add", "set", "ip", table.to_s, "standing_ipv4", "{ type ipv4_addr; }"
-  nft.call "add", "element", "ip", table.to_s, "standing_ipv4", "{ #{standing_foreign}, #{standing_ours} }"
-  nft.call "delete", "element", "ip", table.to_s, "standing_ipv4", "{ #{standing_ours} }"
-  nft.call "add", "set", "ip", table.to_s, "standing_marker", "{ type ipv6_addr; }"
-  nft.call "add", "element", "ip", table.to_s, "standing_marker", "{ 2001:db8::98 }"
+  nft.call "add", "set", "ip", table, "standing_ipv4", "{ type ipv4_addr; }"
+  nft.call "add", "element", "ip", table, "standing_ipv4", "{ #{standing_foreign}, #{standing_ours} }"
+  nft.call "delete", "element", "ip", table, "standing_ipv4", "{ #{standing_ours} }"
+  nft.call "add", "set", "ip", table, "standing_marker", "{ type ipv6_addr; }"
+  nft.call "add", "element", "ip", table, "standing_marker", "{ 2001:db8::98 }"
   sleep 3
 
   holds "accepted: the daemon's standing sets stay confirmed and unreloaded after foreign-family changes to same-named sets" do
     reloaded = reloads.call - before_reloads
-    [confirmed.call && reloaded.zero? && in_inet.call, "confirmed=#{confirmed.call}; reload lines #{reloaded}; #{standing_ours} in the inet set=#{in_inet.call}"]
+    ready = confirmed.call
+    present = in_inet.call
+    [ready && reloaded.zero? && present, "confirmed=#{ready}; reload lines #{reloaded}; #{standing_ours} in the inet set=#{present}"]
   end
 
-  accepts "an address added to a foreign same-named standing set is not reported as standing", without: standing_foreign do
-    Proof::Result.new(fail2zig("--socket", socket, "standing").output, nil)
+  accepts "an address added to a foreign same-named standing set is not reported as standing", with: standing_ours, without: standing_foreign do
+    fail2zig "--socket", socket, "standing"
   end
 end

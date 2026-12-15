@@ -14,6 +14,7 @@ const backup = @import("upgrade30_backup.zig");
 const count = @import("upgrade30_count.zig");
 const owners = @import("upgrade30_owners.zig");
 const history = @import("upgrade30_history.zig");
+const records = @import("ban_records.zig").Methods(Store);
 const limits = @import("../ban/limits.zig");
 const retry = @import("../detect/retry.zig");
 const escalation = @import("../effect/escalation.zig");
@@ -55,8 +56,9 @@ pub fn prepare(self: *Store, options: store.SchemaReadyOptions) Error!bool {
         try create(self, options);
     }
     var progress = try readProgress(self) orelse return false;
-    if (progress.phase == .done or progress.phase == .standing) return false;
-    if (progress.phase == .tracking) self.ban_counts.tracked = try self.integer("SELECT count(*) FROM detection_evidence;");
+    if (progress.phase == .done) return false;
+    if (progress.phase != .owners) try restoreTracking(self, progress.instant_us);
+    if (progress.phase == .standing) return false;
     const total = try remainingRows(self, progress);
     var last_report = timerSample();
     var pages: u64 = 0;
@@ -82,6 +84,23 @@ pub fn prepare(self: *Store, options: store.SchemaReadyOptions) Error!bool {
         telemetry(@tagName(phase), started, phase_pages, 0);
     }
     return true;
+}
+
+// Why: A previous writer could commit covered counts before the saved cursor and leave them competing for the next slot.
+fn restoreTracking(self: *Store, instant_us: i64) Error!void {
+    self.ban_counts.tracked = try self.integer("SELECT count(*) FROM detection_evidence;");
+    var ids = try records.coveredRows(self, .{ .live = instant_us });
+    defer ids.deinit(self.allocator);
+    if (ids.items.len == 0) return;
+    try self.beginWrite();
+    errdefer self.rollback();
+    try records.clearCoveredRows(self, ids.items);
+    var summary = try self.statement("UPDATE upgrade_tracking SET eligible=eligible-?1,carried=carried-?1 WHERE id=1 AND eligible>=?1;");
+    defer summary.deinit();
+    try summary.int(1, @intCast(ids.items.len));
+    try summary.done();
+    if (self.api.changes(self.db) != 1) return error.InvalidRecord;
+    try self.commitTransaction();
 }
 
 pub fn finishStore(self: *Store) Error!void {
@@ -163,7 +182,6 @@ fn create(self: *Store, options: store.SchemaReadyOptions) Error!void {
         \\CREATE TABLE upgrade_legacy_range(scope BLOB NOT NULL, effect_id BLOB NOT NULL, PRIMARY KEY(scope,effect_id)) STRICT,WITHOUT ROWID;
         \\CREATE TABLE upgrade_tracking(id INTEGER PRIMARY KEY CHECK(id=1),eligible INTEGER NOT NULL,carried INTEGER,active INTEGER,standing INTEGER,cut INTEGER,historical INTEGER) STRICT;
         \\INSERT INTO upgrade_tracking(id,eligible) VALUES(1,0);
-        \\CREATE INDEX detection_evidence_upgrade_age ON detection_evidence(last_processed_us);
         \\DROP INDEX admin_requests_by_revision;
         \\DROP TRIGGER admin_request_revision_insert;
         \\DROP TRIGGER admin_request_revision_update;
@@ -299,7 +317,6 @@ fn dropOldTables(self: *Store, progress: Progress) Error!DropPage {
         \\DROP TABLE record_detections;
         \\DROP TABLE shared_checkpoints;
         \\DROP TABLE retained_subject_summaries;
-        \\DROP INDEX detection_evidence_upgrade_age;
     );
     try advance(self, progress, next, 0);
     if (next == .done) try removeScratch(self);

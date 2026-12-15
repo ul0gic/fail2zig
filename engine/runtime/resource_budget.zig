@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Computes the memory and descriptor cost of each runtime component and admits or reserves it against configured limits.
-// Holds: The ledger's byte limit is the charged total admission approved; reserve refuses a charge past it before changing any counter.
+// Holds: The runtime plan and outstanding reservations must fit both limits before the ledger changes either total.
 
 const std = @import("std");
 const store = @import("../store/store.zig");
@@ -19,7 +19,7 @@ const ipc = @import("../net/ipc.zig");
 const http = @import("../net/http.zig");
 const shared = @import("shared");
 pub const mib = 1024 * 1024;
-pub const sqlite_heap_bytes = 64 * mib;
+pub const worker_stack_bytes = 16 * mib;
 pub const allocation_allowance = 64;
 pub const max_reservations = 512;
 pub const firewall_observation_object_bytes = 50 * 1024;
@@ -52,22 +52,7 @@ pub const Cost = struct {
 };
 pub const Workspace = enum { source, consumer, storage, effect, configuration, other };
 pub const Component = struct { live: Cost = .{}, restore_overlap: Cost = .{}, workspace: Cost = .{}, workspace_kind: Workspace = .other };
-pub const Limits = struct {
-    zig_bytes: usize = 256 * mib,
-    descriptors: usize = 2048,
-    pub fn validate(self: Limits) Error!void {
-        if (self.zig_bytes == 0 or self.descriptors == 0) return error.InvalidResourceLimit;
-    }
-};
 pub const FdContext = struct {
-    soft_limit: usize,
-    already_open: usize,
-    headroom: usize = 32,
-    pub fn available(self: FdContext, configured: usize) Error!usize {
-        const unavailable = try add(self.already_open, self.headroom);
-        if (configured == 0 or unavailable >= self.soft_limit or unavailable >= configured) return error.NativeFdAdmission;
-        return @min(self.soft_limit, configured) - unavailable;
-    }
     pub fn raiseSoftLimit(configured: usize) !void {
         if (configured == 0) return error.InvalidResourceLimit;
         var limits = try std.posix.getrlimit(.NOFILE);
@@ -76,7 +61,7 @@ pub const FdContext = struct {
         limits.cur = wanted;
         try std.posix.setrlimit(.NOFILE, limits);
     }
-    pub fn observe(configured: usize, headroom: usize) !FdContext {
+    pub fn observe(configured: usize, headroom: usize) !usize {
         if (configured == 0) return error.InvalidResourceLimit;
         const limits = try std.posix.getrlimit(.NOFILE);
         const soft = std.math.cast(usize, limits.cur) orelse std.math.maxInt(usize);
@@ -91,10 +76,10 @@ pub const FdContext = struct {
             count = try add(count, 1);
             if (count >= configured or count >= 65536) return error.NativeFdAdmission;
         }
-        const result = FdContext{ .soft_limit = soft, .already_open = count, .headroom = headroom };
-        // Why: Observation fails early when the descriptors already open leave no room under the configured limit.
-        _ = try result.available(configured);
-        return result;
+        const unavailable = try add(count, headroom);
+        const limit = @min(soft, configured);
+        if (unavailable >= limit) return error.NativeFdAdmission;
+        return limit - unavailable;
     }
 };
 pub const Environment = struct {
@@ -133,66 +118,29 @@ pub fn currentEnvironment() Error!Environment {
 }
 
 pub const Plan = struct {
-    live: Cost = .{ .bytes = @sizeOf(Ledger), .allocations = 1 },
-    restore_overlap: Cost = .{},
-    workspaces: [6]Cost = @splat(.{}),
-    detached: Cost = .{},
-    helper_os_allowance_bytes: usize = 0,
+    retained: Cost = .{},
+    workspaces: [@typeInfo(Workspace).@"enum".field_names.len]Cost = @splat(.{}),
     pub fn include(self: *Plan, component: Component) Error!void {
-        const live = try self.live.plus(component.live);
-        const overlap = try self.restore_overlap.plus(component.restore_overlap);
-        self.live = live;
-        self.restore_overlap = overlap;
+        self.retained = try self.retained.plus(try component.live.plus(component.restore_overlap));
         const index = @backingInt(component.workspace_kind);
         self.workspaces[index] = self.workspaces[index].maximum(component.workspace);
     }
-    pub fn includeDetached(self: *Plan, cost: Cost) Error!void {
-        self.detached = try self.detached.plus(cost);
+    // Why: The worker processes one jail at a time, but every jail keeps its own live state and recovery allowance.
+    pub fn merge(self: *Plan, other: *const Plan) Error!void {
+        self.retained = try self.retained.plus(other.retained);
+        for (&self.workspaces, other.workspaces) |*peak, cost| peak.* = peak.maximum(cost);
     }
-    pub fn finish(self: Plan, limits: Limits, fd: FdContext) Error!Requirements {
-        try limits.validate();
-        var workspace: Cost = .{};
-        for (self.workspaces) |cost| workspace = try workspace.plus(cost);
-        const total = try (try (try self.live.plus(self.restore_overlap)).plus(workspace)).plus(self.detached);
-        const charged = try total.chargedBytes();
-        if (charged > limits.zig_bytes) return error.NativeMemoryAdmission;
-        const available = try fd.available(limits.descriptors);
-        if (total.fds > available) return error.NativeFdAdmission;
-        return .{
-            .cost = total,
-            .zig_bytes = charged,
-            .allocator_allowance_bytes = charged - total.bytes,
-            .descriptor_capacity = available,
-            .sqlite_bytes = sqlite_heap_bytes,
-            .helper_os_allowance_bytes = self.helper_os_allowance_bytes,
-        };
+    pub fn total(self: *const Plan) Error!Cost {
+        var result = self.retained;
+        for (self.workspaces) |cost| result = try result.plus(cost);
+        return result;
     }
-};
-pub const Requirements = struct { cost: Cost, zig_bytes: usize, allocator_allowance_bytes: usize, descriptor_capacity: usize, sqlite_bytes: usize, helper_os_allowance_bytes: usize };
-
-pub const OptionalRequirements = struct {
-    requirements: Requirements,
-    admitted: bool,
 };
 
 pub fn firewallObservationCost(comptime Cache: type, comptime Page: type) Error!Cost {
     if (@sizeOf(Cache) > firewall_observation_object_bytes or @sizeOf(Page) > firewall_observation_object_bytes)
         return error.InvalidResourceLimit;
     return .{ .bytes = try add(@sizeOf(Cache), @sizeOf(Page)), .allocations = 2 };
-}
-
-pub fn finishWithOptional(base: Plan, optional: Cost, limits: Limits, fd: FdContext) Error!OptionalRequirements {
-    const baseline = try base.finish(limits, fd);
-    var expanded = base;
-    expanded.includeDetached(optional) catch |err| return switch (err) {
-        error.ResourceOverflow => .{ .requirements = baseline, .admitted = false },
-        else => err,
-    };
-    const admitted = expanded.finish(limits, fd) catch |err| return switch (err) {
-        error.NativeMemoryAdmission, error.NativeFdAdmission, error.ResourceOverflow => .{ .requirements = baseline, .admitted = false },
-        else => err,
-    };
-    return .{ .requirements = admitted, .admitted = true };
 }
 
 pub const FileOptions = struct { source_capacity: usize, spec_count: usize, max_record_bytes: usize, max_decoded_bytes: usize };
@@ -301,26 +249,40 @@ pub const Ledger = struct {
     slots: [max_reservations]Slot = @splat(.{}),
     limit_bytes: usize,
     limit_fds: usize,
+    runtime: Cost = .{},
     used_bytes: usize = 0,
     used_fds: usize = 0,
     peak_bytes: usize = 0,
     peak_fds: usize = 0,
+    // Holds: An unsuccessful replacement leaves both counters and the previous plan intact.
+    pub fn setRuntime(self: *Ledger, cost: Cost) Error!Cost {
+        self.mutex.lockUncancelable(shared.runtime.io());
+        defer self.mutex.unlock(shared.runtime.io());
+        const previous = self.runtime;
+        try self.replaceLocked(previous, cost);
+        self.runtime = cost;
+        return previous;
+    }
+    fn replaceLocked(self: *Ledger, previous: Cost, cost: Cost) Error!void {
+        const prior_bytes = try previous.chargedBytes();
+        if (prior_bytes > self.used_bytes or previous.fds > self.used_fds) return error.StaleReservation;
+        const next_bytes = try add(self.used_bytes - prior_bytes, try cost.chargedBytes());
+        const next_fds = try add(self.used_fds - previous.fds, cost.fds);
+        if (next_bytes > self.limit_bytes) return error.NativeMemoryAdmission;
+        if (next_fds > self.limit_fds) return error.NativeFdAdmission;
+        self.used_bytes = next_bytes;
+        self.used_fds = next_fds;
+        self.peak_bytes = @max(self.peak_bytes, next_bytes);
+        self.peak_fds = @max(self.peak_fds, next_fds);
+    }
     pub fn reserve(self: *Ledger, category: Category, cost: Cost) Error!Token {
         self.mutex.lockUncancelable(shared.runtime.io());
         defer self.mutex.unlock(shared.runtime.io());
-        const bytes = try cost.chargedBytes();
-        const next_bytes = try add(self.used_bytes, bytes);
-        const next_fds = try add(self.used_fds, cost.fds);
-        if (next_bytes > self.limit_bytes) return error.NativeMemoryAdmission;
-        if (next_fds > self.limit_fds) return error.NativeFdAdmission;
         // Why: A slot whose serial reached its maximum is retired, so a wrapped serial can never match an old token.
         for (&self.slots, 0..) |*slot, index| if (!slot.active and slot.serial != std.math.maxInt(u64)) {
+            try self.replaceLocked(.{}, cost);
             const serial = slot.serial + 1;
             slot.* = .{ .serial = serial, .active = true, .category = category, .cost = cost };
-            self.used_bytes = next_bytes;
-            self.used_fds = next_fds;
-            self.peak_bytes = @max(self.peak_bytes, next_bytes);
-            self.peak_fds = @max(self.peak_fds, next_fds);
             return .{ .owner = self, .slot = @intCast(index), .serial = serial };
         };
         return error.ResourceReservationLimit;
@@ -331,10 +293,7 @@ pub const Ledger = struct {
         if (token.owner != self or token.slot >= self.slots.len) return error.StaleReservation;
         const slot = &self.slots[token.slot];
         if (!slot.active or slot.serial != token.serial) return error.StaleReservation;
-        const bytes = try slot.cost.chargedBytes();
-        if (bytes > self.used_bytes or slot.cost.fds > self.used_fds) return error.StaleReservation;
-        self.used_bytes -= bytes;
-        self.used_fds -= slot.cost.fds;
+        try self.replaceLocked(slot.cost, .{});
         slot.active = false;
     }
     pub fn snapshot(self: *Ledger) Snapshot {

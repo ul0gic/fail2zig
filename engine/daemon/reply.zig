@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Delivers admin and reload outcomes from the worker to their caller on the event loop and enforces each reply deadline.
-// Holds: A request leaves its slot and is freed only on the event loop, after its one reply and its completion audit line.
+// Holds: A completed request leaves its slot once, with one final audit and at most one reply, including at shutdown.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -35,9 +35,13 @@ pub fn Methods(comptime Coordinator: type) type {
             handle.* = .invalid;
         }
 
-        // Does:  Runs on the event loop after a worker wake: takes every finished request out of its slot and delivers it.
         pub fn onLoopWake(userdata: ?*anyopaque) void {
             const self: *Coordinator = @ptrCast(@alignCast(userdata.?));
+            finishRequests(self);
+            self.deliverChunk();
+        }
+
+        pub fn finishRequests(self: *Coordinator) void {
             self.mutex.lockUncancelable(shared.runtime.io());
             const admin: ?*AdminRequest = if (self.admin_request) |request| (if (request.phase == .done) request else null) else null;
             if (admin != null) self.admin_request = null;
@@ -46,12 +50,11 @@ pub fn Methods(comptime Coordinator: type) type {
             self.mutex.unlock(shared.runtime.io());
             if (admin) |request| finishAdmin(self, request);
             if (reload) |request| finishReload(self, request);
-            self.deliverChunk();
         }
 
         fn finishAdmin(self: *Coordinator, request: *AdminRequest) void {
             disarm(self, &self.admin_reply_timer);
-            const view = request.outcome.?;
+            const view = request.phase.done;
             if (request.deadline_replied) {
                 std.log.info("native admin: request={s} finished after its deadline reply: outcome={s}", .{ &std.fmt.bytesToHex(request.request_id, .lower), @tagName(view.outcome) });
             } else deliverAdmin(self, request, view, .final);
@@ -99,11 +102,10 @@ pub fn Methods(comptime Coordinator: type) type {
                         "worker did not accept the request within {d} ms; no state was changed",
                         .{request.reply_wait_ms},
                     );
-                    deliverAdmin(self, request, view, .final);
-                    Coordinator.auditAdmin(request, @tagName(view.outcome));
-                    self.freeAdminRequest(request);
+                    request.phase = .{ .done = view };
+                    finishAdmin(self, request);
                 },
-                .executing, .awaiting => {
+                .held => {
                     request.deadline_replied = true;
                     self.mutex.unlock(shared.runtime.io());
                     const view = (AdminOutcomeView{ .outcome = .uncertain, .kind = request.kind, .generation = generation }).withReason(

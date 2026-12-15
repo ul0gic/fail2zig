@@ -25,13 +25,16 @@ build, just as changes to the Zig application do.
 | File input           | Read/search access to configured files and directories; Linux file notification and I/O interfaces. |
 | Journal input        | journald and `/usr/bin/journalctl` (a fixed path, not a `PATH` lookup), plus admitted journal origins. |
 | nftables enforcement | Linux nf_tables and CAP_NET_ADMIN; direct netlink, no nft CLI or libnftnl.                          |
-| iptables enforcement | The host tools at fixed paths under `/usr/sbin` (`iptables`, `ip6tables`, their `-restore` and `-legacy-save` programs) and required kernel support. |
-| ipset enforcement    | `/usr/sbin/ipset` together with the iptables tools above, and required kernel support.              |
+| iptables enforcement | `iptables`, `ip6tables`, both `-restore` programs and kernel support. Standing bans also require `ipset`. |
+| ipset enforcement    | `ipset`, `iptables`, `ip6tables` and kernel support. |
 | Durable state        | Writable persistent storage owned by the service UID.                                               |
 | Named timezones      | The selected timezone data under timezone_root.                                                     |
 | Shipped service      | systemd and the unit's required capabilities and filesystem access.                                 |
 
-Host tools are invoked with structured argument arrays, not shell templates.
+The two tool backends check and run the same paths under `/usr/sbin`.
+On a fresh installation both also run `iptables-legacy-save` and
+`ip6tables-legacy-save` to inspect the reserved namespace.
+Host tools are invoked with structured argument arrays.
 Attacker-provided log bytes are never evaluated as commands. `global.firewall`
 can select a backend explicitly; a forced backend does not fall back silently.
 

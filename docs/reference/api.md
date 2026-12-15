@@ -129,8 +129,8 @@ These carry no labels and are all gauges.
 | `fail2zig_pool_sample_available`          | `1` when a tracking-pool sample has been published.           |
 | `fail2zig_pool_sample_pending`            | `1` while a new sample is being taken.                        |
 | `fail2zig_pool_sample_as_of_seconds`      | Time of the sample, in seconds since the Unix epoch.          |
-| `fail2zig_pool_tracked`                   | Addresses tracked in the shared pool.                         |
-| `fail2zig_pool_banned`                    | Banned addresses in the shared pool.                          |
+| `fail2zig_pool_tracked`                   | Partial failure counts across jails, one per jail and address. |
+| `fail2zig_pool_banned`                    | Active ban slots in use.                                      |
 | `fail2zig_pool_tracking_limit`            | Tracking capacity, 16,384.                                    |
 | `fail2zig_pool_ban_limit`                 | Active ban capacity, 16,384.                                         |
 
@@ -148,9 +148,15 @@ added by a reload and stop when it is removed.
 | `fail2zig_jail_bans_active`              | gauge   | Live bans confirmed in the kernel.                                   |
 | `fail2zig_jail_bans_total`               | counter | Bans issued.                                                         |
 | `fail2zig_jail_failures_counted_total`   | counter | Failures counted toward a ban.                                       |
-| `fail2zig_jail_ignored_detections_total` | counter | Detections skipped because the address is on the ignore list.        |
-| `fail2zig_jail_pool_evictions_total`     | counter | Idle addresses evicted from the shared tracking pool.                |
+| `fail2zig_jail_ignored_detections_total` | counter | Detections skipped by an exclusion or ignore policy.                 |
+| `fail2zig_jail_pool_evictions_total`     | counter | Partial counts displaced to admit a new subject in this jail.        |
 | `fail2zig_jail_source_state`             | gauge   | `0` ok, `1` paused or unhealthy, `2` missing, `3` blocked.           |
+
+The daemon counts a detection or eviction once its record commits. A
+retry after rollback counts only the successful attempt. The jail that
+admits a new subject gets the eviction count, even when the old subject
+belonged to another jail. The upgrade summary reports conversion losses
+separately. A daemon restart resets the counters.
 
 ### Useful alerts
 
@@ -211,8 +217,9 @@ to 64. A response with more rows carries `next_cursor`; pass it back with
 - A void cursor returns code 409, `cursor expired or observation changed; restart
   pagination without a cursor`. Start again without `--cursor`.
 
-A response is at most 1 MiB. A page that would exceed it returns code 413,
-`response exceeds 1 MiB`; lower `--limit`.
+The 1 MiB socket response body includes a one-byte success tag and a four-byte
+length. That leaves 1,048,571 bytes for the JSON page. If the page is larger,
+the daemon returns code 413, `response exceeds 1 MiB`. Lower `--limit`.
 
 ### Protection status
 
@@ -265,6 +272,10 @@ microseconds since the Unix epoch.
 
 `export` writes a `type: "header"` object with `schema_version`, `product`,
 `version`, `since_us`, `until_us`, `exported_us` and `records_since_us`.
+The header gives the bounds sent to the daemon. Without `--since`, `since_us`
+is zero, even for an empty export. The separate `records_since_us` is the
+end time of the first closed record still held in journal order, or null
+when none remain. A later entry can have an earlier end time.
 Each placement has `type: "record"`. An export closes with
 `{"type":"end","records":1904}`, where `records` counts the record lines.
 The closed scan includes bans ended in `[since, until)`. The open scan includes
@@ -350,4 +361,4 @@ counters accumulate from daemon start and reset on restart.
 | `accepted_readbacks`, `dump_interruptions`, `acknowledged_batches`                      | Kernel readbacks and install batches since start.             |
 | `events_applied`, `events_dropped`, `view_rebuilds`, `view_restarts`, `incremental_updates` | How the view was kept current.                             |
 | `expiry_batches`, `expiries_prepared`                                                   | Ban expiry work.                                              |
-| `retirement_batches`, `retry_subjects_retired`, `retry_subjects_examined`, `retirement_pinned_state`, `retirement_pinned_effect`, `retirement_refused` | Cleanup of tracked addresses whose bans ended. |
+| `retirement_batches`, `retry_subjects_retired`, `retry_subjects_examined`, `retirement_pinned_state`, `retirement_pinned_effect`, `retirement_refused` | Cleanup of partial failure counts whose windows have elapsed. |

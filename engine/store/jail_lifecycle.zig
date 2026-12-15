@@ -22,6 +22,8 @@ pub fn Methods(comptime Store: type) type {
             timed_entries,
             record_groups,
             maintenance_headers,
+            retry_policy,
+            checkpoint,
             finish,
             done,
         };
@@ -41,7 +43,6 @@ pub fn Methods(comptime Store: type) type {
             deleted_rows: u16 = 0,
             done: bool = false,
             yielded: bool = false,
-            withdrawal_required: bool = false,
             // Does:  Config standing placements retired with the jail, whose host elements the standing retire walk removes.
             standing_retired: u32 = 0,
         };
@@ -70,16 +71,6 @@ pub fn Methods(comptime Store: type) type {
                 count += 1;
             }
             return count;
-        }
-        // Does:  Tells whether a retiring jail still holds an active placement, read in its own transaction against the current intent.
-        pub fn jailRetirementHoldsActive(self: *Store, intent: JailRetirementIntent) Error!bool {
-            try self.beginRead();
-            errdefer self.rollback();
-            const current = try self.jailRetirement(intent.jail.slice()) orelse return error.StaleEffect;
-            if (current.keep_ignore_deadlines != intent.keep_ignore_deadlines) return error.StaleEffect;
-            const held = try self.jailHoldsActive(intent.jail.slice());
-            try self.commitTransaction();
-            return held;
         }
         pub fn beginJailRetirementTx(self: *Store, jail: []const u8, keep_ignore_deadlines: bool) Error!void {
             if (self.api.get_autocommit(self.db) != 0) return error.DatabaseFailure;
@@ -253,14 +244,19 @@ pub fn Methods(comptime Store: type) type {
                     const deleted = try self.retireMaintenanceHeadersTx(jail, max_rows, clock);
                     page.examined = deleted;
                     page.deleted_rows = deleted;
-                    if (deleted < max_rows) page.next.phase = .finish;
+                    if (deleted < max_rows) page.next.phase = .retry_policy;
                     break;
                 },
-                .finish => {
-                    page.withdrawal_required = true;
-                    break;
+                .retry_policy, .checkpoint => |phase| {
+                    // Why: Surviving bindings can be validated only after the old parents leave, while the intent still fences reuse.
+                    const retry = phase == .retry_policy;
+                    try deleteRetirementParent(self, if (retry) "DELETE FROM retry_policies WHERE jail=?1;" else "DELETE FROM checkpoints WHERE jail=?1;", jail);
+                    page.deleted_rows = @intCast(self.api.changes(self.db));
+                    page.examined = page.deleted_rows;
+                    page.next.phase = if (retry) .checkpoint else .finish;
+                    if (!retry or page.deleted_rows != 0) break;
                 },
-                .done => return error.InvalidRecord,
+                .finish, .done => return error.InvalidRecord,
             };
             _ = try self.commitEffectClock(clock);
             try self.commitEffectTransaction(page.bans_lifted != 0);
@@ -287,7 +283,8 @@ pub fn Methods(comptime Store: type) type {
                     if (verified.observed_us > now) return error.InvalidEffect;
                 },
             }
-            inline for (.{ "detection_evidence", "source_cursors", "pending_receipts", "consumer_manifests", "records", "source_maintenance" }) |table| {
+            if (try self.jailHoldsPlacements(jail)) return error.StaleEffect;
+            inline for (.{ "detection_evidence", "source_cursors", "pending_receipts", "consumer_manifests", "records", "source_maintenance", "retry_policies", "checkpoints" }) |table| {
                 var row = try self.statement("SELECT 1 FROM " ++ table ++ " WHERE jail=?1 LIMIT 1;");
                 defer row.deinit();
                 try row.text(1, jail);
@@ -308,10 +305,6 @@ pub fn Methods(comptime Store: type) type {
                 if (try row.row()) return error.StaleEffect;
             }
             var page: JailRetirementPage = .{ .next = .{ .phase = .done }, .done = true };
-            inline for (.{ "DELETE FROM retry_policies WHERE jail=?1;", "DELETE FROM checkpoints WHERE jail=?1;" }) |sql| {
-                try deleteRetirementParent(self, sql, jail);
-                page.deleted_rows += @intCast(self.api.changes(self.db));
-            }
             {
                 // Why: The jail's placer row stays while a record or a standing placement names it; the retention pass reclaims it later.
                 var row = try self.statement("UPDATE placer SET retired_seq=(SELECT coalesce(max(seq),0) FROM record) WHERE kind=1 AND name=?1;");

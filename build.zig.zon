@@ -1,6 +1,6 @@
 .{
     .name = .fail2zig,
-    .version = "0.5.1",
+    .version = "0.5.2",
 
     .fingerprint = 0x49f30c63af277658,
 
@@ -14,6 +14,14 @@
         "engine",
         "client",
         "shared",
-        "sim",
+        "vendor/sqlite",
+        "scripts/check_no_diag.zig",
+        "scripts/unreferenced.zig",
+        "tests/case_runner.rb",
+        "tests/contract",
+        "tests/tools/load_fixture",
+        "Makefile",
+        "LICENSE",
+        "SQLITE-NOTICE.md",
     },
 }

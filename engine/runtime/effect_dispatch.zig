@@ -94,7 +94,6 @@ pub fn Methods(comptime Manager: type) type {
             }
             try held.snapshot.upsertHosts(entries[0..indices.len], added[0..indices.len]);
             for (added[0..indices.len]) |was_added| self.installed_live += @intFromBool(was_added);
-            self.inspector.retained_bytes = held.snapshot.entries.len * @sizeOf(firewall.Entry);
         }
 
         pub fn applyRow(self: *Manager, index: usize, sampled: effect.Clock) !Step {

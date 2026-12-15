@@ -60,15 +60,14 @@ Proof.run "CTL-083" do
   wait_until(10, "the daemon to commit the records") { daemon.call.fetch("committed_records", 0) >= 3 }
   File.truncate log, 0
   wait_until(10, "the source to report paused") { daemon.call.fetch("paused_sources", 0) == 1 }
-  wait_until(10, "the status line to follow the pause") { status_text.call.output.include?("source paused") }
-
-  accepts "status line follows a source that pauses while running", with: "Degraded (SourcePaused); 1 source paused: sshd" do
-    status_text.call
+  paused = "Degraded (SourcePaused); 1 source paused: sshd"
+  line = nil
+  wait_until(10, "the status line to follow the pause") do
+    line = status_text.call
+    line.success? && line.output.include?(paused)
   end
-
-  accepts "status line any user can read carries no log path", without: log_dir do
-    status_text.call
-  end
+  accepts("status line follows a source that pauses while running", with: paused) { line }
+  accepts("status line any user can read carries no log path", with: paused, without: log_dir) { line }
 
   accepts "administrators still see the path through fail2zig status", with: log do
     fail2zig "--socket", socket, "status"

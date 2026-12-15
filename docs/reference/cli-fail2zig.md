@@ -36,6 +36,9 @@ fail2zig --version
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
 ```
 
+`--validate-config` and `--test-config` exit 2 unless the configuration has
+[1 to 64 enabled jails](config.md#file-format-and-permissions). The summary includes disabled jails.
+
 `--version` reports the executable on disk, for example `fail2zig 0.4.9`. Use
 `fail2zig version` to query the running daemon; replacing a file on disk does not
 upgrade a process already running.
@@ -74,10 +77,13 @@ fail2zig rule-test --file /path/to/sample.log --rule-file /path/to/rule.json
 
 `rule-test` runs the daemon's own decoder, time admission and detectors against
 one input and one rule. It opens no state, no firewall and no socket, and installs
-no bans. Each sample is reported as matched, missed, ignored or rejected, with the
-reason, the identity and the event time. Test representative failures and
-successful logins, not just one matching line. fail2ban regexes and shell actions
-are not executed.
+no bans. Each sample gives the outcome and reason, plus the identity and event
+time when available. Test representative failures and successful logins.
+fail2ban regexes and shell actions are not executed.
+
+For [correlated rules](custom-rules.md#correlation), `rule-test` checks each
+record independently. A qualifying start and finish count as two misses with
+reason `correlation_required`, even in the same file. Only the daemon pairs them.
 
 Choose exactly one input and exactly one rule:
 
@@ -250,16 +256,19 @@ sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml
 sudo ./fail2zig upgrade-check --output json
 ```
 
-`--config` defaults to `/etc/fail2zig/config.toml`. The command loads the
-selected configuration, reads its state file and checks whether the backend can
-hold standing bans. You can run it while the old service is running. It opens no
+`--config` defaults to `/etc/fail2zig/config.toml`. The command checks the
+configuration, including the enabled jail count, before reading the state file.
+For iptables it checks the fixed paths of `ipset`, `iptables` and `ip6tables`
+for standing support. Startup separately checks the
+[tools for host writes](config.md#firewall) and reads the firewall. You can run it
+while the old service is running. It opens no
 daemon socket, creates no backup and leaves the database unchanged. SQLite may
 create a shared-memory file and an empty WAL beside the database.
 
 | Exit | Result |
 | --- | --- |
 | 0 | Proceed, first install, or already upgraded |
-| 1 | Refused for more than 16,384 temporary bans, state below schema 29, an incompatible development layout, or standing needed on iptables without ipset. An unreadable state also exits 1 with an unknown verdict. |
+| 1 | Refused for more than 16,384 temporary bans, state below schema 29, an incompatible development layout, an unsupported page layout, too many allocated pages, or standing needed on iptables without ipset. An unreadable state also exits 1 with an unknown verdict. |
 | 2 | Invalid configuration or command line |
 
 `--output json` returns an object with `schema_version` (1), `version`,
@@ -270,7 +279,8 @@ create a shared-memory file and an empty WAL beside the database.
 `ipset_usable`, `ipset_cause`), `standing` (`needed`, `available`,
 `entries_after`, `ceiling`), `verdict` and `refusals`. Verdicts are `proceed`,
 `refuse` and `unknown`. Refusal words are `ipset`, `unsupported_source`,
-`incompatible_development_schema`, `state_unreadable` and `active_cap`.
+`incompatible_development_schema`, `unsupported_page_layout`, `storage_limit`,
+`state_unreadable` and `active_cap`.
 `--output plain` uses the same keys.
 See the [upgrade guide](../guides/upgrading.md) for what to do with the result.
 

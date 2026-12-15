@@ -11,7 +11,7 @@ const rebuilt = [
   'written in Zig as one static binary',
   'parsers with fixed input and memory limits',
   'state in SQLite that survives restarts',
-  'bans confirmed by the kernel',
+  'separate reporting of pending and confirmed bans',
 ] as const;
 
 const claims = [
@@ -66,20 +66,20 @@ const decisions = [
     text: 'fail2zig saves each ban, applies it, and calls it installed only when the kernel confirms it. One it cannot confirm is listed as pending, never as installed.',
   },
   {
-    title: 'A crash or power loss is not a reset.',
-    text: 'A log line counts as read only once its position, its failure count and any ban it caused are on disk together. After a crash or power loss it resumes from there and puts its bans back.',
+    title: 'A restart picks up from the last commit.',
+    text: 'fail2zig commits the log position, failure count and any resulting ban together. On restart it checks the firewall and restores missing bans that still apply. Our recovery test killed the daemon while the host stayed powered on. Recovery after a power cut depends on storage honoring fsync.',
   },
   {
     title: 'Attackers write the input.',
     text: 'There is no interpreter in fail2zig, so log text is never run as code. A rule can only yield an address, never a command. A journal entry counts only when it comes from this machine, from root and from an exact list of root-owned executables.',
   },
   {
-    title: 'Every limit is fixed in advance.',
-    text: 'Parsers have input and memory limits, temporary bans stop at 16,384 and permanent bans at a ceiling you set, and its memory limit is set before it starts. At a limit, fail2zig reports which one and never evicts a ban to make room.',
+    title: 'A full pool never displaces a ban.',
+    text: 'fail2zig checks its memory plan at startup. The budget covers native allocations. SQLite and the kernel account for memory separately. Temporary bans have 16,384 slots, and you set the ceiling for permanent entries.',
   },
   {
     title: 'A ban leaves a record.',
-    text: 'fail2zig keeps what it banned, why and how often, for 90 days by default. Look up one address, read the totals or export them. When someone asks what the firewall did last month, you have the answer.',
+    text: 'Look up one address, read the totals or export them. The default history target is 90 days after a ban ends. If the state file runs short of space, fail2zig can remove older records sooner.',
   },
 ] as const;
 
@@ -89,7 +89,7 @@ const fit = {
     'SSH, web, mail, DNS, FTP and database services',
     'Enforcement through nftables, ipset or iptables',
     'Trying it in log-only mode beside fail2ban first',
-    'Keeping bans through a reboot, with a record of each one',
+    'Restoring bans that still apply after a reboot',
   ],
   notBuilt: [
     'Traffic forwarded to containers or virtual machines',

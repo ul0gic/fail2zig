@@ -203,10 +203,10 @@ pub const Session = struct {
         return processor;
     }
 
-    pub fn createDeferred(a: std.mem.Allocator, store: *durable.Store, options: Options) !*Session {
-        return createInternal(a, store, options, true);
+    pub fn createDeferred(a: std.mem.Allocator, store: *durable.Store, options: Options, totals: *pipeline.JailTotals) !*Session {
+        return createInternal(a, store, options, totals, true);
     }
-    fn createInternal(a: std.mem.Allocator, store: *durable.Store, options: Options, deferred: bool) !*Session {
+    fn createInternal(a: std.mem.Allocator, store: *durable.Store, options: Options, totals: *pipeline.JailTotals, deferred: bool) !*Session {
         if (store.receipt_limit == null) return error.ReceiptStorageRequired;
         if (store.schema_version < 4 or store.schema_version > durable.latest_schema) return error.NativeTimeStorageRequired;
         if (options.detection != null and store.schema_version < 8) return error.JournalDetectionStorageRequired;
@@ -238,7 +238,7 @@ pub const Session = struct {
         }
         self.processor.processing_clock = .{ .read = admission.clock, .context = admission.clock_context };
         admission.generation = self.processor.generation;
-        self.pipe = .{ .store = store, .jail = options.processing.jail, .processor = self.processor.adapter(), .gate = options.gate, .receipts = admission };
+        self.pipe = .{ .store = store, .jail = options.processing.jail, .processor = self.processor.adapter(), .gate = options.gate, .receipts = admission, .totals = totals };
         self.position = .{ .generation = self.processor.generation, .start_us = now.us };
         self.baseline_committed = false;
         self.diagnostic = .{};

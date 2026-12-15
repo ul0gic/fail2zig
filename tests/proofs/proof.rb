@@ -139,26 +139,17 @@ class Proof
     puts "#{@version} sha256 #{digest}"
   end
 
-  # Does:  Passes when the case's command exits zero, or, given with: or without:, when its output contains or lacks that text.
+  # Holds: An exclusion is meaningful only alongside the expected content of the same successful read.
   def accepts(name, with: nil, without: nil, &body)
-    check("accepted: #{name}") do
-      result = body.call
-      if with
-        [result.output.include?(with), result.first_line]
-      elsif without
-        [!result.output.include?(without), result.first_line]
-      else
-        [result.success?, result.success? ? "exit 0" : "exit #{result.status.exitstatus}: #{result.first_line}"]
-      end
-    end
+    raise ArgumentError, "a text check needs positive evidence" if (with || without) && with.to_s.empty?
+
+    check_command("accepted: #{name}", 0, with, without, &body)
   end
 
-  # Does:  Passes when the case's command output contains the expected refusal text.
-  def refuses(name, with:, &body)
-    check("refused: #{name}") do
-      result = body.call
-      [result.output.include?(with), result.first_line]
-    end
+  def refuses(name, with:, exit_code: 1, &body)
+    raise ArgumentError, "expected a refusal class and reason" unless (1..3).cover?(exit_code) && !with.to_s.empty?
+
+    check_command("refused: #{name}", exit_code, with, nil, &body)
   end
 
   def executable = F2Z
@@ -858,6 +849,15 @@ class Proof
     require_success(command("sqlite3", "-batch", "-bail", "-cmd", ".timeout 5000", *flags, state, statement), context)
   end
 
+  # Holds: Fresh and upgraded state have the page size and rooted tables and indexes priced by the intake budget.
+  def assert_capacity_layout(state)
+    shape = fixture_sql(state, <<~SQL).lines.map(&:strip)
+      PRAGMA page_size;
+      SELECT type, count(*) FROM sqlite_schema WHERE rootpage > 0 GROUP BY type ORDER BY type;
+    SQL
+    raise "review the storage page budget for this schema: #{shape.inspect}" unless shape == ["4096", "index|26", "table|47"]
+  end
+
   def fixture_file_committed?(state, jail, path)
     name = jail.gsub("'", "''")
     file = path.gsub("'", "''")
@@ -1043,6 +1043,17 @@ class Proof
   end
 
   private
+
+  def check_command(name, exit_code, required, excluded)
+    check(name) do
+      result = yield
+      status = result.status
+      passed = status.exitstatus == exit_code &&
+               (!required || result.output.include?(required)) && (!excluded || !result.output.include?(excluded))
+      observed = status.signaled? ? "signal #{status.termsig}" : "exit #{status.exitstatus}"
+      [passed, passed && !required ? observed : "#{observed}: #{result.first_line}"]
+    end
+  end
 
   def check(name)
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)

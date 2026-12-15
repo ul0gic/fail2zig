@@ -37,17 +37,19 @@ Proof.run "CTL-097" do
     command "nsenter", "--net=/proc/#{pid}/ns/net", *args, seconds: seconds
   end
 
-  start_daemon unit, config
+  require_success(start_daemon(unit, config), "start the daemon")
+  health = ->(line) { line.match?(/\AHTTP\/1\.1 (?:200|503)\b/) }
 
-  accepts "the health route answers inside the daemon's namespace", with: "HTTP/1.1" do
-    inside.call "curl", "-s", "-i", "http://127.0.0.1:9100/api/health"
+  holds "accepted: the health route answers inside the daemon's namespace" do
+    result = inside.call "curl", "-s", "-i", "http://127.0.0.1:9100/api/health"
+    [result.success? && health.call(result.first_line), "exit #{result.status.exitstatus}: #{result.first_line}"]
   end
 
   # Why: The client sends nothing, so only the listener's own deadline timer can close it; the read deadline is 5 s.
   holds "refused: an idle connection kept open past the read deadline with no other traffic" do
     result = inside.call "ruby", "-rsocket", "-e",
                          's = TCPSocket.new("127.0.0.1", 9100); t = Time.now; s.read; printf("%.1f", Time.now - t)'
-    seconds = result.output.to_f
+    seconds = Float(require_success(result, "observe the idle connection"))
     [seconds >= 4.5 && seconds <= 8.0, "closed after #{result.output.strip} s"]
   end
 
@@ -58,9 +60,10 @@ Proof.run "CTL-097" do
     pid = command("systemctl", "show", unit, "--property=MainPID", "--value").output.strip
     background "nsenter", "--net=/proc/#{pid}/ns/net", "ruby", "-rsocket", "-e", script, held
     sleep 0.3
-    inside.call "bash", "-c", "seq 40 | xargs -P 40 -I{} curl -s -o /dev/null http://127.0.0.1:9100/api/health"
+    burst = inside.call "bash", "-c", "seq 40 | xargs -P 40 -I{} curl -s -o /dev/null http://127.0.0.1:9100/api/health"
+    require_success(burst, "complete the burst")
     wait_until(10, "the held connection's answer") { File.exist?(held) && !File.read(held).empty? }
     line = File.read(held).strip
-    [line.start_with?("HTTP/1.1 200") || line.start_with?("HTTP/1.1 503"), line]
+    [health.call(line), line]
   end
 end

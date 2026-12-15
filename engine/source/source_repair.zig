@@ -8,7 +8,12 @@ const std = @import("std");
 pub const Phase = enum { healthy, waiting, verifying, polling, intervention };
 pub const Domain = enum { transient_source, source_intervention, storage, pending };
 
+pub fn commitBlocked(cause: anyerror) bool {
+    return cause == error.RetryCapacity or cause == error.StorageCapacity or cause == error.ContextCapacity;
+}
+
 pub fn classify(cause: anyerror) Domain {
+    if (commitBlocked(cause)) return .pending;
     return switch (cause) {
         error.Busy,
         error.StorageFull,
@@ -27,7 +32,7 @@ pub fn classify(cause: anyerror) Domain {
         error.StoragePaused,
         error.PersistenceUnavailable,
         => .storage,
-        error.SourceRepairPending, error.ConsumerPending, error.ConsumerExpired, error.EffectExpired, error.ReserveBackpressure, error.RetryCapacity, error.StorageCapacity => .pending,
+        error.SourceRepairPending, error.ConsumerPending, error.ConsumerExpired, error.EffectExpired => .pending,
         error.FileNotFound,
         error.AccessDenied,
         error.InputOutput,

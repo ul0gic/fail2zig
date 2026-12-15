@@ -208,23 +208,21 @@ fn translateJail(
         jail.logpath = try splitLogpath(ctx.arena, v);
     }
 
-    {
-        const v = sec.get("filter") orelse sec.name;
-        const trimmed = std.mem.trim(u8, v, " \t");
-        if (trimmed.len == 0) {
+    const filter = std.mem.trim(u8, sec.get("filter") orelse sec.name, " \t");
+    jail.filter = filter;
+    const builtin = registry.get(filter) != null;
+    if (builtin) {
+        ctx.report.filters_builtin += 1;
+    } else {
+        jail.enabled = false;
+        ctx.report.filters_skipped += 1;
+        if (filter.len == 0) {
             try ctx.warn("jail '{s}': empty filter name", .{sec.name});
-            ctx.report.filters_skipped += 1;
-            jail.enabled = false;
-        } else if (resolveFilter(ctx, trimmed)) |kind| {
-            switch (kind) {
-                .builtin => ctx.report.filters_builtin += 1,
-            }
-            jail.filter = try ctx.arena.dupe(u8, trimmed);
+        } else if (registry.isRetired(selectorName(filter))) {
+            try ctx.warn("jail '{s}': " ++ registry.retired_reason ++ ", jail disabled", .{sec.name});
         } else {
-            try ctx.warn("jail '{s}': filter '{s}' not found (neither built-in nor filter.d); jail disabled", .{ sec.name, trimmed });
-            ctx.report.filters_skipped += 1;
-            jail.enabled = false;
-            jail.filter = try ctx.arena.dupe(u8, trimmed);
+            try ctx.warn("filter '{s}': custom runtime filters are not supported; jail disabled (no patterns were installed)", .{filter});
+            try ctx.warn("jail '{s}': filter '{s}' not found (neither built-in nor filter.d); jail disabled", .{ sec.name, filter });
         }
     }
 
@@ -269,9 +267,8 @@ fn translateJail(
     jail.bantime_increment = try extractIncrement(ctx, sec, base);
     jail.bantime_increment_explicit = sec.get("bantime.increment") != null or sec.get("bantime.factor") != null or sec.get("bantime.maxtime") != null;
 
-    var pending = requiresCompatibility(sec);
+    var pending = !builtin or requiresCompatibility(sec);
     if (!pending) {
-        const filter = sec.get("filter") orelse sec.name;
         const asset = fail2ban.loadParameterizedAsset(ctx.arena, ctx.source_dir, "filter.d", filter) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
@@ -299,14 +296,6 @@ fn extractIncrement(ctx: *Context, sec: *const fail2ban.Section, base: native.Ba
         return error.InvalidGeneratedConfig;
     }
     return incr;
-}
-
-const FilterResolution = enum { builtin };
-
-fn resolveFilter(ctx: *Context, name: []const u8) ?FilterResolution {
-    if (registry.get(name) != null) return .builtin;
-    ctx.warn("filter '{s}': custom runtime filters are not supported; jail disabled (no patterns were installed)", .{name}) catch {};
-    return null;
 }
 
 fn parseBool(raw: []const u8) bool {
@@ -349,11 +338,14 @@ fn mapBackend(ctx: *Context, scope: []const u8, raw: []const u8) Error!native.Lo
     };
 }
 
-fn mapBanaction(ctx: *Context, raw: []const u8) native.BanAction {
+fn selectorName(raw: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t");
     const bracket_idx = std.mem.indexOfScalar(u8, trimmed, '[') orelse trimmed.len;
-    const name = std.mem.trim(u8, trimmed[0..bracket_idx], " \t");
+    return std.mem.trim(u8, trimmed[0..bracket_idx], " \t");
+}
 
+fn mapBanaction(ctx: *Context, raw: []const u8) native.BanAction {
+    const name = selectorName(raw);
     if (std.mem.startsWith(u8, name, "nftables")) return .nftables;
     if (std.mem.startsWith(u8, name, "iptables")) return .iptables;
     if (std.mem.startsWith(u8, name, "ipset")) return .ipset;
@@ -535,7 +527,6 @@ fn requiresCompatibility(sec: *const fail2ban.Section) bool {
         if (!found) return true;
         if (std.mem.indexOf(u8, kv.value_ptr.*, "%(") != null) return true;
     }
-    if (sec.get("filter")) |filter| if (registry.matcherForFilter(filter) == null) return true;
     if (sec.get("backend")) |backend| if (native.mapBackendAlias(backend) == null) return true;
     if (sec.get("maxretry")) |raw| {
         const retry = std.fmt.parseInt(u32, raw, 10) catch return true;
@@ -679,7 +670,7 @@ fn prepareManifest(ctx: *Context, document: *const fail2ban.ConfigDocument, glob
                     u8,
                     kind,
                     "filter",
-                ) and registry.matcherForFilter(prepared.selector.name) != null) "native-projection" else "missing";
+                ) and registry.get(prepared.selector.name) != null) "native-projection" else "missing";
                 try assets.append(
                     a,
                     .{

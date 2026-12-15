@@ -1,3 +1,66 @@
+# fail2zig v0.5.2
+
+Version 0.5.2 fixes two ways protection could get out of step with your
+configuration. Log processing could stop when the tracking pool filled,
+and a firewall entry could outlive the last enforcing jail that owned it.
+
+## Before you upgrade
+
+- Keep a coherent offline backup of the database and its WAL/SHM files,
+  the old executable and the configuration. Check free space before the
+  first start. Follow the [upgrade guide](docs/guides/upgrading.md) for
+  the preflight checks, installation and rollback.
+- From v0.5.0 or v0.5.1, the database stays at schema 30. First start can
+  add two indexes over at most 16,384 partial counts. The read-only
+  `upgrade-check` cannot tell whether they will fit. If startup reports
+  `StorageCapacity` or `StorageFull`, follow the
+  [space recovery steps](docs/guides/upgrading.md#starting-from-050-or-051).
+- From v0.4.14, first start converts schema 29 and writes a verified backup.
+  Existing bans from the retired internal jail follow the same
+  [deadline rules](docs/guides/upgrading.md) as other carried bans.
+  For older state, upgrade to v0.4.14 first.
+- Check that 1 to 64 jails are enabled. Disable any jail using the retired
+  `recidive` filter and review which services the remaining jails cover.
+  The strike ladder handles repeat offenders across jails.
+- If you use the iptables backend, check for both `iptables-restore` and
+  `ip6tables-restore` in `/usr/sbin`, even on a single-family network.
+
+## Changes
+
+- At tracking capacity a new address replaces the oldest partial count.
+  A full active ban pool still makes a record wait. A restart preserves its
+  original receipt time, so the record can expire while it waits.
+- A new ban clears partial counts for the addresses it covers in every jail.
+  A log-only decision clears only its own jail's count.
+- Removing a jail can finish after reload returns. Startup verifies any
+  unfinished withdrawals and keeps bans still claimed by another jail.
+  Even a log-only configuration can need firewall access to finish that work.
+- If a client reports `Outcome unknown`, check the audit using the printed
+  request ID and inspect current state before repeating the change.
+
+See the [changelog](CHANGELOG.md) for the changes to migration, rule testing,
+exports and client replies.
+
+## Known limitations
+
+- Startup can repair older partial counts only where the saved state still
+  shows which bans covered them.
+- Retiring many placements can take time. If the daemon cannot verify the
+  outstanding firewall changes, startup can stop with the work saved for
+  the next attempt.
+
+## Verification scope
+
+Before merge, the x86_64 candidate passed all 37 contract cases and all
+831 cases in the [installed proof suite](docs/security/control-register.md).
+The same executable passed upgrades from v0.4.14 with default and custom
+paths, and from v0.5.0 and v0.5.1. Rerunning the installer recovered a
+[partial installation](docs/operations/installation.md) from v0.5.1.
+
+The AArch64 build passed static checks. We did not run it on an AArch64
+host. The [release workflow](docs/operations/releases.md) builds both
+downloads and runs the contract suite on its x86_64 executable.
+
 # fail2zig v0.5.1
 
 Version 0.5.1 fixes two defects in v0.5.0. A migration cutover compares the

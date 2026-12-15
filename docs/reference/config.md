@@ -198,6 +198,14 @@ is rejected rather than migrating ownership. Restore the recorded setting or use
 enforcement policy, not a backend. If every enabled jail is log-only, enforcement
 backend detection is skipped.
 
+The tool backends use fixed paths under `/usr/sbin`. Changing `PATH` has no
+effect on selection or standing support. Both need `iptables` and `ip6tables`.
+A fresh installation also runs both `-legacy-save` programs to check ownership.
+The `iptables` backend requires `iptables-restore` and `ip6tables-restore` before
+accepting new bans, even if you currently see traffic from only one family.
+It can enforce temporary bans without `ipset`. Standing bans require `ipset`.
+The `ipset` backend uses its own restore command.
+
 <span id="on_no_backend"></span>
 
 `on_no_backend` is `"fail-closed"` by default: unusable required enforcement causes
@@ -434,6 +442,9 @@ value `"permanent"`. It also ignores these former escalation keys:
 
 Startup, `--test-config` and `upgrade-check` report the ignored settings.
 The loader also ignores jails using the former internal repeat-offender feed.
+An enabled file or journal jail with `filter = "recidive"` fails validation
+with `RetiredFilter`. A disabled jail can retain the setting. The jail's name
+alone does not select this filter.
 
 ## `[jails.<name>]`
 
@@ -512,10 +523,11 @@ limit pauses the source with cause `DiscoveryEntryLimit` or `DiscoveryDepthLimit
 
 ### Source and time contracts
 
-On first attachment an undated file source skips complete lines already in the
-file. If the file ends partway through a line, it starts at that line's beginning.
-A file with no newline starts at byte zero. After a checkpoint is saved the
-source resumes there.
+At startup, an undated file without a saved position skips complete lines
+already in the file. An unfinished line starts at its first byte. A file with
+no newline starts at byte zero. On later scans a newly matched file starts
+at byte zero. A saved checkpoint takes precedence in either case. See
+[reading position during rotation and waits](../guides/log-lifecycle.md#reading-position).
 
 The record limit is 2,048 bytes. For files it includes the encoded newline.
 For the journal it applies to the bytes of `MESSAGE` before text decoding.
@@ -635,6 +647,11 @@ into service.
 ```bash
 sudo fail2zig --validate-config --config /etc/fail2zig/config.toml
 ```
+
+Both validation commands and `upgrade-check` require 1 to 64 enabled jails.
+Disabled jails and ignored internal jails do not count. Import can still write
+a draft with every jail disabled. Enable a file or journal jail before using it.
+The daemon checks available resources separately at startup.
 
 Diagnostics identify file, line, column, section and key when available. Unreadable
 files and permission failures can be positionless. Validation summarizes configured

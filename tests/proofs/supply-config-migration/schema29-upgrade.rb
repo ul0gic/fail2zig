@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks that schema-29 upgrade preserves owners, deadlines and admin receipts across restart and retires the old history consumer.
+# Does:  Checks schema-29 owners, deadlines, tracking and receipts across upgrade and restart, including history consumer retirement.
 # Holds: Each source state, daemon unit and private network belongs only to this proof run.
 
 require "digest"
@@ -32,6 +32,13 @@ Proof.run "CTL-129" do
       pid.positive? && File.read("/proc/#{pid}/stat").rpartition(")").last.split.first == "T"
     end
     [unit, result]
+  end
+  kill_stopped = lambda do |unit|
+    require_success(command("systemctl", "kill", "--signal=SIGKILL", unit), "kill stopped upgrade #{unit}")
+    # Why: A daemon stopped before readiness is still activating, so an inactive check alone cannot establish exit.
+    wait_until(15, "stopped upgrade unit #{unit} to exit") do
+      command("systemctl", "show", unit, "--property=MainPID", "--value").output.strip == "0"
+    end
   end
   restart = lambda do |fixture, suffix|
     sequence += 1
@@ -65,8 +72,7 @@ Proof.run "CTL-129" do
       if owner_cursor && !before_kill.start_with?("1:#{owner_cursor}:")
         raise "expected an intermediate owner cursor, observed #{before_kill}"
       end
-      require_success(command("systemctl", "kill", "--signal=SIGKILL", stopped_unit), "kill upgrade stopped at page #{occurrence}")
-      wait_until(15, "stopped upgrade unit #{stopped_unit} to exit") { !command("systemctl", "is-active", "--quiet", stopped_unit).success? }
+      kill_stopped.call(stopped_unit)
       unit = restart.call(fixture, "resume")
       version = fixture_sql(fixture.fetch(:state), "PRAGMA user_version;").strip
       owners = fixture_sql(fixture.fetch(:state), "SELECT count(*) FROM placement;").strip
@@ -83,6 +89,32 @@ Proof.run "CTL-129" do
     end
   end
 
+  holds "accepted: resumed tracking keeps a row exactly at findtime and drops one a microsecond older" do
+    fixture = upgrade_fixture("small-0414")
+    state = fixture.fetch(:state)
+    unit, = start_stopped_at_page.call(fixture, 1)
+    instant = Integer(fixture_sql(state, "SELECT instant_us FROM upgrade_state WHERE id=1 AND phase=2 AND cursor=0;"))
+    kill_stopped.call(unit)
+
+    # Why: The fixture uses the 600-second default, and an attempt can be older than its row's processing time.
+    cutoff = instant - 600_000_000
+    rows = [cutoff - 1, cutoff, cutoff + 1].map.with_index(1) do |processed, index|
+      attempt = [processed - 1].pack("q<").unpack1("H*") + Digest::SHA256.hexdigest(processed.to_s)
+      "('sshd',4,x'C000020#{index}',#{processed},0,NULL,0,x'#{attempt}')"
+    end
+    fixture_write(state, <<~SQL)
+      INSERT INTO retry_states(jail,family,subject,last_processed_us,lease_kind,deadline_us,decisions,attempts)
+      VALUES #{rows.join(",")};
+    SQL
+
+    # Why: Live retirement can remove the boundary rows as soon as the upgrade finishes.
+    resumed, = start_stopped_at_page.call(fixture, 1)
+    carried = fixture_sql(state, "SELECT hex(subject) FROM detection_evidence ORDER BY subject;").lines(chomp: true)
+    saved = fixture_sql(state, "SELECT instant_us FROM upgrade_state WHERE id=1 AND phase=3;").strip
+    kill_stopped.call(resumed)
+    [saved == instant.to_s && carried == %w[C0000202 C0000203], "cut #{instant} -> #{saved}, carried #{carried.inspect}"]
+  end
+
   holds "accepted: a complete schema-29 upgrade carries every owner once and writes one cut instant" do
     fixture = upgrade_fixture("small-0414")
     unit = restart.call(fixture, "clean")
@@ -90,6 +122,7 @@ Proof.run "CTL-129" do
     owners = fixture_sql(fixture.fetch(:state), "SELECT count(*) FROM placement;").strip
     cuts = fixture_sql(fixture.fetch(:state), "SELECT count(*) FROM placement WHERE cut_from_us IS NOT NULL AND deadline_us=(SELECT instant_us+604800000000 FROM upgrade_state WHERE id=1);").strip
     require_success(command("systemctl", "stop", unit), "stop cleanly upgraded daemon")
+    assert_capacity_layout(fixture.fetch(:state))
     [progress.start_with?("0:") && progress.split(":").last.to_i.positive? && owners == "20" && cuts == "5",
      "phase/instant=#{progress}; placements=#{owners}; cuts from recorded instant=#{cuts}"]
   end
@@ -179,8 +212,7 @@ Proof.run "CTL-129" do
     progress = fixture_sql(state, "SELECT phase,cursor FROM upgrade_state WHERE id=1;").strip
     first_page = fixture_sql(state, receipts).lines
     raise "expected durable receipt cursor 256, observed #{progress}" unless progress == "4|256"
-    require_success(command("systemctl", "kill", "--signal=SIGKILL", stopped_unit), "kill after the first receipt page")
-    wait_until(15, "receipt page unit to exit") { !command("systemctl", "is-active", "--quiet", stopped_unit).success? }
+    kill_stopped.call(stopped_unit)
 
     unit = restart.call(fixture, "receipts")
     after = fixture_sql(state, legacy_consumer).strip
@@ -205,8 +237,7 @@ Proof.run "CTL-129" do
     evidence_before = fixture_sql(fixture.fetch(:state), "SELECT count(*) FROM active_evidence WHERE scope=#{scope};").strip
     raise "owed-removal source or carried row mismatch: source=#{source_owed}, progress=#{progress_before_kill}, retiring=#{retiring_before}, evidence=#{evidence_before}" unless
       source_owed == "1" && progress_before_kill.start_with?("2:0:") && retiring_before == "1" && evidence_before == "1"
-    require_success(command("systemctl", "kill", "--signal=SIGKILL", stopped_unit), "kill owed-removal upgrade at its page")
-    wait_until(15, "owed-removal upgrade unit to exit") { !command("systemctl", "is-active", "--quiet", stopped_unit).success? }
+    kill_stopped.call(stopped_unit)
     unit = restart.call(fixture, "owed")
     retiring_after = fixture_sql(fixture.fetch(:state), "SELECT count(*) FROM placement WHERE scope=#{scope} AND state=5 AND end_reason=12;").strip
     evidence_after = fixture_sql(fixture.fetch(:state), "SELECT count(*) FROM active_evidence WHERE scope=#{scope};").strip

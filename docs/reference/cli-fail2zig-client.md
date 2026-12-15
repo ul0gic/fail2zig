@@ -66,6 +66,11 @@ write an `audit` line to the daemon log with the command, target, caller UID,
 outcome and `request=<id>`. A request answered `pending` writes a second line with
 the same id and its final outcome when the daemon finishes it.
 
+If the client reports `Outcome unknown` after sending a change, use the
+printed `request=<id>` to find the audit entry. Check the current state before
+repeating the command. A missing final entry leaves the outcome unknown.
+Running the command again sends a new request with a new ID.
+
 Every command has a help page: `fail2zig help <command>` or `<command> --help`,
 the offline tools included. `fail2zig <typo>` exits 2 and suggests the nearest
 command when one is close; `help <typo>` exits 2 and points to `fail2zig help`. The daemon's `--help` and the client's `help` list the same commands.
@@ -159,10 +164,12 @@ The other capacity lines include:
 - `State file: <bytes> (<pages> pages of <max_pages>)`, where `<max_pages>` is SQLite's
   limit of 278,528 pages.
 - `Used pages: <used_pages> of <pages> allocated`: pages in use, excluding the free
-  pages the file keeps for reuse. New work waits when these, plus the pages owed to
-  admitted work, reach 262,144.
-- `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned`, against
-  separate shared pools of 16,384 tracked addresses and 16,384 active bans.
+  pages the file keeps for reuse. A new record waits if the pages in use, the
+  reserve for active bans and the write together would exceed 262,144 pages.
+- `Tracking pool: <tracked> of <limit> tracked, <banned> of <limit> banned` shows
+  two pools of 16,384 slots each. A tracking slot holds a partial failure count
+  for one address in one jail. An active ban uses a slot until the daemon
+  processes its expiry, retires it or confirms its promotion to standing.
 
 A source that needs attention gets its own row:
 
@@ -237,8 +244,9 @@ also adds:
 | SOURCE HEALTH | Meaning |
 | --- | --- |
 | `missing (FileNotFound)` | A healthy state: the log is absent and reading resumes when it appears. |
-| `waiting (RetryCapacity)` | The jail is waiting for room in the tracking pool and resumes as room frees. |
-| `waiting (StorageCapacity)` | The state file has reached its page capacity: the source keeps its position without pausing, rules stay enforced, and reading resumes by itself when room returns. |
+| `waiting (ContextCapacity)` | A [correlation rule](custom-rules.md#correlation) holds eight live keys. The jail retries the next start with its original receipt time as keys expire. |
+| `waiting (RetryCapacity)` | The record needs a new active ban and all active slots are in use. The jail retries with the original receipt time, so the failure can age out while it waits. A full tracking pool can still replace its oldest partial count. |
+| `waiting (StorageCapacity)` | The next write and the space reserved for existing work exceed the state file's page budget. Rules stay enforced and reading resumes at the blocked record when room returns. |
 | `waiting (DnsUnresolved: <resolver cause>, held <age>)` | The jail holds a log line until a DNS lookup for an allowlist host name is answered. JSON adds `dns_held`, `dns_cause` and `dns_held_ms`, and plain output keeps its 11 columns. |
 | `broken (<cause>; exit=<code>)` or `broken (<cause>; signal=<number>)` | For a journal source, how `journalctl` failed, with `; stderr` when it wrote to standard error. JSON carries `source_exit_code`, `source_signal` and `source_stderr_present`. |
 
@@ -251,9 +259,10 @@ for the source states.
 
 ### Failures in `jails`
 
-FAILURES is the number of log lines a jail has matched and counted toward a ban.
-A line from an excluded address is not counted. The count starts at zero when the
-daemon starts and stays cumulative across a reload. It is the value of the metric
+FAILURES shows how many committed detections contributed toward a ban.
+An excluded address adds nothing. If a batch rolls back and the reader
+retries it, only the committed attempt counts. The count starts at zero when
+the daemon starts and stays cumulative across a reload. It is the value of the metric
 [`fail2zig_jail_failures_counted_total`](api.md#per-jail), and the table says so
 under its last row:
 
@@ -727,8 +736,9 @@ strike three or held at strike four as a 7-day active ban.
 
 `export` writes JSON Lines to a new mode-0600 file, or to stdout with
 `--out -`. Supply UTC dates (`YYYY-MM-DD`) or UTC timestamps
-(`YYYY-MM-DDTHH:MM:SSZ`). The defaults are the oldest available record and
-the time the command starts. See the [export format](api.md#ban-records)
+(`YYYY-MM-DDTHH:MM:SSZ`). By default the export includes all available history
+up to the time the command starts. The header uses `since_us = 0` when you omit
+`--since`. See the [export format](api.md#ban-records)
 for the meaning of the range, the closing line and duplicate IDs. A file
 with no closing line is incomplete. Exit 1 covers refusal or records shed
 during the export, exit 2 covers usage errors, and exit 3 covers losing the
@@ -781,7 +791,10 @@ with a default of 64.
 Closed records preserve the original reason and the recorded times for placement,
 kernel confirmation and removal. The retention target is **90 days after a ban
 ends** by default. Set `history_retention` to a value between 30 and 365 days,
-expressed in seconds. State-file pressure can remove older closed records sooner.
+expressed in seconds. Cleanup works from the front of the journal. A ban that
+ended earlier but closed later can stay past the target while a record ahead
+of it is still within the window. State-file pressure can remove older closed
+records sooner.
 Use `status` to see the retained coverage and `export` to save a copy of the
 records that are still available. For current protection, use `lookup` for the
 address or `firewall show` for the latest inspection of the owned rules.
@@ -875,13 +888,16 @@ sudo fail2zig reload
 ```
 
 Reload validates a complete proposed generation before publishing it. An invalid
-proposal leaves the running generation intact. Outcomes are `noop`, `applied`,
-`rejected` or `restart_required`, with reasons identifying the boundary;
-`rejected` and `restart_required` exit 1, and `rejected` means nothing was
-committed. Three outcomes leave work to check:
+proposal leaves the running generation intact. A successful reload reports
+`noop` or `applied`. If any edit requires a restart, the daemon reports
+`restart_required` and applies none of the edits. Both `rejected` and
+`restart_required` exit 1 without committing changes.
 
-- `partial` (exit 4): the generation committed, but the mutation revision was not
-  read back; restart fail2zig before changing bans.
+- `partial` (exit 4) means changes took effect with a problem. Check the
+  reasons. If the daemon could not read back the mutation revision after
+  commit, restart fail2zig before changing bans. If it could not rebuild the
+  global ignore list, standing bans follow the previous list until the daemon
+  rebuilds it.
 - `uncertain` (exit 5): the commit or its rollback failed, so whether the new
   generation landed is unknown; storage reopens before the next change. Run
   `fail2zig status` to see the generation in force.
@@ -906,14 +922,18 @@ failure or needs intervention, the reload is rejected at once, without waiting.
 
 | Live changes                                                                                                                                                                                                                           | Require restart                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-jail maxretry; literal `ignoreip` and `banip` entries and their durations; `ignoreself` and `ignoretime`; `history_max_matches`; adding or removing a jail; global log level, retention and standing ceiling; a custom jail's ignore file | Jail `enabled`, findtime, `enforce`/`banaction`, source/filter/log paths, `on_truncation`, timestamp/timezone settings, journal executable list, rule files, and other `[global]` keys besides live settings listed in the configuration reference |
+| Per-jail `maxretry`, literal `ignoreip` and `banip` entries and their durations, `ignoreself` and `ignoretime`. Global and per-jail `history_max_matches`. Global log level, retention and standing ceiling. Adding or removing a jail and editing a custom jail's ignore file. | Jail `enabled`, findtime, `enforce`/`banaction`, source/filter/log paths, `on_truncation`, timestamp/timezone settings, journal executable list, rule files, and other `[global]` keys besides live settings listed in the configuration reference |
 
 The [configuration reference](config.md#what-a-reload-applies) lists every key.
-An `ignoreip` edit applies from the next event and never alters an existing ban;
-a `banip` edit bans or lifts at once. An added enabled jail starts in the same
-reload. A removed jail's bans are lifted and its elements removed last, after
-every other change has committed; its history is kept, so `history --jail <name>`
-still shows it. One jail that fails validation rejects the whole reload with a
+An `ignoreip` edit applies from the next event and leaves existing bans alone.
+The daemon reconciles `banip` changes after accepting the configuration. Entries
+can wait for capacity. Log-only jails do not enforce them.
+An added enabled jail starts in the same reload. When you remove a jail,
+the daemon retires its active bans and configured standing bans. Standing
+detection bans survive, and another claim can keep a shared address blocked.
+The reload can succeed before [retirement finishes](../architecture.md#reload-and-jail-retirement).
+You can still read the jail's history with `history --jail <name>`.
+One jail that fails validation rejects the whole reload with a
 message naming it, and every running jail is unchanged. A reload that is not
 rejected and needs no restart also re-reads the host's addresses for `ignoreself`,
 even when the configuration is unchanged, and names a change or a failed read in

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Defines ban durations and leases: a finite deadline in microseconds, a permanent lease, or none.
-// Holds: A finite lease deadline is the decision time plus a positive duration, and a sum past maxInt(i64) fails as TimeOverflow.
+// Holds: A finite duration is positive, and a finite lease is live only before its deadline.
 
 const std = @import("std");
 
@@ -30,14 +30,6 @@ pub const Duration = union(enum) {
             .finite_us => |value| if (value <= 0) return error.InvalidDuration,
             .permanent => {},
         }
-    }
-
-    pub fn lease(self: Duration, decided_us: i64) Error!Lease {
-        try self.validate();
-        return switch (self) {
-            .finite_us => |value| .{ .finite = std.math.add(i64, decided_us, value) catch return error.TimeOverflow },
-            .permanent => .permanent,
-        };
     }
 };
 

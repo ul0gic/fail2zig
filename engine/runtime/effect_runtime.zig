@@ -105,8 +105,7 @@ pub const max_rows = firewall.max_inventory_entries;
 // Does:  The scopes one catch-up re-reads or one reload page takes; a catch-up naming more scopes reloads every row in pages.
 pub const sync_rows = 1024;
 pub const live_bytes = @sizeOf(Manager) + max_rows * @sizeOf(Row) + sync_rows * @sizeOf(ban_records.ActiveRow);
-pub const JailRetirementWithdrawalCursor = struct { after: ?effect.Hash = null, revisit: ?effect.Hash = null, inventory_epoch: ?u64 = null };
-pub const JailRetirementWithdrawalResult = union(enum) { step: Step, verified: durable.Store.JailRetirementFinishProof };
+pub const RetirementAuthority = enum { withdraw_only, enforcing };
 
 // Does:  One scope's active evidence as the runtime works from it, with its kernel key and what the held inventory last showed.
 pub const Row = struct {
@@ -279,7 +278,7 @@ pub const Manager = struct {
         self.stopping = false;
         self.outage_tried = .empty;
     }
-    fn rowOrder(scope: ban_scope.Scope, row: Row) std.math.Order {
+    pub fn rowOrder(scope: ban_scope.Scope, row: Row) std.math.Order {
         return scopeOrder(scope, row.evidence.scope);
     }
     fn findKey(self: *const Manager, key: effect.Hash) ?Row {
@@ -590,7 +589,8 @@ pub const Manager = struct {
     pub const installationLost = EffectInventoryMethods.installationLost;
 
     const EffectRetirementMethods = @import("effect_retirement.zig").Methods(@This());
-    pub const withdrawJailRetirement = EffectRetirementMethods.withdrawJailRetirement;
+    pub const observeRetirement = EffectRetirementMethods.observeRetirement;
+    pub const settleRetirement = EffectRetirementMethods.settleRetirement;
 
     const EffectExpiryMethods = @import("effect_expiry.zig").Methods(@This());
     pub const expireGroup = EffectExpiryMethods.expireGroup;

@@ -19,7 +19,7 @@ Each entry has the same fields:
 
 A proof is a Ruby script under [`tests/proofs/`](../../tests/proofs/README.md) that runs against an installed fail2zig: the accepted case first, then the attacks the control must refuse. The scripts are public, and the [README](../../tests/proofs/README.md) says how to run them.
 
-A script may cover more than one control. Each count is from the proof's latest recorded run, made on the 0.5.1 code before its release.
+Each count comes from the recorded run for that control. Runs can use different builds of the same development version. A script can cover more than one control, so adding the counts can count a case twice.
 
 | Evidence | Controls | Which |
 |---|---|---|
@@ -34,13 +34,13 @@ A script may cover more than one control. Each count is from the proof's latest 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | fail2zig tracks failures for at most 16,384 addresses. When that pool is full, a new address replaces the oldest tracked one. An address's failure count is cleared when it is banned. |
+| What fail2zig does | Each jail tracks a separate partial count for each address. The shared pool holds 16,384 counts. A new count in a full pool replaces the one with the earliest processing time. A ban clears all counts it covers. A log-only decision clears only that jail's count. |
 | Stops | [THR-008](threats.md#thr-008) |
 | Trade | Protects availability, at some cost to availability. |
-| Where | [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig) |
-| What you see | Evictions are counted. The upgrade check reports addresses above the limit. |
-| Proven by | [`tests/proofs/enforcement-storage/tracking-pool-admission.rb`](../../tests/proofs/enforcement-storage/tracking-pool-admission.rb): 1 of 1 case passed. |
-| Limits | A new address is refused when no idle address can be replaced. |
+| Where | [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/current_schema.zig`](../../engine/store/current_schema.zig) |
+| What you see | The admitting jail reports the eviction. The upgrade check reports eligible counts that could not be carried over. |
+| Proven by | [`tests/proofs/enforcement-storage/tracking-pool-admission.rb`](../../tests/proofs/enforcement-storage/tracking-pool-admission.rb): 1 of 1 case passed on 0.5.2. |
+| Limits | An evicted count starts over on the next eligible failure ([GUAR-040](guarantees.md#guar-040)). |
 
 ### CTL-019
 
@@ -51,7 +51,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/source/record_pipeline.zig`](../../engine/source/record_pipeline.zig), [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig) |
 | What you see | The source resumes after the storage wait, or reports a recovery cause. |
-| Proven by | [`tests/proofs/ingestion-detection/receipt-identity-on-growth.rb`](../../tests/proofs/ingestion-detection/receipt-identity-on-growth.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/receipt-identity-on-growth.rb`](../../tests/proofs/ingestion-detection/receipt-identity-on-growth.rb): 3 of 3 cases passed on 0.5.2. |
 | Not shown | The case where storage is healthy and a source still cannot retry cannot be triggered from outside. |
 | Limits | A source position moved backwards can replay a record whose row was already cleaned up ([RSK-003](risks.md#rsk-003)). |
 
@@ -64,7 +64,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/store/budget.zig`](../../engine/store/budget.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig) |
 | What you see | Intake shows `StorageCapacity` while existing bans are still maintained. |
-| Proven by | [`tests/proofs/enforcement-storage/storage-capacity-admission.rb`](../../tests/proofs/enforcement-storage/storage-capacity-admission.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/storage-capacity-admission.rb`](../../tests/proofs/enforcement-storage/storage-capacity-admission.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | The state file's limit does not cover the write-ahead log, temporary files or free disk space. |
 
 ### CTL-025
@@ -76,7 +76,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig) |
 | What you see | History may be shortened, and intake can reopen. |
-| Proven by | [`tests/proofs/enforcement-storage/retry-detail-shedding.rb`](../../tests/proofs/enforcement-storage/retry-detail-shedding.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/retry-detail-shedding.rb`](../../tests/proofs/enforcement-storage/retry-detail-shedding.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | Removing records early can shorten the history kept and the strike window the remaining records show. |
 
 ### CTL-032
@@ -88,7 +88,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/filters/sshd.zig`](../../engine/filters/sshd.zig), [`engine/detect/builtin_detector.zig`](../../engine/detect/builtin_detector.zig) |
 | What you see | A supported sshd line yields its connection peer, or no match. |
-| Proven by | [`tests/proofs/ingestion-detection/ssh-peer-attribution.rb`](../../tests/proofs/ingestion-detection/ssh-peer-attribution.rb): 13 of 13 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/ssh-peer-attribution.rb`](../../tests/proofs/ingestion-detection/ssh-peer-attribution.rb): 13 of 13 cases passed on 0.5.2. |
 | Limits | A new sshd message form outside the tested set might not match. |
 
 ### CTL-033
@@ -100,7 +100,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/filters/access.zig`](../../engine/filters/access.zig), [`engine/filters/portsentry.zig`](../../engine/filters/portsentry.zig) |
 | What you see | A supported record supplies its designated address; an unrecognized form does not count. |
-| Proven by | [`tests/proofs/ingestion-detection/access-sensor-attribution.rb`](../../tests/proofs/ingestion-detection/access-sensor-attribution.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/access-sensor-attribution.rb`](../../tests/proofs/ingestion-detection/access-sensor-attribution.rb): 8 of 8 cases passed on 0.5.2. |
 | Limits | A filter cannot check that the service wrote the true peer. |
 
 ### CTL-034
@@ -112,7 +112,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | The detection is ignored and counts toward no ban. |
-| Proven by | [`tests/proofs/ingestion-detection/exclusion-before-retry.rb`](../../tests/proofs/ingestion-detection/exclusion-before-retry.rb): 10 of 10 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/exclusion-before-retry.rb`](../../tests/proofs/ingestion-detection/exclusion-before-retry.rb): 10 of 10 cases passed on 0.5.2. |
 
 ### CTL-035
 
@@ -123,7 +123,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/source/source_processor.zig`](../../engine/source/source_processor.zig), [`engine/source/source_text.zig`](../../engine/source/source_text.zig), [`engine/detect/builtin_detector.zig`](../../engine/detect/builtin_detector.zig) |
 | What you see | A malformed record is recorded as rejected and makes no decision. |
-| Proven by | [`tests/proofs/ingestion-detection/decoder-peer-boundary.rb`](../../tests/proofs/ingestion-detection/decoder-peer-boundary.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/decoder-peer-boundary.rb`](../../tests/proofs/ingestion-detection/decoder-peer-boundary.rb): 4 of 4 cases passed on 0.5.2. |
 | Not shown | A record whose decoded size is exactly at the limit. The record decoder is not fuzzed yet. |
 | Limits | No documented bound exists on decoded size after invalid bytes are replaced. |
 
@@ -136,7 +136,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig) |
 | What you see | Other jails keep banning while one source is flooded or unhealthy. |
-| Proven by | [`tests/proofs/ingestion-detection/jail-flood-isolation.rb`](../../tests/proofs/ingestion-detection/jail-flood-isolation.rb): 1 of 1 case passed. A second jail's ban reached the kernel 0.48 s into a 61,000-record flood of the first. No time budget is set for this case. |
+| Proven by | [`tests/proofs/ingestion-detection/jail-flood-isolation.rb`](../../tests/proofs/ingestion-detection/jail-flood-isolation.rb): 1 of 1 case passed on 0.5.2. A second jail's ban reached the kernel 0.48 s into a 61,000-record flood of the first. No time budget is set for this case. |
 | Limits | A read has no time bound, so fairness in elapsed time is not measured. |
 
 ### CTL-037
@@ -148,7 +148,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/detect/builtin_detector.zig`](../../engine/detect/builtin_detector.zig), [`engine/detect/rules.zig`](../../engine/detect/rules.zig), [`engine/effect/effect.zig`](../../engine/effect/effect.zig), [`engine/firewall/command.zig`](../../engine/firewall/command.zig) |
 | What you see | A line with an invalid subject produces nothing to enforce. |
-| Proven by | [`tests/proofs/ingestion-detection/typed-file-enforcement.rb`](../../tests/proofs/ingestion-detection/typed-file-enforcement.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/typed-file-enforcement.rb`](../../tests/proofs/ingestion-detection/typed-file-enforcement.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | The claim covers the path from log text to the firewall. |
 
 ### CTL-090
@@ -160,7 +160,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | The log records host addresses read at start and changed on reload; the reload reason names the change. |
-| Proven by | [`tests/proofs/ingestion-detection/host-self-exclusion.rb`](../../tests/proofs/ingestion-detection/host-self-exclusion.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/host-self-exclusion.rb`](../../tests/proofs/ingestion-detection/host-self-exclusion.rb): 9 of 9 cases passed on 0.5.2. |
 
 ### CTL-093
 
@@ -171,7 +171,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig) |
 | What you see | Status shows `Host addresses: unreadable (<cause>); retrying`. |
-| Proven by | [`tests/proofs/ingestion-detection/host-address-retry.rb`](../../tests/proofs/ingestion-detection/host-address-retry.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/host-address-retry.rb`](../../tests/proofs/ingestion-detection/host-address-retry.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | Until a retry succeeds no host address is excluded; status says so. |
 
 ### CTL-100
@@ -183,7 +183,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability, at some cost to availability. |
 | Where | [`engine/detect/parser.zig`](../../engine/detect/parser.zig), [`engine/filters/apache.zig`](../../engine/filters/apache.zig), [`engine/filters/nginx.zig`](../../engine/filters/nginx.zig), [`engine/filters/mail.zig`](../../engine/filters/mail.zig), [`engine/filters/misc.zig`](../../engine/filters/misc.zig) |
 | What you see | `fail2zig rule-test` reports a match with the service's peer, or a miss. |
-| Proven by | [`tests/proofs/ingestion-detection/filter-attribution.rb`](../../tests/proofs/ingestion-detection/filter-attribution.rb): 11 of 11 cases passed. 97 records were judged as expected: 73 attributed to the service's peer and 24 refused. |
+| Proven by | [`tests/proofs/ingestion-detection/filter-attribution.rb`](../../tests/proofs/ingestion-detection/filter-attribution.rb): 11 of 11 cases passed on 0.5.2. 97 records were judged as expected: 73 attributed to the service's peer and 24 refused. |
 | Limits | A record whose peer is genuinely ambiguous does not count, so a client that keeps producing such Dovecot, Courier or MySQL records stays below the threshold. An nginx password file whose name itself contains a quoted client marker misplaces the peer; that needs the operator to have named a file that way. |
 
 ### CTL-115
@@ -195,7 +195,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/source/durable_file_source.zig`](../../engine/source/durable_file_source.zig), [`engine/source/journal_stream.zig`](../../engine/source/journal_stream.zig), [`engine/source/journal_session.zig`](../../engine/source/journal_session.zig), [`engine/source/journal_transport.zig`](../../engine/source/journal_transport.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig) |
 | What you see | `status --output json` shows `oversized_rejections` per source, and a warning names the source and the size. |
-| Proven by | [`tests/proofs/ingestion-detection/oversized-records.rb`](../../tests/proofs/ingestion-detection/oversized-records.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/oversized-records.rb`](../../tests/proofs/ingestion-detection/oversized-records.rb): 8 of 8 cases passed on 0.5.2. |
 | Limits | An event written inside an oversized record is not counted. A journal entry whose cursor or JSON cannot be verified still pauses its source. After a downgrade, an older executable may refuse a position stored after such a rejection. |
 
 ### CTL-122
@@ -207,7 +207,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability, at some cost to integrity. |
 | Where | [`engine/ban/strike.zig`](../../engine/ban/strike.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig) |
 | What you see | Lookup shows the strike the decision used. |
-| Proven by | [`tests/proofs/enforcement-storage/strike-ladder.rb`](../../tests/proofs/enforcement-storage/strike-ladder.rb): 12 of 12 cases passed. An unban, a release of a detection's standing ban and a history reset each cleared the strikes before a detection in another jail. The reset left bans in force and past records in place. |
+| Proven by | [`tests/proofs/enforcement-storage/strike-ladder.rb`](../../tests/proofs/enforcement-storage/strike-ladder.rb): 12 of 12 cases passed on 0.5.2. An unban, a release of a detection's standing ban and a history reset each cleared the strikes before a detection in another jail. The reset left bans in force and past records in place. |
 | Limits | State pressure can remove the records underlying a strike ([RSK-023](risks.md#rsk-023)). |
 
 ### CTL-123
@@ -219,7 +219,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/config/parser.zig`](../../engine/config/parser.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig) |
 | What you see | The client rejects a longer active ban. The upgrade check counts the bans whose deadlines will be shortened. |
-| Proven by | [`tests/proofs/enforcement-storage/active-term-limit.rb`](../../tests/proofs/enforcement-storage/active-term-limit.rb): 6 of 6 cases passed. The upgrade proof in [CTL-129](#ctl-129) covers the first cut and its recorded moment across a restart. |
+| Proven by | [`tests/proofs/enforcement-storage/active-term-limit.rb`](../../tests/proofs/enforcement-storage/active-term-limit.rb): 6 of 6 cases passed on 0.5.2. The upgrade proof in [CTL-129](#ctl-129) covers the first cut and its recorded moment across a restart. |
 | Limits | The upgrade cuts deadlines once. On plain iptables a timed rule can outlive its deadline until the daemon removes it. |
 
 ## Controls at BND-002 The admin socket
@@ -233,7 +233,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig) |
 | What you see | At the limit, the list includes all 16,384 active bans. A standing ban does not appear in it. |
-| Proven by | [`tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb`](../../tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb): 1 of 1 case passed. |
+| Proven by | [`tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb`](../../tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb): 1 of 1 case passed on 0.5.2. |
 | Not shown | The internal order of the read. The proof observes all 16,384 active bans and a separate standing ban after a restart. |
 
 ### CTL-016
@@ -245,7 +245,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig) |
 | What you see | Status never pairs a new configuration with the old readiness state; `READY` follows a passing check. |
-| Proven by | [`tests/proofs/operator-surfaces/recovered-owner-readiness.rb`](../../tests/proofs/operator-surfaces/recovered-owner-readiness.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/recovered-owner-readiness.rb`](../../tests/proofs/operator-surfaces/recovered-owner-readiness.rb): 2 of 2 cases passed on 0.5.2. |
 | Not shown | That the two become visible in a single step. The visible outcomes (readiness, restored bans, a rejected reload) are proven. |
 | Limits | A later event can change readiness after a valid reply. |
 
@@ -258,7 +258,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
 | What you see | A monitoring user can read status. A protected change returns 403. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-refused-mutation.rb`](../../tests/proofs/operator-surfaces/monitor-refused-mutation.rb): 17 of 17 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/monitor-refused-mutation.rb`](../../tests/proofs/operator-surfaces/monitor-refused-mutation.rb): 17 of 17 cases passed on 0.5.2. |
 
 ### CTL-046
 
@@ -269,7 +269,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/source_repair.zig`](../../engine/store/source_repair.zig) |
 | What you see | The repeated command returns the first outcome. A different token after the repair, or the token used on another source, is refused. |
-| Proven by | [`tests/proofs/operator-surfaces/source-repair-token.rb`](../../tests/proofs/operator-surfaces/source-repair-token.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/source-repair-token.rb`](../../tests/proofs/operator-surfaces/source-repair-token.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | Replay of other admin requests by request id is a separate mechanism ([CTL-117](#ctl-117)). |
 
 ### CTL-047
@@ -281,7 +281,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig) |
 | What you see | The daemon log has an `audit:` line with the peer uid and outcome for each request. |
-| Proven by | [`tests/proofs/operator-surfaces/administrative-audit-fields.rb`](../../tests/proofs/operator-surfaces/administrative-audit-fields.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/administrative-audit-fields.rb`](../../tests/proofs/operator-surfaces/administrative-audit-fields.rb): 5 of 5 cases passed on 0.5.2. |
 | Not shown | Matching a pending reply to its final outcome, and every kind of command. A sample of applied and refused operations was run. |
 | Limits | A request refused while it is still being parsed writes no audit line ([CTL-106](#ctl-106)). When a reply is sent as pending, the final outcome is logged later under the same request id ([CTL-114](#ctl-114)). |
 
@@ -294,7 +294,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. Costs availability. |
 | Where | [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
 | What you see | A monitoring user gets a refusal for a private query, or a redacted field. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb): 17 of 17 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb): 17 of 17 cases passed on 0.5.2. |
 | Limits | Monitoring peers can still see aggregate counts. |
 
 ### CTL-049
@@ -306,7 +306,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/net/ipc.zig`](../../engine/net/ipc.zig) |
 | What you see | A refused client prints `Daemon busy: all control connections in use; retry.` and exits 3. Bad framing is refused and timed-out connections close. |
-| Proven by | [`tests/proofs/operator-surfaces/control-socket-limits.rb`](../../tests/proofs/operator-surfaces/control-socket-limits.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/control-socket-limits.rb`](../../tests/proofs/operator-surfaces/control-socket-limits.rb): 5 of 5 cases passed on 0.5.2. |
 | Not shown | The 16 KiB body limit and some connection clean-up paths were not triggered. Socket frames are not fuzzed yet. |
 | Limits | Group members share 7 connections and can crowd each other out. Root's own clients can fill all 8. |
 
@@ -319,7 +319,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | The caller gets a limited page or a limit response. |
-| Proven by | [`tests/proofs/operator-surfaces/history-response-bound.rb`](../../tests/proofs/operator-surfaces/history-response-bound.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/history-response-bound.rb`](../../tests/proofs/operator-surfaces/history-response-bound.rb): 2 of 2 cases passed on 0.5.2. |
 
 ### CTL-106
 
@@ -330,7 +330,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/platform/audit.zig`](../../engine/platform/audit.zig) |
 | What you see | The audit lines for a load's start and end share its load id. Chunks write none. Firewall withdrawal and migration activation each write one. |
-| Proven by | [`tests/proofs/operator-surfaces/administrative-audit-new-kinds.rb`](../../tests/proofs/operator-surfaces/administrative-audit-new-kinds.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/administrative-audit-new-kinds.rb`](../../tests/proofs/operator-surfaces/administrative-audit-new-kinds.rb): 8 of 8 cases passed on 0.5.2. |
 
 ### CTL-114
 
@@ -339,9 +339,9 @@ A script may cover more than one control. Each count is from the proof's latest 
 | What fail2zig does | An admin or reload request never blocks other requests. It is answered when its work finishes or, at its deadline, with a pending reply carrying a request id; the late result is audited under that id. A reload reports the old configuration as kept only if it rolled back before commit. |
 | Stops | [THR-107](threats.md#thr-107), [THR-321](threats.md#thr-321), [THR-322](threats.md#thr-322) |
 | Trade | Protects availability and integrity. |
-| Where | [`engine/daemon/reply.zig`](../../engine/daemon/reply.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`engine/net/ipc.zig`](../../engine/net/ipc.zig), [`engine/platform/event_loop.zig`](../../engine/platform/event_loop.zig) |
+| Where | [`engine/daemon/reply.zig`](../../engine/daemon/reply.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`engine/net/ipc.zig`](../../engine/net/ipc.zig), [`engine/platform/event_loop.zig`](../../engine/platform/event_loop.zig) |
 | What you see | A reply with outcome `pending` and a request id; audit lines with `outcome=pending` and then the final outcome under the same id. |
-| Proven by | [`tests/proofs/operator-surfaces/admin-deadline-reply.rb`](../../tests/proofs/operator-surfaces/admin-deadline-reply.rb): 7 of 7 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/admin-deadline-reply.rb`](../../tests/proofs/operator-surfaces/admin-deadline-reply.rb): 7 of 7 cases passed on 0.5.2. |
 | Not shown | The reload replies for an uncertain or partly applied commit; the proof cannot trigger them. |
 | Limits | The daemon still reads and parses the configuration file on its main loop during a reload. |
 
@@ -354,7 +354,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
 | What you see | The repeated request returns the recorded outcome. Nothing changes a second time in the state file or the kernel, and the audit shows one change. |
-| Proven by | [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb): 5 of 5 cases passed on 0.5.2. |
 
 ### CTL-118
 
@@ -365,7 +365,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/net/ipc.zig`](../../engine/net/ipc.zig) |
 | What you see | The daemon log has `ipc: refusing to serve '<path>': <reason>`. |
-| Proven by | [`tests/proofs/operator-surfaces/socket-directory-admission.rb`](../../tests/proofs/operator-surfaces/socket-directory-admission.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/socket-directory-admission.rb`](../../tests/proofs/operator-surfaces/socket-directory-admission.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | No admin or monitor access while the directory is unsafe. |
 
 ### CTL-119
@@ -376,8 +376,8 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Stops | [THR-361](threats.md#thr-361) |
 | Trade | Protects integrity. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig), [`engine/store/list_edition.zig`](../../engine/store/list_edition.zig) |
-| What you see | unban in one jail exits 0 with applied and names the remaining protection; list and the kernel still show the address with the other jail's deadline; the final unban removes it from the kernel. |
-| Proven by | [`tests/proofs/enforcement-storage/shared-firewall-owners.rb`](../../tests/proofs/enforcement-storage/shared-firewall-owners.rb): 9 of 9 cases passed. |
+| What you see | When an operator lifts a ban that overlaps a jail's detection ban, the reply names the remaining protection. The jail's ban stays in force until it ends. |
+| Proven by | [`tests/proofs/enforcement-storage/shared-firewall-owners.rb`](../../tests/proofs/enforcement-storage/shared-firewall-owners.rb): 9 of 9 cases passed on 0.5.2. |
 | Limits | Ending one claim can leave the address blocked; inspect it with lookup. |
 
 ### CTL-125
@@ -389,7 +389,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability, at some cost to availability. |
 | Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/store/list_load.zig`](../../engine/store/list_load.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
 | What you see | Only a committed list is enforced. An abandoned load is recorded with its outcome. |
-| Proven by | [`tests/proofs/enforcement-storage/list-load-session.rb`](../../tests/proofs/enforcement-storage/list-load-session.rb): 40 of 40 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/list-load-session.rb`](../../tests/proofs/enforcement-storage/list-load-session.rb): 40 of 40 cases passed on 0.5.2. |
 | Limits | The load is audited as one operation; a chunk has no audit line of its own ([RSK-030](risks.md#rsk-030)). A list name is 1 to 32 safe characters. |
 
 ## Controls at BND-003 The HTTP monitoring listener
@@ -403,7 +403,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/store/footprint.zig`](../../engine/store/footprint.zig) |
 | What you see | Status gives a cause for a failing source and shows used pages beside allocated pages. |
-| Proven by | [`tests/proofs/operator-surfaces/source-and-storage-status.rb`](../../tests/proofs/operator-surfaces/source-and-storage-status.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/source-and-storage-status.rb`](../../tests/proofs/operator-surfaces/source-and-storage-status.rb): 2 of 2 cases passed on 0.5.2. |
 | Not shown | The daemon clock was not changed independently in the proof. |
 | Limits | A truncated source listing or an unknown cause can still limit diagnosis. |
 
@@ -416,7 +416,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`engine/net/http.zig`](../../engine/net/http.zig), [`engine/daemon/command.zig`](../../engine/daemon/command.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig) |
 | What you see | `GET /api/bans` returns 403, other methods are refused, and status carries no source paths. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-http-routes.rb`](../../tests/proofs/operator-surfaces/monitor-http-routes.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/monitor-http-routes.rb`](../../tests/proofs/operator-surfaces/monitor-http-routes.rb): 6 of 6 cases passed on 0.5.2. |
 | Limits | Jail names, counts and health are visible to anyone who can reach the port ([ASM-009](guarantees.md#asm-009)). |
 
 ### CTL-052
@@ -428,7 +428,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/net/http.zig`](../../engine/net/http.zig) |
 | What you see | Excess connections are closed and oversized headers get 413. |
-| Proven by | [`tests/proofs/operator-surfaces/http-request-limits.rb`](../../tests/proofs/operator-surfaces/http-request-limits.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/http-request-limits.rb`](../../tests/proofs/operator-surfaces/http-request-limits.rb): 4 of 4 cases passed on 0.5.2. |
 | Not shown | No supported state produces a response over the cap, so that refusal was not exercised. |
 | Limits | A slow reader can receive an incomplete response. |
 
@@ -441,7 +441,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/net/http.zig`](../../engine/net/http.zig), [`engine/runtime/resource_budget.zig`](../../engine/runtime/resource_budget.zig), [`docs/reference/api.md`](../reference/api.md) |
 | What you see | An idle client is closed 5 to 6 seconds after it connects, and a waiting client is still answered after a burst. |
-| Proven by | [`tests/proofs/operator-surfaces/http-listener-bounds.rb`](../../tests/proofs/operator-surfaces/http-listener-bounds.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/http-listener-bounds.rb`](../../tests/proofs/operator-surfaces/http-listener-bounds.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | The listener's file descriptors count against the daemon's control-connection budget. |
 
 ## Controls at BND-004 The configuration and the files it names
@@ -455,7 +455,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/config/parser.zig`](../../engine/config/parser.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | A refused write mode produces a configuration error before startup proceeds. |
-| Proven by | [`tests/proofs/supply-config-migration/config-parsing.rb`](../../tests/proofs/supply-config-migration/config-parsing.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/config-parsing.rb`](../../tests/proofs/supply-config-migration/config-parsing.rb): 6 of 6 cases passed on 0.5.2. |
 
 ### CTL-074
 
@@ -466,7 +466,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/config/consumer_plan.zig`](../../engine/config/consumer_plan.zig), [`engine/time/timezone.zig`](../../engine/time/timezone.zig) |
 | What you see | An unsafe or oversized file fails the whole configuration. |
-| Proven by | [`tests/proofs/supply-config-migration/trusted-config-dependencies.rb`](../../tests/proofs/supply-config-migration/trusted-config-dependencies.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/trusted-config-dependencies.rb`](../../tests/proofs/supply-config-migration/trusted-config-dependencies.rb): 4 of 4 cases passed on 0.5.2. |
 | Not shown | The ignore-file size limit and the time-zone path checks. |
 | Limits | Directories above a rule or ignore file are not checked ([ASM-003](guarantees.md#asm-003)). |
 
@@ -479,7 +479,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`engine/store/admin.zig`](../../engine/store/admin.zig) |
 | What you see | A rejected reload leaves the previous configuration in force. |
-| Proven by | [`tests/proofs/supply-config-migration/policy-reload-publication.rb`](../../tests/proofs/supply-config-migration/policy-reload-publication.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/policy-reload-publication.rb`](../../tests/proofs/supply-config-migration/policy-reload-publication.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | After a commit whose result is uncertain, the reply says so instead of claiming the old configuration was kept ([CTL-114](#ctl-114)). |
 
 ### CTL-076
@@ -491,7 +491,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/config/paths.zig`](../../engine/config/paths.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig) |
 | What you see | Start-up stops and names the collision. |
-| Proven by | [`tests/proofs/supply-config-migration/runtime-path-collisions.rb`](../../tests/proofs/supply-config-migration/runtime-path-collisions.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/runtime-path-collisions.rb`](../../tests/proofs/supply-config-migration/runtime-path-collisions.rb): 9 of 9 cases passed on 0.5.2. |
 | Limits | The log target and paths added by a reload are covered by [CTL-095](#ctl-095). |
 
 ### CTL-095
@@ -503,7 +503,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/config/config.zig`](../../engine/config/config.zig), [`engine/config/paths.zig`](../../engine/config/paths.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`engine/main.zig`](../../engine/main.zig) |
 | What you see | Start or reload refuses with the path and the reason. A level-only reload reports applied. |
-| Proven by | [`tests/proofs/supply-config-migration/config-admission.rb`](../../tests/proofs/supply-config-migration/config-admission.rb): 10 of 10 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/config-admission.rb`](../../tests/proofs/supply-config-migration/config-admission.rb): 10 of 10 cases passed on 0.5.2. |
 | Limits | A configuration owned by a non-root account produces a warning, not a refusal. Reopening the log on `SIGUSR1` does not repeat the collision check. |
 
 ### CTL-107
@@ -515,7 +515,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig) |
 | What you see | Both reloads report applied. Past the limit the refusal reads `reload refused: storage is still recovering from the previous change; retry.` |
-| Proven by | [`tests/proofs/supply-config-migration/config-admission.rb`](../../tests/proofs/supply-config-migration/config-admission.rb): 1 of 1 case passed. A second reload sent during the first one's storage rebuild applied. |
+| Proven by | [`tests/proofs/supply-config-migration/config-admission.rb`](../../tests/proofs/supply-config-migration/config-admission.rb): 1 of 1 case passed on 0.5.2. A second reload sent during the first one's storage rebuild applied. |
 | Limits | The wait is at most 2 seconds. |
 
 ## Controls at BND-005 The state file read back from disk
@@ -529,7 +529,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/store/store.zig`](../../engine/store/store.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
 | What you see | Nothing in normal operation. |
-| Proven by | [`tests/proofs/enforcement-storage/crash-campaign.rb`](../../tests/proofs/enforcement-storage/crash-campaign.rb): 1 of 1 case passed. |
+| Proven by | [`tests/proofs/enforcement-storage/crash-campaign.rb`](../../tests/proofs/enforcement-storage/crash-campaign.rb): 1 of 1 case passed on 0.5.2. |
 
 ### CTL-008
 
@@ -553,7 +553,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig) |
 | What you see | Eligible rows are removed over successive passes. |
-| Proven by | [`tests/proofs/enforcement-storage/retry-detail-reclamation.rb`](../../tests/proofs/enforcement-storage/retry-detail-reclamation.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/retry-detail-reclamation.rb`](../../tests/proofs/enforcement-storage/retry-detail-reclamation.rb): 2 of 2 cases passed on 0.5.2. |
 | Limits | A large backlog takes several passes. |
 
 ### CTL-012
@@ -576,20 +576,20 @@ A script may cover more than one control. Each count is from the proof's latest 
 | What fail2zig does | When a jail is removed, its active and configured bans are ended a page at a time. Its standing detection bans stay, still attributed to it, and can be released later. |
 | Stops | [THR-207](threats.md#thr-207) |
 | Trade | Protects availability, at some cost to availability. |
-| Where | [`engine/store/ban_origins.zig`](../../engine/store/ban_origins.zig), [`engine/store/standing_config.zig`](../../engine/store/standing_config.zig) |
-| What you see | The clean-up resumes after a restart. |
-| Proven by | [`tests/proofs/enforcement-storage/jail-retirement-ownership.rb`](../../tests/proofs/enforcement-storage/jail-retirement-ownership.rb): 3 of 3 cases passed. |
+| Where | [`engine/daemon/retirement.zig`](../../engine/daemon/retirement.zig), [`engine/runtime/effect_retirement.zig`](../../engine/runtime/effect_retirement.zig), [`engine/store/ban_origins.zig`](../../engine/store/ban_origins.zig), [`engine/store/standing_work.zig`](../../engine/store/standing_work.zig), [`engine/store/jail_lifecycle.zig`](../../engine/store/jail_lifecycle.zig) |
+| What you see | Removal can finish after reload returns. Startup resumes unfinished withdrawals before accepting new work. If the daemon cannot verify them, it reports the failure and leaves the work pending. |
+| Proven by | [`tests/proofs/enforcement-storage/jail-retirement-ownership.rb`](../../tests/proofs/enforcement-storage/jail-retirement-ownership.rb): 4 of 4 cases passed on 0.5.2. |
 
 ### CTL-021
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Records that have been fully processed are removed in the same transaction that finished them, and the source's current position is kept. |
+| What fail2zig does | The daemon removes consumed source records in the transaction that finishes them. It keeps the current source position. Placements and closed ban records carry their own evidence. |
 | Stops | [THR-208](threats.md#thr-208) |
 | Trade | Protects availability, at some cost to availability. |
-| Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig) |
+| Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig), [`engine/store/group_commit.zig`](../../engine/store/group_commit.zig) |
 | What you see | The current source position survives removal of older groups. |
-| Proven by | [`tests/proofs/enforcement-storage/retained-record-anchors.rb`](../../tests/proofs/enforcement-storage/retained-record-anchors.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/retained-record-anchors.rb`](../../tests/proofs/enforcement-storage/retained-record-anchors.rb): 2 of 2 cases passed on 0.5.2. |
 
 ### CTL-026
 
@@ -600,7 +600,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig) |
 | What you see | A successful upgrade leaves a private recovery copy beside the database. A retry keeps an existing finished backup and reports the collision. |
-| Proven by | [`tests/proofs/supply-config-migration/schema29-backup-publication.rb`](../../tests/proofs/supply-config-migration/schema29-backup-publication.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/schema29-backup-publication.rb`](../../tests/proofs/supply-config-migration/schema29-backup-publication.rb): 2 of 2 cases passed on 0.5.2. |
 | Limits | An interruption between finishing the backup and committing the new schema can need operator action ([RSK-005](risks.md#rsk-005)). The proof starts from a leftover partial file and an existing verified backup. |
 
 ### CTL-027
@@ -612,7 +612,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/runtime/effect_dispatch.zig`](../../engine/runtime/effect_dispatch.zig) |
 | What you see | Adding an overlapping active ban creates a new version, and confirmation is recorded against it. |
-| Proven by | [`tests/proofs/enforcement-storage/current-revision-confirmation.rb`](../../tests/proofs/enforcement-storage/current-revision-confirmation.rb): 2 of 2 cases passed. A diagnostic build pauses the daemon before the confirmation is recorded. |
+| Proven by | [`tests/proofs/enforcement-storage/current-revision-confirmation.rb`](../../tests/proofs/enforcement-storage/current-revision-confirmation.rb): 2 of 2 cases passed on 0.5.2. A diagnostic build pauses the daemon before the confirmation is recorded. |
 | Not shown | Delivery of a delayed kernel reply for an older version. The proof observes the earlier confirmation while the new version is outstanding, and again after it is confirmed. |
 
 ### CTL-028
@@ -624,7 +624,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
 | What you see | After the final release and confirmed removal, the record is gone. A later ban on the same address gets its own kernel confirmation. |
-| Proven by | [`tests/proofs/enforcement-storage/released-owner-reacquisition.rb`](../../tests/proofs/enforcement-storage/released-owner-reacquisition.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/released-owner-reacquisition.rb`](../../tests/proofs/enforcement-storage/released-owner-reacquisition.rb): 6 of 6 cases passed on 0.5.2. |
 | Not shown | Delivery of an earlier kernel reply after the final release and a new ban. |
 
 ### CTL-029
@@ -647,7 +647,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/config/paths.zig`](../../engine/config/paths.zig), [`engine/store/open.zig`](../../engine/store/open.zig), [`engine/store/load_repair_migration.zig`](../../engine/store/load_repair_migration.zig) |
 | What you see | An unsafe state path, or a second writer, refuses the start before the file is used. |
-| Proven by | [`tests/proofs/enforcement-storage/state-path-admission.rb`](../../tests/proofs/enforcement-storage/state-path-admission.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/state-path-admission.rb`](../../tests/proofs/enforcement-storage/state-path-admission.rb): 9 of 9 cases passed on 0.5.2. |
 | Not shown | Swapping the file during the open. Inside a directory only its owner can write, that needs the owner's authority already. |
 | Limits | The owning account can still edit its own state ([RSK-010](risks.md#rsk-010)). |
 
@@ -660,7 +660,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig) |
 | What you see | Restart resumes from the committed record without duplicating its outcome. |
-| Proven by | [`tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb`](../../tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb`](../../tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb): 5 of 5 cases passed on 0.5.2. |
 
 ### CTL-061
 
@@ -671,7 +671,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/record_reads.zig`](../../engine/store/record_reads.zig) |
 | What you see | An invalid stored ban fails the rebuild at start. A detection on an address whose latest record has an invalid strike or end reason fails before a ban is placed. |
-| Proven by | [`tests/proofs/enforcement-storage/stored-scope-validation.rb`](../../tests/proofs/enforcement-storage/stored-scope-validation.rb): 11 of 11 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/stored-scope-validation.rb`](../../tests/proofs/enforcement-storage/stored-scope-validation.rb): 11 of 11 cases passed on 0.5.2. |
 | Limits | Release 0.5.0 could use a closed record with an unknown end reason to assign the next strike; 0.5.1 refuses that record. An account that owns the state file can still write history that is consistent and false ([RSK-010](risks.md#rsk-010)). |
 
 ### CTL-096
@@ -683,7 +683,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/source_positions.zig`](../../engine/store/source_positions.zig), [`docs/architecture.md`](../architecture.md) |
 | What you see | The log names `InvalidRecord` and the source does not advance. |
-| Proven by | [`tests/proofs/enforcement-storage/checkpoint-storage-class.rb`](../../tests/proofs/enforcement-storage/checkpoint-storage-class.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/checkpoint-storage-class.rb`](../../tests/proofs/enforcement-storage/checkpoint-storage-class.rb): 2 of 2 cases passed on 0.5.2. |
 | Limits | Other tables rely on their schema constraints. |
 
 ### CTL-110
@@ -695,7 +695,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs confidentiality. |
 | Where | [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | Used pages in fail2zig status level off under steady churn. |
-| Proven by | [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | The configured retention is a target. State pressure can shorten it. |
 
 ### CTL-124
@@ -707,7 +707,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/store/standing_move.zig`](../../engine/store/standing_move.zig), [`engine/runtime/standing_batch.zig`](../../engine/runtime/standing_batch.zig), [`engine/store/standing_work.zig`](../../engine/store/standing_work.zig) |
 | What you see | The move is pending until the standing entry is installed. A late install can leave the gap recorded in [RSK-021](risks.md#rsk-021). |
-| Proven by | [`tests/proofs/enforcement-storage/standing-move-order.rb`](../../tests/proofs/enforcement-storage/standing-move-order.rb): 5 of 5 cases passed. The proof exercised three crash points. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-move-order.rb`](../../tests/proofs/enforcement-storage/standing-move-order.rb): 5 of 5 cases passed on 0.5.2. The proof exercised three crash points. |
 | Limits | A move can stay pending past the old active deadline ([RSK-021](risks.md#rsk-021)). |
 
 ### CTL-129
@@ -717,9 +717,9 @@ A script may cover more than one control. Each count is from the proof's latest 
 | What fail2zig does | The upgrade verifies a backup before converting. It converts a page at a time and commits progress with each page, so an interrupted upgrade resumes. Standing bans carried over are installed before the old active rules are removed. |
 | Stops | [THR-372](threats.md#thr-372) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig), [`engine/runtime/upgrade30.zig`](../../engine/runtime/upgrade30.zig), [`engine/runtime/upgrade30_kernel.zig`](../../engine/runtime/upgrade30_kernel.zig) |
+| Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`engine/store/upgrade30_history.zig`](../../engine/store/upgrade30_history.zig), [`engine/runtime/upgrade30.zig`](../../engine/runtime/upgrade30.zig), [`engine/runtime/upgrade30_kernel.zig`](../../engine/runtime/upgrade30_kernel.zig) |
 | What you see | The startup log reports upgrade progress. A later start resumes where it stopped, using the original recorded moment. |
-| Proven by | [`tests/proofs/supply-config-migration/schema29-upgrade.rb`](../../tests/proofs/supply-config-migration/schema29-upgrade.rb): 17 of 17 cases passed. Nine interrupted upgrades resumed with the same bans and the same recorded moment. A kill after the first page of 4,096 stored request outcomes kept all of them and the backup. |
+| Proven by | [`tests/proofs/supply-config-migration/schema29-upgrade.rb`](../../tests/proofs/supply-config-migration/schema29-upgrade.rb): 18 of 18 cases passed on 0.5.2. Nine interrupted upgrades resumed with the same bans and the same recorded moment. A kill after the first page of 4,096 stored request outcomes kept all of them and the backup. |
 | Limits | The first start needs disk space for the backup and waits for the conversion. On iptables, active bans are absent while their chain is refilled. |
 
 ### CTL-130
@@ -731,7 +731,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability and integrity. |
 | Where | [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | The command reports its verdict, counts by kind and anything blocking. A refusal by the installer leaves the running service available. |
-| Proven by | [`tests/proofs/supply-config-migration/upgrade-check.rb`](../../tests/proofs/supply-config-migration/upgrade-check.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/upgrade-check.rb`](../../tests/proofs/supply-config-migration/upgrade-check.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | The counts describe the state at the time of the check and may change before installation. |
 
 ### CTL-133
@@ -743,7 +743,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | The check and the start report the count, the limit and the remedy on 0.4.14. |
-| Proven by | [`tests/proofs/supply-config-migration/active-cap-refusal.rb`](../../tests/proofs/supply-config-migration/active-cap-refusal.rb): 4 of 4 cases passed. A state file with 16,384 started. 16,385 and 57,344 were refused at both the check and the start, with the database and ruleset unchanged and no backup created. |
+| Proven by | [`tests/proofs/supply-config-migration/active-cap-refusal.rb`](../../tests/proofs/supply-config-migration/active-cap-refusal.rb): 4 of 4 cases passed on 0.5.2. A state file with 16,384 started. 16,385 and 57,344 were refused at both the check and the start, with the database and ruleset unchanged and no backup created. |
 | Limits | The operator may need to keep running 0.4.14 until the count falls ([RSK-031](risks.md#rsk-031)). |
 
 ## Controls at BND-006 Kernel firewall state shared with other tools
@@ -757,7 +757,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/firewall/netlink.zig`](../../engine/firewall/netlink.zig), [`engine/runtime/effect_dispatch.zig`](../../engine/runtime/effect_dispatch.zig) |
 | What you see | A batch the kernel rejects is never recorded or reported as an installed ban. |
-| Proven by | [`tests/proofs/enforcement-storage/nft-install-acknowledgement.rb`](../../tests/proofs/enforcement-storage/nft-install-acknowledgement.rb): 2 of 2 cases passed. A full kernel set rejected the second address. The daemon recorded no acknowledgement or confirmation for it. |
+| Proven by | [`tests/proofs/enforcement-storage/nft-install-acknowledgement.rb`](../../tests/proofs/enforcement-storage/nft-install-acknowledgement.rb): 2 of 2 cases passed on 0.5.2. A full kernel set rejected the second address. The daemon recorded no acknowledgement or confirmation for it. |
 | Not shown | The proof does not isolate a missing batch-end acknowledgement. |
 | Limits | The acknowledgement describes the moment of commit. Another administrator can change the rules afterwards; the readback in [CTL-003](#ctl-003) is there to notice. |
 
@@ -770,7 +770,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | The firewall view changes after another tool alters an entry. |
-| Proven by | [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | Firewall changes made by another administrator can occur between confirmations. |
 
 ### CTL-003
@@ -782,7 +782,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | A failed read leaves protection reported as out of date or uncertain until a fresh read succeeds. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 7 of 7 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 7 of 7 cases passed on 0.5.2. |
 | Limits | The standing check confirms a set as a whole, not each entry. |
 
 ### CTL-004
@@ -805,7 +805,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
 | What you see | A change that cannot be attributed forces a fresh read before status is updated. |
-| Proven by | [`tests/proofs/enforcement-storage/settled-backend-burst.rb`](../../tests/proofs/enforcement-storage/settled-backend-burst.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/settled-backend-burst.rb`](../../tests/proofs/enforcement-storage/settled-backend-burst.rb): 3 of 3 cases passed on 0.5.2. |
 
 ### CTL-006
 
@@ -816,7 +816,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
 | What you see | An expired ban disappears from the confirmed list. |
-| Proven by | [`tests/proofs/enforcement-storage/confirmed-expiry.rb`](../../tests/proofs/enforcement-storage/confirmed-expiry.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/confirmed-expiry.rb`](../../tests/proofs/enforcement-storage/confirmed-expiry.rb): 8 of 8 cases passed on 0.5.2. |
 | Limits | Plain iptables has no kernel timeout and needs the daemon to finish expiry. |
 
 ### CTL-010
@@ -828,7 +828,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig) |
 | What you see | Expiries finish while new bans are still being installed. |
-| Proven by | [`tests/proofs/enforcement-storage/expiry-with-live-work.rb`](../../tests/proofs/enforcement-storage/expiry-with-live-work.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/expiry-with-live-work.rb`](../../tests/proofs/enforcement-storage/expiry-with-live-work.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | A pass is limited by count; the time it takes depends on the backend. |
 
 ### CTL-062
@@ -840,7 +840,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/inspection.zig`](../../engine/firewall/inspection.zig) |
 | What you see | The daemon refuses to start enforcing over a foreign nftables table, or over a standing installation missing its jump. The kernel objects are left in place. |
-| Proven by | [`tests/proofs/enforcement-storage/nft-installation-admission.rb`](../../tests/proofs/enforcement-storage/nft-installation-admission.rb): 12 of 12 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/nft-installation-admission.rb`](../../tests/proofs/enforcement-storage/nft-installation-admission.rb): 12 of 12 cases passed on 0.5.2. |
 
 ### CTL-063
 
@@ -851,7 +851,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig) |
 | What you see | Protection is reported as degraded until the foreign entry is gone. |
-| Proven by | [`tests/proofs/enforcement-storage/foreign-firewall-membership.rb`](../../tests/proofs/enforcement-storage/foreign-firewall-membership.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/foreign-firewall-membership.rb`](../../tests/proofs/enforcement-storage/foreign-firewall-membership.rb): 6 of 6 cases passed on 0.5.2. |
 
 ### CTL-087
 
@@ -862,7 +862,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig) |
 | What you see | Events from another address family leave status, the ban count and the ban list unchanged. |
-| Proven by | [`tests/proofs/enforcement-storage/nftables-family-ownership.rb`](../../tests/proofs/enforcement-storage/nftables-family-ownership.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/nftables-family-ownership.rb`](../../tests/proofs/enforcement-storage/nftables-family-ownership.rb): 8 of 8 cases passed on 0.5.2. |
 
 ### CTL-102
 
@@ -873,7 +873,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability. |
 | Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | Status stops showing fresh, shows protection unknown with `InstallationLost`, then active with confirmed counts rising; the journal logs the loss and the reinstall. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 8 of 8 cases passed on 0.5.2. |
 | Limits | A set is confirmed as a whole, and the kernel can change afterwards. |
 
 ### CTL-112
@@ -885,20 +885,20 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability. |
 | Where | [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig), [`engine/runtime/effect_stop.zig`](../../engine/runtime/effect_stop.zig), [`engine/store/upgrade30_owners.zig`](../../engine/store/upgrade30_owners.zig) |
 | What you see | fail2zig list --output json shows the same expiry_us before and after a restart. With the daemon running, each backend releases the address at the original deadline. |
-| Proven by | [`tests/proofs/enforcement-storage/ban-deadline-restart.rb`](../../tests/proofs/enforcement-storage/ban-deadline-restart.rb): 13 of 13 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/ban-deadline-restart.rb`](../../tests/proofs/enforcement-storage/ban-deadline-restart.rb): 13 of 13 cases passed on 0.5.2. |
 | Limits | While the daemon is stopped, an iptables rule has no kernel timeout ([RSK-018](risks.md#rsk-018)). |
 
 ### CTL-116
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The daemon refuses to start when the backend it needs is unavailable. On plain iptables without a usable ipset, a need for standing bans also blocks the upgrade. |
+| What fail2zig does | By default the daemon refuses to start if required enforcement is unavailable. Explicit log-only fallback reports degraded protection. The iptables backend checks both restore programs before accepting new host bans. |
 | Stops | [THR-356](threats.md#thr-356), [THR-357](threats.md#thr-357) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig) |
+| Where | [`engine/firewall/backend.zig`](../../engine/firewall/backend.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig) |
 | What you see | Exit 1 names the unusable backend. With log-only configured, status reports degraded protection. |
-| Proven by | [`tests/proofs/supply-config-migration/backend-admission-policy.rb`](../../tests/proofs/supply-config-migration/backend-admission-policy.rb): 10 of 10 cases passed. |
-| Limits | The iptables backend needs ipset for standing bans. |
+| Proven by | [`tests/proofs/supply-config-migration/backend-admission-policy.rb`](../../tests/proofs/supply-config-migration/backend-admission-policy.rb): 10 of 10 cases passed on 0.5.2. |
+| Limits | Standing bans on iptables require ipset. An upgrade that needs standing bans cannot proceed without it. |
 
 ### CTL-120
 
@@ -909,7 +909,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig) |
 | What you see | From a banned source address, a TCP connect to a listener in the daemon's namespace gets no answer; after unban it connects. |
-| Proven by | [`tests/proofs/enforcement-storage/traffic-enforcement.rb`](../../tests/proofs/enforcement-storage/traffic-enforcement.rb): 49 of 49 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/traffic-enforcement.rb`](../../tests/proofs/enforcement-storage/traffic-enforcement.rb): 49 of 49 cases passed on 0.5.2. |
 
 ### CTL-128
 
@@ -920,7 +920,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/runtime/standing_batch.zig`](../../engine/runtime/standing_batch.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | A new ban can be handled between standing batches and list chunks. |
-| Proven by | [`tests/proofs/enforcement-storage/list-worker-order.rb`](../../tests/proofs/enforcement-storage/list-worker-order.rb): 2 of 2 cases passed. The database was free for other writes between list chunks. Five operator bans reached the kernel during a 100,000-entry upload. |
+| Proven by | [`tests/proofs/enforcement-storage/list-worker-order.rb`](../../tests/proofs/enforcement-storage/list-worker-order.rb): 2 of 2 cases passed on 0.5.2. The database was free for other writes between list chunks. Five operator bans reached the kernel during a 100,000-entry upload. |
 | Not shown | The exact expiry and batch limits, and their order within a pass, are confirmed from the source and not observed at run time. |
 | Limits | A pass limits the number of rows or entries; the time it takes depends on the backend. |
 
@@ -933,7 +933,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig), [`engine/ban/marker.zig`](../../engine/ban/marker.zig) |
 | What you see | An out-of-date marker clears confirmation until the rebuild removes the old entries. After an ordinary restart the marker is changed and the kernel's copy matches the stored one. A table the daemon does not own returns `ForeignState` before the socket opens, and the rules and database are left as they were. |
-| Proven by | [`tests/proofs/enforcement-storage/standing-stale-copy.rb`](../../tests/proofs/enforcement-storage/standing-stale-copy.rb): 12 of 12 cases passed. The proof restored an older copy eight times. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-stale-copy.rb`](../../tests/proofs/enforcement-storage/standing-stale-copy.rb): 12 of 12 cases passed on 0.5.2. The proof restored an older copy eight times. |
 | Not shown | Traffic before confirmation is not observed. |
 | Limits | A standing set is confirmed as a whole. Keep standing sets out of saved firewall state. |
 
@@ -948,7 +948,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/source/journal_origin.zig`](../../engine/source/journal_origin.zig), [`engine/source/journal_transport.zig`](../../engine/source/journal_transport.zig), [`engine/detect/journal_detector.zig`](../../engine/detect/journal_detector.zig), [`engine/detect/consumer_coordinator.zig`](../../engine/detect/consumer_coordinator.zig) |
 | What you see | An entry from any other origin is recorded with an origin disposition and is never a ban candidate. |
-| Proven by | [`tests/proofs/ingestion-detection/journal-origin.rb`](../../tests/proofs/ingestion-detection/journal-origin.rb): 3 of 3 cases passed. Three sshd-shaped failure lines written by another program under the sshd tag made no decision; three real failed logins written by sshd made one. |
+| Proven by | [`tests/proofs/ingestion-detection/journal-origin.rb`](../../tests/proofs/ingestion-detection/journal-origin.rb): 3 of 3 cases passed on 0.5.2. Three sshd-shaped failure lines written by another program under the sshd tag made no decision; three real failed logins written by sshd made one. |
 | Limits | Depends on the journal's own trusted fields and a stable machine id ([ASM-007](guarantees.md#asm-007)). |
 
 ### CTL-039
@@ -960,7 +960,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/source/journal_transport.zig`](../../engine/source/journal_transport.zig), [`engine/source/journal_session.zig`](../../engine/source/journal_session.zig) |
 | What you see | A timed-out run reports `JournalTimeout` and the source recovers. `source_stderr_present` and a warning, at most one a minute, show when `journalctl` wrote errors. |
-| Proven by | [`tests/proofs/ingestion-detection/journal-empty-poll-floor.rb`](../../tests/proofs/ingestion-detection/journal-empty-poll-floor.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/journal-empty-poll-floor.rb`](../../tests/proofs/ingestion-detection/journal-empty-poll-floor.rb): 6 of 6 cases passed on 0.5.2. |
 | Limits | The delay other jails see during a journal flood is bounded by the run deadline and not measured. A `journalctl` that exits 0 while printing errors is reported and still accepted. |
 
 ## Controls at BND-008 Watched log paths
@@ -974,7 +974,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/source/durable_file_source.zig`](../../engine/source/durable_file_source.zig), [`engine/source/file_session.zig`](../../engine/source/file_session.zig) |
 | What you see | Status shows the pause with its cause, or the recorded loss event. |
-| Proven by | [`tests/proofs/ingestion-detection/file-source-continuity.rb`](../../tests/proofs/ingestion-detection/file-source-continuity.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/file-source-continuity.rb`](../../tests/proofs/ingestion-detection/file-source-continuity.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | A file truncated and regrown past the stored offset with the same first bytes reads as growth; that cannot be told apart without authenticating content. |
 
 ### CTL-041
@@ -986,7 +986,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
 | What you see | A monitoring user is refused before reading it. An administrator may see a retained matching line. |
-| Proven by | [`tests/proofs/ingestion-detection/matched-text-access.rb`](../../tests/proofs/ingestion-detection/matched-text-access.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/matched-text-access.rb`](../../tests/proofs/ingestion-detection/matched-text-access.rb): 6 of 6 cases passed on 0.5.2. |
 
 ### CTL-042
 
@@ -997,7 +997,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/source/file_discovery.zig`](../../engine/source/file_discovery.zig), [`engine/source/file_set.zig`](../../engine/source/file_set.zig) |
 | What you see | Status shows `SourceLimit` and `unread_files`, with a warning at most once a minute. |
-| Proven by | [`tests/proofs/ingestion-detection/file-source-slots.rb`](../../tests/proofs/ingestion-detection/file-source-slots.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/file-source-slots.rb`](../../tests/proofs/ingestion-detection/file-source-slots.rb): 4 of 4 cases passed on 0.5.2. |
 | Not shown | The 65,536-entry and depth-16 refusals and the per-pass limit. The directory tree is chosen by the root-owned configuration, not by an attacker. |
 | Limits | A jail with more than 8 actively written files reads 8 at a time. A released file's stored position keeps it from being read twice. |
 
@@ -1010,7 +1010,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. Costs availability. |
 | Where | [`engine/source/durable_file_source.zig`](../../engine/source/durable_file_source.zig), [`docs/guides/log-lifecycle.md`](../guides/log-lifecycle.md) |
 | What you see | `fail2zig jails` shows the source paused with cause `LogPathSymlink` or `LogPathWritableByOthers`. |
-| Proven by | [`tests/proofs/ingestion-detection/log-path-trust.rb`](../../tests/proofs/ingestion-detection/log-path-trust.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/log-path-trust.rb`](../../tests/proofs/ingestion-detection/log-path-trust.rb): 9 of 9 cases passed on 0.5.2. |
 | Limits | The log's own owner and group can still write what it says ([RSK-008](risks.md#rsk-008)). Symbolic links in directories above the log are followed. |
 
 ### CTL-101
@@ -1022,7 +1022,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability. |
 | Where | [`engine/source/durable_file_source.zig`](../../engine/source/durable_file_source.zig), [`engine/source/file_session.zig`](../../engine/source/file_session.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`client/format/status_sources.zig`](../../client/format/status_sources.zig) |
 | What you see | Under `restart`, a loss event in status. Under `refuse`, a paused source reading `ResumeLost: prefix_changed`. |
-| Proven by | [`tests/proofs/ingestion-detection/restart-on-prefix-change.rb`](../../tests/proofs/ingestion-detection/restart-on-prefix-change.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/restart-on-prefix-change.rb`](../../tests/proofs/ingestion-detection/restart-on-prefix-change.rb): 2 of 2 cases passed on 0.5.2. |
 | Limits | Under `refuse` the source stays paused until the operator acts. |
 
 ## Controls at BND-009 DNS answers
@@ -1036,7 +1036,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/detect/dns.zig`](../../engine/detect/dns.zig), [`engine/runtime/consumer_runtime.zig`](../../engine/runtime/consumer_runtime.zig) |
 | What you see | A reply from the wrong sender or for the wrong question leaves the lookup unresolved. |
-| Proven by | [`tests/proofs/ingestion-detection/dns-reply-identity.rb`](../../tests/proofs/ingestion-detection/dns-reply-identity.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/dns-reply-identity.rb`](../../tests/proofs/ingestion-detection/dns-reply-identity.rb): 6 of 6 cases passed on 0.5.2. |
 | Not shown | Ownership of a reply when a request in flight is replaced. A wrong owner yields a skipped lookup, not a ban. |
 | Limits | A reply from the configured server, or forged on the path to it, can still be false ([RSK-017](risks.md#rsk-017)). |
 
@@ -1049,7 +1049,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/detect/dns.zig`](../../engine/detect/dns.zig), [`engine/runtime/consumer_runtime.zig`](../../engine/runtime/consumer_runtime.zig) |
 | What you see | An invalid or oversized reply gives an unresolved result and a warning. |
-| Proven by | [`tests/proofs/ingestion-detection/dns-request-bounds.rb`](../../tests/proofs/ingestion-detection/dns-request-bounds.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/dns-request-bounds.rb`](../../tests/proofs/ingestion-detection/dns-request-bounds.rb): 3 of 3 cases passed on 0.5.2. |
 | Not shown | Limits other than the address width and a silent resolver. The DNS reply parser is not fuzzed yet. |
 | Limits | One request at a time per resolver. |
 
@@ -1062,7 +1062,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/runtime/consumer_runtime.zig`](../../engine/runtime/consumer_runtime.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/daemon/command.zig`](../../engine/daemon/command.zig), [`client/format/status_sources.zig`](../../client/format/status_sources.zig), [`client/format/jails.zig`](../../client/format/jails.zig) |
 | What you see | `fail2zig status` shows `Waiting: <jail> <path> (DnsUnresolved: <cause>, held <age>)`; JSON carries `resolver_cause` and `held_ms`. |
-| Proven by | [`tests/proofs/ingestion-detection/dns-hold-status.rb`](../../tests/proofs/ingestion-detection/dns-hold-status.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/ingestion-detection/dns-hold-status.rb`](../../tests/proofs/ingestion-detection/dns-hold-status.rb): 6 of 6 cases passed on 0.5.2. |
 | Not shown | Cache expiry at exactly 300 seconds and the warning cadence. |
 | Limits | A line whose host-name subject does not resolve is not banned. Each distinct dead name can delay its jail by up to 4 seconds. The failure cache is lost on restart. An exclusion hold has no deadline ([RSK-007](risks.md#rsk-007)). |
 
@@ -1077,7 +1077,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`client/format/list.zig`](../../client/format/list.zig), [`client/format/history.zig`](../../client/format/history.zig), [`client/format/shared.zig`](../../client/format/shared.zig) |
 | What you see | A control character shows as a visible escape. |
-| Proven by | [`tests/proofs/operator-surfaces/retained-text-terminal-escaping.rb`](../../tests/proofs/operator-surfaces/retained-text-terminal-escaping.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/retained-text-terminal-escaping.rb`](../../tests/proofs/operator-surfaces/retained-text-terminal-escaping.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | JSON output carries the text as JSON strings. Configuration and error text is covered by [CTL-089](#ctl-089). |
 
 ### CTL-054
@@ -1089,7 +1089,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`client/blocklist_load.zig`](../../client/blocklist_load.zig), [`client/guard.zig`](../../client/guard.zig) |
 | What you see | A protected address, or a network containing one, is refused by the client. |
-| Proven by | [`tests/proofs/operator-surfaces/preconnect-ban-protection.rb`](../../tests/proofs/operator-surfaces/preconnect-ban-protection.rb): 19 of 19 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/preconnect-ban-protection.rb`](../../tests/proofs/operator-surfaces/preconnect-ban-protection.rb): 19 of 19 cases passed on 0.5.2. |
 
 ### CTL-055
 
@@ -1100,7 +1100,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`shared/protocol.zig`](../../shared/protocol.zig), [`client/socket.zig`](../../client/socket.zig) |
 | What you see | An oversized reply is rejected before its body is read. |
-| Proven by | [`tests/proofs/operator-surfaces/client-reply-size.rb`](../../tests/proofs/operator-surfaces/client-reply-size.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/client-reply-size.rb`](../../tests/proofs/operator-surfaces/client-reply-size.rb): 2 of 2 cases passed on 0.5.2. |
 | Not shown | Decoding of a body of exactly 1 MiB. The reply reader is not fuzzed yet. |
 | Limits | A per-frame limit does not authenticate the sender ([CTL-082](#ctl-082)) or bound elapsed time ([CTL-108](#ctl-108)). |
 
@@ -1113,7 +1113,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. Costs availability. |
 | Where | [`client/socket.zig`](../../client/socket.zig) |
 | What you see | The client prints `refusing socket <path>: <reason>` and sends no request. |
-| Proven by | [`tests/proofs/operator-surfaces/client-socket-identity.rb`](../../tests/proofs/operator-surfaces/client-socket-identity.rb): 7 of 7 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/client-socket-identity.rb`](../../tests/proofs/operator-surfaces/client-socket-identity.rb): 7 of 7 cases passed on 0.5.2. |
 | Limits | Only the socket's immediate directory is checked. An operator who points `--socket` into a directory another user owns accepts that user's listener. |
 
 ### CTL-089
@@ -1125,7 +1125,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`client/format/errors.zig`](../../client/format/errors.zig), [`client/format/shared.zig`](../../client/format/shared.zig), [`client/format/config.zig`](../../client/format/config.zig) |
 | What you see | Control bytes print as escapes such as `\x1B` and `\n`; JSON output stays valid. |
-| Proven by | [`tests/proofs/operator-surfaces/client-output-escaping.rb`](../../tests/proofs/operator-surfaces/client-output-escaping.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/client-output-escaping.rb`](../../tests/proofs/operator-surfaces/client-output-escaping.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | Plain output shows a literal backslash doubled, which a script parsing plain output must expect. |
 
 ### CTL-104
@@ -1137,7 +1137,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`client/guard.zig`](../../client/guard.zig), [`client/blocklist_load.zig`](../../client/blocklist_load.zig) |
 | What you see | The client prints the refusal with its cause and exits 1. |
-| Proven by | [`tests/proofs/operator-surfaces/client-guard-discovery.rb`](../../tests/proofs/operator-surfaces/client-guard-discovery.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/client-guard-discovery.rb`](../../tests/proofs/operator-surfaces/client-guard-discovery.rb): 8 of 8 cases passed on 0.5.2. |
 
 ### CTL-108
 
@@ -1148,7 +1148,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`client/socket.zig`](../../client/socket.zig) |
 | What you see | The client exits 3 with `Daemon did not respond within <timeout>ms`. |
-| Proven by | [`tests/proofs/operator-surfaces/client-deadline.rb`](../../tests/proofs/operator-surfaces/client-deadline.rb): 1 of 1 case passed. |
+| Proven by | [`tests/proofs/operator-surfaces/client-deadline.rb`](../../tests/proofs/operator-surfaces/client-deadline.rb): 1 of 1 case passed on 0.5.2. |
 | Limits | Each page of a list or status command gets the full timeout. |
 
 ## Controls at BND-011 A fail2ban installation read by the migration tools
@@ -1162,7 +1162,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. Costs availability. |
 | Where | [`engine/migration/sqlite_snapshot.zig`](../../engine/migration/sqlite_snapshot.zig), [`engine/config/fail2ban.zig`](../../engine/config/fail2ban.zig) |
 | What you see | Planning refuses an unsafe staging directory or an unsupported source schema. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-snapshot-privacy.rb`](../../tests/proofs/supply-config-migration/migration-snapshot-privacy.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-snapshot-privacy.rb`](../../tests/proofs/supply-config-migration/migration-snapshot-privacy.rb): 4 of 4 cases passed on 0.5.2. |
 | Not shown | The copy under size or work pressure. |
 | Limits | Output the caller redirects is the caller's to protect. |
 
@@ -1175,7 +1175,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/migration/plan.zig`](../../engine/migration/plan.zig), [`engine/migration/journal.zig`](../../engine/migration/journal.zig), [`engine/cli/migrate_cutover.zig`](../../engine/cli/migrate_cutover.zig) |
 | What you see | A different plan on a resumed run, or a covered file that changed, stops the run. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-plan-fingerprints.rb`](../../tests/proofs/supply-config-migration/migration-plan-fingerprints.rb): 8 of 8 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-plan-fingerprints.rb`](../../tests/proofs/supply-config-migration/migration-plan-fingerprints.rb): 8 of 8 cases passed on 0.5.2. |
 | Limits | An unkeyed digest cannot prevent a writer from replacing the plan; [CTL-081](#ctl-081) restricts who can write it. On 0.5.0, stop the source before taking the snapshot and planning: a resumed run could import an earlier recovery copy after the source changed. 0.5.1 checks the stopped source again before staging. |
 
 ### CTL-079
@@ -1187,7 +1187,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
 | What you see | A staged import has no effect until the run is activated. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-activation-gate.rb`](../../tests/proofs/supply-config-migration/migration-activation-gate.rb): 6 of 6 cases passed. Staged imports were activated, and an import over capacity was refused before anything was written. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-activation-gate.rb`](../../tests/proofs/supply-config-migration/migration-activation-gate.rb): 6 of 6 cases passed on 0.5.2. Staged imports were activated, and an import over capacity was refused before anything was written. |
 | Limits | Staging and activation each use the destination's current exclusions and free capacity. |
 
 ### CTL-080
@@ -1199,7 +1199,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/migration.zig`](../../engine/store/migration.zig) |
 | What you see | Rollback keeps a ban that something else has since claimed and withdraws the run's own. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-rollback-confirmation.rb`](../../tests/proofs/supply-config-migration/migration-rollback-confirmation.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-rollback-confirmation.rb`](../../tests/proofs/supply-config-migration/migration-rollback-confirmation.rb): 6 of 6 cases passed on 0.5.2. |
 | Not shown | The proof uses a disposable stand-in for the source service and checks the destination during rollback. Enforcement by a live fail2ban is outside this proof. |
 
 ### CTL-081
@@ -1211,7 +1211,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/migration/plan.zig`](../../engine/migration/plan.zig), [`engine/cli/migrate_cutover.zig`](../../engine/cli/migrate_cutover.zig), [`docs/guides/migration-from-fail2ban.md`](../guides/migration-from-fail2ban.md) |
 | What you see | `migrate` commands print `PlanFileUnsafe` or `NotRegularFile` and stop before reading the plan. |
-| Proven by | [`tests/proofs/supply-config-migration/plan-file-ownership.rb`](../../tests/proofs/supply-config-migration/plan-file-ownership.rb): 6 of 6 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/plan-file-ownership.rb`](../../tests/proofs/supply-config-migration/plan-file-ownership.rb): 6 of 6 cases passed on 0.5.2. |
 | Limits | The continuity check rereads the snapshot after it was hashed, and a resumed cutover does not rehash the recovery copy. Both files sit in a staging directory only the migrating account can enter. |
 
 ### CTL-099
@@ -1223,7 +1223,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
 | What you see | Skipped imports create no ban. The cutover report and migrate status give the total skipped, list addresses with reasons, and count any details omitted at the report limit. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-exclusions.rb`](../../tests/proofs/supply-config-migration/migration-exclusions.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-exclusions.rb`](../../tests/proofs/supply-config-migration/migration-exclusions.rb): 9 of 9 cases passed on 0.5.2. |
 
 ### CTL-103
 
@@ -1234,7 +1234,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability, at some cost to availability. |
 | Where | [`engine/migration/inspect.zig`](../../engine/migration/inspect.zig), [`engine/migration/plan.zig`](../../engine/migration/plan.zig), [`engine/cli/migrate_cutover.zig`](../../engine/cli/migrate_cutover.zig) |
 | What you see | `migrate cutover` prints `plan drifted: filter-changed:<name>` and asks for a new plan. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-input-drift.rb`](../../tests/proofs/supply-config-migration/migration-input-drift.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-input-drift.rb`](../../tests/proofs/supply-config-migration/migration-input-drift.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | A plan in an earlier plan format can finish status and rollback and must be made again before cutover. |
 
 ### CTL-111
@@ -1246,7 +1246,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability. |
 | Where | [`engine/cli/migrate_cutover.zig`](../../engine/cli/migrate_cutover.zig) |
 | What you see | A rerun after an interrupted swap reports that the source already holds the restored database and completes. |
-| Proven by | [`tests/proofs/supply-config-migration/rollback-resume.rb`](../../tests/proofs/supply-config-migration/rollback-resume.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/rollback-resume.rb`](../../tests/proofs/supply-config-migration/rollback-resume.rb): 9 of 9 cases passed on 0.5.2. |
 | Limits | A fail2ban database changed by hand between the interrupted swap and the rerun needs the operator. |
 
 ## Controls at BND-012 The release channel and the installer
@@ -1260,7 +1260,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/main.zig`](../../engine/main.zig), [`client/main.zig`](../../client/main.zig), [`engine/cli/migrate.zig`](../../engine/cli/migrate.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | The operator sees the custom path and the grant it requires. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-custom-runtime-paths.rb`](../../tests/proofs/supply-config-migration/installer-custom-runtime-paths.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-custom-runtime-paths.rb`](../../tests/proofs/supply-config-migration/installer-custom-runtime-paths.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | The operator must apply the grant; the installer does not widen the unit. |
 
 ### CTL-031
@@ -1285,7 +1285,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | A mismatch stops the installation. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-payload-checksums.rb`](../../tests/proofs/supply-config-migration/installer-payload-checksums.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-payload-checksums.rb`](../../tests/proofs/supply-config-migration/installer-payload-checksums.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | The manifest comes from the same release as the files, so the check detects damage, not a replaced release ([ASM-012](guarantees.md#asm-012), [ASM-019](guarantees.md#asm-019)). |
 
 ### CTL-070
@@ -1297,7 +1297,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | The installer refuses when it finds an active writer or an unacceptable state path. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-native-state-admission.rb`](../../tests/proofs/supply-config-migration/installer-native-state-admission.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-native-state-admission.rb`](../../tests/proofs/supply-config-migration/installer-native-state-admission.rb): 2 of 2 cases passed on 0.5.2. |
 | Not shown | The proof uses dry runs, which skip the live-writer check and the lock. The release upgrade check runs the installer for real. |
 | Limits | Process visibility can miss a holder; the lock is the authority. |
 
@@ -1310,7 +1310,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | State is readable only by the service account. The configuration is readable by root and the `fail2zig` group. |
-| Proven by | [`tests/proofs/supply-config-migration/installed-permissions.rb`](../../tests/proofs/supply-config-migration/installed-permissions.rb): 11 of 11 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installed-permissions.rb`](../../tests/proofs/supply-config-migration/installed-permissions.rb): 11 of 11 cases passed on 0.5.2. |
 | Limits | Group members can read the configuration ([RSK-015](risks.md#rsk-015)). |
 
 ### CTL-072
@@ -1322,7 +1322,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | An unrecognized architecture exits before the release is downloaded. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-architecture-selection.rb`](../../tests/proofs/supply-config-migration/installer-architecture-selection.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-architecture-selection.rb`](../../tests/proofs/supply-config-migration/installer-architecture-selection.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | A supported architecture does not establish that the host's kernel or service manager is one the release was tested on ([GUAR-044](guarantees.md#guar-044)). |
 
 ### CTL-085
@@ -1334,7 +1334,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh), [`docs/operations/installation.md`](../operations/installation.md) |
 | What you see | The installer stops and names the active service, the process or the open state file. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-running-daemon.rb`](../../tests/proofs/supply-config-migration/installer-running-daemon.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-running-daemon.rb`](../../tests/proofs/supply-config-migration/installer-running-daemon.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | A process still running a replaced executable is caught only by the state-holder scan and the lock. |
 
 ### CTL-086
@@ -1346,7 +1346,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh), [`docs/operations/installation.md`](../operations/installation.md) |
 | What you see | The installer stops and names the staging directory, the linked path or the process running as the service account. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-path-trust.rb`](../../tests/proofs/supply-config-migration/installer-path-trust.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-path-trust.rb`](../../tests/proofs/supply-config-migration/installer-path-trust.rb): 9 of 9 cases passed on 0.5.2. |
 | Limits | A sticky directory above the staging parent, such as `/tmp`, is trusted. The process scan is a snapshot. A container that shares the service account's uid and has the state directory mounted is not covered by the account check. |
 
 ### CTL-092
@@ -1358,7 +1358,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | The installer stops and names the tag form, the manifest count or the size or time bound it hit. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-release-input.rb`](../../tests/proofs/supply-config-migration/installer-release-input.rb): 9 of 9 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-release-input.rb`](../../tests/proofs/supply-config-migration/installer-release-input.rb): 9 of 9 cases passed on 0.5.2. |
 | Limits | One file can take up to four attempts of the per-attempt time bound, plus the waits between them. |
 
 ### CTL-109
@@ -1370,7 +1370,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`scripts/install.sh`](../../scripts/install.sh), [`docs/operations/installation.md`](../operations/installation.md) |
 | What you see | `fail2zig: DRY-RUN:` lines on standard error; installed files and the service process unchanged. |
-| Proven by | [`tests/proofs/supply-config-migration/installer-dry-run.rb`](../../tests/proofs/supply-config-migration/installer-dry-run.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/installer-dry-run.rb`](../../tests/proofs/supply-config-migration/installer-dry-run.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | A dry run needs network access to the release host and runs the verified executable's read-only configuration check. |
 
 ## Controls at BND-013 The service manager and host environment
@@ -1384,7 +1384,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/runtime/resource_budget.zig`](../../engine/runtime/resource_budget.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig) |
 | What you see | Start-up fails with a file-descriptor error when the hard limit is too low. |
-| Proven by | [`tests/proofs/supply-config-migration/descriptor-admission.rb`](../../tests/proofs/supply-config-migration/descriptor-admission.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/descriptor-admission.rb`](../../tests/proofs/supply-config-migration/descriptor-admission.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | Memory is a separate check ([RSK-020](risks.md#rsk-020)). |
 
 ### CTL-064
@@ -1396,7 +1396,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig) |
 | What you see | Start-up or enforcement reports clock uncertainty. |
-| Proven by | [`tests/proofs/supply-config-migration/receipt-clock-startup-floor.rb`](../../tests/proofs/supply-config-migration/receipt-clock-startup-floor.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/supply-config-migration/receipt-clock-startup-floor.rb`](../../tests/proofs/supply-config-migration/receipt-clock-startup-floor.rb): 2 of 2 cases passed on 0.5.2. |
 | Not shown | A clock step while the daemon runs. |
 | Limits | A forward step past a ban's deadline is treated as elapsed time ([RSK-011](risks.md#rsk-011)). |
 
@@ -1409,7 +1409,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/daemon/recovery.zig`](../../engine/daemon/recovery.zig) |
 | What you see | A second enforcing daemon in the same namespace, or a mismatched namespace setting, is refused. |
-| Proven by | [`tests/proofs/enforcement-storage/namespace-owner-lock.rb`](../../tests/proofs/enforcement-storage/namespace-owner-lock.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/namespace-owner-lock.rb`](../../tests/proofs/enforcement-storage/namespace-owner-lock.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | The host controls namespace identity. |
 
 ### CTL-066
@@ -1421,7 +1421,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/platform/readiness.zig`](../../engine/platform/readiness.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig) |
 | What you see | `READY=1` arrives only after that. A failed start exits 1 without it. A reload sends `RELOADING=1`, then `READY=1`. |
-| Proven by | [`tests/proofs/enforcement-storage/readiness-lifecycle.rb`](../../tests/proofs/enforcement-storage/readiness-lifecycle.rb) and [`tests/proofs/enforcement-storage/readiness-start-refusal.rb`](../../tests/proofs/enforcement-storage/readiness-start-refusal.rb): 9 of 9 cases passed. The two scripts cover readiness through restart and reload, and refusal at startup. |
+| Proven by | [`tests/proofs/enforcement-storage/readiness-lifecycle.rb`](../../tests/proofs/enforcement-storage/readiness-lifecycle.rb) and [`tests/proofs/enforcement-storage/readiness-start-refusal.rb`](../../tests/proofs/enforcement-storage/readiness-start-refusal.rb): 9 of 9 cases passed on 0.5.2. The two scripts cover readiness through restart and reload, and refusal at startup. |
 | Limits | A failed first send is retried ([CTL-091](#ctl-091)). |
 
 ### CTL-067
@@ -1433,7 +1433,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig) |
 | What you see | The audit line carries the signal sender's uid. |
-| Proven by | [`tests/proofs/supply-config-migration/signal-reload-uid.rb`](../../tests/proofs/supply-config-migration/signal-reload-uid.rb): 1 of 1 case passed. |
+| Proven by | [`tests/proofs/supply-config-migration/signal-reload-uid.rb`](../../tests/proofs/supply-config-migration/signal-reload-uid.rb): 1 of 1 case passed on 0.5.2. |
 | Limits | Processes sharing a uid cannot be told apart. |
 
 ### CTL-068
@@ -1445,7 +1445,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`deploy/fail2zig.service`](../../deploy/fail2zig.service) |
 | What you see | The running service has the unit's user, capability set and restrictions. |
-| Proven by | [`tests/proofs/enforcement-storage/service-confinement.rb`](../../tests/proofs/enforcement-storage/service-confinement.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/service-confinement.rb`](../../tests/proofs/enforcement-storage/service-confinement.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | Holds only when the daemon is started through the shipped unit ([ASM-002](guarantees.md#asm-002)). The three capabilities are significant ([GUAR-038](guarantees.md#guar-038)). |
 
 ### CTL-083
@@ -1457,7 +1457,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/platform/sd_notify.zig`](../../engine/platform/sd_notify.zig), [`docs/reference/cli-fail2zig.md`](../reference/cli-fail2zig.md) |
 | What you see | `systemctl status` shows the protection state and jail count, or the paused sources with jail names and causes. |
-| Proven by | [`tests/proofs/enforcement-storage/status-line-privacy.rb`](../../tests/proofs/enforcement-storage/status-line-privacy.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/status-line-privacy.rb`](../../tests/proofs/enforcement-storage/status-line-privacy.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | The receiver is trusted as systemd provides it ([ASM-015](guarantees.md#asm-015)). |
 
 ### CTL-088
@@ -1469,7 +1469,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`shared/sys.zig`](../../shared/sys.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
 | What you see | A system-call trace shows `AT_NO_AUTOMOUNT` on every `statx` call that names a path. |
-| Proven by | [`tests/proofs/enforcement-storage/metadata-no-automount.rb`](../../tests/proofs/enforcement-storage/metadata-no-automount.rb): 3 of 3 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/metadata-no-automount.rb`](../../tests/proofs/enforcement-storage/metadata-no-automount.rb): 3 of 3 cases passed on 0.5.2. |
 | Limits | A lookup on an already open descriptor resolves no path and needs no flag. |
 
 ### CTL-091
@@ -1481,7 +1481,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability. |
 | Where | [`engine/platform/sd_notify.zig`](../../engine/platform/sd_notify.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`docs/reference/cli-fail2zig.md`](../reference/cli-fail2zig.md) |
 | What you see | The log records the failed first send once and the late delivery once. |
-| Proven by | [`tests/proofs/enforcement-storage/readiness-retry.rb`](../../tests/proofs/enforcement-storage/readiness-retry.rb): 4 of 4 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/readiness-retry.rb`](../../tests/proofs/enforcement-storage/readiness-retry.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | If systemd's start timeout passes before any send succeeds, systemd stops the daemon as it would any late start. |
 
 ## Controls at BND-014 The support bundle
@@ -1495,7 +1495,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
 | What you see | Addresses appear as family-prefixed labels and private paths as `<path>`. |
-| Proven by | [`tests/proofs/operator-surfaces/bundle-label-isolation.rb`](../../tests/proofs/operator-surfaces/bundle-label-isolation.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/bundle-label-isolation.rb`](../../tests/proofs/operator-surfaces/bundle-label-isolation.rb): 2 of 2 cases passed on 0.5.2. |
 | Limits | Free text, unusual spellings and configured log paths can remain. The operator can choose to include addresses. |
 
 ### CTL-057
@@ -1507,7 +1507,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. Costs availability. |
 | Where | [`client/blocklist_export.zig`](../../client/blocklist_export.zig), [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
 | What you see | An existing destination is refused, and a new file is created with mode 0600. |
-| Proven by | [`tests/proofs/operator-surfaces/bundle-exclusive-output.rb`](../../tests/proofs/operator-surfaces/bundle-exclusive-output.rb): 12 of 12 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/bundle-exclusive-output.rb`](../../tests/proofs/operator-surfaces/bundle-exclusive-output.rb): 12 of 12 cases passed on 0.5.2. |
 
 ### CTL-058
 
@@ -1518,7 +1518,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
 | What you see | The firewall section holds counts and metadata, with no item list. |
-| Proven by | [`tests/proofs/operator-surfaces/bundle-firewall-aggregate.rb`](../../tests/proofs/operator-surfaces/bundle-firewall-aggregate.rb): 2 of 2 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/bundle-firewall-aggregate.rb`](../../tests/proofs/operator-surfaces/bundle-firewall-aggregate.rb): 2 of 2 cases passed on 0.5.2. |
 | Limits | Other sections rely on the redaction in [CTL-056](#ctl-056) and [CTL-094](#ctl-094). |
 
 ### CTL-094
@@ -1530,7 +1530,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects confidentiality. |
 | Where | [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig), [`docs/operations/support-bundle.md`](../operations/support-bundle.md) |
 | What you see | A failed write exits 1 and leaves no file. |
-| Proven by | [`tests/proofs/operator-surfaces/support-bundle-safety.rb`](../../tests/proofs/operator-surfaces/support-bundle-safety.rb): 7 of 7 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/support-bundle-safety.rb`](../../tests/proofs/operator-surfaces/support-bundle-safety.rb): 7 of 7 cases passed on 0.5.2. |
 | Limits | Free log text can still carry other host names and parts of paths that contain spaces. |
 
 ### CTL-098
@@ -1542,7 +1542,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. |
 | Where | [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
 | What you see | A system-call trace shows the drop before the first configuration read and no root read of configuration or state. |
-| Proven by | [`tests/proofs/operator-surfaces/support-bundle-privsep.rb`](../../tests/proofs/operator-surfaces/support-bundle-privsep.rb): 5 of 5 cases passed. |
+| Proven by | [`tests/proofs/operator-surfaces/support-bundle-privsep.rb`](../../tests/proofs/operator-surfaces/support-bundle-privsep.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | `journalctl` itself still runs as root, and the child has only the account's primary group. |
 
 ## Controls at BND-015 Blocklist files
@@ -1556,7 +1556,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/store/standing_move.zig`](../../engine/store/standing_move.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/store/standing_config.zig`](../../engine/store/standing_config.zig), [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/firewall/inspection_tool_change.zig`](../../engine/firewall/inspection_tool_change.zig), [`engine/firewall/inspection_tool_read.zig`](../../engine/firewall/inspection_tool_read.zig) |
 | What you see | A load over the ceiling is refused. A fourth-strike detection stays an active ban for seven days when there is no room for a standing one. |
-| Proven by | [`tests/proofs/enforcement-storage/standing-ceiling.rb`](../../tests/proofs/enforcement-storage/standing-ceiling.rb): 12 of 12 cases passed. All 11 ipset standing sets used the maximum size. With the ceiling at one, two imported bans were refused; they were activated after it was raised to two, and both stayed after it fell back to one. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-ceiling.rb`](../../tests/proofs/enforcement-storage/standing-ceiling.rb): 12 of 12 cases passed on 0.5.2. All 11 ipset standing sets used the maximum size. With the ceiling at one, two imported bans were refused; they were activated after it was raised to two, and both stayed after it fell back to one. |
 | Limits | Lowering the ceiling keeps existing entries. An upgrade carries permanent bans over even when the total exceeds it. |
 
 ### CTL-126
@@ -1568,7 +1568,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity and availability, at some cost to availability. |
 | Where | [`client/blocklist_file.zig`](../../client/blocklist_file.zig), [`client/blocklist_load.zig`](../../client/blocklist_load.zig) |
 | What you see | The client reports the first bad input and withholds the commit when the two reads differ. |
-| Proven by | [`tests/proofs/enforcement-storage/list-file-checks.rb`](../../tests/proofs/enforcement-storage/list-file-checks.rb): 24 of 24 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/list-file-checks.rb`](../../tests/proofs/enforcement-storage/list-file-checks.rb): 24 of 24 cases passed on 0.5.2. |
 | Limits | The operator or designated updater must control the file and its path. The lockout guard applies in the calling client. |
 
 ### CTL-127
@@ -1580,7 +1580,7 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig), [`engine/store/standing_build_walk.zig`](../../engine/store/standing_build_walk.zig), [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig) |
 | What you see | Nested claims stay in the state file. Only the widest ranges reach the kernel. |
-| Proven by | [`tests/proofs/enforcement-storage/standing-range-build.rb`](../../tests/proofs/enforcement-storage/standing-range-build.rb): 10 of 10 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-range-build.rb`](../../tests/proofs/enforcement-storage/standing-range-build.rb): 10 of 10 cases passed on 0.5.2. |
 | Limits | Confirmation follows the switch. A large change to ranges takes work in proportion to the ranges in that address family. |
 
 ### CTL-132
@@ -1592,5 +1592,5 @@ A script may cover more than one control. Each count is from the proof's latest 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`client/blocklist_load.zig`](../../client/blocklist_load.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | The loader reports the offending entry and line. The previous list stays in force after a refusal. |
-| Proven by | [`tests/proofs/enforcement-storage/list-width-guard.rb`](../../tests/proofs/enforcement-storage/list-width-guard.rb): 22 of 22 cases passed. |
+| Proven by | [`tests/proofs/enforcement-storage/list-width-guard.rb`](../../tests/proofs/enforcement-storage/list-width-guard.rb): 22 of 22 cases passed on 0.5.2. |
 | Limits | An explicit override can admit a wider entry. The lockout guard still applies. |

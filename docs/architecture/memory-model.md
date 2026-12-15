@@ -23,10 +23,11 @@ are not evicted merely to make room for new traffic.
 Startup builds a resource plan and refuses configurations that cannot fit their
 native memory or descriptor budgets. The default plan admits at most 64 enabled
 jails and eight file incarnations per jail. All jails share separate pools of
-16,384 tracked addresses and 16,384 active bans. Standing bans are admitted
-against their own ceiling. When tracking is full, an idle eviction candidate
-is chosen among the 16 oldest. Ingestion waits with `RetryCapacity` when it
-can make no room.
+16,384 partial failure counts and 16,384 active bans. Each partial count
+belongs to one jail and one address. Standing bans have their own ceiling.
+At tracking capacity a new partial count replaces the least recently processed
+entry across all jails. The lowest rowid wins a tie. A full active ban pool
+can still pause ingestion with `RetryCapacity`.
 
 | Configuration              | Default | Boundary                                                                                |
 | -------------------------- | ------- | --------------------------------------------------------------------------------------- |
@@ -46,9 +47,18 @@ for other sizes, when all slots are occupied, or when the platform cannot
 support this layout. A failed discard also sends new allocations to the original
 allocator. OS page rounding and allocator bookkeeping contribute to process RSS.
 
-Adding sources or native rules can change the admitted plan. A syntactically valid
-configuration can still fail runtime admission; inspect the reported cause rather
-than raising every limit without understanding the workload.
+The `memory_admission_bytes` field in `status --details` includes the space
+for all 64 jail slots, even when only one is in use. Each running jail adds
+its own state and recovery allowance. For work the worker does one jail at
+a time, the plan uses the largest workspace needed in each category.
+
+A live reload needs room for the proposed configuration while the current
+one is still in use. The daemon keeps the startup configuration for its
+lifetime. Adding a jail must fit alongside every jail still retiring.
+After retirement, the daemon releases the jail’s share when it drops the
+old runtime and shared resolver. A reload that exceeds either budget leaves
+the running configuration in place. A configuration can fit at startup
+and still need more headroom to reload.
 
 ## Durable state is part of the budget
 

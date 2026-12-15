@@ -123,7 +123,7 @@ fn checkStanding(manager: *Manager) !void {
     if (manager.standing_state.blocked) return error.EffectBackendUncertain;
     for (standing_check.families, 0..) |family, index| {
         if (standing_check.setKind(family) == null) continue;
-        while (try Build.standingFamilyStep(manager, index, now_us)) {
+        while (try Build.standingFamilyStep(manager, index, now_us, .enforcing)) {
             if (manager.standing_state.blocked) return error.EffectBackendUncertain;
         }
         if (!manager.standing_state.families[index].confirmed) return error.EffectBackendUncertain;

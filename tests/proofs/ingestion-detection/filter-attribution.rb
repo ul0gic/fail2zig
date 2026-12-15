@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
 # Does:  Proves each built-in service filter attributes a failure only to the producer's own peer field and refuses ambiguous records.
-# Holds: Every record is judged offline by rule-test against the expectation table, so no daemon, log or firewall is involved.
+# Holds: Each record requires a successful offline rule-test and one sample with the expected outcome and peer.
 
-require "json"
 require_relative "../proof"
 
 # Why: Entries keep their source file's order, so a note's "line N" names the Nth entry of its filter.
@@ -18,7 +17,7 @@ FILTERS = {
     [:match, "192.0.2.10", "[client 192.0.2.10:54321] AH01617: user alice: authentication failure for \"/private\": Password Mismatch"],
     [:note, "Synthetic controls. The URI contains another address; the second record has no client field."],
     [:match, "192.0.2.12", "[auth_basic:error] [client 192.0.2.12:54321] AH01618: user alice not found: /peers/198.51.100.12"],
-    [:refuse, nil, "[auth_basic:error] AH01618: user alice not found: /audit/%5Bclient%20198.51.100.12%5D"],
+    [:miss, nil, "[auth_basic:error] AH01618: user alice not found: /audit/%5Bclient%20198.51.100.12%5D"],
     [:match, "192.0.2.13", "[client 192.0.2.13:4031] AH01618: user alice not found: /audit, referer: [client 203.0.113.13:443]"],
     [:match, "192.0.2.14", "[client 192.0.2.14:4032] AH01617: user alice: authentication failure for \"/private\": Password Mismatch, referer: [client 203.0.113.14:443]"],
     [:note, "Does:  Preserves the apache-auth input from the maintainer's 2 December 2026 review."],
@@ -28,7 +27,7 @@ FILTERS = {
     [:match, "192.0.2.10", "[auth_digest:error] [pid 2776] [client 192.0.2.10:54321] AH01792: user alice: password mismatch: /private"],
     [:match, "192.0.2.10", "[auth_digest:error] [pid 2776] [client 192.0.2.10:54321] AH01794: user alice: password mismatch: /private"],
     [:note, "Why: The maintainer's review pairs the Basic identifier with Digest wording as a refusal control."],
-    [:refuse, nil, "[client 192.0.2.10:54321] AH01617: user alice: password mismatch: /private"],
+    [:miss, nil, "[client 192.0.2.10:54321] AH01617: user alice: password mismatch: /private"],
   ],
   "apache-overflows" => [
     [:note, "Apache 2.2.21 OPTIONS record: https://lists.apache.org/thread/kx48w9t93vf44nbfrrk5jommmdv8k2n2"],
@@ -39,7 +38,7 @@ FILTERS = {
     [:match, "192.0.2.10", "[client 192.0.2.10:54321] AH00126: Invalid URI in request GET /docs/% HTTP/1.1"],
     [:note, "Synthetic controls. The request contains another address; the second record has no client field."],
     [:match, "192.0.2.21", "[core:error] [client 192.0.2.21:54321] AH00126: Invalid URI in request GET /peers/198.51.100.21/% HTTP/1.1"],
-    [:refuse, nil, "[core:error] AH00126: Invalid URI in request GET /audit/%5Bclient%20198.51.100.21%5D/% HTTP/1.1"],
+    [:miss, nil, "[core:error] AH00126: Invalid URI in request GET /audit/%5Bclient%20198.51.100.21%5D/% HTTP/1.1"],
     [:match, "192.0.2.22", "[client 192.0.2.22:4031] AH00126: Invalid URI in request OPTIONS * HTTP/1.0, referer: [client 203.0.113.22:443]"],
     [:match, "192.0.2.23", "[client 192.0.2.23:4032] AH00567: request failed: error reading the headers, referer: [client 203.0.113.23:443]"],
     [:note, "Supplemental Apache 2.4 forms rendered from the error catalog: https://cwiki.apache.org/confluence/spaces/HTTPD/pages/115522360/ListOfErrors"],
@@ -59,10 +58,10 @@ FILTERS = {
     [:note, "The first two records use example hosts, users and addresses. The following records are synthetic."],
     [:match, "192.0.2.21", "Nov 20 00:16:24 mail.example imapd: LOGIN FAILED, ip=[::ffff:192.0.2.21]"],
     [:match, "198.51.100.22", "Mar 12 16:20:46 mail.example pop3d-ssl: LOGIN FAILED, user=reader, ip=[::ffff:198.51.100.22]"],
-    [:refuse, nil, "Nov 20 00:16:24 mail.example imapd: LOGIN FAILED, ip=[::ffff:192.0.2.21], ip=[::ffff:203.0.113.41]"],
-    [:refuse, nil, "Mar 12 16:20:46 mail.example pop3d-ssl: LOGOUT, ip=[::ffff:198.51.100.22], user=reader ip=[::ffff:203.0.113.42]"],
-    [:refuse, nil, "imapd: LOGOUT, user=reader ip=[203.0.113.43], ip=[192.0.2.43]"],
-    [:refuse, nil, "pop3d-ssl: LOGOUT, user=reader ip=[203.0.113.44], ip=[198.51.100.44]"],
+    [:miss, nil, "Nov 20 00:16:24 mail.example imapd: LOGIN FAILED, ip=[::ffff:192.0.2.21], ip=[::ffff:203.0.113.41]"],
+    [:miss, nil, "Mar 12 16:20:46 mail.example pop3d-ssl: LOGOUT, ip=[::ffff:198.51.100.22], user=reader ip=[::ffff:203.0.113.42]"],
+    [:miss, nil, "imapd: LOGOUT, user=reader ip=[203.0.113.43], ip=[192.0.2.43]"],
+    [:miss, nil, "pop3d-ssl: LOGOUT, user=reader ip=[203.0.113.44], ip=[198.51.100.44]"],
     [:note, "Does:  Preserves the anonymized Courier-IMAP 4.16.0 PLAIN failure from https://sourceforge.net/p/courier/mailman/message/33501000/"],
     [:match, "192.0.2.131", "imapd: LOGIN FAILED, method=PLAIN, ip=[::ffff:192.0.2.131]"],
   ],
@@ -74,8 +73,8 @@ FILTERS = {
     [:match, "192.0.2.21", "Sep 05 13:26:06 imap-login: Info: Disconnected (auth failed, 1 attempts in 4 secs): user=<reader@example.net>, method=PLAIN, rip=192.0.2.21, lip=192.0.2.21, secured"],
     [:match, "198.51.100.21", "imap-login: Disconnected (auth failed, 1 attempts): user=<reader-rip%3D203.0.113.71>, method=PLAIN, rip=198.51.100.21, lip=192.0.2.21"],
     [:match, "2001:db8::21", "pop3-login: Disconnected (auth failed, 1 attempts): user=<reader-rip%3D192.0.2.72>, method=PLAIN, rip=2001:db8::21, lip=2001:db8::22"],
-    [:refuse, nil, "imap-login: Login: user=<sample rip=203.0.113.81>, method=PLAIN, rip=192.0.2.81, lip=198.51.100.81"],
-    [:refuse, nil, "pop3-login: Disconnected (no auth attempts): user=<sample rip=203.0.113.82>, rip=192.0.2.82"],
+    [:miss, nil, "imap-login: Login: user=<sample rip=203.0.113.81>, method=PLAIN, rip=192.0.2.81, lip=198.51.100.81"],
+    [:miss, nil, "pop3-login: Disconnected (no auth attempts): user=<sample rip=203.0.113.82>, rip=192.0.2.82"],
     [:note, "Genuine PAM worker event from the same Dovecot 2.2.27 report (13:49:42), with identifying fields anonymized."],
     [:match, "198.51.100.21", "Sep 05 13:49:42 auth-worker(31116): Info: pam(reader@example.org,198.51.100.21,<IFCT0m9Y0KjAqAFk>): pam_authenticate() failed: Authentication failure (password mismatch?)"],
   ],
@@ -87,10 +86,10 @@ FILTERS = {
     [:match, "198.51.100.51", "2026-02-25T14:32:13.747552Z 125 [Note] [MY-010926] [Server] Access denied for user 'router'@'198.51.100.51' (using password: YES)"],
     [:match, "192.0.2.52", "[Warning] Access denied for user 'reader@203.0.113.77'@'192.0.2.52' (using password: NO)"],
     [:match, "2001:db8::52", "[Warning] Access denied for user 'reader@198.51.100.78'@'2001:db8::52' (using password: YES)"],
-    [:refuse, nil, "[Warning] Access denied for user 'reader'@'192.0.2.53' to database 'catalog@'203.0.113.53'"],
-    [:refuse, nil, "[Warning] Access denied for user 'reader'@'198.51.100.54' to database 'account@'203.0.113.54'"],
+    [:miss, nil, "[Warning] Access denied for user 'reader'@'192.0.2.53' to database 'catalog@'203.0.113.53'"],
+    [:miss, nil, "[Warning] Access denied for user 'reader'@'198.51.100.54' to database 'account@'203.0.113.54'"],
     [:note, "Outbound replication diagnostic, anonymized: https://jira.mariadb.org/browse/MXS-5910"],
-    [:refuse, nil, "2025-08-14 10:42:33 5 [ERROR] Slave I/O: error connecting to master 'replica@upstream.example:4006' - retry-time: 5  maximum-retries: 100000  message: Access denied for user 'replica'@'::ffff:192.0.2.55' (using password: YES), Internal MariaDB error code: 1045"],
+    [:miss, nil, "2025-08-14 10:42:33 5 [ERROR] Slave I/O: error connecting to master 'replica@upstream.example:4006' - retry-time: 5  maximum-retries: 100000  message: Access denied for user 'replica'@'::ffff:192.0.2.55' (using password: YES), Internal MariaDB error code: 1045"],
     [:note, "Supplemental MySQL 8.4 error catalog forms: https://dev.mysql.com/doc/mysql-errors/8.4/en/server-error-reference.html#error_er_access_denied_error_without_password"],
     [:match, "192.0.2.56", "[Note] [MY-010925] [Server] Access denied for user 'reader'@'192.0.2.56'"],
     [:match, "192.0.2.57", "[Note] [MY-010927] [Server] Access denied for user 'reader'@'192.0.2.57'. Account is locked."],
@@ -104,8 +103,8 @@ FILTERS = {
     [:match, "198.51.100.41", "Apr 25 14:51:38 dns2 named[184617]: client @0x7f20082400b8 198.51.100.41#50112 (host.example.net): query (cache) 'host.example.net/AAAA/IN' denied (allow-query-cache did not match)"],
     [:match, "192.0.2.42", "client @0xabc 192.0.2.42#51001 (client-203.0.113.75.example): query (cache) 'client-203.0.113.75.example/A/IN' denied"],
     [:match, "2001:db8::42", "client @0xdef 2001:db8::42#51002 (client-198.51.100.76.example): query (cache) 'client-198.51.100.76.example/AAAA/IN' denied"],
-    [:refuse, nil, "client 192.0.2.43#51003 (203.0.113.43#53.example): query: 203.0.113.43#53.example IN A +E(0)"],
-    [:refuse, nil, "client 198.51.100.44#51004 (203.0.113.44#443.example): query: 203.0.113.44#443.example IN AAAA +E(0)"],
+    [:miss, nil, "client 192.0.2.43#51003 (203.0.113.43#53.example): query: 203.0.113.43#53.example IN A +E(0)"],
+    [:miss, nil, "client 198.51.100.44#51004 (203.0.113.44#443.example): query: 203.0.113.44#443.example IN AAAA +E(0)"],
     [:note, "Genuine REFUSED query diagnostic, anonymized: https://lists.isc.org/pipermail/bind-users/2017-December/099353.html"],
     [:match, "198.51.100.45", "Dec 17 12:21:02 dns.example named[27539]: client @0x7f1598233f50 198.51.100.45#60568 (host.example): query failed (REFUSED) for host.example/IN/A at query.c:6896"],
   ],
@@ -115,7 +114,7 @@ FILTERS = {
     [:match, "198.51.100.32", "2011/11/04 14:01:22 [error] 26969#0: *6 user \"alice\": password mismatch, client: 198.51.100.32, server: site.example, request: \"GET /guides/index.html HTTP/1.1\", host: \"site.example\", referrer: \"http://site.example/report/chapter-1.html\""],
     [:note, "Synthetic controls. The request contains another address; the second record has no client field."],
     [:match, "192.0.2.33", "2013/07/24 17:47:43 [info] 5912#0: *20 no user/password was provided for basic authentication, client: 192.0.2.33, server: _, request: \"GET /peers/198.51.100.33 HTTP/1.1\""],
-    [:refuse, nil, "2013/07/24 17:47:43 [info] 5912#0: *20 no user/password was provided for basic authentication, server: _, request: \"GET /audit/client%3A%20198.51.100.33 HTTP/1.1\""],
+    [:miss, nil, "2013/07/24 17:47:43 [info] 5912#0: *20 no user/password was provided for basic authentication, server: _, request: \"GET /audit/client%3A%20198.51.100.33 HTTP/1.1\""],
     [:match, "192.0.2.34", "[error] 5912#0: *20 no user/password was provided for basic authentication, client: 192.0.2.34, server: _, referrer: \"audit, client: 198.51.100.34\""],
     [:match, "192.0.2.35", "[error] 5912#0: *21 user \"alice\": password mismatch, client: 192.0.2.35, server: _, referrer: \"audit, client: 198.51.100.35\""],
     [:note, "Does:  Preserves the nginx-http-auth input from the maintainer's 2 December 2026 review."],
@@ -132,7 +131,7 @@ FILTERS = {
     [:match, "198.51.100.42", "2017/12/01 11:08:29 [error] 26592#37196: *15466 limiting requests, excess: 101.000 by zone \"all\", client: 198.51.100.42, server: localhost, request: \"GET /private/rush2purchase/inventory/aquire?productId=product1 HTTP/1.1\", host: \"localhost\""],
     [:note, "Synthetic controls. The request contains another address; the second record has no client field."],
     [:match, "192.0.2.43", "2015/06/13 04:20:00 [error] 120315#0: *32086 limiting connections by zone \"addr\", client: 192.0.2.43, server: _, request: \"GET /peers/198.51.100.43 HTTP/1.1\""],
-    [:refuse, nil, "2015/06/13 04:20:00 [error] 120315#0: *32086 limiting connections by zone \"addr\", server: _, request: \"GET /audit/client%3A%20198.51.100.43 HTTP/1.1\""],
+    [:miss, nil, "2015/06/13 04:20:00 [error] 120315#0: *32086 limiting connections by zone \"addr\", server: _, request: \"GET /audit/client%3A%20198.51.100.43 HTTP/1.1\""],
     [:match, "192.0.2.44", "[error] 120315#0: *1 limiting connections by zone \"addr\", client: 192.0.2.44, server: _, referrer: \"audit, client: 198.51.100.44\""],
     [:match, "192.0.2.45", "[error] 120315#0: *2 limiting requests, excess: 1.000 by zone \"addr\", client: 192.0.2.45, server: _, referrer: \"audit, client: 198.51.100.45\""],
     [:note, "Does:  Preserves the nginx-limit-req input from the maintainer's 2 December 2026 review."],
@@ -158,46 +157,46 @@ FILTERS = {
     [:note, "The first two records use example hosts, users and addresses. The remaining records are synthetic or identified below."],
     [:match, "192.0.2.31", "ftp.example (192.0.2.31[192.0.2.31]) - no such user 'reader'"],
     [:match, "198.51.100.32", "Nov 12 13:21:01 host.example proftpd[19260] ftp.example (198.51.100.32[198.51.100.32]): USER guest: no such user found from 198.51.100.32 [198.51.100.32] to 192.0.2.1:21"],
-    [:refuse, nil, "ftp.example (192.0.2.31[192.0.2.31]) - ftp.example (other.example[203.0.113.51]) - no such user 'reader'"],
-    [:refuse, nil, "ftp.example (198.51.100.32[198.51.100.32]) - dispatching PRE_CMD command 'CWD /archive/(other.example[203.0.113.52])' to mod_core"],
+    [:miss, nil, "ftp.example (192.0.2.31[192.0.2.31]) - ftp.example (other.example[203.0.113.51]) - no such user 'reader'"],
+    [:miss, nil, "ftp.example (198.51.100.32[198.51.100.32]) - dispatching PRE_CMD command 'CWD /archive/(other.example[203.0.113.52])' to mod_core"],
     [:match, "192.0.2.33", "ftp.example (192.0.2.33[192.0.2.33]) - no such user 'reader (other.example[203.0.113.53])'"],
     [:match, "198.51.100.34", "ftp.example (198.51.100.34[198.51.100.34]) - no such user 'reader (other.example[203.0.113.54])'"],
     [:note, "Documented RootLogin messages in a session envelope: https://github.com/proftpd/proftpd/blob/master/doc/modules/mod_auth.html#L697-L715"],
     [:match, "198.51.100.35", "ftp.example (remote.example[198.51.100.35]) - SECURITY VIOLATION: Root login attempted"],
-    [:refuse, nil, "ftp.example (remote.example[198.51.100.36]) - ROOT FTP login successful."],
+    [:miss, nil, "ftp.example (remote.example[198.51.100.36]) - ROOT FTP login successful."],
   ],
   "vsftpd" => [
     [:note, "Debian 8.4, vsftpd 3.0.2-17+deb8u1, /var/log/vsftpd.log. https://bugs.debian.org/827726"],
     [:note, "The first two records are consecutive in the report. The mapped IPv4 address was anonymized."],
-    [:refuse, nil, "Mon Jun 20 05:26:09 2016 [pid 6760] CONNECT: Client \"::ffff:192.0.2.25\""],
+    [:miss, nil, "Mon Jun 20 05:26:09 2016 [pid 6760] CONNECT: Client \"::ffff:192.0.2.25\""],
     [:match, "192.0.2.25", "Mon Jun 20 05:26:11 2016 [pid 6759] [administrator] FAIL LOGIN: Client \"::ffff:192.0.2.25\""],
-    [:refuse, nil, "Mon Jun 20 05:26:12 2016 [pid 6759] [Client \"198.51.100.9\"] OK LOGIN: Client \"::ffff:192.0.2.25\""],
-    [:refuse, nil, "Mon Jun 20 05:26:13 2016 [pid 6759] [review] FTP command: Client \"::ffff:192.0.2.25\", \"CWD Client 203.0.113.9\""],
-    [:refuse, nil, "[pid 6760] [reader Client \"198.51.100.26\"] OK LOGIN: Client \"192.0.2.26\""],
-    [:refuse, nil, "[pid 6761] [user Client \"203.0.113.27\"] OK LOGIN: Client \"192.0.2.27\""],
+    [:miss, nil, "Mon Jun 20 05:26:12 2016 [pid 6759] [Client \"198.51.100.9\"] OK LOGIN: Client \"::ffff:192.0.2.25\""],
+    [:miss, nil, "Mon Jun 20 05:26:13 2016 [pid 6759] [review] FTP command: Client \"::ffff:192.0.2.25\", \"CWD Client 203.0.113.9\""],
+    [:miss, nil, "[pid 6760] [reader Client \"198.51.100.26\"] OK LOGIN: Client \"192.0.2.26\""],
+    [:miss, nil, "[pid 6761] [user Client \"203.0.113.27\"] OK LOGIN: Client \"192.0.2.27\""],
   ],
 }.freeze
 
-
 Proof.run "CTL-100" do
-  # Why: One run per record isolates each line; undated judges its content alone, since the sourced samples carry years-old dates.
-  judge = lambda do |filter, record|
-    result = command executable, "rule-test", "--service", filter, "--timestamp", "undated", "--record", record
-    sample = JSON.parse(result.output).fetch("samples", []).first || {}
-    [sample["outcome"].to_s, sample["identity"].to_s]
-  rescue JSON::ParserError
-    ["error", result.output.lines.first.to_s.strip]
-  end
-
   FILTERS.each do |filter, entries|
     holds "accepted: #{filter} attributes every genuine record to its producer's peer and refuses every ambiguous one" do
-      records = entries.each_with_index.reject { |entry, _| entry.first == :note }
-      wrong = records.filter_map do |(outcome, peer, record), index|
-        got, identity = judge.call(filter, record)
-        ok = outcome == :match ? (got == "match" && identity == peer) : got != "match"
-        "entry #{index + 1}: expected #{outcome} #{peer}, got #{got} #{identity}" unless ok
+      checked = 0
+      entries.each_with_index do |(outcome, peer, record), index|
+        next if outcome == :note
+
+        # Why: Each invocation judges one record in isolation, with undated input so the age of a sourced example cannot exclude it.
+        result = fail2zig "rule-test", "--service", filter, "--timestamp", "undated", "--record", record, "--output", "json"
+        entry = "entry #{index + 1}"
+        samples = proof_json(result, entry).fetch("samples")
+        raise "#{entry}: expected one sample object" unless samples in [Hash]
+
+        expected = [outcome.to_s, peer]
+        actual = samples.first.values_at("outcome", "identity")
+        raise "#{entry}: expected #{expected.inspect}, got #{actual.inspect}" unless actual == expected
+
+        checked += 1
       end
-      [wrong.empty?, wrong.empty? ? "#{records.size} records as expected" : wrong.first]
+      [checked.positive?, "#{checked} records as expected"]
     end
   end
 end

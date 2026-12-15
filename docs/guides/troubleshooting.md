@@ -70,10 +70,12 @@ A configuration owned by a user other than root logs
 | `firewall: no usable backend (<cause>); refusing to run unprotected` | A jail enforces, but no firewall backend can be used: missing tools, missing capability or no kernel support. The cause is in the brackets. | Fix the named cause. To run detection without enforcement on purpose, set `on_no_backend = "log-only"`; the daemon then runs DEGRADED. |
 | `firewall: saved backend 'X' conflicts with requested backend 'Y' (InstallationMismatch)` | `firewall` was changed while the state file still belongs to the earlier backend. | Restore `firewall = "X"` or `"auto"`. Do not delete the state file to switch backends. |
 | `firewall: saved namespace selector ... conflicts with requested selector ... (InstallationMismatch)` | `firewall_namespace` was changed against existing state. | Restore the previous `firewall_namespace`. |
+| `jail retirement still awaits firewall settlement` | A removed or disabled jail left unfinished firewall work. This can happen on a log-only start after enforcement. | Restore access to the saved namespace and backend, including `CAP_NET_ADMIN` and any required tools, and restart with the same state file. The daemon resumes [retirement](../architecture.md#reload-and-jail-retirement). |
 | `NativeNamespaceAlreadyRunning` | Another enforcing fail2zig daemon runs in the same network namespace. | Stop the other daemon, or see [a second installation](../operations/installation.md#a-second-installation-in-the-same-network-namespace). |
 
-On the `ipset` and `iptables` backends the daemon runs the `iptables`,
-`ip6tables` and `ipset` programs. If it keeps failing to start one of them
+For the [tool backends](../reference/config.md#firewall), check the path named
+in the journal under `/usr/sbin`. Changing `PATH` does not change the tool
+fail2zig runs. If the daemon keeps failing to start a tool
 (`SpawnFailed` or `SystemError`) although the file exists and is executable, each
 failed start can leave resources charged to the daemon. Reinstall the package that
 provides the tool, restart the service, and check `fail2zig status`.
@@ -133,7 +135,7 @@ service to create a new socket.
 | `NativeMemoryAdmission` | The configured jails need more memory than `native_memory_ceiling_mb` allows (default 512). | Raise `native_memory_ceiling_mb`, or enable fewer jails. |
 | `NativeFdAdmission` | The configured sources need more file descriptors than `native_fd_ceiling` or the process limit allows. | Raise `native_fd_ceiling` and the unit's `LimitNOFILE`, or watch fewer files. |
 | `NativeJailLimit` | No jail is enabled, or more jails are enabled than the daemon supports. | Enable at least one jail; reduce the count. |
-| `NativeInternalEventsRequired` | A filter that reads fail2zig's own events is not on `source = "internal"`, more than one such jail exists, or it was given a `logpath`, `journal_executables` or `rule_files`. | Give that jail `source = "internal"` and none of those keys. |
+| `RetiredFilter` | An enabled jail selects `filter = "recidive"`. The strike system handles repeat offenders. | Remove the obsolete jail or disable it. Keep a file or journal jail with a supported filter for each service you want to protect. |
 | `HostnameResolutionRequired` | A custom rule produces host names and no resolver is configured. | Set `dns_server`, or change the rule to capture addresses. |
 | `ConsumerSourceMismatch` | The rule files of one jail name different sources. | Put rules for different sources in different jails. |
 
@@ -169,6 +171,7 @@ or a set are missing, the daemon refuses it as `ForeignState`; see
 | --- | --- | --- |
 | `ok` | Reading normally. | Nothing. |
 | `missing (FileNotFound)` | The log file does not exist yet. | Nothing if the service has not logged yet; otherwise correct `logpath`. |
+| `waiting (ContextCapacity)` | A [correlation rule](../reference/custom-rules.md#correlation) holds eight live keys. | Reading resumes automatically. If waits repeat, check how many keys overlap during `ttl_seconds`. |
 | `waiting (StorageCapacity)` | The state file is at its page capacity; intake resumes by itself as old records are cleaned up. | Watch the `State file:` row in `status`. |
 | `waiting (...)` | A bounded internal queue is full. | It resumes by itself. Persistent waiting belongs in a support bundle. |
 | `paused (truncated)`, `paused (replaced)`, `paused (rotated_unread_removed)` | The file changed in a way that may have lost unread lines, and `on_truncation` is `refuse`. | Run the `repair-source` command that `status` prints. |

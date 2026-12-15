@@ -32,10 +32,11 @@ a group:
 - the source is acknowledged for those records only after the `COMMIT` returns, so a
   `kill -9` at any point never loses or re-reads an acknowledged record.
 
-There is no latency floor: a lone record commits in its own turn without waiting for
-company. A refused record is rolled back to its own savepoint, alone; the records before
-it commit, and its cause is shown. Journal sources keep one commit per record. Every
-commit uses `synchronous=FULL`, and one storage worker writes them all.
+One record can commit in its own turn. A refusal leaves earlier records free to
+commit and reports its cause. A [wait for a correlation key or active ban
+slot](#admission-and-backpressure) keeps the waiting record's first receipt.
+Journal sources keep one commit per record. Every commit uses
+`synchronous=FULL`, and one storage worker writes them all.
 
 SQLite stores source checkpoints and receipts beside the four forms of ban state:
 
@@ -410,12 +411,13 @@ One event loop thread serves the socket, the HTTP endpoints, timers and signals;
 storage worker owns the SQLite connection and every transaction. An administrative
 command or a reload, from the socket or from `SIGHUP`, is checked and parsed on the
 loop, handed to the worker, and the loop goes back to serving. It never waits for the
-worker. When the worker finishes, it wakes the loop through an eventfd and the loop
-writes the reply.
+worker. When the worker finishes, it wakes the loop through an eventfd. The loop
+records the outcome and replies if the caller is still waiting.
 
-One administrative command and one reload are in flight at a time; another is rejected
-with `administration already in progress` or `reload already in progress` until the
-first has its reply. Each has a reply deadline kept by a loop timer:
+The daemon has one slot for an administrative command and one for a reload.
+A `pending` reply leaves the slot occupied until the request finishes. A second
+request for an occupied slot gets `administration already in progress` or
+`reload already in progress`. A loop timer sets each reply deadline.
 
 | Request                                         | Reply deadline |
 | ----------------------------------------------- | -------------- |
@@ -451,6 +453,9 @@ the outcome and `request=<id>`.
 - A request answered `pending` writes a line with `outcome=pending` at its deadline and
   a second line with the same id and the final outcome when the worker finishes it, so a
   late outcome links to the request that started it.
+- On orderly shutdown, the daemon waits for the worker to exit and records any
+  completed outcomes the loop missed. If work remains unfinished, the daemon logs
+  `stopped before completion` with the request id and leaves the outcome open.
 - This covers `firewall withdraw`, the activation and rollback steps of
   `fail2zig migrate` (`migrate activate`, `migrate rollback`) and a raw `setting_batch`
   request (`setting batch`, always rejected); these four carry `target=-`, as `reload`
@@ -465,17 +470,20 @@ with `ts`, `level`, `scope` and `msg`, plus the audit keys as fields.
 
 ### Reload and jail retirement
 
-A reload validates the whole proposed configuration first; any failure rejects it and
-the running generation is untouched. It then, in order:
+A live reload validates the entire proposal. A rejected proposal leaves the
+running generation in place.
 
-1. applies policy transitions, ignore lists (including `ignoreself`, `ignoretime` and
-   duration changes, rebuilt with a freshly read self list, or the last one when the
-   read fails), `banip` lists and added jails;
-2. commits the generation;
-3. removes jails last, so a failed reload never has to recreate a removed jail.
+1. The worker prepares policies, ignore lists and new jails. It builds each
+   new jail as it would at startup and checks that the additions
+   [fit alongside jails still retiring](architecture/memory-model.md).
+   For `ignoreself`, a failed host address refresh leaves the last list in use.
+2. The Store commits the generation, ignore updates and retirement intents
+   together. Each intent prevents new work for that jail.
+3. The worker publishes the new policies and jails and marks changed `banip`
+   lists for reconciliation.
 
-An added jail is built by the same per-jail construction as at start. A removed jail is
-fenced from new work by a durable retirement intent, and then:
+A successful reply confirms the reload. The removal log can come later,
+after the daemon finishes the following work.
 
 - Bounded Store transactions release its owners, one revision each, and retire its
   retry admission, private consumer state, timed entries and operational record groups.
@@ -483,10 +491,15 @@ fenced from new work by a durable retirement intent, and then:
 - Elements with no remaining owner are withdrawn from the shared kernel sets, which stay
   in place.
 
-Retirement finishes only after verified kernel absence and completion of the Store
-cleanup; the daemon then logs `native: jail=<name> removed: <n> bans lifted`. A start
-that finds state for a jail the configuration no longer names retires it the same way
-before validating owners.
+The daemon reports removal only after the Store has closed the retiring placements.
+It verifies withdrawal for exclusive entries and keeps the deadlines of surviving
+claims on shared addresses. Standing detection bans survive jail removal.
+
+Startup also completes withdrawals left by earlier releases, even if the jail's
+retirement intent has already gone. It uses the saved installation and namespace.
+If a surviving claim needs a new kernel entry or a shorter timeout, the daemon
+validates the remaining jails before it can apply that change. A cleanup-only
+start cannot install bans.
 
 A configured jail with `enabled = false` is also retired at startup. It keeps
 confirmed history, runtime ignore entries and configured ignore deadlines; its
@@ -529,8 +542,10 @@ and firewall health; it does not by itself establish enforcement.
 
 The shipped systemd unit uses the non-login `fail2zig` user and group. It restricts
 filesystem access, syscalls and capabilities while retaining the access required to read
-configured logs, own SQLite state and manage the selected firewall. A configuration whose
-jails are all log-only does not need `CAP_NET_ADMIN`.
+configured logs, own SQLite state and manage the selected firewall. Ordinary log-only
+operation needs no `CAP_NET_ADMIN`. A log-only start that still owes firewall cleanup
+from earlier enforcement needs temporary access to the saved backend. If the daemon
+cannot verify retirement, startup fails and keeps the unfinished work for the next start.
 
 | Capability            | Why the service keeps it                                                                        |
 | --------------------- | ----------------------------------------------------------------------------------------------- |
@@ -554,17 +569,17 @@ health instead of silently losing protection.
 
 ### Defaults
 
-The default configuration admits:
+The following limits apply alongside the configured memory and descriptor budgets.
 
 - at most 64 enabled jails;
 - eight file incarnations per jail;
-- separate pools of 16,384 active bans and 16,384 tracked addresses across all
-  enabled jails;
+- separate pools of 16,384 active bans and 16,384 [partial failure counts](#the-tracking-pool)
+  shared across enabled jails, with one count per jail and address;
 - 1,048,576 standing entries, before a `standing_ceiling` override.
 
-Native reservation checks cover configured memory and descriptor budgets. SQLite uses a
-separate bounded heap (64 MiB, counted in the admission figure) with a 32 MiB page cache
-inside it and a page limit; required history and recovery anchors remain pinned.
+SQLite has a separate 64 MiB heap limit and a 32 MiB page-cache target within it.
+The native admission figure excludes this heap. The [page budget](#state-file-pages)
+limits the database file. Required history and recovery anchors remain pinned.
 
 ### Cleaning up spent records
 
@@ -576,23 +591,60 @@ is reported in status.
 
 ### Admission and backpressure
 
-Admission reserves room for every live ban to expire, be released or be confirmed, so
-terminal transitions never meet a row limit. A request that would break that reserve, or
-that needs retry room the tracking pool cannot make (below), is refused as retryable
-backpressure:
+A record that needs a new active ban waits with `RetryCapacity` when all
+16,384 active slots are in use. A full tracking pool can still accept a
+partial count by replacing its oldest entry. `StorageCapacity` means the
+write would exceed the [page budget](#state-file-pages), which reserves
+room to confirm, release or expire existing bans.
 
-- the source keeps its receipt;
-- the jail reports its source unhealthy with the cause (`ReserveBackpressure` or
-  `RetryCapacity`) in `status` and `jails`;
-- ingestion resumes once expiry or retirement frees space.
+Each record in a batch has a savepoint. When all eight keys of a
+correlation rule are live, a start for another key waits with
+`ContextCapacity`. Only its receipt and clock floor have been written.
+If all active slots are occupied, `RetryCapacity` can occur after the
+store has changed the record and its retry state. The store rolls back
+those changes and restores the first receipt and clock floor.
+
+In both cases the store commits the receipt with any earlier completed
+records, even when the waiting record is first in the batch. Retries
+and restarts reuse that time, so an undated line can age out while it
+waits. The source advances only through the completed records.
+A failed rollback or outer commit leaves the whole batch unacknowledged.
+
+The next record can finish a correlation started earlier in the batch.
+The worker makes that context available as soon as the first record
+succeeds. It adds the batch's counts to the jail totals only after commit.
+If the commit result is uncertain, the worker reopens the store and
+compares the restored checkpoint with the batch's target revision. A match
+confirms the counts. Otherwise the reader can retry from the restored
+position. Recovery rebuilds the processor and its correlation contexts
+before the reader resumes.
+
+During a wait, `status` reports degraded protection and `jails` shows
+the cause. A jail retries the file record it holds before polling sibling
+files or [discovering new ones](guides/log-lifecycle.md#reading-position).
+Other jails still get their turns.
 
 ### The tracking pool
 
-A failure with no live ban can occupy a detection evidence row. The
-tracking pool has 16,384 slots across all jails. At the limit, admission
-looks for an idle candidate to evict among the 16 oldest. Active placements
-are outside the tracking pool. If there is no eligible candidate, intake
-reports `RetryCapacity` and preserves the failure's receipt.
+Each partial count belongs to one jail and one address. A live ban covers
+the address across all jails. Placing a host or range ban clears every
+partial count it covers in the same transaction. A blocklist does this
+when its new edition takes effect. A log-only decision clears just the
+deciding jail's count.
+
+The daemon advances the source past failures it processes under coverage
+without saving a partial count. Once the last covering ban ends, the full
+threshold applies again. A delayed failure first processed after expiry
+can start that count if its timestamp is still inside the jail's window.
+[Strike history](#escalation-and-history) has its own lifetime.
+
+The tracking pool has 16,384 slots across all jails. When the pool is full, a
+new partial count replaces the row with the earliest processing time.
+The lowest rowid breaks a tie. SQLite indexes the rows by age for eviction
+and by address family and address for placement. The replacement and
+source progress commit together. The jail admitting the new count reports the
+eviction, even when the displaced count belonged to another jail. Active
+placements have their own pool.
 
 ### Escalation and history
 
@@ -607,14 +659,21 @@ strikes marks them forgiven and keeps the history. See the
 
 ### State file pages
 
-The state file has two page limits:
+The state file uses 4,096-byte pages with no space reserved at the end of
+each page. The daemon and offline writers check the layout and set the page
+limit on each new connection before enabling WAL. The read-only
+[`upgrade-check`](guides/upgrading.md#check-before-you-install) checks the
+same limits. An incompatible layout stops admission with
+`UnsupportedPageLayout`.
 
-- **Capacity: 262,144 used pages** (1 GiB of 4 KiB pages), where used pages are the
-  file's pages minus the free pages SQLite keeps for reuse. A file at or past the
-  capacity starts.
-- **SQLite's own limit, `max_page_count`:** 16,384 pages above the capacity, 278,528
-  pages, so the file can reach 1 GiB plus 64 MiB on disk, besides its WAL. Startup
-  refuses a file already past it with `StorageLimit`.
+The two limits serve different purposes.
+
+- **Capacity of 262,144 used pages** (1 GiB). Used pages are the file's
+  pages minus the free pages SQLite keeps for reuse. Reaching this line
+  stops new work and still allows startup, expiry and unban.
+- **Allocation limit of 278,528 pages** (1 GiB plus 64 MiB, excluding the
+  WAL). SQLite's `max_page_count` includes reusable pages. A file already
+  past this limit fails to open for writing with `StorageLimit`.
 
 The daemon runs no VACUUM and does not enable `auto_vacuum`, so the file does not
 shrink; rows removed by cleanup free pages for reuse inside it. `status` and `/metrics`
@@ -624,9 +683,9 @@ Every write is admitted by its class:
 
 - New work, called intake: a record frame, a manual ban, a `banip` addition, a new reload, `ignore add` and migration activation.
   Intake is admitted only while used pages, plus the pages already owed to work admitted
-  earlier, plus a fixed bound for the operation fit in the capacity. Owed pages are
-  counted for live bans, bans not yet confirmed in the kernel and unsettled actions,
-  from counters the state file keeps.
+  earlier, plus a fixed bound for the operation fit in the capacity. The store
+  calculates the pages it owes from the active ban count and the space each
+  ban can still need for confirmation, retirement and closure.
 - Work already promised (settlement, expiry, unban, the outcome of an admin command, an
   accepted reload, startup) and work that frees space (deletes,
   eviction, shedding) are not refused at the capacity; they are bounded by SQLite's
@@ -634,7 +693,7 @@ Every write is admitted by its class:
 
 ### When intake reaches the capacity
 
-Sources wait with the cause `StorageCapacity` and keep their position without pausing.
+Sources wait with the cause `StorageCapacity` and keep their committed position.
 A manual ban, `ignore add` and a new reload are rejected with that cause, and `banip`
 applies its removals and keeps its additions pending. The daemon stays ready: rules
 already in the kernel stay enforced, expiry and unban are recorded, and cleanup keeps

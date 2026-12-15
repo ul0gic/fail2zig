@@ -9,16 +9,15 @@ last_verified: 2026-11-15
 
 ## Sources feed durable records
 
-File, journal and internal events enter native ingestion. A complete record gets
-a durable receipt; detection, retries, source progress and effect intent are
-committed consistently. Source acknowledgement follows commit. A restart must not
+Files and the journal supply records. Each complete record gets a durable receipt.
+Detection, retries, source progress and effect intent commit together.
+Source acknowledgement follows commit. A restart must not
 turn a retry into a new event with a new deadline.
 
 ```mermaid
 flowchart LR
   F[Files and rotation] --> R[Durable receipts]
   J[Validated journal origins] --> R
-  I[Confirmed-ban events] --> R
   R --> D[Detection and policy]
   D --> P[Owned protection]
 ```

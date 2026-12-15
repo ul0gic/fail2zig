@@ -37,6 +37,13 @@ block the install; when the installer cannot read a matching process's mount
 namespace, it refuses. It names the unit or PID; stop that service or process and run
 it again.
 
+The installer writes files in sequence. If a later write fails, the new
+executable may already be in place. Keep the service stopped, correct the
+reported problem and rerun the installer with the same version and paths.
+Check the installed version and configuration before starting the service.
+To return to the earlier release, follow the
+[rollback procedure](../guides/upgrading.md#roll-back).
+
 To use a locally built binary, run this from the checkout:
 
 ```bash
@@ -649,6 +656,8 @@ Zig 0.17.1 is required. A ReleaseSafe build puts the combined executable in
 zig build -Doptimize=ReleaseSafe
 ```
 
-Release maintainers use `make release-all` to build both targets before the
-[release workflow](../../.github/workflows/release.yml) verifies and publishes
-them. A cross-build alone does not qualify live kernel enforcement.
+Use `make release-all` to rehearse both builds locally. The
+[release workflow](releases.md#publish-a-release) builds its own executables
+from the merged commit on `main`. It runs the contract tests on the x86_64
+executable and checks the AArch64 executable without running it, then publishes
+both. A cross-build alone does not qualify live kernel enforcement.

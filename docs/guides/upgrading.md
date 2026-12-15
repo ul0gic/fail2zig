@@ -9,12 +9,33 @@ last_verified: 2026-11-16
 
 ## Which releases can upgrade
 
-0.5.0 and 0.5.1 both use schema 30, so moving between them needs no upgrade
-step. Either converts a 0.4.14 state from schema 29 at its first start. Use
-0.4.14 as the intermediate release for an older database: install and start
+This version uses schema 30, as do 0.5.0 and 0.5.1. It converts a 0.4.14
+state from schema 29 at its first start. For an older database, install and start
 0.4.14, check that it has restored protection, then check and install the new
 release. Follow 0.4.14's own upgrade procedure to reach it from an earlier
 release.
+
+### Starting from 0.5.0 or 0.5.1
+
+Keep a coherent offline backup with the old executable and configuration.
+On first start the daemon adds any missing indexes for ordering partial
+counts by age and clearing them by address. The indexes cover at most
+16,384 rows. SQLite can reuse free pages inside the database. The schema
+version stays at 30. The read-only `upgrade-check` does not build these
+indexes or establish that they will fit.
+
+If the indexes would take space reserved for cleanup, startup stops with
+`StorageCapacity`. A full database or disk can produce `StorageFull`.
+The transaction rolls back. Check disk space and the previous version's
+reported used pages. If necessary, return to the previous version and allow
+normal cleanup to free pages before retrying. Keep the database and its
+WAL together.
+
+Startup clears partial counts that overlap bans still present in the
+state, including a ban that expired while the daemon was stopped. A count
+started after expiry survives. Once an older release has removed a ban's
+membership, startup cannot reliably tell which counts overlapped it.
+See [the tracking pool](../architecture.md#the-tracking-pool).
 
 ## Check before you install
 
@@ -33,8 +54,16 @@ sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml
 | More than 16,384 temporary bans (exit 1) | With 0.4.14 running, unban the number reported or let that many bans expire and complete removal. Re-run the check. |
 | Permanent bans need ipset (exit 1) | Install ipset and run the check again. |
 | State older than schema 29 (exit 1) | Upgrade to and start 0.4.14. |
+| `UnsupportedPageLayout` (exit 1) | The state needs 4,096-byte pages with no reserved bytes. Preserve the original database and its WAL together. Check that you selected the correct state file. |
+| `StorageLimit` (exit 1) | The database exceeds 278,528 allocated pages, including free pages. Check the state path and preserve the original files. |
 | Cannot read state (exit 1) | Check the state path and permissions and re-run the check. |
 | Invalid configuration (exit 2) | Fix the diagnostic and re-run the check. |
+
+For either page refusal, keep the current service in place while you
+investigate. The check leaves the database unchanged. If the selected file
+is correct, follow the [rollback procedure](#roll-back) with a compatible
+backup. The [page budget](../architecture.md#state-file-pages) explains why
+free space on the volume cannot resolve these refusals.
 
 The active count includes finite bans whose deadline passed and ended bans
 whose kernel removal is still owed. Permanent bans move to standing and are
@@ -42,9 +71,12 @@ outside that count. The check and the daemon both refuse an over-cap upgrade
 before creating a backup or touching kernel rules. The database contents
 stay unchanged. SQLite may create shared memory and an empty WAL.
 
-Excess tracked addresses do not stop the upgrade. The new tracking pool has
-16,384 slots. Eligible addresses that do not fit start counting failures again
-when they next appear. The check reports the expected number and the first
+Excess partial failure counts do not stop the upgrade. The new tracking pool
+has 16,384 slots, one per jail and address. The check excludes counts covered
+by a live ban when you run it. Conversion applies the same rule at the saved
+upgrade instant.
+If an eligible count does not fit, that jail starts a fresh count on the
+address's next failure. The check reports the expected number and the first
 start reports the actual number. Upgrading carries existing permanent bans
 even when they put standing entries above the ceiling. Admission for new
 standing entries resumes when there is room.
@@ -71,7 +103,7 @@ standing entries resumes when there is room.
    sudo fail2zig list
    ```
 
-The first start writes a verified `<state_file>.pre30-backup`, requiring
+The first start from schema 29 writes a verified `<state_file>.pre30-backup`, requiring
 free disk space of twice the database size plus 32 MiB. It converts the state
 in pages before admitting sources. Review the journal for the upgrade summary.
 Permanent bans move to standing. Finite deadlines up to seven days away stay
@@ -92,7 +124,10 @@ old retained records. Carried records with no old end show `not recorded`.
 ## Resume an interrupted first start
 
 After the schema change commits, the next start resumes at the last
-committed page and uses the original upgrade instant.
+committed page and uses the original upgrade instant. If a previous release
+copied partial counts under live bans, startup removes those counts before
+admitting further rows. It cannot restore counts that the earlier release
+already evicted.
 
 ### If the start was killed between the rename and the commit
 

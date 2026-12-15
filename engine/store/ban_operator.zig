@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Writes an operator's single bans: active and permanent bans, unban, release, and the clearing of an address's strikes.
-// Holds: Each is one commit, and an unban, a release or a reset clears the address's strikes whatever jail the request names.
+// Holds: Each change commits in one transaction, and any strike clearing applies across all jails for the address.
 
 const store = @import("store.zig");
 const budget = @import("budget.zig");

@@ -193,9 +193,21 @@ Correlation joins two JSON records that share a key.
 | `ttl_seconds` | How long the first record waits for the second, 1 to 300.                   |
 
 All five keys are required. `key`, `phase` and `subject` must be three different
-names, and `start` and `finish` must differ. At most eight pending records are
-held at a time. A first record waiting for its partner is reported by `rule-test`
-as a miss.
+names, and `start` and `finish` must differ. The daemon holds up to eight live
+keys per rule.
+
+`rule-test` checks each record independently. A qualifying start or finish
+counts as a `miss` with reason `correlation_required`. A pair in one file
+therefore counts as two misses. The sample shows the key, phase and any
+identity supplied by that record. Only the daemon stores a start and checks
+whether a finish can use its subject.
+
+If a ninth key arrives while all eight are live, the jail reports
+`waiting (ContextCapacity)`. It keeps the eight keys and retries the waiting
+record with its original receipt time. The wait counts toward that record's
+`ttl_seconds`, even across a restart. A start whose lifetime runs out while
+waiting is rejected. Later records in the jail can be delayed, including
+finishes for earlier starts. Other jails keep reading.
 
 ## Host-name subjects
 
@@ -239,6 +251,10 @@ distinct name that cannot be resolved can delay the jail by up to 4 seconds. See
 | Rule files per jail            | 8             |
 | Correlation records held       | 8             |
 
+When one rule exceeds its field, value, scratch or work limit, it rejects
+the record with `resource_limit`. Other rules still evaluate it. Once the
+outcomes and source position commit, reading continues at the next record.
+
 Addresses that can never be enforced are rejected as `invalid_subject`:
 `0.0.0.0/8`, `127.0.0.0/8`, `::` and `::1`.
 
@@ -249,15 +265,14 @@ Addresses that can never be enforced are rejected as `invalid_subject`:
 | Outcome  | Meaning                                                                                  |
 | -------- | ---------------------------------------------------------------------------------------- |
 | `match`  | The record is a failure and its subject is a candidate for a ban. Reason `matched`.      |
-| `miss`   | The rule does not apply, or a correlated record is still waiting for its partner.        |
+| `miss`   | The rule does not apply, or the record needs correlation with another record.            |
 | `ignore` | An `exclude` predicate matched. Reason `exclusion_matched`.                              |
 | `reject` | The record or its subject is invalid.                                                    |
 
 The reasons are `matched`, `source_mismatch`, `template_mismatch`,
 `condition_failed`, `exclusion_matched`, `missing_field`, `wrong_type`,
-`invalid_record`, `invalid_subject`, `incomplete_record`, `context_stored`,
-`context_missing`, `context_expired`, `context_conflict` and `event_order`. The
-four `context_` reasons and `event_order` arise only with correlation.
+`invalid_record`, `invalid_subject`, `incomplete_record`, `record_too_large`,
+`resource_limit` and `correlation_required`.
 
 ## Errors
 

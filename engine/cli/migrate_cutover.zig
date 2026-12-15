@@ -75,6 +75,11 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: *std.I
         stderr.writeAll("migrate cutover: the plan has blockers; resolve them and plan again\n") catch {};
         return .rejected;
     }
+    // Why: Resume can skip plan validation, while status and rollback must still be able to read this plan.
+    if (loaded.compatibility_blocker) |reason| {
+        stderr.print("migrate cutover: {s}, plan again\n", .{reason}) catch {};
+        return .rejected;
+    }
     snapshot.verifyStagingDir(options.staging_dir) catch |err| {
         stderr.print("migrate cutover: staging dir {s}: {s}\n", .{ options.staging_dir, @errorName(err) }) catch {};
         return .usage;
@@ -89,10 +94,6 @@ pub fn runCutover(allocator: std.mem.Allocator, options: Options, stdout: *std.I
         return .usage;
     };
     defer store.close();
-    store.configurePageLimit() catch |err| {
-        stderr.print("migrate cutover: state {s}: {s}\n", .{ options.state_file, @errorName(err) }) catch {};
-        return .usage;
-    };
     if (store.schema_version < durable.latest_schema) {
         stderr.writeAll("migrate cutover: the destination state has not been initialised by the daemon; start fail2zig once, stop it, then rerun\n") catch {};
         return .rejected;
@@ -629,10 +630,6 @@ pub fn runRollback(allocator: std.mem.Allocator, options: Options, stdout: *std.
         return .usage;
     };
     defer store.close();
-    store.configurePageLimit() catch |err| {
-        stderr.print("migrate rollback: state {s}: {s}\n", .{ options.state_file, @errorName(err) }) catch {};
-        return .usage;
-    };
     const identity = identityFor(&loaded, options.staging_dir) catch return .usage;
     var log = journal.Journal.open(allocator, &store, run_id, identity) catch |err| {
         stderr.print("migrate rollback: run {s}: {s}\n", .{ &std.fmt.bytesToHex(run_id, .lower), @errorName(err) }) catch {};

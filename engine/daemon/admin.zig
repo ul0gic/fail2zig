@@ -32,7 +32,6 @@ pub fn adminReadback(effect_health: effect_runtime.Health, cached_epoch: ?u64, s
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const AdminOutcomeView = Coordinator.AdminOutcomeView;
-        const AdminPhase = Coordinator.AdminPhase;
         const AdminRequest = Coordinator.AdminRequest;
         const IgnoreEntryState = Coordinator.IgnoreEntryState;
         const IgnoreWork = Coordinator.IgnoreWork;
@@ -91,17 +90,11 @@ pub fn Methods(comptime Coordinator: type) type {
             if (request.unban_records) |bytes| self.allocator.free(bytes);
             self.allocator.destroy(request);
         }
-        pub fn adminWorkLocked(self: *Coordinator) ?struct { request: *AdminRequest, phase: AdminPhase } {
-            const request = self.admin_request orelse return null;
-            if (request.phase == .staged) request.phase = .executing;
-            return .{ .request = request, .phase = request.phase };
-        }
         // Holds: The worker never touches the request after this, since the event loop may free it as soon as the mutex is released.
         pub fn completeAdmin(self: *Coordinator, request: *AdminRequest, outcome: AdminOutcomeView) void {
             std.log.info("native admin: kind={s} outcome={s} request={s}", .{ @tagName(outcome.kind), @tagName(outcome.outcome), &std.fmt.bytesToHex(request.request_id, .lower) });
             self.mutex.lockUncancelable(shared.runtime.io());
-            request.outcome = outcome;
-            request.phase = .done;
+            request.phase = .{ .done = outcome };
             self.mutex.unlock(shared.runtime.io());
             self.wakeLoop();
         }
@@ -157,7 +150,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         pub fn executeAdmin(self: *Coordinator, request: *AdminRequest) void {
             const was_clean = self.storeClean();
-            const outcome = self.executeAdminInner(request) catch |err| blk: {
+            const outcome = executeAdminInner(self, request) catch |err| blk: {
                 if (request.mutation_committed) {
                     if (request.kind == .group_disable) break :blk disableAcceptedView(self, request, err);
                     const failed = switch (request.kind) {
@@ -194,10 +187,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 );
                 break :blk (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind, .generation = self.published_generation }).withReason("{s}", .{@errorName(err)});
             };
-            if (request.phase == .awaiting) return;
-            self.completeAdmin(request, outcome);
+            if (outcome) |view| self.completeAdmin(request, view);
         }
-        pub fn executeAdminInner(self: *Coordinator, request: *AdminRequest) !AdminOutcomeView {
+        // Holds: A null outcome leaves the request with the worker for settlement on its next turn.
+        fn executeAdminInner(self: *Coordinator, request: *AdminRequest) !?AdminOutcomeView {
             const kind = request.kind;
             const base = AdminOutcomeView{ .outcome = .applied, .kind = kind, .generation = self.published_generation };
             if (kind == .firewall_withdraw) return self.withdrawFirewall(request);
@@ -243,9 +236,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     (AdminOutcomeView{ .outcome = .rejected, .kind = kind }).withReason("runtime-only settings are not supported; edit the configuration and reload", .{}),
                     null,
                 ),
-                .repair_source => return self.executeRepairSource(request, base, now),
+                .repair_source => return try self.executeRepairSource(request, base, now),
                 .ignore_add => return self.executeIgnoreAdd(request),
-                .ignore_remove => return self.executeIgnoreRemove(request),
+                .ignore_remove => return try self.executeIgnoreRemove(request),
                 .group_enable, .group_disable, .group_pause, .group_resume => {
                     const jail = self.findJail(request.jailName()) orelse return self.adminDetail(
                         request,
@@ -293,16 +286,14 @@ pub fn Methods(comptime Coordinator: type) type {
                             request.disable_revision = revision;
                             jail.disable_progress = .{ .request_id = request.request_id };
                             setJailPaused(jail, true);
-                            const deadline_ms = monotonic(self) + 2000;
+                            request.deadline_ms = monotonic(self) + 2000;
                             self.mutex.lockUncancelable(shared.runtime.io());
                             self.published_revision = revision;
                             jail.admin_enabled = false;
                             jail.admin_paused = true;
                             jail.disable_cleanup_pending = true;
-                            request.phase = .awaiting;
-                            request.deadline_ms = deadline_ms;
                             self.mutex.unlock(shared.runtime.io());
-                            return partial;
+                            return null;
                         },
                         else => unreachable,
                     }
@@ -347,9 +338,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     jail.manual_bans +|= 1;
                     request.scope_key = try (try effect_runtime.kernelScope(target)).key(manager.installation);
                     request.expect_absent = false;
-                    request.phase = .awaiting;
                     request.deadline_ms = monotonic(self) + 2000;
-                    return base;
+                    return null;
                 },
                 .unban => {
                     const jail: ?[]const u8 = if (request.jail_len == 0) null else request.jailName();
@@ -370,9 +360,8 @@ pub fn Methods(comptime Coordinator: type) type {
                     request.unban_records = try unbanRecordsJson(self, target, .unban, now, unbanned.retired, &request.remaining_total);
                     if (self.effects) |manager| request.scope_key = try (try effect_runtime.kernelScope(target)).key(manager.installation);
                     request.expect_absent = true;
-                    request.phase = .awaiting;
                     request.deadline_ms = monotonic(self) + 2000;
-                    return base;
+                    return null;
                 },
                 .ban_permanent, .promote => {
                     const ipset_missing = query_status.standingUnavailableCause(self.startup_standing, self.startup_backend) != null;
@@ -414,9 +403,8 @@ pub fn Methods(comptime Coordinator: type) type {
                             request.changed = true;
                             request.standing = .{ .publish = id };
                             manager.standing_publish = 0;
-                            request.phase = .awaiting;
                             request.deadline_ms = monotonic(self) + 2000;
-                            return base;
+                            return null;
                         },
                     }
                 },
@@ -439,13 +427,12 @@ pub fn Methods(comptime Coordinator: type) type {
                         request.standing = .{ .retire = target };
                     };
                     if (request.standing == null) try closeRetiredStanding(self, now);
-                    request.phase = .awaiting;
                     request.deadline_ms = monotonic(self) + 2000;
-                    return base;
+                    return null;
                 },
-                .blocklist_load_begin, .blocklist_load_commit, .blocklist_load_abort, .blocklist_remove => return self.executeListAdmin(request, base, now),
+                .blocklist_load_begin, .blocklist_load_commit, .blocklist_load_abort, .blocklist_remove => return try self.executeListAdmin(request, base, now),
                 .migration_activate => return self.activateMigration(request, base, now),
-                .migration_rollback => return self.rollbackMigration(request, base, now),
+                .migration_rollback => return self.rollbackMigration(request, now),
                 .firewall_withdraw => unreachable,
                 .history_reset => {
                     request.strikes_cleared = try self.store.clearStrikes(hostScope(request.address orelse return error.AdminAddressRequired), now);
@@ -483,7 +470,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var items: [64]durable.Store.standing_work.Single = undefined;
             var after: ?i64 = 0;
             while (after) |cursor| {
-                const page = try self.store.standingRetirePage(cursor, &items);
+                const page = try self.store.retirementPage(cursor, &items, .standing);
                 for (items[0..page.kept]) |*item| item.delete = false;
                 if (page.kept != 0) try self.store.closeStandingNow(items[0..page.kept], now_us);
                 after = page.next;

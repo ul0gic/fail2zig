@@ -9,6 +9,7 @@ const sys = shared.sys;
 const store = @import("store.zig");
 const Error = store.Error;
 const source_schema = @import("upgrade30_count.zig").source_schema;
+const budget = @import("budget.zig");
 
 const suffix = ".pre30-backup";
 const disk_reserve_bytes = 32 * 1024 * 1024;
@@ -60,10 +61,9 @@ pub fn prepare(self: *store.Store, state_path: []const u8, path_buffer: []u8, pa
 }
 
 fn prepareFile(self: *store.Store, state_path: []const u8, partial: [:0]const u8) Error!void {
-    const page_size = try self.integer("PRAGMA page_size;");
     const pages = try self.integer("PRAGMA page_count;");
-    if (page_size <= 0 or pages <= 0) return error.DatabaseFailure;
-    const bytes = std.math.mul(u64, @intCast(page_size), @intCast(pages)) catch return error.StorageLimit;
+    if (pages <= 0) return error.DatabaseFailure;
+    const bytes = @as(u64, @intCast(pages)) * budget.page_bytes;
     std.Io.Dir.cwd().deleteFile(shared.runtime.io(), partial) catch |failure| if (failure != error.FileNotFound) return error.StorageIo;
     try requireFreeSpace(state_path, bytes *| 2 +| disk_reserve_bytes);
     const fd = sys.openZ(partial, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600) catch return error.StorageIo;

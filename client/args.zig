@@ -1525,21 +1525,25 @@ pub const help_reload =
     \\USAGE:
     \\    fail2zig reload
     \\
-    \\The daemon reads its configuration file again and reports one outcome:
+    \\The daemon validates the proposed configuration before applying it.
     \\    noop                Nothing changed
-    \\    applied             Every change is live
-    \\    rejected            A jail failed validation (the message names it);
-    \\                        every running jail is unchanged
-    \\    restart_required    Only restart-only keys changed; reasons lists them
+    \\    applied             The new configuration is in use
+    \\    rejected            The daemon applied no changes
+    \\    restart_required    At least one edit needs a restart. None took effect
+    \\    partial             Some changes took effect. Check the reasons
+    \\    uncertain           Check the running generation with fail2zig status
+    \\    pending             Find the final audit entry by request_id
     \\
-    \\Live keys: maxretry, bantime, bantime_kind, bantime_increment and its decay,
-    \\ignoreip, banip and their durations, ignoreself, ignoretime, log_level and a
-    \\custom jail's ignore_file. Adding an enabled jail starts it in the same reload;
-    \\removing a jail lifts its bans and keeps its history. log_format is restart-only;
-    \\the reasons list names every restart-only key that changed.
+    \\For enabled jails, reload applies maxretry, ignoreip and banip entries and
+    \\their durations, ignoreself, ignoretime and a custom jail's ignore_file.
+    \\history_max_matches applies globally or per jail. Global log_level,
+    \\history_retention and standing_ceiling also apply on reload.
     \\
-    \\An ignoreip edit applies from the next event and never alters an existing ban;
-    \\a banip edit bans or lifts at once.
+    \\Adding an enabled jail starts it on reload. Removing a jail lifts its bans
+    \\and keeps its history. Changing log_format requires a restart.
+    \\
+    \\An ignoreip edit affects new events and leaves existing bans alone.
+    \\The daemon reconciles banip changes after accepting the configuration.
     \\
 ;
 
@@ -1836,11 +1840,10 @@ pub const help_jails =
     \\    ok                      Reading normally
     \\    missing (FileNotFound)  The log file is absent; reading resumes when it
     \\                            appears, and protection is not affected
-    \\    waiting (<cause>)       The jail waits for room (RetryCapacity,
-    \\                            ReserveBackpressure, RetryEligibilityPending, or
-    \\                            StorageCapacity when the state file is at its
-    \\                            capacity); nothing is lost and it continues as
-    \\                            room frees up
+    \\    waiting (<cause>)       RetryCapacity means the active ban pool is full.
+    \\                            StorageCapacity means the next write and its
+    \\                            reserve need more space in the state file.
+    \\                            Reading resumes when room returns
     \\    paused (<cause>)        The source stopped until repaired; status prints
     \\                            the repair command
     \\    broken (<cause>)        The source cannot be read; the cause names why

@@ -6,6 +6,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 const builtin = @import("../detect/builtin_detector.zig");
+const registry = @import("../filters/registry.zig");
 const journal = @import("../detect/journal_detector.zig");
 const origin = @import("../source/journal_origin.zig");
 const session = @import("../source/journal_session.zig");
@@ -76,10 +77,14 @@ pub const Plan = struct {
             cell.*.deinit(a);
             a.destroy(cell);
         };
-        self.base = if (settings.custom) null else try builtin.Detector.init(
-            a,
-            .{ .filter = jail.filter, .body = .whole, .ignore = literals, .ignores = self.ignore_cell, .ignore_capacity = settings.ignore_capacity, .max_decoded_bytes = settings.max_decoded_bytes },
-        );
+        self.base = if (settings.custom) null else try builtin.Detector.init(a, .{
+            .entry = registry.get(jail.filter) orelse return error.UnknownFilter,
+            .body = .whole,
+            .ignore = literals,
+            .ignores = self.ignore_cell,
+            .ignore_capacity = settings.ignore_capacity,
+            .max_decoded_bytes = settings.max_decoded_bytes,
+        });
         errdefer if (self.base) |*value| value.deinit(a);
         self.qualified = if (self.base) |*value| try journal.Detector.init(value, profile) else null;
         self.processing = .{

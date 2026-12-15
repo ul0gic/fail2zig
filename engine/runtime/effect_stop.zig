@@ -70,10 +70,8 @@ pub fn Methods(comptime Manager: type) type {
                         self.recordFirewallDirect(.readback, failure);
                         return self.stopFailure(failure, failure);
                     };
-                    {
-                        errdefer snapshot.deinit();
-                        try self.validateAndCaptureObservation(&snapshot, .stop, sampled.prepared_us, .readback);
-                    }
+                    errdefer snapshot.deinit();
+                    try self.validateAndCaptureObservation(&snapshot, .stop, sampled.prepared_us, .readback);
                     self.keepInventory(snapshot, sampled.prepared_us, (try self.clock()).prepared_us, start_ns);
                 }
                 const result = self.inspector.withdrawBatch(tokens[0..batched], .{ .wall_us = sampled.prepared_us }, &self.inventory.?.snapshot) catch |failure| {
