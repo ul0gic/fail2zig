@@ -81,6 +81,22 @@ Proof.run "CTL-132" do
      "exit #{result.status.exitstatus}: #{result.output.lines.first.to_s.strip}"]
   end
 
+  # Why: A published replacement can still be releasing the previous edition's membership rows.
+  holds "refused: the daemon takes a wide entry from a caller that is not the loader, and the previous edition stays" do
+    before = [members.call, snapshot.call, ranges.call]
+    raise "prior list changed before the refusal" unless before[1] == edition
+    id = load_begin(daemon, "wide", 2).body.fetch("load_id")
+    chunk = chunk_request(daemon, id, 0, ["203.0.113.50", "10.0.0.0/8"])
+    commit = load_commit(daemon, id, 2)
+    row = list_row(daemon, "wide")
+    after = [members.call, snapshot.call, ranges.call]
+    matches = before.zip(after).map { |expected, observed| expected == observed }
+    [stated.call(chunk, "too_wide") && chunk.text.include?("10.0.0.0/8") && chunk.text.include?("/12") && chunk.body.values_at("chunk", "index") == [0, 1] && commit.code == 404 && commit.refusal == "no_load" &&
+       row.dig("load", "state") == "failed" && row.dig("load", "refusal") == "too_wide" && after == before,
+     "chunk #{chunk.code} #{chunk.refusal.inspect}, position=#{chunk.body.values_at('chunk', 'index').inspect}; commit #{commit.code} #{commit.refusal.inspect}; " \
+     "load=#{row.dig('load', 'state').inspect}/#{row.dig('load', 'refusal').inspect}; members #{before.first} to #{after.first}, membership, edition and ranges unchanged=#{matches.inspect}"]
+  end
+
   {
     "the host's own address" => ["100.64.0.0/10", [], "100.64.0.5"],
     "the SSH peer of the session" => ["198.0.0.0/8", ["SSH_CONNECTION=198.51.100.54 40000 203.0.113.99 22"], "198.51.100.54"]
@@ -107,20 +123,6 @@ Proof.run "CTL-132" do
     load_list(daemon, "wide", prior)
     [result.status.exitstatus.zero? && held == list_order(["10.0.0.0/8", "203.0.113.30"]) && in_kernel && found.fetch("state") == "standing" && row.fetch("entries") == 2,
      "exit #{result.status.exitstatus}; list #{held.inspect}; kernel range present=#{in_kernel}; lookup of 10.9.9.9 #{found.fetch('state')}"]
-  end
-
-  holds "refused: the daemon takes a wide entry from a caller that is not the loader, and the previous edition stays" do
-    before = [members.call, snapshot.call, ranges.call]
-    id = load_begin(daemon, "wide", 2).body.fetch("load_id")
-    chunk = chunk_request(daemon, id, 0, ["203.0.113.50", "10.0.0.0/8"])
-    commit = load_commit(daemon, id, 2)
-    row = list_row(daemon, "wide")
-    after = [members.call, snapshot.call, ranges.call]
-    matches = before.zip(after).map { |expected, observed| expected == observed }
-    [stated.call(chunk, "too_wide") && chunk.text.include?("10.0.0.0/8") && chunk.text.include?("/12") && chunk.body.values_at("chunk", "index") == [0, 1] && commit.code == 404 && commit.refusal == "no_load" &&
-       row.dig("load", "state") == "failed" && row.dig("load", "refusal") == "too_wide" && after == before,
-     "chunk #{chunk.code} #{chunk.refusal.inspect}, position=#{chunk.body.values_at('chunk', 'index').inspect}; commit #{commit.code} #{commit.refusal.inspect}; " \
-     "load=#{row.dig('load', 'state').inspect}/#{row.dig('load', 'refusal').inspect}; membership, edition and ranges unchanged=#{matches.inspect}"]
   end
 
   {
