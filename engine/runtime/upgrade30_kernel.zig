@@ -4,6 +4,7 @@
 // Holds: A replacement or withdrawal is confined to the admitted installation and its recorded old effects.
 
 const std = @import("std");
+const tools = @import("../firewall/backend.zig").tools;
 const shared = @import("shared");
 const firewall = @import("../firewall/inspection.zig");
 const entries = @import("../firewall/inspection_entries.zig");
@@ -80,7 +81,7 @@ fn withdrawIpset(manager: *Manager, scopes: []const Scope) !void {
     var timer = try shared.clock.Timer.start();
     var progress = firewall.MutationProgress{};
     inspector.work_messages = 0;
-    try Tools.restore(inspector, &.{ inspector.ipset_path, "restore" }, writer.buffered(), &timer, &progress);
+    try Tools.restore(inspector, &.{ tools.ipset, "restore" }, writer.buffered(), &timer, &progress);
 }
 
 fn withdrawTokens(manager: *Manager, tokens: []const Token) !void {
@@ -267,7 +268,7 @@ pub fn replaceChain(manager: *Manager, instant_us: i64) !void {
         // Why: Declaring the chain under --noflush replaces only that chain in the COMMIT that restores its jump (iptables-restore(8)).
         try writer.print("*filter\n:{s} - [0:0]\n-A {s} -j {s}\n-A {s} -m comment --comment {s} -j RETURN\nCOMMIT\n", .{ name, name, standing_chain, name, marker });
         var count: usize = 0;
-        const binary = if (v6) inspector.ip6tables_path else inspector.iptables_path;
+        const binary = tools.frontends[@intFromBool(v6)];
         for (expected.items) |token| {
             if (token.scope.ipv4() == v6) continue;
             if (count % per_commit == 0) try writer.writeAll("*filter\n");
@@ -288,7 +289,7 @@ pub fn replaceChain(manager: *Manager, instant_us: i64) !void {
         var command_timer = try shared.clock.Timer.start();
         var progress = firewall.MutationProgress{};
         inspector.work_messages = 0;
-        try Tools.restore(inspector, &.{ if (v6) inspector.ip6tables_restore_path else inspector.iptables_restore_path, "--wait=1", "--noflush" }, writer.buffered(), &command_timer, &progress);
+        try Tools.restore(inspector, &.{ tools.restores[@intFromBool(v6)], "--wait=1", "--noflush" }, writer.buffered(), &command_timer, &progress);
     }
     var observed = try inspect(manager);
     defer observed.deinit();

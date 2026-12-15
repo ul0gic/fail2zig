@@ -198,6 +198,14 @@ is rejected rather than migrating ownership. Restore the recorded setting or use
 enforcement policy, not a backend. If every enabled jail is log-only, enforcement
 backend detection is skipped.
 
+The tool backends use fixed paths under `/usr/sbin`. Changing `PATH` has no
+effect on selection or standing support. Both need `iptables` and `ip6tables`.
+A fresh installation also runs both `-legacy-save` programs to check ownership.
+The `iptables` backend requires `iptables-restore` and `ip6tables-restore` before
+accepting new bans, even if you currently see traffic from only one family.
+It can enforce temporary bans without `ipset`. Standing bans require `ipset`.
+The `ipset` backend uses its own restore command.
+
 <span id="on_no_backend"></span>
 
 `on_no_backend` is `"fail-closed"` by default: unusable required enforcement causes

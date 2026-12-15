@@ -27,16 +27,14 @@ own scope and discussion; they are not part of the current host runtime.
 
 ## Build and check a change
 
-Use Linux and **Zig 0.14.1 exactly**, available from
-[ziglang.org/download](https://ziglang.org/download/).
+Build from a full checkout on Linux. Install the exact Zig version pinned in
+[`.github/zig.json`](.github/zig.json) from [ziglang.org/download](https://ziglang.org/download/).
 
 ```bash
 git clone https://github.com/ul0gic/fail2zig
 cd fail2zig
 zig build -Doptimize=ReleaseSafe
 make fmt-check
-
-# Run the maintained CI test aggregates locally.
 make test
 ```
 

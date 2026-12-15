@@ -213,7 +213,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (enforcing) return ensureEffects(self);
             const saved = try self.store.readInstallation() orelse return error.InstallationRequired;
             if (!std.meta.eql(@as(?effect.Installation, saved), self.preflight_installation)) return error.InstallationMismatch;
-            switch (preflightBackend(self.allocator, self.live_cfg, true, saved, .{})) {
+            switch (preflightBackend(self.allocator, self.live_cfg, .retire, saved, .{})) {
                 .selected => |selected| {
                     if (!std.meta.eql(selected.installation, saved)) return error.InstallationMismatch;
                     // Why: A start whose jails were all log-only detected no backend, so this is the start's one standing decision.

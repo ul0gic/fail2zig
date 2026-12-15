@@ -174,11 +174,16 @@ fn inspectBackend(requested: config.FirewallSelection, installed: ?@import("../e
         .ipset => .ipset,
         .iptables => .iptables,
     };
-    const usable = name == .iptables and firewall.standingAvailable(.iptables);
+    if (name != .iptables) return .{ .name = name };
+    const usable = firewall.iptablesStanding() catch |err| return .{
+        .name = name,
+        .ipset_usable = false,
+        .ipset_cause = firewall.causeName(err),
+    };
     return .{
         .name = name,
-        .ipset_usable = if (name == .iptables) usable else null,
-        .ipset_cause = if (name == .iptables and !usable) firewall.causeName(error.IpsetUnavailable) else null,
+        .ipset_usable = usable,
+        .ipset_cause = if (usable) null else firewall.causeName(error.IpsetUnavailable),
     };
 }
 

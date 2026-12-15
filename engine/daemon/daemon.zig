@@ -333,17 +333,6 @@ fn transportBackend(tag: effect.Backend) firewall_backend.BackendTag {
     };
 }
 
-fn backendCauseName(cause: anyerror) []const u8 {
-    return switch (cause) {
-        error.KernelUnsupported => firewall_backend.causeName(error.KernelUnsupported),
-        error.PermissionDenied => firewall_backend.causeName(error.PermissionDenied),
-        error.Transient => firewall_backend.causeName(error.Transient),
-        error.IpsetUnavailable => firewall_backend.causeName(error.IpsetUnavailable),
-        error.IptablesUnavailable => firewall_backend.causeName(error.IptablesUnavailable),
-        else => @errorName(cause),
-    };
-}
-
 fn logInstallationConflict(cfg: *const config.Config, saved: effect.Installation) void {
     const fail_closed = cfg.global.on_no_backend == .@"fail-closed";
     const disposition = if (fail_closed)
@@ -383,30 +372,28 @@ pub fn lockFirewallNamespace(cfg: *const config.Config) !std.Io.File {
     if (!try file.tryLock(shared.runtime.io(), .exclusive)) return error.NativeNamespaceAlreadyRunning;
     return file;
 }
-// Holds: Only reads the kernel; a saved installation whose selector or backend differs from the configuration is refused as a mismatch.
-pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, enforcing: bool, persisted: ?effect.Installation, limits: inspection.Limits) BackendAdmission {
-    if (!enforcing) {
+// Holds: A saved installation keeps its backend and namespace even when auto selection is configured.
+pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, operation: ?firewall_backend.Operation, persisted: ?effect.Installation, limits: inspection.Limits) BackendAdmission {
+    const action = operation orelse {
         std.log.info("firewall: every enabled jail is log-only; backend detection skipped", .{});
         return .not_needed;
-    }
+    };
     if (persisted) |saved| {
         if (!std.mem.eql(u8, saved.selector(), cfg.global.firewall_namespace)) return .{ .unavailable = error.InstallationMismatch };
         if (requestedBackend(cfg.global.firewall)) |requested| if (requested != transportBackend(saved.backend)) return .{ .unavailable = error.InstallationMismatch };
     }
-    const selected = (if (persisted) |saved|
-        firewall_backend.detectExact(transportBackend(saved.backend))
-    else
-        firewall_backend.detect(requestedBackend(cfg.global.firewall))) catch |cause| return .{ .unavailable = cause };
+    const requested = if (persisted) |saved| transportBackend(saved.backend) else requestedBackend(cfg.global.firewall);
+    const selected = firewall_backend.detect(requested, action) catch |cause| return .{ .unavailable = cause };
     var id: [16]u8 = undefined;
     shared.runtime.io().random(&id);
-    const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
+    const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected.backend), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
     var probe = inspection.Inspector.open(a, effect_runtime.transportInstallation(candidate), limits) catch |cause| {
         std.log.warn("firewall {s}: admission probe open failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
         return .{ .unavailable = cause };
     };
     defer probe.close();
     // Why: Standing is decided once per start, so installing ipset while the daemon runs takes effect at the next start.
-    probe.standing_available = firewall_backend.standingAvailable(transportBackend(candidate.backend));
+    probe.standing_available = selected.standing;
     if (!probe.standing_available) std.log.warn("standing unavailable: ipset is not installed; fourth strikes are held as 7-day bans and permanent bans are refused", .{});
     var observed = probe.inspect() catch |cause| {
         std.log.warn("firewall {s}: admission readback failed ({s}); no mutation attempted", .{ @tagName(candidate.backend), @errorName(cause) });
@@ -1133,11 +1120,11 @@ pub const Coordinator = struct {
             return error.EffectCapacity;
         }
         const inspection_limits = if (snapshot.schema_version == upgrade_count.source_schema or snapshot.upgrade_pending) inspection.upgrade_limits else inspection.Limits{};
-        const backend_admission = preflightBackend(a, cfg, requested_enforcing, snapshot.installation, inspection_limits);
+        const backend_admission = preflightBackend(a, cfg, if (requested_enforcing) .enforce else null, snapshot.installation, inspection_limits);
         if (backend_admission == .unavailable) {
             const failure = backend_admission.unavailable;
             const forced = cfg.global.firewall != .auto;
-            const reason = backendCauseName(failure);
+            const reason = firewall_backend.causeName(failure);
             if (failure == error.InstallationMismatch and snapshot.installation != null) {
                 logInstallationConflict(cfg, snapshot.installation.?);
             } else if (cfg.global.on_no_backend == .@"fail-closed") {
@@ -1168,7 +1155,7 @@ pub const Coordinator = struct {
             if (permanent != 0) {
                 switch (backend_admission) {
                     .not_needed => std.log.err("refusing to start: {d} permanent bans need an enforcing jail; every enabled jail is log-only", .{permanent}),
-                    .unavailable => |cause| std.log.err("refusing to start: {d} permanent bans need an enforcing backend ({s})", .{ permanent, backendCauseName(cause) }),
+                    .unavailable => |cause| std.log.err("refusing to start: {d} permanent bans need an enforcing backend ({s})", .{ permanent, firewall_backend.causeName(cause) }),
                     .selected => std.log.err("refusing to start: {d} permanent bans need ipset on the iptables backend; install ipset and start again", .{permanent}),
                 }
                 return error.StandingUnavailable;

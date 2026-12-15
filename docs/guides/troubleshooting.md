@@ -72,8 +72,9 @@ A configuration owned by a user other than root logs
 | `firewall: saved namespace selector ... conflicts with requested selector ... (InstallationMismatch)` | `firewall_namespace` was changed against existing state. | Restore the previous `firewall_namespace`. |
 | `NativeNamespaceAlreadyRunning` | Another enforcing fail2zig daemon runs in the same network namespace. | Stop the other daemon, or see [a second installation](../operations/installation.md#a-second-installation-in-the-same-network-namespace). |
 
-On the `ipset` and `iptables` backends the daemon runs the `iptables`,
-`ip6tables` and `ipset` programs. If it keeps failing to start one of them
+For the [tool backends](../reference/config.md#firewall), check the path named
+in the journal under `/usr/sbin`. Changing `PATH` does not change the tool
+fail2zig runs. If the daemon keeps failing to start a tool
 (`SpawnFailed` or `SystemError`) although the file exists and is executable, each
 failed start can leave resources charged to the daemon. Reinstall the package that
 provides the tool, restart the service, and check `fail2zig status`.

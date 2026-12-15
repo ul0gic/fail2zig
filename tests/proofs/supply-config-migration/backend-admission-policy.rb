@@ -128,15 +128,12 @@ Proof.run "CTL-116" do
                   "status cause=#{cause.inspect}; ipset probe bytes=#{probe_bytes}"]
   end
 
-  # Why: Standing on iptables needs ipset at start, so a unit sees a PATH holding every tool but ipset and finds ipset itself masked.
-  bare = scratch_dir "no-ipset"
-  %w[/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin].select { |dir| File.directory?(dir) }.each do |dir|
-    Dir.children(dir).each do |name|
-      link = "#{bare}/#{name}"
-      File.symlink("#{dir}/#{name}", link) unless name.start_with?("ipset") || File.symlink?(link)
-    end
+  # Why: ipset is optional for host writes, while a fixed-path view proves its absence without hiding the required helpers.
+  tools = scratch_dir "no-ipset-tools"
+  %w[iptables ip6tables iptables-restore ip6tables-restore iptables-legacy-save ip6tables-legacy-save].each do |name|
+    FileUtils.cp(File.realpath("/usr/sbin/#{name}"), "#{tools}/#{name}", preserve: true)
   end
-  hidden_ipset = ["Environment=PATH=#{bare}", "BindReadOnlyPaths=/usr/bin/false:#{File.realpath('/usr/sbin/ipset')}"]
+  hidden_ipset = ["BindReadOnlyPaths=#{tools}:/usr/sbin"]
   without_ipset = lambda do |fixture, suffix|
     unit = "#{fixture.fetch(:unit_prefix)}-#{suffix}.service"
     result = start_daemon unit, fixture.fetch(:config), capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH],

@@ -763,12 +763,14 @@ fn processDecodedImpl(self: *Session, line_no: u64, decoded: []const u8, input: 
         .rule => |program| {
             const observation = program.analyze(.{ .source = program.metadata().source, .record = decoded }, self.rule_scratch);
             const outcome = observation.outcome;
+            const needs_pair = observation.correlation != null and (outcome.kind == .awaiting_context or outcome.kind == .candidate);
             const kind: Outcome = switch (outcome.kind) {
-                .candidate => .match,
+                .candidate => if (needs_pair) .miss else .match,
                 .no_match, .awaiting_context => .miss,
                 .excluded => .ignore,
                 .rejected => .reject,
             };
+            const reason: []const u8 = if (needs_pair) "correlation_required" else @tagName(outcome.reason);
             var identity_buf: [320]u8 = undefined;
             var identity: ?[]const u8 = null;
             if (outcome.subject) |subject| identity = switch (subject) {
@@ -781,7 +783,7 @@ fn processDecodedImpl(self: *Session, line_no: u64, decoded: []const u8, input: 
                 .record_too_large, .resource_limit => null,
                 else => evidence.timestamp.us,
             };
-            try self.record(line_no, kind, @tagName(outcome.reason), identity, timestamp, disposition, null, correlation, decoded);
+            try self.record(line_no, kind, reason, identity, timestamp, disposition, null, correlation, decoded);
         },
     }
 }

@@ -4,6 +4,7 @@
 // Holds: A mutating tool command that prints anything to stdout fails as UnknownState and is not counted as a mutation.
 
 const std = @import("std");
+const tools = @import("backend.zig").tools;
 const shared = @import("shared");
 const mem = @import("std").mem;
 const ClockSample = @import("inspection.zig").ClockSample;
@@ -55,7 +56,7 @@ pub fn Methods(comptime Inspector: type) type {
                 const units = try self.kernelUnits(token.operation, timingTransport(.ipset, token.scope), now);
                 stream.print("add {s} {f} timeout {d} -exist\n", .{ set, address, units }) catch return error.LimitExceeded;
             }
-            try self.restore(&.{ self.ipset_path, "restore" }, stream.buffered(), timer, progress);
+            try self.restore(&.{ tools.ipset, "restore" }, stream.buffered(), timer, progress);
             return tokens.len;
         }
         pub fn installIptables(self: *Inspector, tokens: []const DispatchToken, baseline: *const Snapshot, timer: *shared.clock.Timer, progress: *MutationProgress) Error!usize {
@@ -78,7 +79,7 @@ pub fn Methods(comptime Inspector: type) type {
                 if (rules == 0) continue;
                 writer.writeAll("COMMIT\n") catch return error.LimitExceeded;
                 // Why: Without --noflush, iptables-restore deletes every existing rule in the filter table first (iptables-restore(8)).
-                try self.restore(&.{ if (v6) self.ip6tables_restore_path else self.iptables_restore_path, "--wait=1", "--noflush" }, stream.buffered(), timer, progress);
+                try self.restore(&.{ tools.restores[@intFromBool(v6)], "--wait=1", "--noflush" }, stream.buffered(), timer, progress);
             }
             return tokens.len;
         }
@@ -105,14 +106,14 @@ pub fn Methods(comptime Inspector: type) type {
                 const set = try setName(name, scoped_address == .ipv6, &set_buf);
                 if (token.operation == .ensure_absent) {
                     // Why: With -exist, ipset del ignores an element that is already gone instead of failing (ipset(8)).
-                    try self.mutateCommand(&.{ self.ipset_path, "del", set, address, "-exist" }, timer, &count, progress);
+                    try self.mutateCommand(&.{ tools.ipset, "del", set, address, "-exist" }, timer, &count, progress);
                 } else {
                     var timeout_buf: [24]u8 = undefined;
                     const timeout = std.fmt.bufPrint(&timeout_buf, "{d}", .{units}) catch return error.UnsupportedDeadline;
-                    try self.mutateCommand(&.{ self.ipset_path, "add", set, address, "timeout", timeout, "-exist" }, timer, &count, progress);
+                    try self.mutateCommand(&.{ tools.ipset, "add", set, address, "timeout", timeout, "-exist" }, timer, &count, progress);
                 }
             } else {
-                const binary = if (scoped_address == .ipv4) self.iptables_path else self.ip6tables_path;
+                const binary = tools.frontends[@intFromBool(scoped_address == .ipv6)];
                 if (token.operation == .ensure_absent) try self.mutateCommand(&.{ binary, "-w", "1", "-D", name, "-s", address, "-j", "DROP" }, timer, &count, progress) else try self.mutateCommand(
                     &.{ binary, "-w", "1", "-I", name, "1", "-s", address, "-j", "DROP" },
                     timer,
@@ -123,7 +124,7 @@ pub fn Methods(comptime Inspector: type) type {
         }
         pub fn mutateFixedScoped(self: *Inspector, token: DispatchToken, name: []const u8, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             const v6 = !token.scope.ipv4();
-            const binary = if (v6) self.ip6tables_path else self.iptables_path;
+            const binary = tools.frontends[@intFromBool(v6)];
             const installed = try self.listFixedScoped(token, name, binary, v6, timer);
             var metadata = ScopedRuleMetadata{ .effect_id = token.effect_id, .deadline_us = null, .scope = token.scope, .legacy_full_prefix = token.legacy_full_prefix };
             var mutations: usize = 0;
@@ -179,7 +180,7 @@ pub fn Methods(comptime Inspector: type) type {
                 return;
             }
             var mutations: usize = 0;
-            for ([_][]const u8{ self.iptables_path, self.ip6tables_path }, 0..) |binary, index| {
+            for (tools.frontends, 0..) |binary, index| {
                 try self.mutateCommand(&.{ binary, "-w", "1", "-N", name }, timer, &mutations, progress);
                 // Why: parseIptables reads the chain as owned only when it holds this marked RETURN rule.
                 try self.mutateCommand(&.{ binary, "-w", "1", "-A", name, "-m", "comment", "--comment", marker, "-j", "RETURN" }, timer, &mutations, progress);
@@ -188,7 +189,7 @@ pub fn Methods(comptime Inspector: type) type {
                     const set = try setName(name, index == 1, &set_buf);
                     // Why: maxelem equals max_inventory_entries, the most entries a readback accepts.
                     try self.mutateCommand(
-                        &.{ self.ipset_path, "create", set, "hash:ip", "family", if (index == 0) "inet" else "inet6", "timeout", "0", "maxelem", std.fmt.comptimePrint("{d}", .{max_inventory_entries}) },
+                        &.{ tools.ipset, "create", set, "hash:ip", "family", if (index == 0) "inet" else "inet6", "timeout", "0", "maxelem", std.fmt.comptimePrint("{d}", .{max_inventory_entries}) },
                         timer,
                         &mutations,
                         progress,
@@ -212,10 +213,10 @@ pub fn Methods(comptime Inspector: type) type {
                 var set_buf: [31]u8 = undefined;
                 const set_name = try standing.ipsetName(name, set, &set_buf);
                 const kind = if (set.kind == .range) "hash:net" else "hash:ip";
-                try self.mutateCommand(&.{ self.ipset_path, "create", set_name, kind, "family", if (set.v6) "inet6" else "inet", "maxelem", standing.ipset_maxelem }, timer, &mutations, progress);
+                try self.mutateCommand(&.{ tools.ipset, "create", set_name, kind, "family", if (set.v6) "inet6" else "inet", "maxelem", standing.ipset_maxelem }, timer, &mutations, progress);
             }
             for ([_]bool{ false, true }) |v6| {
-                const binary = if (v6) self.ip6tables_path else self.iptables_path;
+                const binary = tools.frontends[@intFromBool(v6)];
                 const family_rules = standing.ruleBits(v6);
                 if (seen & standing.chainBit(v6) != 0 and seen & family_rules == family_rules) continue;
                 if (seen & standing.chainBit(v6) == 0)
@@ -233,7 +234,7 @@ pub fn Methods(comptime Inspector: type) type {
             }
             for ([_]bool{ false, true }) |v6| {
                 if (seen & standing.jumpBit(v6) != 0) continue;
-                const binary = if (v6) self.ip6tables_path else self.iptables_path;
+                const binary = tools.frontends[@intFromBool(v6)];
                 const listed = try self.run(&.{ binary, "-w", "1", "-S", name }, timer);
                 defer listed.deinit(self.allocator);
                 // Why: The ownership marker is the chain's last rule, so inserting at its position puts the jump directly before it.
@@ -273,7 +274,7 @@ pub fn Methods(comptime Inspector: type) type {
                 },
             }
             stream.print("add {s} {f}\n", .{ marker_name, tokenAddress(next) }) catch return error.LimitExceeded;
-            self.restore(&.{ self.ipset_path, "restore" }, stream.buffered(), timer, progress) catch |err| {
+            self.restore(&.{ tools.ipset, "restore" }, stream.buffered(), timer, progress) catch |err| {
                 // Why: Line 1 is the token's strict delete, so a stop there changed nothing; a later stop left the marker set without it.
                 if (err == error.ToolFailed) if (self.tool_failed_line) |line| return if (line == 1) error.ForeignState else error.Incomplete;
                 return err;
@@ -289,7 +290,7 @@ pub fn Methods(comptime Inspector: type) type {
             const address = element.address();
             const host = element.set == .ipv4_host or element.set == .ipv6_host;
             const entry = (if (host) std.fmt.bufPrint(&entry_buf, "{f}", .{address}) else std.fmt.bufPrint(&entry_buf, "{f}/{d}", .{ address, element.prefix })) catch return error.UnsupportedScope;
-            const argv = [_][]const u8{ self.ipset_path, "test", set_name, entry };
+            const argv = [_][]const u8{ tools.ipset, "test", set_name, entry };
             std.Io.Dir.accessAbsolute(shared.runtime.io(), argv[0], .{}) catch return error.ToolUnavailable;
             const result = command.runBounded(self.allocator, &argv, @min(try self.remainingMs(timer), 2000), 4096, 4096) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -311,7 +312,7 @@ pub fn Methods(comptime Inspector: type) type {
             const name = self.installation.name(&name_buf);
             var marker_buf: [31]u8 = undefined;
             const marker_name = try standing.ipsetName(name, standing.sets[standing.marker_set], &marker_buf);
-            const result = try self.run(&.{ self.ipset_path, "save", marker_name }, timer);
+            const result = try self.run(&.{ tools.ipset, "save", marker_name }, timer);
             defer result.deinit(self.allocator);
             return parseMarkerSave(result.stdout, marker_name);
         }

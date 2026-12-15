@@ -77,10 +77,13 @@ fail2zig rule-test --file /path/to/sample.log --rule-file /path/to/rule.json
 
 `rule-test` runs the daemon's own decoder, time admission and detectors against
 one input and one rule. It opens no state, no firewall and no socket, and installs
-no bans. Each sample is reported as matched, missed, ignored or rejected, with the
-reason, the identity and the event time. Test representative failures and
-successful logins, not just one matching line. fail2ban regexes and shell actions
-are not executed.
+no bans. Each sample gives the outcome and reason, plus the identity and event
+time when available. Test representative failures and successful logins.
+fail2ban regexes and shell actions are not executed.
+
+For [correlated rules](custom-rules.md#correlation), `rule-test` checks each
+record independently. A qualifying start and finish count as two misses with
+reason `correlation_required`, even in the same file. Only the daemon pairs them.
 
 Choose exactly one input and exactly one rule:
 
@@ -255,7 +258,9 @@ sudo ./fail2zig upgrade-check --output json
 
 `--config` defaults to `/etc/fail2zig/config.toml`. The command checks the
 configuration, including the enabled jail count, before reading the state file.
-It then checks whether the backend can hold standing bans. You can run it
+For iptables it checks the fixed paths of `ipset`, `iptables` and `ip6tables`
+for standing support. Startup separately checks the
+[tools for host writes](config.md#firewall) and reads the firewall. You can run it
 while the old service is running. It opens no
 daemon socket, creates no backup and leaves the database unchanged. SQLite may
 create a shared-memory file and an empty WAL beside the database.

@@ -4,6 +4,7 @@
 // Holds: An iptables chain reads as owned only with its marked RETURN rule and one marked jump that is the first INPUT rule.
 
 const std = @import("std");
+const tools = @import("backend.zig").tools;
 const shared = @import("shared");
 const mem = @import("std").mem;
 const Scope = @import("../ban/scope.zig").Scope;
@@ -149,7 +150,7 @@ pub fn fixedScopedMetadata(tokens: Tokens, chain: []const u8, v6: bool) Error!?S
     var subject_buf: [64]u8 = undefined;
     var comment_buf: [scoped_comment_bytes]u8 = undefined;
     // Why: Only the arguments after the chain are compared, so this binary path never reaches the comparison.
-    const expected = try buildFixedScopedArgv(&argv, &subject_buf, &comment_buf, if (v6) "/usr/sbin/ip6tables" else "/usr/sbin/iptables", chain, metadata, .delete);
+    const expected = try buildFixedScopedArgv(&argv, &subject_buf, &comment_buf, tools.frontends[@intFromBool(v6)], chain, metadata, .delete);
     if (tokens.count != expected.len - 3 or !mem.eql(u8, tokens.values[0], "-A") or !mem.eql(u8, tokens.values[1], chain)) return error.ForeignState;
     for (tokens.values[2..tokens.count], expected[5..]) |actual, wanted| if (!mem.eql(u8, actual, wanted)) return error.ForeignState;
     return metadata;
@@ -442,7 +443,7 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
     defer self.live_bytes = 0;
     var presence: [2]bool = undefined;
     var standing_seen: u32 = 0;
-    for ([_][]const u8{ self.iptables_path, self.ip6tables_path }, 0..) |binary, index| {
+    for (tools.frontends, 0..) |binary, index| {
         self.live_bytes = builder.entries.capacity * @sizeOf(Entry);
         const result = try self.run(&.{ binary, "-w", "1", "-S" }, timer);
         defer result.deinit(self.allocator);
@@ -454,7 +455,7 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
     // Why: A save of every set carries every standing element, 28.5 MB at 1,048,576 entries against the tool output cap.
     if (self.installation.transport == .ipset or self.standing_available) {
         self.live_bytes = builder.entries.capacity * @sizeOf(Entry);
-        const listed = try self.run(&.{ self.ipset_path, "list", "-terse" }, timer);
+        const listed = try self.run(&.{ tools.ipset, "list", "-terse" }, timer);
         defer listed.deinit(self.allocator);
         builder.transient_bytes = listed.stdout.len + listed.stderr.len;
         defer builder.transient_bytes = 0;
@@ -468,7 +469,7 @@ pub fn readTools(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer
                 if (listsSet(listed.stdout, set) != presence[index]) return error.ForeignState;
                 if (!presence[index]) continue;
                 self.live_bytes = builder.entries.capacity * @sizeOf(Entry);
-                const saved = try self.run(&.{ self.ipset_path, "save", set }, timer);
+                const saved = try self.run(&.{ tools.ipset, "save", set }, timer);
                 defer saved.deinit(self.allocator);
                 builder.transient_bytes = listed.stdout.len + listed.stderr.len + saved.stdout.len + saved.stderr.len;
                 if (!try parseIpset(builder, saved.stdout, index == 1)) return error.ForeignState;

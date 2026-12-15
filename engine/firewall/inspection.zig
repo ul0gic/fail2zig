@@ -4,6 +4,7 @@
 // Holds: An iptables or ipset readback is returned only when two reads agree in structure and entries; otherwise it fails as Changed.
 
 const std = @import("std");
+const tools = @import("backend.zig").tools;
 const shared = @import("shared");
 const build_options = @import("build_options");
 const diag_mod = @import("../diag/diag.zig");
@@ -377,13 +378,6 @@ pub const Inspector = struct {
     allocator: mem.Allocator,
     installation: Installation,
     limits: Limits,
-    iptables_path: []const u8 = "/usr/sbin/iptables",
-    ip6tables_path: []const u8 = "/usr/sbin/ip6tables",
-    iptables_restore_path: []const u8 = "/usr/sbin/iptables-restore",
-    ip6tables_restore_path: []const u8 = "/usr/sbin/ip6tables-restore",
-    ipset_path: []const u8 = "/usr/sbin/ipset",
-    iptables_legacy_save_path: []const u8 = "/usr/sbin/iptables-legacy-save",
-    ip6tables_legacy_save_path: []const u8 = "/usr/sbin/ip6tables-legacy-save",
     work_messages: usize = 0,
     // Does:  Counts the allocated slots of every live snapshot in bytes, including spare slots after a removal.
     retained_bytes: usize = 0,
@@ -548,15 +542,18 @@ pub const Inspector = struct {
                 }
             }
             if (self.installation.transport != .nftables) {
-                for ([_][]const u8{ self.iptables_legacy_save_path, self.ip6tables_legacy_save_path }) |binary| {
-                    const result = try self.run(&.{binary}, &timer);
+                for (tools.legacy_saves) |binary| {
+                    const result = self.run(&.{binary}, &timer) catch |err| {
+                        std.log.warn("firewall: cannot inspect reserved namespace with {s} ({s})", .{ binary, @errorName(err) });
+                        return err;
+                    };
                     defer result.deinit(self.allocator);
                     if (result.stderr.len != 0) return error.UnknownState;
                     try scanSavedTables(result.stdout);
                 }
             }
             if (self.installation.transport == .ipset) {
-                const sets = try self.run(&.{ self.ipset_path, "list", "-name" }, &timer);
+                const sets = try self.run(&.{ tools.ipset, "list", "-name" }, &timer);
                 defer sets.deinit(self.allocator);
                 if (sets.stderr.len != 0) return error.UnknownState;
                 if (sets.stdout.len != 0 and sets.stdout[sets.stdout.len - 1] != '\n') return error.Incomplete;
