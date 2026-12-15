@@ -86,10 +86,8 @@ pub fn Methods(comptime Manager: type) type {
                     self.recordFirewallDirect(.readback, failure);
                     return propagateFirewall(?i64, failure);
                 };
-                {
-                    errdefer snapshot.deinit();
-                    try self.validateAndCaptureObservation(&snapshot, .readback, sampled.prepared_us, .readback);
-                }
+                errdefer snapshot.deinit();
+                try self.validateAndCaptureObservation(&snapshot, .readback, sampled.prepared_us, .readback);
                 self.keepInventory(snapshot, sampled.prepared_us, (try self.clock()).prepared_us, start_ns);
             }
             self.last_mutation_ns = self.monotonic(self.monotonic_context);

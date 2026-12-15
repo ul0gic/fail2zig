@@ -211,21 +211,31 @@ pub const ScopedRuleMetadata = struct {
 pub const StructureProof = enum(u8) { unverified, exact_v1 };
 
 pub const Snapshot = struct {
-    allocator: mem.Allocator,
+    // Holds: The inspector outlives every snapshot it issues, including the first of two tool reads.
+    inspector: *Inspector,
     installation: Installation,
     state: enum { absent, owned },
     standing: standing.Structure = .absent,
     // Does:  The standing objects the readback saw, as bits of standing.set_bits, ruleBit and chainBit; completion skips them.
     standing_seen: u32 = 0,
     entries: []Entry,
-    capacity: usize = 0,
+    capacity: usize,
     fingerprint: [32]u8,
     structure_proof: StructureProof = .unverified,
     observed_start_ns: u64,
     observed_end_ns: u64,
     pub fn deinit(self: *Snapshot) void {
-        self.allocator.free(self.entries.ptr[0..@max(self.capacity, self.entries.len)]);
+        self.inspector.allocator.free(self.entries.ptr[0..self.capacity]);
+        self.inspector.retained_bytes -= self.capacity * @sizeOf(Entry);
         self.* = undefined;
+    }
+    fn ensureCapacity(self: *Snapshot, required: usize) Error!void {
+        if (required <= self.capacity) return;
+        const wanted = @max(required, self.capacity + self.capacity / 2 + 8);
+        const grown = try self.inspector.allocator.realloc(self.entries.ptr[0..self.capacity], wanted);
+        self.inspector.retained_bytes += (grown.len - self.capacity) * @sizeOf(Entry);
+        self.entries = grown[0..self.entries.len];
+        self.capacity = grown.len;
     }
     pub fn claim(self: *const Snapshot, scope: Scope, effect_id: [32]u8) Error!Claim {
         return claimEntry(self.entries, scope, effect_id);
@@ -237,13 +247,7 @@ pub const Snapshot = struct {
             return false;
         }
         const len = self.entries.len;
-        const held = @max(self.capacity, len);
-        if (len == held) {
-            const wanted = held + held / 2 + 8;
-            const grown = self.allocator.realloc(self.entries.ptr[0..held], wanted) catch return error.OutOfMemory;
-            self.entries = grown[0..len];
-            self.capacity = wanted;
-        }
+        try self.ensureCapacity(len + 1);
         const room = self.entries.ptr[0 .. len + 1];
         var index = len;
         while (index > 0 and entryLess({}, entry, room[index - 1])) : (index -= 1) room[index] = room[index - 1];
@@ -281,13 +285,7 @@ pub const Snapshot = struct {
         }
 
         const required = len + additions;
-        const held = @max(self.capacity, len);
-        if (required > held) {
-            const wanted = @max(required, held + held / 2 + 8);
-            const grown = self.allocator.realloc(self.entries.ptr[0..held], wanted) catch return error.OutOfMemory;
-            self.entries = grown[0..len];
-            self.capacity = wanted;
-        }
+        try self.ensureCapacity(required);
         const room = self.entries.ptr[0..required];
         var old = len;
         var incoming = batch.len;
@@ -310,8 +308,7 @@ pub const Snapshot = struct {
         if (entry.scope != null) return error.UnsupportedScope;
         const index = try entryIndex(self.entries, entryScope(entry)) orelse return false;
         mem.copyForwards(Entry, self.entries[index .. self.entries.len - 1], self.entries[index + 1 ..]);
-        self.capacity = @max(self.capacity, self.entries.len);
-        self.entries = self.entries.ptr[0 .. self.entries.len - 1];
+        self.entries.len -= 1;
         return true;
     }
 };
@@ -388,6 +385,7 @@ pub const Inspector = struct {
     iptables_legacy_save_path: []const u8 = "/usr/sbin/iptables-legacy-save",
     ip6tables_legacy_save_path: []const u8 = "/usr/sbin/ip6tables-legacy-save",
     work_messages: usize = 0,
+    // Does:  Counts the allocated slots of every live snapshot in bytes, including spare slots after a removal.
     retained_bytes: usize = 0,
     live_bytes: usize = 0,
     dump_interruptions: u64 = 0,
@@ -454,7 +452,6 @@ pub const Inspector = struct {
         before.deinit();
         var timer = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
-        self.retained_bytes = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
         const change = if (created) self.createInstallation(seen, &timer, &progress) else self.createStanding(seen, &timer, &progress);
@@ -529,7 +526,6 @@ pub const Inspector = struct {
 
     pub fn inspectReservedNamespace(self: *Inspector) Error!void {
         self.work_messages = 0;
-        self.retained_bytes = 0;
         self.live_bytes = 0;
         var timer = shared.clock.Timer.start() catch return error.SystemError;
         for (0..2) |_| {
@@ -602,9 +598,6 @@ pub const Inspector = struct {
         var transferred = false;
         defer if (!transferred) baseline.deinit();
         if (baseline.state != .owned) return error.InstallationLost;
-        const held = self.retained_bytes;
-        self.retained_bytes = held + baseline.entries.len * @sizeOf(Entry);
-        defer self.retained_bytes = held;
         switch (try self.applyFromBaseline(token, .{ .wall_us = try self.clockAt(clock, &elapsed) }, &baseline)) {
             .unchanged => |unchanged| {
                 transferred = true;
@@ -793,15 +786,12 @@ pub const Inspector = struct {
     pub fn inspect(self: *Inspector) Error!Snapshot {
         const diag_span = if (comptime build_options.diag) diag_mod.enter(.dump) else {};
         defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-        const held = self.retained_bytes;
-        defer self.retained_bytes = held;
         var timer = shared.clock.Timer.start() catch return error.SystemError;
         // Why: A netlink dump detects a moved generation itself; tool output has none, so it is read twice and compared.
         if (self.installation.transport == .nftables) return self.readCoherent(&timer);
         self.work_messages = 0;
         var first = try self.readOnce(&timer);
         defer first.snapshot.deinit();
-        self.retained_bytes = held + first.snapshot.entries.len * @sizeOf(Entry);
         if (self.limits.max_entries == upgrade_inventory_entries) self.work_messages = 0;
         var second = try self.readOnce(&timer);
         errdefer second.snapshot.deinit();
@@ -831,7 +821,7 @@ pub const Inspector = struct {
         var limits = self.limits;
         if (self.retained_bytes >= limits.max_bytes) return error.LimitExceeded;
         limits.max_bytes -= self.retained_bytes;
-        var builder = Builder.init(self.allocator, self.installation, limits);
+        var builder = Builder.init(self, limits);
         defer builder.deinit();
         const start = timer.read();
         switch (self.installation.transport) {

@@ -178,12 +178,12 @@ pub const FixedScopedVariants = struct {
 pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_seen: *u32) Error!bool {
     if (output.len == 0 or output[output.len - 1] != '\n') return error.Incomplete;
     var name_buf: [28]u8 = undefined;
-    const name = builder.installation.name(&name_buf);
+    const name = builder.inspector.installation.name(&name_buf);
     var chain_buf: [28]u8 = undefined;
     const standing_chain = standing.toolChain(name, &chain_buf);
     var next_rule: usize = 0;
     var marker_buf: [44]u8 = undefined;
-    const marker = builder.installation.marker(&marker_buf);
+    const marker = builder.inspector.installation.marker(&marker_buf);
     var chain = false;
     var mark = false;
     var jump_count: usize = 0;
@@ -191,7 +191,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_s
     var policy_seen = [_]bool{ false, false, false };
     var lookup = false;
     var input_rules: usize = 0;
-    var scoped = std.array_list.Managed(ScopedGroup).init(builder.allocator);
+    var scoped = std.array_list.Managed(ScopedGroup).init(builder.inspector.allocator);
     defer scoped.deinit();
     var lines = mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
@@ -245,7 +245,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_s
                 try collectScopedGroup(&scoped, metadata, builder.limits);
                 continue;
             }
-            if (builder.installation.transport == .iptables) {
+            if (builder.inspector.installation.transport == .iptables) {
                 if (t.count != 6 or !mem.eql(u8, t.values[2], "-s") or !mem.eql(u8, t.values[4], "-j") or !mem.eql(u8, t.values[5], "DROP")) return error.ForeignState;
                 try builder.add(.{ .address = try hostAddress(t.values[3], v6) });
             } else {
@@ -280,7 +280,7 @@ pub fn parseIptables(builder: *Builder, output: []const u8, v6: bool, standing_s
         return false;
     }
     if (!mark or jump_count != 1) return error.ForeignState;
-    if (builder.installation.transport == .ipset and !lookup) return error.ForeignState;
+    if (builder.inspector.installation.transport == .ipset and !lookup) return error.ForeignState;
     try finishScopedGroups(builder, scoped.items);
     builder.topology.update(marker);
     return true;
@@ -307,7 +307,7 @@ const terse_header = "Header:";
 pub fn parseStandingTerse(builder: *Builder, output: []const u8, standing_seen: *u32) Error!void {
     if (output.len != 0 and output[output.len - 1] != '\n') return error.Incomplete;
     var name_buf: [28]u8 = undefined;
-    const name = builder.installation.name(&name_buf);
+    const name = builder.inspector.installation.name(&name_buf);
     var current: ?usize = null;
     var typed = false;
     var lines = mem.splitScalar(u8, output, '\n');
@@ -392,7 +392,7 @@ pub fn parseIpset(builder: *Builder, output: []const u8, v6: bool) Error!bool {
     if (output.len != 0 and output[output.len - 1] != '\n') return error.Incomplete;
     var name_buf: [28]u8 = undefined;
     var set_buf: [31]u8 = undefined;
-    const name = try setName(builder.installation.name(&name_buf), v6, &set_buf);
+    const name = try setName(builder.inspector.installation.name(&name_buf), v6, &set_buf);
     var created = false;
     var lines = mem.splitScalar(u8, output, '\n');
     var count: usize = 0;

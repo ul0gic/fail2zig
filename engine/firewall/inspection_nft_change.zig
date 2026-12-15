@@ -127,7 +127,6 @@ pub fn Methods(comptime Inspector: type) type {
                     if (try snapshot.upsertHost(entry)) delta.added += 1 else delta.replaced += 1;
                 }
             }
-            self.retained_bytes = snapshot.entries.len * @sizeOf(Entry);
             return delta;
         }
         pub fn withdrawNft(self: *Inspector, present: []const DispatchToken, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
