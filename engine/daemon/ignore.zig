@@ -235,16 +235,16 @@ pub fn Methods(comptime Coordinator: type) type {
             self.replaceIgnoreList(jail, try self.effectiveIgnore(self.live_cfg, jail.name, self.selfAddressList(), .read, now_us));
         }
 
-        pub fn rebuildIgnoreLists(self: *Coordinator) !void {
+        pub fn rebuildIgnoreLists(self: *Coordinator, mode: DeadlineMode) !void {
             publishHostExclusions(self);
             if (self.self_addresses) |list| std.log.info("native: host addresses read: count={d} addresses={f}; ignoreself jails exclude them", .{ list.addresses.len, HostList{ .items = list.addresses } });
             const now = self.clock.wallUs();
             for (self.jails) |*jail| {
                 if (ignoreCell(jail) == null) {
-                    try self.applyIgnoreDeadlines(self.live_cfg, jail.name, now);
+                    if (mode == .apply) try self.applyIgnoreDeadlines(self.live_cfg, jail.name, now);
                     continue;
                 }
-                const next = try self.effectiveIgnore(self.live_cfg, jail.name, self.selfAddressList(), .apply, now);
+                const next = try self.effectiveIgnore(self.live_cfg, jail.name, self.selfAddressList(), mode, now);
                 if (next.over_bound) std.log.warn(
                     "native: jail={f} has {d} ignore entries ({d} configured, {d} runtime-only), above the {d}-entry limit; all apply; fail2zig ignore add is refused until the count is {d} or less",
                     .{ shared.types.fmtEscapes(jail.name), next.entries.len, next.configured_count, next.entries.len - next.configured_count, ignore_set.distinct_bound, ignore_set.distinct_bound },
@@ -252,6 +252,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.replaceIgnoreList(jail, next);
             }
             try publishGlobalIgnore(self, now);
+            if (mode != .apply) return;
             var stored: [256]durable.Store.IgnoreJailCount = undefined;
             const stored_count = try self.store.ignoreEntryJails(&stored);
             for (stored[0..stored_count]) |item| {

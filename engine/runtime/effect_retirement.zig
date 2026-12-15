@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Proves a retiring jail holds no active ban before its retirement finishes, from a current view and kernel read.
-// Holds: Retirement is verified only from a current inventory at the epoch the view reflects, never while the jail holds an active ban.
+// Does:  Settles retiring jail placements against their surviving claims and observes the installation before a jail closes.
+// Holds: A withdrawal-only manager never dispatches a positive claim or selects unrelated work.
 
 const std = @import("std");
 const durable = @import("../store/store.zig");
@@ -9,14 +9,15 @@ const runtime = @import("effect_runtime.zig");
 const Step = runtime.Step;
 const transientReadback = runtime.transientReadback;
 const audit_lead_ns = runtime.audit_lead_ns;
-const JailRetirementWithdrawalCursor = runtime.JailRetirementWithdrawalCursor;
-const JailRetirementWithdrawalResult = runtime.JailRetirementWithdrawalResult;
+const firewall = @import("../firewall/inspection.zig");
+const Single = durable.Store.standing_work.Single;
 
 pub fn Methods(comptime Manager: type) type {
     return struct {
         fn observationTurn(self: *Manager) !?Step {
             self.status.ready = false;
             if (self.stopping) return .stop;
+            if (self.withdrawn) return error.EffectReconciliationRequired;
             if (self.readback_wait != 0) {
                 self.readback_wait -= 1;
                 return .{ .wait = self.waitDue() };
@@ -38,27 +39,50 @@ pub fn Methods(comptime Manager: type) type {
             if (!self.inventoryCurrent()) return try self.readback(sampled);
             return null;
         }
-        pub fn withdrawJailRetirement(self: *Manager, intent: durable.Store.JailRetirementIntent, cursor: *JailRetirementWithdrawalCursor) JailRetirementWithdrawalResult {
-            const before = cursor.*;
-            return withdrawInner(self, intent, cursor) catch |failure| {
-                cursor.* = before;
-                if (failure == error.InstallationLost) return .{ .step = self.installationLost() };
-                self.dropInventory();
-                self.status.ready = false;
-                self.status.uncertain = true;
-                self.status.cause = failure;
-                return .{ .step = .{ .fatal = failure } };
-            };
+        pub fn settleRetirement(self: *Manager, items: []const Single, active: bool, authority: runtime.RetirementAuthority) !Step {
+            if (try observationTurn(self)) |step| return step;
+            const sampled = try self.clock();
+            if (!active) {
+                try @import("standing_batch.zig").Methods(Manager).retireJailStanding(self, items, sampled.prepared_us, authority);
+                return .progress;
+            }
+
+            // Why: Several retiring placements can name one scope, and confirmation compacts the view in index order.
+            var indices: [firewall.max_withdraw_messages]usize = undefined;
+            for (items, 0..) |item, i| {
+                indices[i] = std.sort.binarySearch(runtime.Row, self.rows[0..self.count], item.scope, Manager.rowOrder) orelse return error.InvalidEffect;
+            }
+            std.sort.pdq(usize, indices[0..items.len], {}, std.sort.asc(usize));
+            var count: usize = 0;
+            for (indices[0..items.len]) |index| {
+                if (count != 0 and indices[count - 1] == index) continue;
+                const row = self.rows[index];
+                if (!runtime.owed(row)) return error.InvalidEffect;
+                if (runtime.lapsed(row, sampled.prepared_us)) {
+                    _ = try @import("effect_expiry.zig").Methods(Manager).expireRows(self, &.{index}, sampled, 1);
+                    return .progress;
+                }
+                if (row.evidence.wanted == .present) {
+                    if (row.matched) {
+                        if (self.inventory.?.start_us < row.read_us) return self.readback(sampled);
+                        try self.confirmRows(&.{index});
+                        return .progress;
+                    }
+                    if (authority == .withdraw_only) return error.EffectReconciliationRequired;
+                    if (firewall.batchable((try runtime.kernelScope(row.evidence.scope)).canonical))
+                        return self.installRows(&.{index}, sampled);
+                    return self.applyRow(index, sampled);
+                }
+                indices[count] = index;
+                count += 1;
+            }
+            return self.releaseRows(indices[0..count], sampled);
         }
-        fn withdrawInner(self: *Manager, intent: durable.Store.JailRetirementIntent, cursor: *JailRetirementWithdrawalCursor) !JailRetirementWithdrawalResult {
-            const current = try self.store.jailRetirement(intent.jail.slice()) orelse return error.StaleEffect;
-            if (current.keep_ignore_deadlines != intent.keep_ignore_deadlines) return error.StaleEffect;
-            if (try observationTurn(self)) |outcome| return .{ .step = outcome };
+
+        pub fn observeRetirement(self: *Manager, intent: durable.Store.JailRetirementIntent) !union(enum) { step: Step, verified: durable.Store.JailRetirementFinishProof } {
+            if (try observationTurn(self)) |step| return .{ .step = step };
             const epoch = self.store.effect_publication_epoch;
             if (epoch == std.math.maxInt(u64)) return error.EffectCapacity;
-            cursor.* = .{ .inventory_epoch = self.inventory_discontinuity };
-            // Why: A retired placement's kernel removal is owed work of its evidence row, so the proof needs only no active placement left.
-            if (try self.store.jailRetirementHoldsActive(intent)) return error.StaleEffect;
             try self.store.beginRead();
             errdefer self.store.rollback();
             const revision = try self.store.integer("SELECT revision FROM effect_clock WHERE singleton=1;");

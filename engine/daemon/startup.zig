@@ -70,10 +70,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.carryUpgrade();
             try self.startLists();
             try self.retireUnconfiguredJails();
-            try self.retireUnusedSharedDns();
-            try rekeySavedGenerations(self);
-            try completeGenerationRekeys(self);
-            try self.rebuildIgnoreLists();
+            try self.rebuildIgnoreLists(.apply);
             // Why: The new receipt limit is applied only after the retirements above have removed the old jail population's rows.
             const maximum_pending = self.jails.len * max_sources_per_jail;
             if (try self.store.pendingReceiptCount() > maximum_pending) return error.ReceiptLimit;
@@ -132,7 +129,7 @@ pub fn Methods(comptime Coordinator: type) type {
             }
         }
 
-        fn rekeySavedGenerations(self: *Coordinator) !void {
+        pub fn rekeySavedGenerations(self: *Coordinator) !void {
             var rekeyed_jails: u32 = 0;
             var rekeyed_rows: u32 = 0;
             for (self.jails) |*jail| {
@@ -217,7 +214,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try self.store.commitTransaction();
         }
 
-        fn completeGenerationRekeys(self: *Coordinator) !void {
+        pub fn completeGenerationRekeys(self: *Coordinator) !void {
             for (self.jails) |*jail| {
                 if (jail.custom_plan) |assets| {
                     const state = try self.store.customIgnoreState(self.allocator, jail.name) orelse continue;

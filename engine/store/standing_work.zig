@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Reads and settles the standing work on single placements: pending hosts and promotions to publish, retiring singles to close.
+// Does:  Reads single placements for standing publication, standing closure and jail retirement.
 // Holds: A promotion's active claim ends only in the transaction that marks it standing, after the batch that published it.
 
 const build_options = @import("build_options");
@@ -15,13 +15,13 @@ const Scope = ban_records.Scope;
 const us_per_s: i64 = 1_000_000;
 
 // Does:  What a page kept, and the id the next page starts after; null when no row after this page is left to read.
-pub const Page = struct { kept: usize = 0, next: ?i64 = null };
+pub const Page = struct { kept: usize = 0, next: ?i64 = null, active: bool = false };
 
-// Does:  One standing single a page kept: promoted marks a promotion on a publish page, delete a host leaving its set on a retire page.
+// Does:  One placement a page kept: promoted marks a promotion on a publish page, delete a host leaving its set on a retire page.
 pub const Single = struct { id: i64, scope: Scope, promoted: bool = false, delete: bool = false };
 
 // Does:  Which kernel set a single scope's claim lives in: a host set by family, or the range build of either family.
-const Class = enum { hosts4, hosts6, ranges };
+const Class = enum { hosts4, hosts6, ranges, active };
 
 fn classOf(scope: Scope) Class {
     return switch (scope.set) {
@@ -148,15 +148,15 @@ pub fn Methods(comptime Store: type) type {
             self.noteScope(scope);
         }
 
-        // Does:  Reads retiring standing singles after the id, keeping a run of one set: one host family, or ranges.
+        // Does:  Reads a run of one host family, ranges or active claims, bounded even when skipping unrelated retirements.
         // Holds: A host is marked for deletion only when no in-force membership of another placement still holds its scope.
-        pub fn standingRetirePage(self: *Store, after: i64, out: []Single) Error!Page {
+        pub fn retirementPage(self: *Store, after: i64, out: []Single, selection: enum { standing, jail }) Error!Page {
             if (out.len == 0) return error.InvalidEffect;
             try self.beginRead();
             errdefer self.rollback();
             var page = Page{};
             {
-                var row = try self.statement("SELECT id,scope,deadline_us,promoted_us FROM placement INDEXED BY placement_work WHERE state<>3 AND state=5 AND id>?1 ORDER BY id LIMIT ?2;");
+                var row = try self.statement("SELECT id,scope,deadline_us,promoted_us,end_reason FROM placement INDEXED BY placement_work WHERE state<>3 AND state=5 AND id>?1 ORDER BY id LIMIT ?2;");
                 defer row.deinit();
                 try row.int(1, after);
                 try row.int(2, limits.examine_rows);
@@ -167,17 +167,29 @@ pub fn Methods(comptime Store: type) type {
                     read += 1;
                     const id = try row.signed(0);
                     const raw = try row.boundedBytes(1, 18);
-                    // Why: An active placement retires through its active evidence, and only a promoted one also held a standing element.
-                    if (raw.len == 0 or (try row.optionalSigned(2) != null and try row.optionalSigned(3) == null)) {
+                    const active = try row.optionalSigned(2) != null and try row.optionalSigned(3) == null;
+                    if (selection == .jail) {
+                        const reason = try ban_records.decodeEnum(placement.EndReason, try row.signed(4));
+                        if (reason != .jail_retired and reason != .jail_disabled) {
+                            page.next = id;
+                            continue;
+                        }
+                    } else if (raw.len == 0 or active) {
                         page.next = id;
                         continue;
                     }
                     const scope = Scope.decode(raw) catch return error.InvalidEffect;
-                    if (class) |first| if (first != classOf(scope)) {
+                    const kind = if (active) Class.active else classOf(scope);
+                    if (class) |first| if (first != kind) {
                         more = true;
                         break;
                     };
-                    class = classOf(scope);
+                    if (kind == .ranges and page.kept != 0 and out[0].scope.set != scope.set) {
+                        more = true;
+                        break;
+                    }
+                    class = kind;
+                    page.active = active;
                     out[page.kept] = .{ .id = id, .scope = scope };
                     page.kept += 1;
                     page.next = id;
@@ -188,7 +200,7 @@ pub fn Methods(comptime Store: type) type {
                 }
                 if (!more and read < limits.examine_rows) page.next = null;
             }
-            if (page.kept != 0 and classOf(out[0].scope) != .ranges) {
+            if (!page.active and page.kept != 0 and classOf(out[0].scope) != .ranges) {
                 var held = try self.statement("SELECT EXISTS(SELECT 1 FROM membership m JOIN placement p ON p.id=m.placement WHERE m.scope=?1 AND p.state IN (2,3));");
                 defer held.deinit();
                 for (out[0..page.kept]) |*item| {

@@ -78,26 +78,20 @@ pub fn Methods(comptime Manager: type) type {
             if (self.readback_wait != 0 or self.store.reopen_required) return false;
             const now_us = (try self.clock()).prepared_us;
             const state = &self.standing_state;
-            if (state.admissions != self.inspector.standing_admissions) state.restart(self.inspector.standing_admissions);
-            if (state.first or state.check_due or self.last_readback_ns != state.checked_readback) {
-                try Check.standingCheck(self, now_us);
-                return true;
-            }
+            if (try checkStanding(self, now_us)) return true;
             if (state.blocked) return false;
             try raiseWanted(self);
-            for (families, 0..) |tag, index| if (tag == .ignore4 or tag == .ignore6) {
-                if (try Build.standingFamilyStep(self, index, now_us)) return true;
-            };
+            if (try ignoreStep(self, now_us)) return true;
             if (try publishStep(self, now_us)) return true;
             if (try Build.standingReadd(self)) return true;
             for (families, state.families, 0..) |tag, family, index| if (tag != .ignore4 and tag != .ignore6) {
                 const work = family.work orelse continue;
                 if (!standing_check.isHost(tag) and work.reload == null) continue;
-                if (try Build.standingFamilyStep(self, index, now_us)) return true;
+                if (try Build.standingFamilyStep(self, index, now_us, .enforcing)) return true;
             };
             if (try ListSteps.listPublishStep(self, now_us)) return true;
             for (families, 0..) |tag, index| if (tag == .ranges4 or tag == .ranges6) {
-                if (try Build.standingFamilyStep(self, index, now_us)) return true;
+                if (try Build.standingFamilyStep(self, index, now_us, .enforcing)) return true;
             };
             if (try retireStep(self, now_us)) return true;
             return ListSteps.listRetireStep(self, now_us);
@@ -145,10 +139,43 @@ pub fn Methods(comptime Manager: type) type {
             return true;
         }
 
+        fn ignoreStep(self: *Manager, now_us: i64) !bool {
+            for (families, 0..) |tag, index| if (tag == .ignore4 or tag == .ignore6) {
+                if (try Build.standingFamilyStep(self, index, now_us, .enforcing)) return true;
+            };
+            return false;
+        }
+
+        fn checkStanding(self: *Manager, now_us: i64) !bool {
+            const state = &self.standing_state;
+            if (state.admissions != self.inspector.standing_admissions) state.restart(self.inspector.standing_admissions);
+            if (!state.first and !state.check_due and self.last_readback_ns == state.checked_readback) return false;
+            try Check.standingCheck(self, now_us);
+            return true;
+        }
+
+        // Holds: A range closes only after its replacement is live and the old slot has been flushed.
+        pub fn retireJailStanding(self: *Manager, items: []const Single, now_us: i64, authority: @import("effect_runtime.zig").RetirementAuthority) !void {
+            if (!self.inspector.standing_available) return error.StandingUnavailable;
+            const checked = try checkStanding(self, now_us);
+            if (self.standing_state.blocked) return error.EffectBackendUncertain;
+            if (checked) return;
+            if (store_mod.ban_records.rangeSet(items[0].scope)) |tag| {
+                try raiseWanted(self);
+                if (authority == .enforcing and try ignoreStep(self, now_us)) return;
+                if (try Build.standingFamilyStep(self, standing_check.familyIndex(tag), now_us, authority)) return;
+            }
+            if (!try closeRetiring(self, items, now_us)) return error.EffectBackendUncertain;
+        }
+
         fn retireStep(self: *Manager, now_us: i64) !bool {
             const after = self.standing_retire orelse return false;
-            const page = try self.store.standingRetirePage(after, self.standing_rows);
-            const items = self.standing_rows[0..page.kept];
+            const page = try self.store.retirementPage(after, self.standing_rows, .standing);
+            if (try closeRetiring(self, self.standing_rows[0..page.kept], now_us)) self.standing_retire = page.next;
+            return true;
+        }
+
+        fn closeRetiring(self: *Manager, items: []const Single, now_us: i64) !bool {
             var deletes: usize = 0;
             for (items) |item| if (item.delete) {
                 self.standing_scopes[deletes] = item.scope;
@@ -156,11 +183,10 @@ pub fn Methods(comptime Manager: type) type {
             };
             if (deletes != 0) {
                 const change = firewall.standing.Change{ .set = hostSet(items[0]), .op = .delete, .elements = self.standing_scopes[0..deletes] };
-                if (!try self.runStanding(change, Close{ .items = items, .now_us = now_us })) return true;
+                return self.runStanding(change, Close{ .items = items, .now_us = now_us });
             } else if (items.len != 0) {
                 try self.store.closeStandingNow(items, now_us);
             }
-            self.standing_retire = page.next;
             return true;
         }
     };

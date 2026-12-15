@@ -488,10 +488,15 @@ fenced from new work by a durable retirement intent, and then:
 - Elements with no remaining owner are withdrawn from the shared kernel sets, which stay
   in place.
 
-Retirement finishes only after verified kernel absence and completion of the Store
-cleanup; the daemon then logs `native: jail=<name> removed: <n> bans lifted`. A start
-that finds state for a jail the configuration no longer names retires it the same way
-before validating owners.
+The daemon reports removal only after the Store has closed the retiring placements.
+It verifies withdrawal for exclusive entries and keeps the deadlines of surviving
+claims on shared addresses. Standing detection bans survive jail removal.
+
+Startup also completes withdrawals left by earlier releases, even if the jail's
+retirement intent has already gone. It uses the saved installation and namespace.
+If a surviving claim needs a new kernel entry or a shorter timeout, the daemon
+validates the remaining jails before it can apply that change. A cleanup-only
+start cannot install bans.
 
 A configured jail with `enabled = false` is also retired at startup. It keeps
 confirmed history, runtime ignore entries and configured ignore deadlines; its
@@ -534,8 +539,10 @@ and firewall health; it does not by itself establish enforcement.
 
 The shipped systemd unit uses the non-login `fail2zig` user and group. It restricts
 filesystem access, syscalls and capabilities while retaining the access required to read
-configured logs, own SQLite state and manage the selected firewall. A configuration whose
-jails are all log-only does not need `CAP_NET_ADMIN`.
+configured logs, own SQLite state and manage the selected firewall. Ordinary log-only
+operation needs no `CAP_NET_ADMIN`. A log-only start that still owes firewall cleanup
+from earlier enforcement needs temporary access to the saved backend. If the daemon
+cannot verify retirement, startup fails and keeps the unfinished work for the next start.
 
 | Capability            | Why the service keeps it                                                                        |
 | --------------------- | ----------------------------------------------------------------------------------------------- |

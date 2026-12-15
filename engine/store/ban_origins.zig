@@ -205,10 +205,12 @@ pub fn Methods(comptime Store: type) type {
             return page;
         }
 
-        // Does:  Tells whether the jail holds an active placement that this retirement still owes.
-        pub fn jailHoldsActive(self: *Store, jail: []const u8) Error!bool {
-            var row = try self.statement("SELECT EXISTS(SELECT 1 FROM placement INDEXED BY placement_work WHERE state<>3 AND state=1 AND placer=" ++
-                "(SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_seq IS NULL));");
+        // Holds: Standing detection claims outlive the jail, but active claims and retiring jail placements fence its name.
+        pub fn jailHoldsPlacements(self: *Store, jail: []const u8) Error!bool {
+            var row = try self.statement("SELECT EXISTS(SELECT 1 FROM placement INDEXED BY placement_work WHERE state<>3 AND state IN (1,5) " ++
+                "AND (state=1 OR end_reason IN (8,9)) AND placer=(SELECT id FROM placer WHERE kind=1 AND name=?1)) OR " ++
+                "EXISTS(SELECT 1 FROM placement INDEXED BY placement_config WHERE origin=3 AND state IN (2,3) AND scope IS NOT NULL " ++
+                "AND placer=(SELECT id FROM placer WHERE kind=1 AND name=?1 AND retired_seq IS NULL));");
             defer row.deinit();
             try row.text(1, jail);
             if (!try row.row()) return error.DatabaseFailure;

@@ -7,6 +7,7 @@ const std = @import("std");
 const shared = @import("shared");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
+const firewall = @import("../firewall/inspection.zig");
 const durable = @import("../store/store.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
@@ -27,16 +28,20 @@ pub fn Methods(comptime Coordinator: type) type {
             if (!self.stopping) self.wake.waitTimeout(shared.runtime.io(), &self.stop_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(tick_wait_ns) } }) catch {};
         }
 
-        fn finishRetirementTurn(self: *Coordinator, intent: durable.Store.JailRetirementIntent, cursor: *effect_runtime.JailRetirementWithdrawalCursor) !?durable.Store.JailRetirementPage {
+        fn finishRetirementTurn(self: *Coordinator, intent: durable.Store.JailRetirementIntent) !?durable.Store.JailRetirementPage {
             const now = self.clock.wallUs();
             const clock: effect.Clock = .{ .prepared_us = now, .context = self, .read = wallClockEffect };
             if (try self.store.readInstallation() == null)
                 return try self.store.finishJailRetirement(.{ .intent = intent, .verification = .no_installation }, clock);
             try self.ensureRetirementEffects();
             const manager = self.effects.?;
-            const before = .{ self.store.effect_publication_epoch, manager.view_revision, manager.counters.full_readbacks, cursor.after };
-            const outcome = manager.withdrawJailRetirement(intent, cursor);
-            const after = .{ self.store.effect_publication_epoch, manager.view_revision, manager.counters.full_readbacks, cursor.after };
+            const before = .{ self.store.effect_publication_epoch, manager.view_revision, manager.counters.full_readbacks };
+            const outcome = manager.observeRetirement(intent) catch |failure| {
+                if (failure != error.InstallationLost) return failure;
+                _ = manager.installationLost();
+                return null;
+            };
+            const after = .{ self.store.effect_publication_epoch, manager.view_revision, manager.counters.full_readbacks };
             if (self.gate.snapshot().phase != .healthy and !std.meta.eql(before, after)) {
                 self.startup_retirement_progress +|= 1;
                 self.reportStartup(.maintenance, "jail retirement withdrawal", self.startup_retirement_progress, 0);
@@ -55,24 +60,15 @@ pub fn Methods(comptime Coordinator: type) type {
             }
         }
 
-        fn completeStartupRetirement(self: *Coordinator, intent: durable.Store.JailRetirementIntent) !void {
+        const Retired = struct { bans: u32, deleted: u64 };
+
+        fn prepareRetirement(self: *Coordinator, intent: durable.Store.JailRetirementIntent) !Retired {
             var cursor: durable.Store.JailRetirementCursor = .{};
-            var withdrawal: effect_runtime.JailRetirementWithdrawalCursor = .{};
             var max_rows: u8 = 64;
             var bans_lifted: u32 = 0;
             var deleted_rows: u64 = 0;
-            while (true) {
+            while (cursor.phase != .finish) {
                 if (stopRequested(self)) return error.NativeStartupStopped;
-                if (cursor.phase == .finish) {
-                    const finished = finishRetirementTurn(self, intent, &withdrawal) catch |failure| {
-                        if (failure != error.StaleEffect) return failure;
-                        cursor = .{};
-                        withdrawal = .{};
-                        continue;
-                    };
-                    if (finished != null) break;
-                    continue;
-                }
                 const now = self.clock.wallUs();
                 const page = try self.store.retireJailPage(intent.jail.slice(), cursor, max_rows, now, .{ .prepared_us = now, .context = self, .read = wallClockEffect });
                 if (page.yielded) {
@@ -94,10 +90,62 @@ pub fn Methods(comptime Coordinator: type) type {
                     0,
                 );
             }
+            return .{ .bans = bans_lifted, .deleted = deleted_rows };
+        }
+
+        // Why: A previous start can have left the placement and its kernel work after deleting the jail intent.
+        fn settleRetirements(self: *Coordinator) !void {
+            var authority: effect_runtime.RetirementAuthority = .withdraw_only;
+            var after: i64 = 0;
+            var items: [firewall.max_withdraw_messages]durable.Store.standing_work.Single = undefined;
+            while (true) {
+                if (stopRequested(self)) return error.NativeStartupStopped;
+                const page = try self.store.retirementPage(after, &items, .jail);
+                if (page.kept == 0) {
+                    after = page.next orelse return;
+                    continue;
+                }
+                after = std.math.sub(i64, items[0].id, 1) catch return error.InvalidEffect;
+                try self.ensureRetirementEffects();
+                const manager = self.effects.?;
+                const step = manager.settleRetirement(items[0..page.kept], page.active, authority) catch |failure| switch (failure) {
+                    error.InstallationLost => manager.installationLost(),
+                    error.EffectReconciliationRequired => {
+                        if (self.retirement_manager_only or manager.withdrawn or authority == .enforcing) return failure;
+                        // Why: A surviving claim can need a shorter deadline or a range rebuild under the ordinary runtime bindings.
+                        try self.validateAdmission();
+                        // Why: Restored ranges must respect effective exceptions before the new configuration takes its deadlines.
+                        try self.rebuildIgnoreLists(.preview);
+                        manager.storageReopened();
+                        authority = .enforcing;
+                        continue;
+                    },
+                    else => return failure,
+                };
+                switch (step) {
+                    .fatal => |failure| return failure,
+                    .stop => return error.NativeStartupStopped,
+                    .wait => retirementWait(self),
+                    .idle, .progress => {
+                        self.startup_retirement_progress +|= 1;
+                        self.reportStartup(.maintenance, "jail retirement withdrawal", self.startup_retirement_progress, 0);
+                    },
+                }
+            }
+        }
+
+        fn completeStartupRetirement(self: *Coordinator, intent: durable.Store.JailRetirementIntent, retired: Retired) !void {
+            while (true) {
+                if (stopRequested(self)) return error.NativeStartupStopped;
+                if (try finishRetirementTurn(self, intent) != null) break;
+            }
             std.log.info(
                 "native: jail={f} retirement completed this start: {d} bans retired, {d} operational rows deleted",
-                .{ shared.types.fmtEscapes(intent.jail.slice()), bans_lifted, deleted_rows },
+                .{ shared.types.fmtEscapes(intent.jail.slice()), retired.bans, retired.deleted },
             );
+        }
+
+        fn dropRetiringJail(self: *Coordinator, intent: durable.Store.JailRetirementIntent) !void {
             if (self.findJail(intent.jail.slice())) |jail| if (jail.retiring) {
                 const index = (@intFromPtr(jail) - @intFromPtr(self.jails.ptr)) / @sizeOf(Jail);
                 try removeJail(self, index);
@@ -105,9 +153,6 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn retireUnconfiguredJails(self: *Coordinator) !void {
-            var intents: [max_jails]durable.Store.JailRetirementIntent = undefined;
-            const pending = try self.store.jailRetirements(&intents);
-            for (intents[0..pending]) |intent| try completeStartupRetirement(self, intent);
             const cfg = self.live_cfg;
             const names = try self.allocator.alloc([]const u8, cfg.jails.len + self.jails.len);
             defer self.allocator.free(names);
@@ -126,8 +171,21 @@ pub fn Methods(comptime Coordinator: type) type {
                 const name = std.mem.sliceTo(raw, 0);
                 const disabled = if (findConfigJail(cfg, name)) |jail| !jail.enabled else false;
                 try self.store.beginJailRetirement(name, disabled);
-                try completeStartupRetirement(self, (try self.store.jailRetirement(name)).?);
             }
+            // Why: Until all departing claims have retired, one can look like a surviving owner of another's address.
+            var intents: [max_jails]durable.Store.JailRetirementIntent = undefined;
+            const pending = try self.store.jailRetirements(&intents);
+            var retired: [max_jails]Retired = undefined;
+            for (intents[0..pending], 0..) |intent, i| retired[i] = try prepareRetirement(self, intent);
+            for (intents[0..pending]) |intent| try dropRetiringJail(self, intent);
+            try self.retireUnusedSharedDns();
+            try self.rekeySavedGenerations();
+            try self.completeGenerationRekeys();
+            settleRetirements(self) catch |failure| {
+                std.log.err("native: jail retirement still awaits firewall settlement ({s})", .{@errorName(failure)});
+                return failure;
+            };
+            for (intents[0..pending], 0..) |intent, i| try completeStartupRetirement(self, intent, retired[i]);
             if (self.retirement_manager_only) self.destroyEffects();
         }
 
@@ -162,13 +220,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.removal_next_jail = (index + 1) % self.jails.len;
                 const jail = &self.jails[index];
                 if (!jail.retiring) continue;
-                self.effect_backlog = true;
                 const intent = try self.store.jailRetirement(jail.name) orelse return error.InvalidRecord;
                 if (jail.removal_cursor.phase == .finish) {
-                    const finished = finishRetirementTurn(self, intent, &jail.removal_withdrawal) catch |failure| {
+                    if (self.effects) |manager| if (manager.withdrawn) return false;
+                    if (try self.store.jailHoldsPlacements(jail.name)) return false;
+                    self.effect_backlog = true;
+                    const finished = finishRetirementTurn(self, intent) catch |failure| {
                         if (failure != error.StaleEffect) return failure;
                         jail.removal_cursor = .{};
-                        jail.removal_withdrawal = .{};
                         return false;
                     };
                     if (finished == null) return false;
@@ -177,6 +236,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     try self.gate.requestRebuild();
                     return true;
                 }
+                self.effect_backlog = true;
                 const now = self.clock.wallUs();
                 const page = self.store.retireJailPage(jail.name, jail.removal_cursor, jail.removal_max_rows, now, .{ .prepared_us = now, .context = self, .read = wallClockEffect }) catch |failure| {
                     if (failure == error.EffectReconciliationRequired) return false;
@@ -210,7 +270,6 @@ pub fn Methods(comptime Coordinator: type) type {
             var gone = removed.*;
             std.mem.copyForwards(Jail, self.jails[index..], self.jails[index + 1 ..]);
             self.jails = self.jail_storage[0 .. self.jails.len - 1];
-            self.refreshRetirementHook();
             self.mutex.unlock(shared.runtime.io());
             self.releaseJail(&gone);
         }

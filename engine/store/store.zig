@@ -309,7 +309,6 @@ pub const RecordDelta = struct {
 pub const EffectInvalidation = struct {
     context: ?*anyopaque,
     invalidate: *const fn (?*anyopaque) void,
-    retirement_pending: ?*const fn (?*anyopaque, effects.Hash, []const effects.Owner, effects.Lease) void = null,
 };
 const statement_cache_slots = 512;
 const CachedStatement = struct { hash: u64 = 0, stmt: ?*Statement = null, in_use: bool = false };
@@ -665,7 +664,7 @@ pub const Store = struct {
     const StandingWorkMethods = standing_work.Methods(@This());
     pub const standingPublishPage = StandingWorkMethods.standingPublishPage;
     pub const publishStanding = StandingWorkMethods.publishStanding;
-    pub const standingRetirePage = StandingWorkMethods.standingRetirePage;
+    pub const retirementPage = StandingWorkMethods.retirementPage;
     pub const closeStanding = StandingWorkMethods.closeStanding;
     pub const closeStandingNow = StandingWorkMethods.closeStandingNow;
     pub const standingPublished = StandingWorkMethods.standingPublished;
@@ -680,7 +679,7 @@ pub const Store = struct {
     pub const applyBanList = BanOriginsMethods.applyBanList;
     pub const retireJailPlacementsTx = BanOriginsMethods.retireJailPlacementsTx;
     pub const retireDisabledJailPage = BanOriginsMethods.retireDisabledJailPage;
-    pub const jailHoldsActive = BanOriginsMethods.jailHoldsActive;
+    pub const jailHoldsPlacements = BanOriginsMethods.jailHoldsPlacements;
     pub const retireJailConfigStandingTx = @import("standing_config.zig").Methods(@This()).retireJailConfigStandingTx;
     pub const record_reads = @import("record_reads.zig");
     const RecordReadsMethods = record_reads.Methods(@This());
@@ -721,7 +720,6 @@ pub const Store = struct {
     pub const JailRetirementFinishProof = JailLifecycleMethods.JailRetirementFinishProof;
     pub const JailRetirementPage = JailLifecycleMethods.JailRetirementPage;
     pub const jailRetirement = JailLifecycleMethods.jailRetirement;
-    pub const jailRetirementHoldsActive = JailLifecycleMethods.jailRetirementHoldsActive;
     pub const jailRetirements = JailLifecycleMethods.jailRetirements;
     pub const beginJailRetirementTx = JailLifecycleMethods.beginJailRetirementTx;
     pub const beginJailRetirement = JailLifecycleMethods.beginJailRetirement;

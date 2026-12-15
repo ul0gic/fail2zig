@@ -1292,6 +1292,7 @@ proofs:
       - "accepted: two jails own one shared and one exclusive effect"
       - "refused: jail retirement removes a sibling owner or retains an exclusive effect"
       - "accepted: the retired name can later admit a fresh owner"
+      - "accepted: the last enforcing jail's entry is closed before two log-only starts report ready"
     also_proven_by: null
 
   - id: "CTL-110"

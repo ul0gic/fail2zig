@@ -371,7 +371,6 @@ pub fn Methods(comptime Coordinator: type) type {
             for (removed) |name| if (self.findJail(name)) |jail| {
                 jail.retiring = true;
             };
-            self.refreshRetirementHook();
             if (fresh_self) |list| {
                 IgnoreMethods.installSelfAddresses(self, list);
                 fresh_self = null;

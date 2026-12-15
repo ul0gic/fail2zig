@@ -209,7 +209,6 @@ pub const Jail = struct {
     banlist_retry_ms: u64 = 0,
     retiring: bool = false,
     removal_cursor: durable.Store.JailRetirementCursor = .{},
-    removal_withdrawal: effect_runtime.JailRetirementWithdrawalCursor = .{},
     removal_max_rows: u8 = 64,
     removal_bans_lifted: u32 = 0,
     totals: @import("../source/record_pipeline.zig").JailTotals = .{},
@@ -863,28 +862,6 @@ pub const Coordinator = struct {
     }
     pub fn bindEffectInvalidation(self: *Coordinator) void {
         self.store.effect_invalidation = .{ .context = self, .invalidate = invalidateEffectPublication };
-        self.refreshRetirementHook();
-    }
-    pub fn refreshRetirementHook(self: *Coordinator) void {
-        if (self.store.effect_invalidation) |*hook| {
-            hook.retirement_pending = null;
-            for (self.jails) |jail| if (jail.retiring) {
-                hook.retirement_pending = retirementPending;
-                break;
-            };
-        }
-    }
-    fn retirementPending(ctx: ?*anyopaque, key: effect.Hash, owners: []const effect.Owner, desired: effect.Lease) void {
-        const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-        for (owners) |owner| {
-            if (owner.lease == .absent and desired != .absent) continue;
-            const jail = self.findJail(owner.jail.slice()) orelse continue;
-            if (!jail.retiring or jail.removal_cursor.phase != .finish) continue;
-            const cursor = &jail.removal_withdrawal;
-            const after = cursor.after orelse continue;
-            if (std.mem.order(u8, &key, &after) == .gt) continue;
-            if (cursor.revisit == null or std.mem.order(u8, &key, &cursor.revisit.?) == .lt) cursor.revisit = key;
-        }
     }
     fn invalidateEffectPublication(ctx: ?*anyopaque) void {
         const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
@@ -1598,6 +1575,8 @@ pub const Coordinator = struct {
     pub const reportStartup = StartupMethods.reportStartup;
     pub const reportReadinessProgress = StartupMethods.reportReadinessProgress;
     pub const prepareStore = StartupMethods.prepareStore;
+    pub const rekeySavedGenerations = StartupMethods.rekeySavedGenerations;
+    pub const completeGenerationRekeys = StartupMethods.completeGenerationRekeys;
     pub const admitStore = StartupMethods.admitStore;
     pub const readAdminState = StartupMethods.readAdminState;
     pub const validatePreflightInstallation = StartupMethods.validatePreflightInstallation;

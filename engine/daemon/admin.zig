@@ -470,7 +470,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var items: [64]durable.Store.standing_work.Single = undefined;
             var after: ?i64 = 0;
             while (after) |cursor| {
-                const page = try self.store.standingRetirePage(cursor, &items);
+                const page = try self.store.retirementPage(cursor, &items, .standing);
                 for (items[0..page.kept]) |*item| item.delete = false;
                 if (page.kept != 0) try self.store.closeStandingNow(items[0..page.kept], now_us);
                 after = page.next;

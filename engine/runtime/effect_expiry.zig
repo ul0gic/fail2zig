@@ -43,13 +43,18 @@ pub fn Methods(comptime Manager: type) type {
                 count += 1;
             };
             if (count == 0) return false;
+            return expireRows(self, group[0..count], sampled, due);
+        }
+
+        pub fn expireRows(self: *Manager, indices: []const usize, sampled: effect.Clock, due: usize) !bool {
+            const now_us = sampled.prepared_us;
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.expiry) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
             var tokens: [firewall.max_withdraw_messages]firewall.DispatchToken = undefined;
             var removing: usize = 0;
             var items: [limits.expiry_group]ban_records.Expiry = undefined;
             var closing: usize = 0;
-            for (group[0..count]) |index| {
+            for (indices) |index| {
                 const row = self.rows[index];
                 if (!runtime.ended(row, now_us)) {
                     items[closing] = .{ .scope = row.evidence.scope, .gone_us = null };
@@ -63,7 +68,7 @@ pub fn Methods(comptime Manager: type) type {
             if (removing != 0) {
                 const gone_us = try removeEnded(self, tokens[0..removing], sampled) orelse return true;
                 const held = &self.inventory.?;
-                for (group[0..count]) |index| {
+                for (indices) |index| {
                     const row = self.rows[index];
                     if (!runtime.ended(row, now_us) or try Manager.presentIn(held, row)) continue;
                     items[closing] = .{ .scope = row.evidence.scope, .gone_us = gone_us };
