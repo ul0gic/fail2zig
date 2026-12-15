@@ -928,10 +928,12 @@ The [configuration reference](config.md#what-a-reload-applies) lists every key.
 An `ignoreip` edit applies from the next event and leaves existing bans alone.
 The daemon reconciles `banip` changes after accepting the configuration. Entries
 can wait for capacity. Log-only jails do not enforce them.
-An added enabled jail starts in the same
-reload. A removed jail's bans are lifted and its elements removed last, after
-every other change has committed; its history is kept, so `history --jail <name>`
-still shows it. One jail that fails validation rejects the whole reload with a
+An added enabled jail starts in the same reload. When you remove a jail,
+the daemon retires its active bans and configured standing bans. Standing
+detection bans survive, and another claim can keep a shared address blocked.
+The reload can succeed before [retirement finishes](../architecture.md#reload-and-jail-retirement).
+You can still read the jail's history with `history --jail <name>`.
+One jail that fails validation rejects the whole reload with a
 message naming it, and every running jail is unchanged. A reload that is not
 rejected and needs no restart also re-reads the host's addresses for `ignoreself`,
 even when the configuration is unchanged, and names a change or a failed read in

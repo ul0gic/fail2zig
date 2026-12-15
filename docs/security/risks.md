@@ -208,7 +208,7 @@ An active ban has a deadline, at most seven days away. A standing ban has none a
 | Field | Detail |
 |---|---|
 | In short | Replaying a full pool of bans takes minutes |
-| What can happen | Restoring active bans into an empty kernel takes time. Addresses in later batches are reachable until their batches finish. At the previous release's 65,536-ban cap, the measured times on an 8-vCPU, 16 GiB host were 218.2 s at cold start and 271.1 s after table loss. Recovery at the new 16,384 cap has not been measured. |
+| What can happen | Restoring active bans into an empty kernel takes time. Addresses in later batches are reachable until their batches finish. At the former 65,536-ban cap, the measured times on an 8-vCPU, 16 GiB host were 218.2 s at cold start and 271.1 s after table loss. Those times describe the old capacity. The current cap is 16,384. |
 | Why it is accepted | Faster replay would need larger kernel batches or recording confirmations later, which would weaken the record of what the kernel confirmed. |
 | What you can do | Keep the pool well below capacity on hosts that reboot often. Status shows the replay as confirmed counts rising. |
 | Reopens when | A cold start or table-loss replay at capacity exceeds 300 s, or the batch or confirmation design changes. |
@@ -219,9 +219,9 @@ An active ban has a deadline, at most seven days away. A standing ban has none a
 | Field | Detail |
 |---|---|
 | In short | The memory ceiling refuses large jail counts |
-| What can happen | Start-up reserves a cautious amount of memory per jail. It can refuse a configuration that would fit, with `NativeMemoryAdmission`. |
-| Why it is accepted | The previous release measured 214.6 MiB resident against a 438 MiB reservation with 65,536 bans over 16 jails; that figure describes the earlier capacity. A cautious reservation leaves headroom for the configured workload. |
-| What you can do | Read the cause the refusal reports, and size `native_memory_ceiling_mb` for the host. |
+| What can happen | At startup, the memory estimate can exceed the configured ceiling even if the workload would fit. The daemon reports `NativeMemoryAdmission`. |
+| Why it is accepted | The estimate leaves room for the configured workload. With the default 512 MiB ceiling, one 0.5.2-dev run admitted 52 single-file log-only jails with metrics off and refused 53. Different sources, settings and enforcement work change how many fit. |
+| What you can do | Reduce the configured workload or raise `native_memory_ceiling_mb` if the host has room. |
 | Reopens when | Users report the refusal, or the per-jail reservation is measured again across jail counts. |
 | Threats | [THR-270](threats.md#thr-270) |
 

@@ -470,17 +470,20 @@ with `ts`, `level`, `scope` and `msg`, plus the audit keys as fields.
 
 ### Reload and jail retirement
 
-A reload validates the whole proposed configuration first; any failure rejects it and
-the running generation is untouched. It then, in order:
+A live reload validates the entire proposal. A rejected proposal leaves the
+running generation in place.
 
-1. applies policy transitions, ignore lists (including `ignoreself`, `ignoretime` and
-   duration changes, rebuilt with a freshly read self list, or the last one when the
-   read fails), `banip` lists and added jails;
-2. commits the generation;
-3. removes jails last, so a failed reload never has to recreate a removed jail.
+1. The worker prepares policies, ignore lists and new jails. It builds each
+   new jail as it would at startup and checks that the additions
+   [fit alongside jails still retiring](architecture/memory-model.md).
+   For `ignoreself`, a failed host address refresh leaves the last list in use.
+2. The Store commits the generation, ignore updates and retirement intents
+   together. Each intent prevents new work for that jail.
+3. The worker publishes the new policies and jails and marks changed `banip`
+   lists for reconciliation.
 
-An added jail is built by the same per-jail construction as at start. A removed jail is
-fenced from new work by a durable retirement intent, and then:
+A successful reply confirms the reload. The removal log can come later,
+after the daemon finishes the following work.
 
 - Bounded Store transactions release its owners, one revision each, and retire its
   retry admission, private consumer state, timed entries and operational record groups.

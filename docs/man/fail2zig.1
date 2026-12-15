@@ -1207,13 +1207,16 @@ Log-only jails do not enforce them. The reload reads the host's addresses again 
 is restart-only.
 Live reload applies supported changes; restart-only settings require a daemon restart.
 .IP
-Adding or removing a jail is a live change. An added enabled jail starts in the same
-reload. A removed jail is withdrawn last, after every other change has committed: its
-bans are lifted, its elements are removed from the shared kernel sets, its retry and source
-state is deleted, and its history is kept, so
+Adding or removing a jail is a live change. An added enabled jail starts in
+the same reload. A reload can succeed before removal finishes. The daemon
+retires the removed jail's active bans and configured standing bans and
+clears its retry and source state. Standing detection bans survive.
+Another claim can keep a shared address blocked.
+The daemon keeps the jail's history, so
 .B history \-\-jail
 .I name
-still shows its bans. The daemon logs one line per removed jail:
+still shows its closed records. When removal finishes, the daemon logs
+one line for the jail.
 .PP
 .nf
 .RS
