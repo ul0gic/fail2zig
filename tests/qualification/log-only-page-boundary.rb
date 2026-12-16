@@ -23,7 +23,7 @@ Proof.run "log-only records across history pages at #{prepared + count} records"
   if ceiling
     dir = "#{run}/records"
     helper = ENV.fetch("FAIL2ZIG_LOAD_FIXTURE", "/usr/local/bin/f2z-load-fixture")
-    require_success(command(helper, "records", dir, "count=#{prepared}", "age=1h", "jail=short", as: "fail2zig", seconds: 120),
+    require_success(command(helper, "records", dir, "count=#{prepared}", "age=1h", "step_ms=100", "jail=short", as: "fail2zig", seconds: 120),
                     "prepare #{prepared} closed records")
     text = text.sub("#{run}/state.sqlite", "#{dir}/fail2zig.sqlite")
   end

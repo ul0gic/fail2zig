@@ -2,9 +2,9 @@
 
 This page lists every threat in the [threat model](threat-model.md), grouped by [trust boundary](threat-model.md#trust-boundaries) and then by STRIDE category. The [count for each boundary](threat-model.md#threats-and-controls) is on the threat model page.
 
-Each threat has one treatment:
+Each threat has a primary treatment.
 
-- **Controlled by** a [control](control-register.md). The control's entry says what fail2zig does, what you see when it acts, how it was proven and what it leaves open.
+- **Controlled by** a [control](control-register.md). A supporting control helps with recovery or limits the impact. A residual risk describes what can still go wrong.
 - **Accepted as** a [risk](risks.md). The entry says what can happen and what you can do.
 - **Outside the promise.** The linked [guarantee or non-guarantee](guarantees.md) states a limit.
 
@@ -12,7 +12,7 @@ Where a STRIDE category has no threat at a boundary, a note under that boundary'
 
 ## BND-001 Log records written by remote clients
 
-**What crosses [BND-001](threat-model.md#bnd-001):** The bytes of each log line or journal message: its length, encoding, timestamp text and the address or name inside it; the rate of records and the number of distinct addresses. Every threat here comes from [ADV-001](threat-model.md#adv-001).
+**What crosses [BND-001](threat-model.md#bnd-001):** The bytes of each log line or journal message: its length, encoding, timestamp text and the address or name inside it; the rate of records and the number of distinct addresses. Every threat here comes from [ADV-001](threat-model.md#adv-001). This boundary relies on [ASM-005](guarantees.md#asm-005), [ASM-006](guarantees.md#asm-006).
 
 | Id | Category | What can go wrong | Treatment |
 |---|---|---|---|
@@ -21,7 +21,7 @@ Where a STRIDE category has no threat at a boundary, a note under that boundary'
 | <span id="thr-003"></span>THR-003 | Spoofing | A client supplies extra addresses in access-log or sensor fields that could displace the peer address the service recorded. | Controlled by [CTL-033](control-register.md#ctl-033) |
 | <span id="thr-383"></span>THR-383 | Spoofing | Forged log lines or spoofed-source traffic, or the earlier holder of a shared or reassigned address, drive an unrelated party's address to a permanent ban at the fourth strike. | Controlled by [CTL-122](control-register.md#ctl-122) |
 | <span id="thr-395"></span>THR-395 | Spoofing | A shared or spoofed address reaches its fourth strike and a required peer is blocked permanently. | Accepted as [RSK-024](risks.md#rsk-024) |
-| <span id="thr-004"></span>THR-004 | Tampering | Text reaching a custom rule can select a local interface address that the jail's self exclusion promises to protect. | Controlled by [CTL-090](control-register.md#ctl-090) |
+| <span id="thr-004"></span>THR-004 | Tampering | Text reaching a custom rule can select a local interface address that the jail's self exclusion promises to protect. | Controlled by [CTL-090](control-register.md#ctl-090). Supported by [CTL-093](control-register.md#ctl-093) |
 | <span id="thr-005"></span>THR-005 | Tampering | Failure records naming an address in the jail's effective ignore list could contribute to a ban. | Controlled by [CTL-034](control-register.md#ctl-034) |
 | <span id="thr-011"></span>THR-011 | Tampering | A new partial count in a full pool can displace a slow client's count before it reaches the threshold. | Outside the promise: [GUAR-040](guarantees.md#guar-040) |
 | <span id="thr-013"></span>THR-013 | Tampering | Malformed text could yield a candidate from a damaged address or from a prefix of an over-limit decoded record. | Controlled by [CTL-035](control-register.md#ctl-035) |
@@ -42,7 +42,7 @@ No threat was found in these categories:
 
 ## BND-002 The admin socket
 
-**What crosses [BND-002](threat-model.md#bnd-002):** A length-framed command: a tag byte, a request id for mutations, and a JSON body of at most 16 KiB. The kernel supplies the peer's pid, uid and gid.
+**What crosses [BND-002](threat-model.md#bnd-002):** A length-framed command: a tag byte, a request id for mutations, and a JSON body of at most 16 KiB. The kernel supplies the peer's pid, uid and gid. This boundary relies on [ASM-004](guarantees.md#asm-004), [ASM-016](guarantees.md#asm-016), [ASM-002](guarantees.md#asm-002).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -68,7 +68,7 @@ No threat was found in these categories:
 
 ## BND-003 The HTTP monitoring listener
 
-**What crosses [BND-003](threat-model.md#bnd-003):** One HTTP/1.1 request of at most 8 KiB (method, target and headers) and the connection's timing.
+**What crosses [BND-003](threat-model.md#bnd-003):** One HTTP/1.1 request of at most 8 KiB (method, target and headers) and the connection's timing. This boundary relies on [ASM-009](guarantees.md#asm-009).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -87,7 +87,7 @@ No threat was found in these categories:
 
 ## BND-004 The configuration and the files it names
 
-**What crosses [BND-004](threat-model.md#bnd-004):** The bytes of `config.toml` at start and at every reload; the rule files, ignore files and time-zone files it names; and their owner, mode and path.
+**What crosses [BND-004](threat-model.md#bnd-004):** The bytes of `config.toml` at start and at every reload; the rule files, ignore files and time-zone files it names; and their owner, mode and path. This boundary relies on [ASM-003](guarantees.md#asm-003).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -115,7 +115,7 @@ No threat was found in these categories:
 
 ## BND-005 The state file read back from disk
 
-**What crosses [BND-005](threat-model.md#bnd-005):** Every page and row SQLite reads: schema version, stored bans and their deadlines, source positions, counters and timestamps; and the file's owner, mode, identity and size.
+**What crosses [BND-005](threat-model.md#bnd-005):** Every page and row SQLite reads: schema version, stored bans and their deadlines, source positions, counters and timestamps; and the file's owner, mode, identity and size. This boundary relies on [ASM-008](guarantees.md#asm-008), [ASM-014](guarantees.md#asm-014), [ASM-006](guarantees.md#asm-006).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -154,7 +154,7 @@ No threat was found in these categories:
 
 ## BND-006 Kernel firewall state shared with other tools
 
-**What crosses [BND-006](threat-model.md#bnd-006):** What the kernel reports back: netlink replies, dumps and change events for nftables; the output and exit status of `iptables`, `ip6tables` and `ipset`; the presence, order and content of tables, chains, sets, rules and elements.
+**What crosses [BND-006](threat-model.md#bnd-006):** What the kernel reports back: netlink replies, dumps and change events for nftables; the output and exit status of `iptables`, `ip6tables` and `ipset`; the presence, order and content of tables, chains, sets, rules and elements. This boundary relies on [ASM-010](guarantees.md#asm-010), [ASM-011](guarantees.md#asm-011), [ASM-001](guarantees.md#asm-001).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -173,7 +173,7 @@ No threat was found in these categories:
 | <span id="thr-362"></span>THR-362 | Tampering | A ban acknowledged by the kernel or read back could sit in a table, chain, hook or address family the banned peer's packets never pass, so the address keeps connecting while status reports it banned. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-120](control-register.md#ctl-120) |
 | <span id="thr-376"></span>THR-376 | Tampering | Another tool deletes or empties a standing set, removes the jump or reorders the standing chain while status reports the set loaded. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-102](control-register.md#ctl-102), [CTL-002](control-register.md#ctl-002), [CTL-003](control-register.md#ctl-003) |
 | <span id="thr-377"></span>THR-377 | Tampering | Another tool removes one member of a standing set that otherwise stays intact, and the entry is reported as blocking. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-022](risks.md#rsk-022) |
-| <span id="thr-378"></span>THR-378 | Tampering | Restoring saved standing firewall state can leave protection out of date. Let fail2zig rebuild its standing sets from its SQLite state. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-131](control-register.md#ctl-131) |
+| <span id="thr-378"></span>THR-378 | Tampering | Restoring an older copy of all standing sets and their shared marker can leave the wrong addresses blocked even when the probe address is still present. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-131](control-register.md#ctl-131) |
 | <span id="thr-379"></span>THR-379 | Tampering | Another tool adds an address to an ignore set, which bypasses every standing ban, or to a standing set, which blocks an address nobody banned. | [ADV-005](threat-model.md#adv-005) | Controlled by [CTL-063](control-register.md#ctl-063) |
 | <span id="thr-393"></span>THR-393 | Tampering | Restoring one set while its marker stays current can leave standing entries out of date or missing indefinitely. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-032](risks.md#rsk-032) |
 | <span id="thr-394"></span>THR-394 | Tampering | An ipset save taken during a load, then restored, can leave a set's content inconsistent with its marker. | [ADV-005](threat-model.md#adv-005) | Accepted as [RSK-033](risks.md#rsk-033) |
@@ -192,7 +192,7 @@ No threat was found in these categories:
 
 ## BND-007 The journal
 
-**What crosses [BND-007](threat-model.md#bnd-007):** What `journalctl` returns: the message, the trusted origin fields, the cursor, repeated and non-UTF-8 fields; and the tool's exit status, error output and run time. Every threat here comes from [ADV-002](threat-model.md#adv-002).
+**What crosses [BND-007](threat-model.md#bnd-007):** What `journalctl` returns: the message, the trusted origin fields, the cursor, repeated and non-UTF-8 fields; and the tool's exit status, error output and run time. Every threat here comes from [ADV-002](threat-model.md#adv-002). This boundary relies on [ASM-007](guarantees.md#asm-007), [ASM-001](guarantees.md#asm-001).
 
 | Id | Category | What can go wrong | Treatment |
 |---|---|---|---|
@@ -209,11 +209,11 @@ No threat was found in these categories:
 
 ## BND-008 Watched log paths
 
-**What crosses [BND-008](threat-model.md#bnd-008):** What the path names and its metadata: device, inode, size, type, link target, the first bytes, the directory entries a glob matches, and the timing of rotation, truncation and removal.
+**What crosses [BND-008](threat-model.md#bnd-008):** What the path names and its metadata: device, inode, size, type, link target, the first bytes, the directory entries a glob matches, and the timing of rotation, truncation and removal. This boundary relies on [ASM-005](guarantees.md#asm-005).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
-| <span id="thr-030"></span>THR-030 | Spoofing | A writer with access to a watched log can impersonate the service that logs there, supplying records that name another address. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-084](control-register.md#ctl-084) |
+| <span id="thr-030"></span>THR-030 | Spoofing | A writer with access to a watched log can impersonate the service that logs there, supplying records that name another address. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-084](control-register.md#ctl-084). Residual risk [RSK-008](risks.md#rsk-008) |
 | <span id="thr-031"></span>THR-031 | Tampering | A writer can truncate or replace the file so that unread bytes disappear while the stored position still describes the old file. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-040](control-register.md#ctl-040) |
 | <span id="thr-032"></span>THR-032 | Tampering | An operator who moves a stored source position backwards can present an already cleaned-up record again and inflate its failure count. | [ADV-010](threat-model.md#adv-010) | Accepted as [RSK-003](risks.md#rsk-003) |
 | <span id="thr-038"></span>THR-038 | Tampering | A rewritten prefix can make an active restart-policy source start over without recording the continuity loss. | [ADV-006](threat-model.md#adv-006) | Controlled by [CTL-101](control-register.md#ctl-101) |
@@ -225,7 +225,7 @@ No threat was found in these categories:
 
 ## BND-009 DNS answers
 
-**What crosses [BND-009](threat-model.md#bnd-009):** Outbound host-name questions and inbound UDP or TCP answers: aliases, addresses, TTLs and response status.
+**What crosses [BND-009](threat-model.md#bnd-009):** Outbound host-name questions and inbound UDP or TCP answers: aliases, addresses, TTLs and response status. This boundary relies on [ASM-013](guarantees.md#asm-013).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -233,7 +233,7 @@ No threat was found in these categories:
 | <span id="thr-041"></span>THR-041 | Tampering | The configured resolver or network path can supply incorrect addresses for a hostname exclusion. | [ADV-007](threat-model.md#adv-007) | Outside the promise: [GUAR-042](guarantees.md#guar-042) |
 | <span id="thr-042"></span>THR-042 | Tampering | A resolver's answer for a custom rule's host-name subject can select an unrelated address as the ban target. | [ADV-007](threat-model.md#adv-007) | Accepted as [RSK-017](risks.md#rsk-017) |
 | <span id="thr-044"></span>THR-044 | Information disclosure | A resolver can learn hostnames used by the configured rule or exclusion from the DNS questions it receives. | [ADV-007](threat-model.md#adv-007) | Accepted as [RSK-017](risks.md#rsk-017) |
-| <span id="thr-043"></span>THR-043 | Denial of service | A silent resolver can hold a dependent record across retries and delay unrelated log paths in the same file jail. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-105](control-register.md#ctl-105) |
+| <span id="thr-043"></span>THR-043 | Denial of service | A silent resolver can hold a dependent record across retries and delay unrelated log paths in the same file jail. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-105](control-register.md#ctl-105). Residual risk [RSK-007](risks.md#rsk-007) |
 | <span id="thr-045"></span>THR-045 | Denial of service | A resolver can send a complex reply that consumes parser work and delays the daemon. | [ADV-007](threat-model.md#adv-007) | Controlled by [CTL-044](control-register.md#ctl-044) |
 | <span id="thr-360"></span>THR-360 | Denial of service | A remote client who writes a log line can name a host that never resolves, or resolves to an unusable answer, and stop detection in a jail with a host-name subject. | [ADV-001](threat-model.md#adv-001) | Controlled by [CTL-105](control-register.md#ctl-105), [CTL-044](control-register.md#ctl-044) |
 
@@ -244,7 +244,7 @@ No threat was found in these categories:
 
 ## BND-010 The client and the operator's terminal
 
-**What crosses [BND-010](threat-model.md#bnd-010):** Reply frames of at most 1 MiB with JSON payloads (jail names, matched lines, reasons, addresses); the `SSH_CONNECTION` variable and the socket path.
+**What crosses [BND-010](threat-model.md#bnd-010):** Reply frames of at most 1 MiB with JSON payloads (jail names, matched lines, reasons, addresses); the `SSH_CONNECTION` variable and the socket path. This boundary relies on [ASM-004](guarantees.md#asm-004), [ASM-018](guarantees.md#asm-018).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -264,7 +264,7 @@ No threat was found in these categories:
 
 ## BND-011 A fail2ban installation read by the migration tools
 
-**What crosses [BND-011](threat-model.md#bnd-011):** INI files under `/etc/fail2ban`, filter and action files, the rows of fail2ban's SQLite database, and a plan file and staging directory between steps.
+**What crosses [BND-011](threat-model.md#bnd-011):** INI files under `/etc/fail2ban`, filter and action files, the rows of fail2ban's SQLite database, and a plan file and staging directory between steps. This boundary relies on [ASM-001](guarantees.md#asm-001), [ASM-014](guarantees.md#asm-014).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -285,7 +285,7 @@ No threat was found in these categories:
 
 ## BND-012 The release channel and the installer
 
-**What crosses [BND-012](threat-model.md#bnd-012):** The release tag name, the checksum manifest, the executable, the unit, the example configuration, manual pages and notices; and the `FAIL2ZIG_*` and `TMPDIR` environment variables.
+**What crosses [BND-012](threat-model.md#bnd-012):** The release tag name, the checksum manifest, the executable, the unit, the example configuration, manual pages and notices; and the `FAIL2ZIG_*` and `TMPDIR` environment variables. This boundary relies on [ASM-012](guarantees.md#asm-012), [ASM-014](guarantees.md#asm-014), [ASM-019](guarantees.md#asm-019).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -307,7 +307,7 @@ No threat was found in these categories:
 
 ## BND-013 The service manager and host environment
 
-**What crosses [BND-013](threat-model.md#bnd-013):** The effective uid and capabilities, `NOTIFY_SOCKET` and `PATH`, signals with their sender uid, the wall and monotonic clocks, `/etc/machine-id`, the network namespace and the file-descriptor limit.
+**What crosses [BND-013](threat-model.md#bnd-013):** The effective uid and capabilities, `NOTIFY_SOCKET` and `PATH`, signals with their sender uid, the wall and monotonic clocks, `/etc/machine-id`, the network namespace and the file-descriptor limit. This boundary relies on [ASM-002](guarantees.md#asm-002), [ASM-006](guarantees.md#asm-006), [ASM-015](guarantees.md#asm-015), [ASM-007](guarantees.md#asm-007).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
@@ -326,17 +326,17 @@ No threat was found in these categories:
 | <span id="thr-271"></span>THR-271 | Elevation of privilege | A manually started daemon inherits the caller's privilege and lacks the installed unit's restrictions. | [ADV-010](threat-model.md#adv-010) | Outside the promise: [GUAR-046](guarantees.md#guar-046) |
 | <span id="thr-272"></span>THR-272 | Elevation of privilege | Code running under the daemon identity could obtain privileges beyond the shipped service's capability and sandbox settings. | [ADV-009](threat-model.md#adv-009) | Controlled by [CTL-068](control-register.md#ctl-068) |
 
-## BND-014 The support bundle
+## BND-014 Support bundles and exports
 
-**What crosses [BND-014](threat-model.md#bnd-014):** Status and configuration, filesystem statistics, aggregate firewall information, host-command output and selected daemon log text, written to a JSON file or standard output.
+**What crosses [BND-014](threat-model.md#bnd-014):** Diagnostic data in a support bundle, ban records or blocklist entries. The caller can write a named file or use standard output. This boundary relies on [ASM-001](guarantees.md#asm-001), [ASM-017](guarantees.md#asm-017).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
-| <span id="thr-160"></span>THR-160 | Spoofing | A local user with influence over the collector's executable search path can substitute the helper that supplies the reported nft version. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-094](control-register.md#ctl-094) |
+| <span id="thr-160"></span>THR-160 | Spoofing | A local user with influence over the collector's executable search path can substitute the helper that supplies the reported nft version. | [ADV-002](threat-model.md#adv-002) | Controlled by [CTL-094](control-register.md#ctl-094). Supported by [CTL-098](control-register.md#ctl-098) |
 | <span id="thr-161"></span>THR-161 | Tampering | An operator using file-backed JSON logging can send a successful log section that omits genuine warnings and errors. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-094](control-register.md#ctl-094) |
 | <span id="thr-168"></span>THR-168 | Tampering | An operator can find a partial output file after a write failure that the manual describes as leaving nothing written. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-094](control-register.md#ctl-094) |
 | <span id="thr-162"></span>THR-162 | Information disclosure | A support recipient could match recognized private addresses across bundles or read complete recognized private paths. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-056](control-register.md#ctl-056) |
-| <span id="thr-163"></span>THR-163 | Information disclosure | An operator can share fragments of private paths or embedded addresses while relying on the default redaction promise. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-094](control-register.md#ctl-094) |
+| <span id="thr-163"></span>THR-163 | Information disclosure | An operator can share fragments of private paths or embedded addresses while relying on the default redaction promise. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-094](control-register.md#ctl-094). Supported by [CTL-098](control-register.md#ctl-098) |
 | <span id="thr-164"></span>THR-164 | Information disclosure | An operator could unintentionally make private diagnostics readable by another local user when writing a named bundle. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-057](control-register.md#ctl-057) |
 | <span id="thr-167"></span>THR-167 | Information disclosure | An operator collecting diagnostics could export private firewall address lists from the daemon's paginated replies. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-058](control-register.md#ctl-058) |
 | <span id="thr-387"></span>THR-387 | Information disclosure | An export of ban records or of a list's entries is left readable by another local user, or a cut-off export is taken as complete. | [ADV-010](threat-model.md#adv-010) | Controlled by [CTL-057](control-register.md#ctl-057) |
@@ -349,7 +349,7 @@ No threat was found in these categories:
 
 ## BND-015 Blocklist files
 
-**What crosses [BND-015](threat-model.md#bnd-015):** A regular file of addresses and CIDRs, read in the client. The daemon receives bounded chunks of canonical entries from an administrator.
+**What crosses [BND-015](threat-model.md#bnd-015):** A regular file of addresses and CIDRs, read in the client. The daemon receives bounded chunks of canonical entries from an administrator. This boundary relies on [ASM-020](guarantees.md#asm-020).
 
 | Id | Category | What can go wrong | Adversary | Treatment |
 |---|---|---|---|---|
