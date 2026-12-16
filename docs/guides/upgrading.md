@@ -9,8 +9,12 @@ last_verified: 2026-11-16
 
 ## Which releases can upgrade
 
-This version uses schema 30, as do 0.5.0 and 0.5.1. It converts a 0.4.14
-state from schema 29 at its first start. For an older database, install and start
+This version uses schema 30. Upgrading from 0.5.2 requires no schema or
+configuration changes. For 0.5.0 and 0.5.1, check the space requirements
+below.
+
+On first start the daemon converts a 0.4.14 database from schema 29.
+For an older database, install and start
 0.4.14, check that it has restored protection, then check and install the new
 release. Follow 0.4.14's own upgrade procedure to reach it from an earlier
 release.

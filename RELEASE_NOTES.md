@@ -1,3 +1,18 @@
+# fail2zig v0.5.3
+
+This maintenance release removes unused platform code from the Linux
+system call wrappers. The [proof index](https://github.com/ul0gic/fail2zig/blob/v0.5.3/tests/proofs/index.yaml) and
+[control register](https://github.com/ul0gic/fail2zig/blob/v0.5.3/docs/security/control-register.md) now distinguish
+the threats each control addresses from what its tests observed.
+
+Upgrading from v0.5.2 requires no configuration or database changes.
+For earlier versions, follow the [upgrade guide](https://github.com/ul0gic/fail2zig/blob/v0.5.3/docs/guides/upgrading.md).
+
+Both Linux targets built successfully. All 37 contract cases passed on
+x86_64. The Linux cleanup also passed 31 focused checks and 17 installed
+qualification cases. The full 831-case results remain those of v0.5.2.
+AArch64 verification was limited to static checks.
+
 # fail2zig v0.5.2
 
 Version 0.5.2 fixes two ways protection could get out of step with your

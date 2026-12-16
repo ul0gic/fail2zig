@@ -13,6 +13,26 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.5.3 — 2026-12-16
+
+**Linux cleanup and clearer proof coverage**
+
+Upgrading from 0.5.2 requires no configuration or database changes.
+
+### Changed {feat}
+
+- `linux` Removed unused platform paths from the system call wrappers.
+  Both x86_64 and AArch64 Linux remain supported.
+
+### Fixed {fix}
+
+- `docs` The [proof index](tests/proofs/index.yaml) and
+  [control register](docs/security/control-register.md) agree on which
+  threats each control addresses. The register explains what the cases
+  observed and where the evidence ends.
+- `tests` All 16,384 records in the history qualification now fit within
+  the one-hour test window.
+
 ## 0.5.2 — 2026-12-15
 
 **Keep reading at tracking capacity and finish removing a jail's firewall entries**
