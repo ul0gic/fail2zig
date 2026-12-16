@@ -267,8 +267,15 @@ stopped daemon's state when the socket is absent, and is the path for a daemon
 that cannot start. Both print the same text and use the same exit status.
 
 The token identifies the repair. The daemon proposes one of the form
-`ack-<inode>-<committed_offset>-<detected_unix_seconds>`, so the printed command
-can be copied as it is. Repeating the same command replays the committed outcome.
+`ack-<inode>-<committed_offset>-<detected_unix_seconds>`. Copy the command from
+the status table or the `repair` field in JSON. The command includes `--config`
+with an absolute path when the daemon uses a custom configuration. Run it in
+Bash if you see `$'...'` quoting. This preserves control characters and non-ASCII
+bytes in filenames. Plain output escapes backslashes for scripts.
+
+Repeating the command returns the committed outcome even while the daemon
+rebuilds its state after the repair. Reading that outcome leaves the source
+position and the mutation revision unchanged.
 The newest 256 outcomes are kept; an older token stays reserved and is refused,
 and a different token after a successful repair is refused because the source is
 no longer truncated. The repair refuses a source with nothing to acknowledge, a

@@ -4,7 +4,6 @@
 // Holds: A connection gets one response to one request of at most 8 KiB and is then closed; ban details are never served.
 
 const std = @import("std");
-const shared = @import("shared");
 const sys = @import("shared").sys;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -28,6 +27,15 @@ const max_accepts_per_dispatch: usize = max_clients;
 
 // Why: Ticking at the accept bucket's one-second width closes a silent client within one second after its read deadline.
 const deadline_sweep_ms: u64 = 1_000;
+
+// Why: The sweep timer uses CLOCK_MONOTONIC, so elapsed checks share its clock and ignore wall-clock adjustments.
+fn monotonicMs() ?i64 {
+    const time = sys.clock_gettime(.MONOTONIC) catch |err| {
+        std.log.err("http: monotonic clock: {s}", .{@errorName(err)});
+        return null;
+    };
+    return time.sec * std.time.ms_per_s + @divTrunc(time.nsec, std.time.ns_per_ms);
+}
 
 pub const Error = error{
     SocketCreateFailed,
@@ -84,6 +92,17 @@ const ClientReg = struct {
     buf: [max_request_bytes]u8 = undefined,
     len: usize = 0,
     admitted_ms: i64 = 0,
+
+    // Why: Closing on a failed reading keeps a client from holding a slot without an enforceable deadline.
+    fn readExpired(self: *const ClientReg, now_ms: ?i64) bool {
+        const now = now_ms orelse return true;
+        if (now - self.admitted_ms <= client_read_deadline_ms) return false;
+        std.log.info(
+            "http: client fd={d} exceeded {d}ms read deadline; closing",
+            .{ self.fd, client_read_deadline_ms },
+        );
+        return true;
+    }
 };
 
 pub const HttpServer = struct {
@@ -216,13 +235,17 @@ pub const HttpServer = struct {
                     return;
                 },
             };
-            if (!self.consumeAcceptToken()) {
+            const now_ms = monotonicMs() orelse {
+                sys.close(cfd);
+                return;
+            };
+            if (!self.consumeAcceptToken(now_ms)) {
                 @branchHint(.unlikely);
                 std.log.warn("http: accept rate cap reached; dropping fd={d}", .{cfd});
                 sys.close(cfd);
                 continue;
             }
-            self.admitClient(cfd) catch |err| {
+            self.admitClient(cfd, now_ms) catch |err| {
                 std.log.warn("http: admit fd={d}: {s}", .{ cfd, @errorName(err) });
                 sys.close(cfd);
             };
@@ -230,23 +253,18 @@ pub const HttpServer = struct {
     }
 
     fn sweepDeadlines(self: *HttpServer) void {
-        const now_ms = shared.clock.milliTimestamp();
+        const now_ms = monotonicMs();
         for (&self.clients) |*slot| {
             if (slot.*) |cli| {
-                if (now_ms - cli.admitted_ms > client_read_deadline_ms) {
-                    @branchHint(.unlikely);
-                    std.log.info(
-                        "http: client fd={d} exceeded {d}ms read deadline; closing",
-                        .{ cli.fd, client_read_deadline_ms },
-                    );
+                if (cli.readExpired(now_ms)) {
                     self.closeClient(cli);
                 }
             }
         }
     }
 
-    fn consumeAcceptToken(self: *HttpServer) bool {
-        const now_s: i64 = @divTrunc(shared.clock.milliTimestamp(), 1000);
+    fn consumeAcceptToken(self: *HttpServer, now_ms: i64) bool {
+        const now_s = @divTrunc(now_ms, std.time.ms_per_s);
         if (now_s != self.accept_bucket_epoch_s) {
             self.accept_bucket_epoch_s = now_s;
             self.accept_bucket_count = 0;
@@ -256,7 +274,7 @@ pub const HttpServer = struct {
         return true;
     }
 
-    fn admitClient(self: *HttpServer, fd: posix.fd_t) !void {
+    fn admitClient(self: *HttpServer, fd: posix.fd_t, now_ms: i64) !void {
         var idx: ?usize = null;
         for (self.clients, 0..) |slot, i| {
             if (slot == null) {
@@ -268,7 +286,7 @@ pub const HttpServer = struct {
 
         const cli = try self.allocator.create(ClientReg);
         errdefer self.allocator.destroy(cli);
-        cli.* = .{ .server = self, .fd = fd, .admitted_ms = shared.clock.milliTimestamp() };
+        cli.* = .{ .server = self, .fd = fd, .admitted_ms = now_ms };
 
         try self.loop.addFd(fd, linux.EPOLL.IN, onClientReadable, @ptrCast(cli));
         self.clients[idx.?] = cli;
@@ -286,13 +304,8 @@ pub const HttpServer = struct {
     }
 
     fn handleClient(self: *HttpServer, cli: *ClientReg) void {
-        const now_ms = shared.clock.milliTimestamp();
-        if (now_ms - cli.admitted_ms > client_read_deadline_ms) {
+        if (cli.readExpired(monotonicMs())) {
             @branchHint(.unlikely);
-            std.log.info(
-                "http: client fd={d} exceeded {d}ms read deadline; closing",
-                .{ cli.fd, client_read_deadline_ms },
-            );
             self.closeClient(cli);
             return;
         }

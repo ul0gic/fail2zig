@@ -1478,14 +1478,6 @@ pub const Coordinator = struct {
             if (self.value) |number| try writer.print("{d}", .{number}) else try writer.writeAll("unknown");
         }
     };
-    pub const ControlEscaped = struct {
-        text: []const u8,
-        pub fn format(self: ControlEscaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-            for (self.text) |byte| {
-                if (byte < 0x20 or byte == 0x7f) try writer.print("\\x{x:0>2}", .{byte}) else try writer.writeByte(byte);
-            }
-        }
-    };
     pub const shell_safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@%+=,-";
     pub fn jailPaused(jail: *const Jail) bool {
         for (jail.source_status) |entry| if (entry.state == .paused) return true;

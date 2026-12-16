@@ -6,6 +6,7 @@
 
 require "json"
 require "securerandom"
+require "shellwords"
 require_relative "../proof"
 
 Proof.run "CTL-046" do
@@ -15,7 +16,7 @@ Proof.run "CTL-046" do
   log = "#{logs}/auth.log"
   other = "#{logs}/other.log"
   [log, other].each { |path| File.write path, "" }
-  config = "#{dir}/config.toml"
+  config = "#{dir}/custom config's.toml"
   socket = "#{dir}/fail2zig.sock"
   File.write config, <<~TOML
     [global]
@@ -50,19 +51,33 @@ Proof.run "CTL-046" do
   File.truncate log, 0
   File.write log, "truncated\n"
   wait_until(10, "the truncated source to pause") { status.call.fetch("paused_sources", 0) == 1 }
-  issued = status.call.fetch("sources", []).first.to_h.fetch("repair", "")[/--token (\S+)/, 1].to_s
+  printed = status.call.fetch("sources", []).first.to_h.fetch("repair", "")
+  status_text = fail2zig("--socket", socket, "status").output
+  raise "text status suggestion differs from JSON status" unless !printed.empty? && status_text.include?(printed)
+  printed_args = Shellwords.split(printed)
+  raise "status did not print a repair-source command" unless printed_args.shift == "fail2zig"
+  token_index = printed_args.index("--token")
+  issued = token_index && printed_args[token_index + 1]
+  raise "status command omitted its token" unless issued && !issued.empty?
+  expected_args = ["repair-source", "--config", config, "--jail", "sshd", "--source", log, "--token", issued, "--acknowledge-truncation"]
+  raise "status command arguments do not match this fixture" unless printed_args == expected_args
 
   holds "accepted: the token printed by status resumes the paused source and later failures count" do
-    result = repair.call("sshd", log, issued)
+    result = fail2zig(*printed_args)
+    immediate = fail2zig(*printed_args)
     File.write log, failure * 3, mode: "a"
     wait_until(10, "a decision after the repair") { status.call.fetch("decisions_total", 0) >= 1 }
-    [result.success? && status.call.fetch("paused_sources", 1).zero?, "token #{issued}: #{first_line.call(result)}"]
+    [result.success? && immediate.success? && immediate.output.include?("replayed; nothing changed now") && status.call.fetch("paused_sources", 1).zero?,
+     "first #{first_line.call(result)}; immediate #{first_line.call(immediate)}"]
   end
 
   holds "accepted: the same command again replays the committed outcome and changes nothing" do
-    before = status.call.fetch("committed_records", 0)
-    result = repair.call("sshd", log, issued)
-    [result.success? && result.output.include?("replayed; nothing changed now") && status.call.fetch("committed_records", 0) == before,
+    before = status.call
+    result = fail2zig(*printed_args)
+    after = status.call
+    unchanged = after.fetch("committed_records", 0) == before.fetch("committed_records", 0) &&
+      after.fetch("mutation_revision", 0) == before.fetch("mutation_revision", 0)
+    [result.success? && result.output.include?("replayed; nothing changed now") && unchanged,
      first_line.call(result)]
   end
 

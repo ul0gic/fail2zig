@@ -29,6 +29,8 @@ own scope and discussion; they are not part of the current host runtime.
 
 Build from a full checkout on Linux. Install the exact Zig version pinned in
 [`.github/zig.json`](.github/zig.json) from [ziglang.org/download](https://ziglang.org/download/).
+Check the [contract test prerequisites](tests/README.md#contract-test-prerequisites)
+before running `make test`.
 
 ```bash
 git clone https://github.com/ul0gic/fail2zig
@@ -45,8 +47,7 @@ Journal ingestion uses the host's `journalctl`; iptables and ipset backends use
 those host tools. nftables enforcement uses kernel netlink directly.
 
 `make test` (or `zig build test -Doptimize=ReleaseSafe`) builds the executable
-and runs the contract tests against it. They need Ruby and no root; see
-[tests/README.md](tests/README.md). Local test builds use two compile jobs by
+and runs the contract tests against it. Local test builds use two compile jobs by
 default; override this with `make test ZIG_JOBS=4` when resources allow.
 
 Behaviour that needs a firewall, the installed service or root is proven on an

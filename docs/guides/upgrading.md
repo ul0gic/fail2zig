@@ -48,6 +48,12 @@ Download the new executable according to the
 0.4.14 is still available. It can read the state while the service runs.
 Use the same configuration path as the service.
 
+Keep a copy of the old configuration before editing it. Set `enabled = false`
+for any enabled file or journal jail with `filter = "recidive"`. The loader
+ignores the former internal repeat-offender jail. If no enabled jails remain,
+enable a supported file or journal jail before running the check.
+See [ban lengths and ignored settings](../reference/config.md#ban-lengths-and-ignored-settings).
+
 ```bash
 sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml
 ```
@@ -92,9 +98,8 @@ standing entries resumes when there is room.
    WAL/SHM siblings. Keep a matching binary and database together.
 2. Review the settings reported by `upgrade-check`. The fixed strike ladder
    replaces the previous ban-length settings and internal repeat-offender
-   jail. If that was the only enabled jail, enable a file or journal jail before
-   upgrading. Permanent `banip` entries become standing bans, and timed
-   `banip` entries run for a maximum of seven days.
+   jail. Permanent `banip` entries become standing bans, and timed `banip`
+   entries run for a maximum of seven days.
 3. Run the [installer](../operations/installation.md#installer). It runs the
    configuration and upgrade checks before changing the installation. It
    leaves starting the service to you.

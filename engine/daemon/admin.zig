@@ -216,6 +216,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 request.ignore = ignore_state;
             }
             self.gate.admitMutation() catch |failure| {
+                if (kind == .repair_source and self.gate.rebuilding() and self.storeClean()) return try replayRepair(self, request, base);
                 if (!ignore_kind) return failure;
                 const cause = if (self.gate.snapshot().last_failure) |last| @errorName(last.cause) else @errorName(failure);
                 return base.withOutcome(.rejected).withReason("storage is not accepting changes ({s}); retry when fail2zig status shows storage healthy", .{cause});
@@ -441,27 +442,59 @@ pub fn Methods(comptime Coordinator: type) type {
                 },
             }
         }
+        fn repairRequest(request: *const AdminRequest) source_repair.Request {
+            return .{
+                .jail = request.jailName(),
+                .path = request.repair_path[0..request.repair_path_len],
+                .token = request.repair_token[0..request.repair_token_len],
+            };
+        }
+
+        // Holds: Reading a committed token never records a second mutation or advances the revision.
+        fn repairReplayView(request: *AdminRequest, base: AdminOutcomeView, prior: source_repair.Outcome, revision: u64) AdminOutcomeView {
+            request.resumed_offset = prior.resumedOffset();
+            var reply = base.withReason("{s}", .{source_repair.headline(prior)});
+            reply.mutation_revision = revision;
+            return reply;
+        }
+
+        // Why: A repair requests its own rebuild, during which even recording another admin outcome would be a new write.
+        fn replayRepair(self: *Coordinator, request: *AdminRequest, base: AdminOutcomeView) !AdminOutcomeView {
+            if (!std.mem.eql(u8, &request.expected_generation, &self.published_generation)) return error.PersistenceUnavailable;
+            const jail = self.findJail(request.jailName()) orelse return error.PersistenceUnavailable;
+            if (jail.retiring) return error.PersistenceUnavailable;
+            const revision = switch (try self.store.admitAdminRequest(request.request_id, request.expected_revision)) {
+                .replayed => |prior| if (prior.kind == .repair_source and prior.outcome == .applied) prior.mutation_revision else return error.PersistenceUnavailable,
+                .fresh => request.expected_revision,
+            };
+            const prior = switch (try source_repair.lookup(&self.store, self.store.allocator, repairRequest(request))) {
+                .recorded => |outcome| outcome,
+                .unused => return error.PersistenceUnavailable,
+            };
+            defer prior.deinit(self.store.allocator);
+            return repairReplayView(request, base, prior, revision);
+        }
+
         pub fn executeRepairSource(self: *Coordinator, request: *AdminRequest, base: AdminOutcomeView, now: i64) !AdminOutcomeView {
             const name = request.jailName();
             const jail = self.findJail(name) orelse return self.adminDetail(request, (AdminOutcomeView{ .outcome = .absent, .kind = request.kind }).withReason("unknown jail", .{}), null);
             if (jail.retiring) return self.adminDetail(request, base.withOutcome(.rejected).withReason("jail retirement in progress; retry after completion", .{}), null);
             var diagnostic: source_repair.Diagnostic = .{};
-            const outcome = self.store.repairSourceOnline(.{ .jail = name, .path = request.repair_path[0..request.repair_path_len], .token = request.repair_token[0..request.repair_token_len] }, now, &diagnostic) catch |failure| {
+            const outcome = self.store.repairSourceOnline(repairRequest(request), now, &diagnostic) catch |failure| {
                 request.repair_shape = diagnostic.shape;
                 if (failure == error.LossAlreadyRecorded) return self.adminDetail(request, base.withReason("{s}", .{source_repair.Headline.loss_recorded}), null);
                 return self.adminDetail(request, (AdminOutcomeView{ .outcome = .rejected, .kind = request.kind }).withReason("{s}", .{@errorName(failure)}), null);
             };
             defer outcome.deinit(self.store.allocator);
+            if (outcome.replayed) return repairReplayView(request, base, outcome, request.expected_revision);
             request.repair_shape = diagnostic.shape;
-            request.resumed_offset = if (outcome.removed) |removed| removed.current_offset orelse 0 else 0;
-            if (!outcome.replayed) {
-                request.mutation_committed = true;
-                jail.rekeyed = true;
-                self.gate.requestRebuild() catch |failure| std.log.warn(
-                    "native: jail={f} source repaired; reading resumes with the next recovery: {s}",
-                    .{ shared.types.fmtEscapes(name), @errorName(failure) },
-                );
-            }
+            request.resumed_offset = outcome.resumedOffset();
+            request.mutation_committed = true;
+            jail.rekeyed = true;
+            self.gate.requestRebuild() catch |failure| std.log.warn(
+                "native: jail={f} source repaired; reading resumes with the next recovery: {s}",
+                .{ shared.types.fmtEscapes(name), @errorName(failure) },
+            );
             return self.adminDetail(request, base.withReason("{s}", .{source_repair.headline(outcome)}), null);
         }
         // Does:  Closes the retired standing singles of a daemon that holds no standing sets: log-only, or with standing unavailable.

@@ -272,7 +272,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | A `repair-source` is bound to its token and target in the state file. A repeat with the same token returns the recorded outcome and changes nothing. |
 | Stops | [THR-101](threats.md#thr-101), [THR-205](threats.md#thr-205) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/store/source_repair.zig`](../../engine/store/source_repair.zig) |
+| Where | [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/store/source_repair.zig`](../../engine/store/source_repair.zig) |
 | What you see | The repeated command returns the first outcome. A different token after the repair, or the token used on another source, is refused. |
 | Proven by | [`tests/proofs/operator-surfaces/source-repair-token.rb`](../../tests/proofs/operator-surfaces/source-repair-token.rb): 5 of 5 cases passed on 0.5.2. |
 | Limits | Replay of other admin requests by request id is a separate mechanism ([CTL-117](#ctl-117)). |
@@ -297,7 +297,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | Lookups of an address, ban records, lists and exports are for administrators only. Status shown to a monitoring user hides list names. |
 | Stops | [THR-104](threats.md#thr-104) |
 | Trade | Protects confidentiality. Costs availability. |
-| Where | [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
+| Where | [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
 | What you see | A monitoring user gets a refusal for a private query, or a redacted field. |
 | Proven by | [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb): 17 of 17 cases passed on 0.5.2. |
 | Limits | Monitoring peers can still see aggregate counts. |
@@ -357,7 +357,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | Each admin change carries a request id, so a repeated request is applied once. A repeated list chunk is applied once, by its session and chunk number. |
 | Stops | [THR-358](threats.md#thr-358) |
 | Trade | Protects integrity. |
-| Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
+| Where | [`engine/store/admin.zig`](../../engine/store/admin.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
 | What you see | The repeated request returns the recorded outcome. Nothing changes a second time in the state file or the kernel, and the audit shows one change. |
 | Proven by | [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb): 5 of 5 cases passed on 0.5.2. |
 

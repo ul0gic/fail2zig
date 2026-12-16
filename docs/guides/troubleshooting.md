@@ -322,14 +322,3 @@ keys, the ignore lists, `banip` and added or removed jails. Anything else,
 including `log_format`, `log_target`, `firewall` and paths, needs
 `sudo systemctl restart fail2zig`. The full list is in the
 [configuration reference](../reference/config.md).
-
-## `history` answers 409
-
-`cursor expired or observation changed; restart pagination without a cursor`
-means the cursor no longer points at a stored record: the configuration changed,
-or `history_retention` removed the record. Run the command again without
-`--cursor`.
-
-`ban set or configuration changed during the query; run it again` answers a
-query sent without `--cursor`: the daemon published a change while it built the
-reply. Run the command again.

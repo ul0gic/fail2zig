@@ -8,6 +8,7 @@ const shared = @import("shared");
 const sys = shared.sys;
 const Parser = @import("parser.zig").Parser;
 const ban_limits = @import("../ban/limits.zig");
+pub const default_path = "/etc/fail2zig/config.toml";
 pub const max_config_bytes: usize = 16 * 1024 * 1024;
 pub const max_supported_retry: usize = 128;
 pub const max_ban_duration: u64 = std.math.maxInt(u64) / 1000;

@@ -124,7 +124,7 @@ fn historySelect(comptime by_host: bool, comptime details: bool) [:0]const u8 {
     // Why: record_scope leaves out log-only records, so a read by address uses it only with the same condition.
     return "SELECT " ++ record_columns ++ (if (details) ",d.match" else "") ++ " FROM record r" ++ (if (by_host) " INDEXED BY record_scope" else "") ++
         " LEFT JOIN placer c ON c.id=r.placer AND (?4 IS NULL OR (c.kind=?5 AND c.name=?4))" ++ (if (details) match_join else "") ++
-        (if (by_host) " WHERE r.scope=?1 AND r.end_reason<>11 AND r.seq<?2" else " WHERE r.seq<?2") ++ " ORDER BY r.seq DESC LIMIT ?3;";
+        " WHERE " ++ (if (by_host) "r.scope=?1 AND r.end_reason<>11 AND " else "") ++ "r.seq<=?2 ORDER BY r.seq DESC LIMIT ?3;";
 }
 
 pub fn Methods(comptime Store: type) type {
@@ -132,8 +132,8 @@ pub fn Methods(comptime Store: type) type {
         const Evidence = standing_evidence.Methods(Store);
 
         // Does:  Reads closed records newest first below the cursor's seq, of a host or a jail when given, the text copied into details.
-        // Holds: The single SELECT owns the read snapshot until the page ends or the statement is reset.
-        pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, details: ?std.mem.Allocator, out: []Record) Error!HistoryPage {
+        // Holds: One SELECT checks the cursor and reads the page, returning null only when the cursor row is missing.
+        pub fn historyPage(self: *Store, jail: ?[]const u8, host: ?Scope, before: ?i64, details: ?std.mem.Allocator, out: []Record) Error!?HistoryPage {
             if (out.len == 0) return error.InvalidEffect;
             var row = try self.statement(history_selects[@intFromBool(host != null)][@intFromBool(details != null)]);
             defer row.deinit();
@@ -145,8 +145,13 @@ pub fn Methods(comptime Store: type) type {
                 try row.text(4, name);
                 try row.int(5, @backingInt(placement.PlacerKind.jail));
             }
-            var count: usize = 0;
             var examined: usize = 0;
+            if (before) |seq| {
+                // Why: The cursor names the last row examined, even if the jail filter skipped it.
+                if (!try row.row() or try row.signed(0) != seq) return null;
+                examined = 1;
+            }
+            var count: usize = 0;
             var last: i64 = 0;
             while (try row.row()) {
                 if (count == out.len) {

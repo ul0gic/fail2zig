@@ -788,6 +788,10 @@ historical record with no recorded end shows `not recorded`. Use
 `--details` for retained matched text. The limits are 1–256 rows per page,
 with a default of 64.
 
+Keep the same filters and follow [`next_cursor`](api.md#pagination) until it
+is null, even if a page has no matches. If the daemon returns 409, restart
+without `--cursor` to list the records it still holds.
+
 Closed records preserve the original reason and the recorded times for placement,
 kernel confirmation and removal. The retention target is **90 days after a ban
 ends** by default. Set `history_retention` to a value between 30 and 365 days,
