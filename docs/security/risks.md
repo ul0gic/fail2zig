@@ -239,8 +239,8 @@ An active ban has a deadline, at most seven days away. A standing ban has none a
 
 | Field | Detail |
 |---|---|
-| In short | Another firewall tool can remove single standing bans between checks |
-| What can happen | A standing set is confirmed as a whole. Other firewall tools can change single entries between checks. |
+| In short | A missing standing entry can go unnoticed |
+| What can happen | Another tool can remove one standing entry without changing the shared marker or probe. The set can still appear confirmed while that address is missing. |
 | Why it is accepted | Reading every entry on every check would scan the full set. |
 | What you can do | Keep other firewall tools out of fail2zig's standing sets. |
 | Reopens when | A standing entry is unexpectedly absent. |
@@ -280,10 +280,11 @@ An active ban has a deadline, at most seven days away. A standing ban has none a
 
 | Field | Detail |
 |---|---|
-| In short | Another firewall manager can change the standing exemptions between checks |
+| In short | A foreign exemption can bypass standing bans until the next rebuild |
+| What can happen | On ipset and iptables, another firewall manager can add a standing exemption that bypasses protection for that address until the next rebuild. |
 | Why it is accepted | The other firewall manager already has permission to alter the kernel's rules. |
 | What you can do | Leave fail2zig's standing sets to fail2zig. |
-| Reopens when | A standing exemption differs from the intended rules. |
+| Reopens when | A standing ban is bypassed on either backend or the way sets are confirmed changes. |
 | Threats | [THR-397](threats.md#thr-397) |
 
 ### RSK-027

@@ -1,25 +1,25 @@
 # Controls
 
-This page lists every control in the [threat model](threat-model.md). A control is something fail2zig does to prevent or report a named [threat](threats.md). The controls are grouped by the [trust boundary](threat-model.md#trust-boundaries) of the first threat each one stops.
+This page lists every control in the [threat model](threat-model.md). A control is something fail2zig does to prevent or report a named [threat](threats.md). The controls are grouped by the [trust boundary](threat-model.md#trust-boundaries) of the first threat each one addresses.
 
-Each entry has the same fields:
+Use these fields to read a control and its evidence.
 
 | Field | Says |
 |---|---|
 | What fail2zig does | The behaviour, in the product's own terms. |
-| Stops | The threats it answers. |
+| Stops | The threats the control helps address. Each threat names its primary and supporting controls. |
 | Trade | The property it protects (confidentiality, integrity or availability) and the one it costs, if any. |
 | Where | The source files that implement it. |
 | What you see | What an operator or an attacker observes when the control acts. |
 | Proven by | The recorded run or one-time observation supporting the control. |
-| Not shown | The part of the control no proof observes, and why. Absent when the proof covers the control. |
+| Not shown | Limits of the recorded observations, including any part checked only by reading the source. |
 | Limits | What the control leaves open, where the entry has a scope limit. |
 
 ## Reading a proof
 
-A proof is a Ruby script under [`tests/proofs/`](../../tests/proofs/README.md) that runs against an installed fail2zig: the accepted case first, then the attacks the control must refuse. The scripts are public, and the [README](../../tests/proofs/README.md) says how to run them.
+The Ruby scripts under [`tests/proofs/`](../../tests/proofs/README.md) exercise an installed fail2zig. Some use a diagnostic build from the same revision to pause at a specific step. The [README](../../tests/proofs/README.md) explains how to run them.
 
-Each count comes from the recorded run for that control. Runs can use different builds of the same development version. A script can cover more than one control, so adding the counts can count a case twice.
+Each count describes the cases observed for that control. A control can address several threats even when its script exercises only part of them. The [proof index](../../tests/proofs/index.yaml) lists the exact cases. A shared case contributes evidence to more than one control and runs once in the full suite.
 
 | Evidence | Controls | Which |
 |---|---|---|
@@ -65,6 +65,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Where | [`engine/store/budget.zig`](../../engine/store/budget.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig) |
 | What you see | Intake shows `StorageCapacity` while existing bans are still maintained. |
 | Proven by | [`tests/proofs/enforcement-storage/storage-capacity-admission.rb`](../../tests/proofs/enforcement-storage/storage-capacity-admission.rb): 3 of 3 cases passed on 0.5.2. |
+| Not shown | The capacity fixture fills the state file with unrelated data. It does not stage a list while a ban awaits confirmation. |
 | Limits | The state file's limit does not cover the write-ahead log, temporary files or free disk space. |
 
 ### CTL-025
@@ -76,7 +77,8 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Trade | Protects availability. Costs integrity. |
 | Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig) |
 | What you see | History may be shortened, and intake can reopen. |
-| Proven by | [`tests/proofs/enforcement-storage/retry-detail-shedding.rb`](../../tests/proofs/enforcement-storage/retry-detail-shedding.rb): 3 of 3 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/enforcement-storage/retry-detail-shedding.rb`](../../tests/proofs/enforcement-storage/retry-detail-shedding.rb): 3 of 3 cases passed on 0.5.2. A new ban was confirmed while old records were removed. A second address kept its earlier failure count. |
+| Not shown | The pressure came from closed records. Space used by a list in progress was not measured. |
 | Limits | Removing records early can shorten the history kept and the strike window the remaining records show. |
 
 ### CTL-032
@@ -110,9 +112,10 @@ Each count comes from the recorded run for that control. Runs can use different 
 | What fail2zig does | Exclusions are applied before a failure is counted. Addresses that every jail ignores are let through ahead of the standing ban rules. |
 | Stops | [THR-005](threats.md#thr-005), [THR-363](threats.md#thr-363) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| Where | [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | The detection is ignored and counts toward no ban. |
 | Proven by | [`tests/proofs/ingestion-detection/exclusion-before-retry.rb`](../../tests/proofs/ingestion-detection/exclusion-before-retry.rb): 10 of 10 cases passed on 0.5.2. |
+| Not shown | The standing range in these cases was placed manually. [CTL-054](#ctl-054) exercises the client's list checks. |
 
 ### CTL-035
 
@@ -158,20 +161,22 @@ Each count comes from the recorded run for that control. Runs can use different 
 | What fail2zig does | The host's own addresses are read at start and on every reload. They feed each jail's exclusions and the exemptions that sit ahead of the standing ban rules. |
 | Stops | [THR-004](threats.md#thr-004), [THR-329](threats.md#thr-329), [THR-363](threats.md#thr-363) |
 | Trade | Protects availability. |
-| Where | [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| Where | [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | The log records host addresses read at start and changed on reload; the reload reason names the change. |
 | Proven by | [`tests/proofs/ingestion-detection/host-self-exclusion.rb`](../../tests/proofs/ingestion-detection/host-self-exclusion.rb): 9 of 9 cases passed on 0.5.2. |
+| Not shown | The standing range in this proof was placed manually. [CTL-054](#ctl-054) checks lists that cover a host address. |
 
 ### CTL-093
 
 | Field | Detail |
 |---|---|
 | What fail2zig does | A failed read of the host's addresses at start does not stop the daemon. It is logged once, reported in status with its cause, and retried from 1 second, doubling to 60 seconds, until a read succeeds. |
-| Stops | [THR-004](threats.md#thr-004) |
+| Stops | Supports protection against [THR-004](threats.md#thr-004) |
 | Trade | Protects availability. |
 | Where | [`engine/daemon/ignore.zig`](../../engine/daemon/ignore.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig) |
 | What you see | Status shows `Host addresses: unreadable (<cause>); retrying`. |
 | Proven by | [`tests/proofs/ingestion-detection/host-address-retry.rb`](../../tests/proofs/ingestion-detection/host-address-retry.rb): 4 of 4 cases passed on 0.5.2. |
+| Not shown | The fixture keeps the addresses unreadable. [CTL-090](#ctl-090) checks publication after a successful read. |
 | Limits | Until a retry succeeds no host address is excluded; status says so. |
 
 ### CTL-100
@@ -205,7 +210,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | What fail2zig does | A detection on an address with no ban in force advances its strike across jails: one hour, one day, seven days, then a standing ban when there is room. Strikes lapse 30 days after the last detection ban ends. An unban, a history reset or a release of the standing ban clears them. |
 | Stops | [THR-383](threats.md#thr-383) |
 | Trade | Protects integrity and availability, at some cost to integrity. |
-| Where | [`engine/ban/strike.zig`](../../engine/ban/strike.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig) |
+| Where | [`engine/ban/limits.zig`](../../engine/ban/limits.zig), [`engine/ban/strike.zig`](../../engine/ban/strike.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig) |
 | What you see | Lookup shows the strike the decision used. |
 | Proven by | [`tests/proofs/enforcement-storage/strike-ladder.rb`](../../tests/proofs/enforcement-storage/strike-ladder.rb): 12 of 12 cases passed on 0.5.2. An unban, a release of a detection's standing ban and a history reset each cleared the strikes before a detection in another jail. The reset left bans in force and past records in place. |
 | Limits | State pressure can remove the records underlying a strike ([RSK-023](risks.md#rsk-023)). |
@@ -378,6 +383,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/store/ban_operator.zig`](../../engine/store/ban_operator.zig), [`engine/store/list_edition.zig`](../../engine/store/list_edition.zig) |
 | What you see | When an operator lifts a ban that overlaps a jail's detection ban, the reply names the remaining protection. The jail's ban stays in force until it ends. |
 | Proven by | [`tests/proofs/enforcement-storage/shared-firewall-owners.rb`](../../tests/proofs/enforcement-storage/shared-firewall-owners.rb): 9 of 9 cases passed on 0.5.2. |
+| Not shown | The shared entries in these cases come from detections, operator bans and lists. They do not isolate expiry of a configured banip claim ([GUAR-041](guarantees.md#guar-041)). |
 | Limits | Ending one claim can leave the address blocked; inspect it with lookup. |
 
 ### CTL-125
@@ -442,6 +448,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Where | [`engine/net/http.zig`](../../engine/net/http.zig), [`engine/runtime/resource_budget.zig`](../../engine/runtime/resource_budget.zig), [`docs/reference/api.md`](../reference/api.md) |
 | What you see | An idle client is closed 5 to 6 seconds after it connects, and a waiting client is still answered after a burst. |
 | Proven by | [`tests/proofs/operator-surfaces/http-listener-bounds.rb`](../../tests/proofs/operator-surfaces/http-listener-bounds.rb): 3 of 3 cases passed on 0.5.2. |
+| Not shown | The listener proof checks idle connections and bursts. [CTL-051](#ctl-051) exercises the routes. A source review compared the dispatcher with the [API reference](../reference/api.md) for [THR-126](threats.md#thr-126). |
 | Limits | The listener's file descriptors count against the daemon's control-connection budget. |
 
 ## Controls at BND-004 The configuration and the files it names
@@ -515,7 +522,8 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig) |
 | What you see | Both reloads report applied. Past the limit the refusal reads `reload refused: storage is still recovering from the previous change; retry.` |
-| Proven by | [`tests/proofs/supply-config-migration/config-admission.rb`](../../tests/proofs/supply-config-migration/config-admission.rb): 1 of 1 case passed on 0.5.2. A second reload sent during the first one's storage rebuild applied. |
+| Proven by | [`tests/proofs/supply-config-migration/config-admission.rb`](../../tests/proofs/supply-config-migration/config-admission.rb): 1 of 1 case passed on 0.5.2. This is the second reload case in [CTL-095](#ctl-095). Both reloads applied and the resulting configuration matched the requests. |
+| Not shown | The shared case finishes before the deadline. It does not exercise the timeout or a storage fault. |
 | Limits | The wait is at most 2 seconds. |
 
 ## Controls at BND-005 The state file read back from disk
@@ -563,7 +571,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | What fail2zig does | State written under an earlier identity for a custom rule is carried over to the current one only when the whole earlier identity is proven, in one transaction. |
 | Stops | [THR-201](threats.md#thr-201) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/runtime/custom_rebind.zig`](../../engine/runtime/custom_rebind.zig), [`engine/store/custom_rebind.zig`](../../engine/store/custom_rebind.zig) |
+| Where | [`engine/runtime/custom_rebind.zig`](../../engine/runtime/custom_rebind.zig), [`engine/store/custom_rebind.zig`](../../engine/store/custom_rebind.zig), [`engine/store/store.zig`](../../engine/store/store.zig) |
 | What you see | Start-up rejects an earlier identity that conflicts. |
 | Proven by | No repeatable script. Shown once on an earlier release: a state file of 131,072 bans converted, reached ready and restarted. |
 | Not shown | The public documentation does not list which earlier identities are compatible, so no outside proof was written. |
@@ -645,7 +653,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | What fail2zig does | Before using a state file the daemon checks that the directory and the file belong to its own uid with no access for group or others, takes an exclusive lock, and confirms the locked file is still the one the path names. New state files and backups are created owner-only. |
 | Stops | [THR-200](threats.md#thr-200), [THR-212](threats.md#thr-212), [THR-220](threats.md#thr-220) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/config/paths.zig`](../../engine/config/paths.zig), [`engine/store/open.zig`](../../engine/store/open.zig), [`engine/store/load_repair_migration.zig`](../../engine/store/load_repair_migration.zig) |
+| Where | [`engine/config/paths.zig`](../../engine/config/paths.zig), [`engine/store/open.zig`](../../engine/store/open.zig), [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig) |
 | What you see | An unsafe state path, or a second writer, refuses the start before the file is used. |
 | Proven by | [`tests/proofs/enforcement-storage/state-path-admission.rb`](../../tests/proofs/enforcement-storage/state-path-admission.rb): 9 of 9 cases passed on 0.5.2. |
 | Not shown | Swapping the file during the open. Inside a directory only its owner can write, that needs the owner's authority already. |
@@ -694,8 +702,9 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Stops | [THR-221](threats.md#thr-221), [THR-374](threats.md#thr-374) |
 | Trade | Protects availability. Costs confidentiality. |
 | Where | [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
-| What you see | Used pages in fail2zig status level off under steady churn. |
+| What you see | Expired records leave history. Younger records and live bans remain. |
 | Proven by | [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb): 3 of 3 cases passed on 0.5.2. |
+| Not shown | This script checks age-based cleanup. [CTL-025](#ctl-025) covers closed records under space pressure. |
 | Limits | The configured retention is a target. State pressure can shorten it. |
 
 ### CTL-124
@@ -720,6 +729,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`engine/store/upgrade30_history.zig`](../../engine/store/upgrade30_history.zig), [`engine/runtime/upgrade30.zig`](../../engine/runtime/upgrade30.zig), [`engine/runtime/upgrade30_kernel.zig`](../../engine/runtime/upgrade30_kernel.zig) |
 | What you see | The startup log reports upgrade progress. A later start resumes where it stopped, using the original recorded moment. |
 | Proven by | [`tests/proofs/supply-config-migration/schema29-upgrade.rb`](../../tests/proofs/supply-config-migration/schema29-upgrade.rb): 18 of 18 cases passed on 0.5.2. Nine interrupted upgrades resumed with the same bans and the same recorded moment. A kill after the first page of 4,096 stored request outcomes kept all of them and the backup. |
+| Not shown | The cases do not measure how long the iptables chain takes to refill. |
 | Limits | The first start needs disk space for the backup and waits for the conversion. On iptables, active bans are absent while their chain is refilled. |
 
 ### CTL-130
@@ -732,6 +742,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Where | [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | The command reports its verdict, counts by kind and anything blocking. A refusal by the installer leaves the running service available. |
 | Proven by | [`tests/proofs/supply-config-migration/upgrade-check.rb`](../../tests/proofs/supply-config-migration/upgrade-check.rb): 5 of 5 cases passed on 0.5.2. |
+| Not shown | The proof checks a fixed database. It does not measure checkpoint delay on a running instance. |
 | Limits | The counts describe the state at the time of the check and may change before installation. |
 
 ### CTL-133
@@ -765,24 +776,26 @@ Each count comes from the recorded run for that control. Runs can use different 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Changes that other tools make to fail2zig's firewall objects are detected and repaired. A foreign change to a standing ban object schedules a new check of that set. |
+| What fail2zig does | The daemon reconciles changes to active firewall entries. A foreign nftables event on a standing set schedules a check of that set. |
 | Stops | [THR-233](threats.md#thr-233), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity. |
-| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| Where | [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | The firewall view changes after another tool alters an entry. |
 | Proven by | [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb): 3 of 3 cases passed on 0.5.2. |
+| Not shown | These cases change active entries. [CTL-102](#ctl-102) covers standing marker recovery. |
 | Limits | Firewall changes made by another administrator can occur between confirmations. |
 
 ### CTL-003
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | What the kernel holds for active bans is read again after lost events and on a schedule. For standing bans, each set's presence and markers are checked. |
+| What fail2zig does | The daemon reads active ban state periodically and after losing events. It checks the standing sets using a shared marker and a probe for each nonempty set. |
 | Stops | [THR-233](threats.md#thr-233), [THR-241](threats.md#thr-241), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| Where | [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | A failed read leaves protection reported as out of date or uncertain until a fresh read succeeds. |
 | Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 7 of 7 cases passed on 0.5.2. |
+| Not shown | The script observes the freshness of active ban readings. [CTL-131](#ctl-131) checks a restore of standing state. |
 | Limits | The standing check confirms a set as a whole, not each entry. |
 
 ### CTL-004
@@ -829,7 +842,8 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Where | [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/runtime/effect_expiry.zig`](../../engine/runtime/effect_expiry.zig) |
 | What you see | Expiries finish while new bans are still being installed. |
 | Proven by | [`tests/proofs/enforcement-storage/expiry-with-live-work.rb`](../../tests/proofs/enforcement-storage/expiry-with-live-work.rb): 3 of 3 cases passed on 0.5.2. |
-| Limits | A pass is limited by count; the time it takes depends on the backend. |
+| Not shown | Each case starts with eight expiries. The time to drain a full pool on this release is unmeasured. |
+| Limits | A pass is limited by count. How long it takes depends on the backend. |
 
 ### CTL-062
 
@@ -846,12 +860,14 @@ Each count comes from the recorded run for that control. Runs can use different 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Foreign nftables changes inside fail2zig's own firewall objects are reported. On the iptables and ipset backends, a foreign entry in a standing or exemption set can remain until a rebuild. |
+| What fail2zig does | An unowned active entry degrades protection. A foreign addition to an owned nftables standing set triggers a fresh check. |
 | Stops | [THR-236](threats.md#thr-236), [THR-379](threats.md#thr-379) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig) |
-| What you see | Protection is reported as degraded until the foreign entry is gone. |
+| Where | [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | The unowned active entry appears without an origin. Protection recovers after the other administrator removes it. |
 | Proven by | [`tests/proofs/enforcement-storage/foreign-firewall-membership.rb`](../../tests/proofs/enforcement-storage/foreign-firewall-membership.rb): 6 of 6 cases passed on 0.5.2. |
+| Not shown | The six cases add foreign active entries. They do not add a member to a standing or ignore set ([THR-379](threats.md#thr-379)). |
+| Limits | Standing checks do not enumerate every member. On ipset and iptables a foreign exemption can remain until a rebuild ([RSK-026](risks.md#rsk-026)). |
 
 ### CTL-087
 
@@ -871,9 +887,10 @@ Each count comes from the recorded run for that control. Runs can use different 
 | What fail2zig does | Status reports how fresh the kernel readings are. Standing bans are confirmed per set, and a missing or out-of-date set is queued for repair. |
 | Stops | [THR-234](threats.md#thr-234), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity and availability. |
-| Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| Where | [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | Status stops showing fresh, shows protection unknown with `InstallationLost`, then active with confirmed counts rising; the journal logs the loss and the reinstall. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 8 of 8 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 8 of 8 cases passed on 0.5.2. The proof observes recovery after loss of the table or standing marker. [CTL-062](#ctl-062) checks rule order and a missing jump at startup. |
+| Not shown | The cases do not reorder the standing chain while the daemon is running. |
 | Limits | A set is confirmed as a whole, and the kernel can change afterwards. |
 
 ### CTL-112
@@ -928,14 +945,14 @@ Each count comes from the recorded run for that control. Runs can use different 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Each standing set carries a marker that changes. The daemon checks it when confirming the sets and reloads any set that is out of date. |
+| What fail2zig does | All standing sets share a marker. When it is stale, the daemon clears confirmation and queues every set for reload. |
 | Stops | [THR-378](threats.md#thr-378) |
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/runtime/standing_build.zig`](../../engine/runtime/standing_build.zig), [`engine/ban/marker.zig`](../../engine/ban/marker.zig) |
-| What you see | An out-of-date marker clears confirmation until the rebuild removes the old entries. After an ordinary restart the marker is changed and the kernel's copy matches the stored one. A table the daemon does not own returns `ForeignState` before the socket opens, and the rules and database are left as they were. |
-| Proven by | [`tests/proofs/enforcement-storage/standing-stale-copy.rb`](../../tests/proofs/enforcement-storage/standing-stale-copy.rb): 12 of 12 cases passed on 0.5.2. The proof restored an older copy eight times. |
-| Not shown | Traffic before confirmation is not observed. |
-| Limits | A standing set is confirmed as a whole. Keep standing sets out of saved firewall state. |
+| What you see | An older copy can still contain the probe address. The marker reveals the stale copy. An ordinary restart rotates the marker. A restored nftables table without ownership data causes a startup refusal with `ForeignState`. |
+| Proven by | [`tests/proofs/enforcement-storage/standing-stale-copy.rb`](../../tests/proofs/enforcement-storage/standing-stale-copy.rb): 12 of 12 cases passed on 0.5.2. Eight restores kept the same probe. The diagnostic build paused after reloading the IPv4 host set and before recording its confirmation. TCP connections from the retained and newly added addresses were blocked. The removed address could connect. Three ordinary restarts and one ownership refusal complete the twelve cases. |
+| Not shown | The proof samples traffic at that pause. It does not observe the entire recovery interval. |
+| Limits | Confirmation applies to the set as a whole. Restoring one set without changing the marker can go unnoticed ([RSK-032](risks.md#rsk-032)). Keep standing sets out of saved firewall state. |
 
 ## Controls at BND-007 The journal
 
@@ -1187,7 +1204,8 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/migration.zig`](../../engine/store/migration.zig), [`engine/daemon/admin_migration.zig`](../../engine/daemon/admin_migration.zig) |
 | What you see | A staged import has no effect until the run is activated. |
-| Proven by | [`tests/proofs/supply-config-migration/migration-activation-gate.rb`](../../tests/proofs/supply-config-migration/migration-activation-gate.rb): 6 of 6 cases passed on 0.5.2. Staged imports were activated, and an import over capacity was refused before anything was written. |
+| Proven by | [`tests/proofs/supply-config-migration/migration-activation-gate.rb`](../../tests/proofs/supply-config-migration/migration-activation-gate.rb): 6 of 6 cases passed on 0.5.2. A disabled destination kept the run staged while another jail enforced its bans. The same run succeeded after the destination was enabled. An over-capacity import was refused. |
+| Not shown | The cases check activation. They do not exercise arbitrary source action definitions ([THR-347](threats.md#thr-347)). |
 | Limits | Staging and activation each use the destination's current exclusions and free capacity. |
 
 ### CTL-080
@@ -1484,7 +1502,7 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Proven by | [`tests/proofs/enforcement-storage/readiness-retry.rb`](../../tests/proofs/enforcement-storage/readiness-retry.rb): 4 of 4 cases passed on 0.5.2. |
 | Limits | If systemd's start timeout passes before any send succeeds, systemd stops the daemon as it would any late start. |
 
-## Controls at BND-014 The support bundle
+## Controls at BND-014 Support bundles and exports
 
 ### CTL-056
 
@@ -1502,12 +1520,13 @@ Each count comes from the recorded run for that control. Runs can use different 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | A bundle or export file is written owner-only, never over an existing file, and a partial file is removed if the write fails. |
+| What fail2zig does | The writer creates a private temporary file for each named bundle or export. It publishes the complete file without replacing an existing destination. |
 | Stops | [THR-164](threats.md#thr-164), [THR-387](threats.md#thr-387) |
 | Trade | Protects confidentiality. Costs availability. |
-| Where | [`client/blocklist_export.zig`](../../client/blocklist_export.zig), [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
+| Where | [`client/exclusive_file.zig`](../../client/exclusive_file.zig), [`client/export.zig`](../../client/export.zig), [`client/blocklist_export.zig`](../../client/blocklist_export.zig), [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
 | What you see | An existing destination is refused, and a new file is created with mode 0600. |
 | Proven by | [`tests/proofs/operator-surfaces/bundle-exclusive-output.rb`](../../tests/proofs/operator-surfaces/bundle-exclusive-output.rb): 12 of 12 cases passed on 0.5.2. |
+| Limits | If cleanup fails, a private temporary file can remain. The caller controls standard output. |
 
 ### CTL-058
 
@@ -1538,11 +1557,12 @@ Each count comes from the recorded run for that control. Runs can use different 
 | Field | Detail |
 |---|---|
 | What fail2zig does | A support bundle run as root reads only the journal as root. A child process drops to the `fail2zig` account, and verifies the drop, before any configuration, state or log read; the root process only writes the returned bytes, up to a fixed bound. |
-| Stops | [THR-160](threats.md#thr-160), [THR-163](threats.md#thr-163) |
+| Stops | Supports protection against [THR-160](threats.md#thr-160), [THR-163](threats.md#thr-163) |
 | Trade | Protects integrity. |
 | Where | [`engine/cli/support_bundle.zig`](../../engine/cli/support_bundle.zig) |
 | What you see | A system-call trace shows the drop before the first configuration read and no root read of configuration or state. |
 | Proven by | [`tests/proofs/operator-surfaces/support-bundle-privsep.rb`](../../tests/proofs/operator-surfaces/support-bundle-privsep.rb): 5 of 5 cases passed on 0.5.2. |
+| Not shown | This proof observes which account reads each input. [CTL-094](#ctl-094) checks helper selection and the contents of the bundle. |
 | Limits | `journalctl` itself still runs as root, and the child has only the account's primary group. |
 
 ## Controls at BND-015 Blocklist files

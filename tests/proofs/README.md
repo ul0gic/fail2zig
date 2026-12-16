@@ -1,6 +1,10 @@
 # Control proofs
 
-Each script here shows one control of the [threat model](../../docs/security/threat-model.md) holding on a real host. It runs the accepted case first, then the attacks the control must refuse, and prints what it observed. [`index.yaml`](index.yaml) maps every script to its control, the threats that control stands against, and the trust boundaries they cross.
+Each script runs against an installed fail2zig and reports what it observed. The [proof index](index.yaml) links scripts to the [threat model](../../docs/security/threat-model.md).
+
+- `id` selects the script's primary control. `also_covers` lists other controls that share evidence. For example, `--check CTL-095` runs the second reload case for CTL-107. CTL-107 has no separate script or selector.
+- `threats` lists the threats those controls address. Follow each ID in [Threats](../../docs/security/threats.md) to find its adversary, trust boundary and treatment. `boundaries` also includes other boundaries the script crosses.
+- `cases` names what the script checks. The [control register](../../docs/security/control-register.md#reading-a-proof) gives the recorded results and their limits. A passing case can support several controls. It counts once in a full run.
 
 ## Proof host
 
@@ -45,8 +49,8 @@ Each script ends with its case count and elapsed time. The runner lists failed s
 
 ## Adding a proof
 
-- Name each script for what it proves and put it in the folder for its area. A control can have several scripts. Selecting its ID runs all of them. The four areas are [`ingestion-detection/`](ingestion-detection/), [`operator-surfaces/`](operator-surfaces/), [`enforcement-storage/`](enforcement-storage/) and [`supply-config-migration/`](supply-config-migration/). Each folder's README lists its boundaries.
+- Name each script for what it proves and put it in the folder for its area. A control can have several scripts. Selecting its ID runs all of them. The four areas are [`ingestion-detection/`](ingestion-detection/), [`operator-surfaces/`](operator-surfaces/), [`enforcement-storage/`](enforcement-storage/) and [`supply-config-migration/`](supply-config-migration/). Each folder introduces its main boundaries. The index gives the boundaries for each script.
 - Start with `require_relative "../proof"` and wrap the cases in `Proof.run "CTL-NNN" do ... end`; `proof.rb` checks the proof host before any case runs.
 - Write the accepted case first. Return the complete command result. `accepts` requires exit 0. Pair `without:` with `with:` to identify the expected content in that same read. `refuses` requires the reason in `with:` and exit 1 by default. Specify `exit_code:` for validation (2) or connection (3) failures. Use `holds` for compound observations and check each command's outcome.
 - Leave the host as it was: create directories with `scratch_dir` and stand-in listeners with `listen`; both are removed when the proof ends.
-- Add the script to `index.yaml` with its control, boundaries, threats, needs and exact case names. Give each iteration of a parameterized case its own name.
+- Add the script to `index.yaml` with its primary control, any shared controls, their threats, the relevant boundaries, needs and exact case names. Give each iteration of a parameterized case its own name.

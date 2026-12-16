@@ -19,7 +19,7 @@ The model is one chain. fail2zig makes a promise (a guarantee). The promise can 
 | Page | Holds | Ids |
 |---|---|---|
 | Threat model (this page) | Scope, assets, adversaries and trust boundaries, with a summary of the other pages. | `ADV-NNN`, `BND-NNN` |
-| [Guarantees](guarantees.md) | 63 guarantees, 15 non-guarantees and 19 assumptions about the deployment. | `GUAR-NNN`, `ASM-NNN` |
+| [Guarantees](guarantees.md) | 67 guarantees, 15 non-guarantees and 20 assumptions about the deployment. | `GUAR-NNN`, `ASM-NNN` |
 | [Threats](threats.md) | 209 threats, by trust boundary and STRIDE category, each with its treatment. | `THR-NNN` |
 | [Controls](control-register.md) | 128 controls: what each does, what you see when it acts, its proof and its limits. | `CTL-NNN` |
 | [Accepted risks](risks.md) | 33 accepted risks, the controls that were considered and declined, and open limits. | `RSK-NNN`, `DEC-NNN` |
@@ -101,7 +101,7 @@ flowchart LR
     dns["DNS<br/>server"] -->|"BND-009"| daemon
     host["systemd, clock<br/>and host<br/>environment"] -->|"BND-013"| daemon
     daemon -->|"BND-010"| client["Client and<br/>operator's<br/>terminal"]
-    daemon -->|"BND-014"| bundle["Support bundle<br/>and its reader"]
+    daemon -->|"BND-014"| bundle["Support bundles<br/>and exports"]
     fail2ban["fail2ban<br/>configuration<br/>and database"] -->|"BND-011"| migrate["Migration<br/>tools"]
     migrate --> state
     list["Blocklist<br/>file"] -->|"BND-015"| client
@@ -112,21 +112,21 @@ flowchart LR
 
 | Id | Crossing | On the untrusted side | Worst credible outcome |
 |---|---|---|---|
-| <span id="bnd-001"></span>BND-001 | Log records written by remote clients | A remote client of a watched service ([ADV-001](#adv-001)), through what that service logs. Local writers reach the same path through [BND-007](#bnd-007) and [BND-008](#bnd-008). | The operator's or a third party's address is banned, an attacker is never banned, or a flood stalls the daemon so nothing new is banned. |
+| <span id="bnd-001"></span>BND-001 | Log records written by remote clients | A remote client ([ADV-001](#adv-001)) supplies text through a watched service. Local users ([ADV-002](#adv-002)) and file writers ([ADV-006](#adv-006)) can supply records through [BND-007](#bnd-007) and [BND-008](#bnd-008). | The operator's or a third party's address is banned, an attacker is never banned, or a flood stalls the daemon so nothing new is banned. |
 | <span id="bnd-002"></span>BND-002 | The admin socket | Local users: a member of the `fail2zig` group ([ADV-003](#adv-003)), any other local user if directory permissions ever admit one ([ADV-002](#adv-002)), a compromised daemon account ([ADV-009](#adv-009)), and the operator ([ADV-010](#adv-010)). | A local user withdraws every rule, bans any address or unbans themselves. |
-| <span id="bnd-003"></span>BND-003 | The HTTP monitoring listener | Any caller that can reach the port ([ADV-004](#adv-004)): every local user on the default loopback address, and remote parties when the operator binds it wider. | Host and protection detail is shown to every local user, or to the network when bound wider, and connection slots or event-loop time are taken from the daemon. |
-| <span id="bnd-004"></span>BND-004 | The configuration and the files it names | Whoever can write the configuration, rule, ignore or zone files: the operator ([ADV-010](#adv-010)), and a non-root account where a file or directory was left writable ([ADV-006](#adv-006)). | Someone other than the operator decides what is banned, ignored and read. |
-| <span id="bnd-005"></span>BND-005 | The state file read back from disk | Earlier supported releases, restored copies, offline tools, the service account ([ADV-009](#adv-009)) and the operator ([ADV-010](#adv-010)). A local user who fills the volume can affect availability without access to the file ([ADV-002](#adv-002)). | A wrong row accepted as valid bans or releases the wrong addresses. More likely the daemon refuses to start, which leaves the kernel's rules in place and stops new bans. |
-| <span id="bnd-006"></span>BND-006 | Kernel firewall state shared with other tools | Other firewall administrators and tools in the same network namespace ([ADV-005](#adv-005)). | Protection is absent while status reports it. Other firewall managers flush the ruleset as routine work. |
-| <span id="bnd-007"></span>BND-007 | The journal | Any local process that can write to the journal ([ADV-002](#adv-002)). | A local user gets any address banned by forging a service's message. |
-| <span id="bnd-008"></span>BND-008 | Watched log paths | Whoever can write or replace a watched log path: the logging service's account, log rotation, and a non-root account with write access ([ADV-006](#adv-006)). | Evidence is skipped, a jail is paused until the operator acts, or the daemon reads a file its capability reaches and the writer's account does not. |
+| <span id="bnd-003"></span>BND-003 | The HTTP monitoring listener | Anyone who can reach the port ([ADV-004](#adv-004)), including local users on loopback ([ADV-002](#adv-002)). The operator ([ADV-010](#adv-010)) chooses where the listener binds. | Host and protection detail is shown to every local user, or to the network when bound wider, and connection slots or event-loop time are taken from the daemon. |
+| <span id="bnd-004"></span>BND-004 | The configuration and the files it names | The operator ([ADV-010](#adv-010)) and anyone with write access to a policy input, including a local file writer ([ADV-006](#adv-006)) or the service account ([ADV-009](#adv-009)) where permissions allow it. | Someone other than the operator decides what is banned, ignored and read. |
+| <span id="bnd-005"></span>BND-005 | The state file read back from disk | The service account ([ADV-009](#adv-009)) or an operator restoring a copy ([ADV-010](#adv-010)) supplies state. A local user can fill the volume ([ADV-002](#adv-002)). The reader also depends on the SQLite build ([ADV-008](#adv-008)). | A wrong row accepted as valid bans or releases the wrong addresses. More likely the daemon refuses to start, which leaves the kernel's rules in place and stops new bans. |
+| <span id="bnd-006"></span>BND-006 | Kernel firewall state shared with other tools | Other firewall administrators or tools ([ADV-005](#adv-005)) and the operator ([ADV-010](#adv-010)) share the network namespace. | Protection is absent while status reports it. Other firewall managers flush the ruleset as routine work. |
+| <span id="bnd-007"></span>BND-007 | The journal | Local processes can write journal entries ([ADV-002](#adv-002)). Remote clients ([ADV-001](#adv-001)) influence what a watched service writes. | A local user gets any address banned by forging a service's message. |
+| <span id="bnd-008"></span>BND-008 | Watched log paths | The operator ([ADV-010](#adv-010)) chooses the paths. A service, log rotation job or other local writer ([ADV-006](#adv-006)) can change the files. | Evidence is skipped, a jail is paused until the operator acts, or the daemon reads a file its capability reaches and the writer's account does not. |
 | <span id="bnd-009"></span>BND-009 | DNS answers | The configured DNS server and the network path to it ([ADV-007](#adv-007)). Where a custom rule has a host-name subject, the remote client who writes the log line chooses the name looked up ([ADV-001](#adv-001)). | A ban lands on the wrong address, an exclusion covers the wrong address, or a jail waits on a resolver. |
-| <span id="bnd-010"></span>BND-010 | The client and the operator's terminal | The daemon's replies, which carry text from log lines an attacker wrote ([ADV-001](#adv-001)); whoever sets the client's environment or can place a socket at the path it connects to ([ADV-002](#adv-002)). | The terminal shows the operator something false, or the lockout guard misses the operator's address. |
+| <span id="bnd-010"></span>BND-010 | The client and the operator's terminal | The operator ([ADV-010](#adv-010)) chooses the socket. A local user ([ADV-002](#adv-002)) can influence the environment or socket where permissions allow. Replies can include log text from remote clients ([ADV-001](#adv-001)). | The terminal shows the operator something false, or the lockout guard misses the operator's address. |
 | <span id="bnd-011"></span>BND-011 | A fail2ban installation read by the migration tools | The fail2ban configuration tree and database, the plan file and the staging directory, and any account able to alter them ([ADV-006](#adv-006)); the operator running the steps ([ADV-010](#adv-010)). | Imported bans or policy differ from what fail2ban held, or the fail2ban database is damaged on rollback. |
-| <span id="bnd-012"></span>BND-012 | The release channel and the installer | Whoever can alter what the installer downloads or what the build compiles ([ADV-008](#adv-008)), and local users on the installing host ([ADV-002](#adv-002)). | Code runs as root on every host that installs or upgrades. |
+| <span id="bnd-012"></span>BND-012 | The release channel and the installer | The release provider and build inputs ([ADV-008](#adv-008)), the operator choosing what to install ([ADV-010](#adv-010)), local users ([ADV-002](#adv-002)) and the service account ([ADV-009](#adv-009)) on the installing host. | Code runs as root on every host that installs or upgrades. |
 | <span id="bnd-013"></span>BND-013 | The service manager and host environment | systemd and root; in practice the operator's own deviation ([ADV-010](#adv-010)), and the daemon account for signals to its own process ([ADV-009](#adv-009)). | The daemon runs without its confinement, two daemons enforce at once, or bans are timed by a wrong clock. |
-| <span id="bnd-014"></span>BND-014 | The support bundle | The reader the operator sends the bundle to; a local user who could influence which host tool the collector runs ([ADV-002](#adv-002)); remote clients whose text is in the logs ([ADV-001](#adv-001)). | Banned and ignored addresses, host paths or log text reach a recipient who should not have them. |
-| <span id="bnd-015"></span>BND-015 | Blocklist files | A list publisher, anyone able to change the supplied list ([ADV-013](#adv-013)), and local writers with access to the file or its directory ([ADV-006](#adv-006)). | A list blocks the operator or a required peer, or exhausts the available standing capacity. |
+| <span id="bnd-014"></span>BND-014 | Support bundles and exports | The operator ([ADV-010](#adv-010)) selects the recipient. A local user ([ADV-002](#adv-002)) can influence the caller's environment. Remote clients ([ADV-001](#adv-001)) supply text in the logs. | Banned and ignored addresses, host paths or log text reach a recipient who should not have them. |
+| <span id="bnd-015"></span>BND-015 | Blocklist files | A list publisher or anyone able to alter the supplied list ([ADV-013](#adv-013)), local file writers ([ADV-006](#adv-006)) and the operator choosing the file and options ([ADV-010](#adv-010)). | A list blocks the operator or a required peer, or exhausts the available standing capacity. |
 
 The host’s own addresses come from the kernel, which the model trusts. The rule-test tool and command-line arguments act with the authority of whoever runs them.
 
@@ -149,14 +149,14 @@ STRIDE was applied to every boundary: spoofing, tampering, repudiation, informat
 | BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 | [Threats](threats.md#bnd-011-a-fail2ban-installation-read-by-the-migration-tools) |
 | BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 | [Threats](threats.md#bnd-012-the-release-channel-and-the-installer) |
 | BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 | [Threats](threats.md#bnd-013-the-service-manager-and-host-environment) |
-| BND-014 | The support bundle | 10 | 9 | 1 | 0 | [Threats](threats.md#bnd-014-the-support-bundle) |
+| BND-014 | Support bundles and exports | 10 | 9 | 1 | 0 | [Threats](threats.md#bnd-014-support-bundles-and-exports) |
 | BND-015 | Blocklist files | 7 | 6 | 1 | 0 | [Threats](threats.md#bnd-015-blocklist-files) |
 
 [Threats](threats.md) gives every threat with its adversary and treatment, and says why a STRIDE category has no threat at a boundary where that is so. [Controls](control-register.md) gives each control.
 
 ## How controls are proven
 
-Most controls have a Ruby proof that runs against an installed fail2zig. It checks accepted and refused cases through the kernel and documented output. [`index.yaml`](../../tests/proofs/index.yaml) maps each script to its primary control, threats and boundaries. One script can provide evidence for several controls.
+Most controls have a Ruby proof that runs against an installed fail2zig. [`index.yaml`](../../tests/proofs/index.yaml) lists each script's primary control, any controls that share its cases, the related threats and the boundaries involved. Follow a threat ID to [Threats](threats.md) for its adversary and treatment. The case names and the [control register](control-register.md#reading-a-proof) describe what the run actually checked.
 
 The scripts are public so that you can run them. The [README](../../tests/proofs/README.md) gives the host a proof needs and the one command that runs one proof or all of them.
 
@@ -175,7 +175,7 @@ Where part of a control cannot be observed from outside the product, its entry s
 
 ## What the deployment must provide
 
-fail2zig relies on 19 [assumptions](guarantees.md#assumptions) about the host. It checks some of them. These it does not check, and a deployment that breaks one runs with no error:
+fail2zig relies on 20 [assumptions](guarantees.md#assumptions) about the host. It checks some of them. These it does not check, and a deployment that breaks one runs with no error:
 
 - [ASM-001](guarantees.md#asm-001): The root account, the kernel and the host's own tools (`journalctl`, `iptables` and `ipset` under `/usr/bin` and `/usr/sbin`) are not compromised.
 - [ASM-002](guarantees.md#asm-002): The daemon is started through the shipped systemd unit, as user `fail2zig`.
@@ -184,6 +184,7 @@ fail2zig relies on 19 [assumptions](guarantees.md#assumptions) about the host. I
 - [ASM-015](guarantees.md#asm-015): The service's environment is set by systemd alone: `NOTIFY_SOCKET` names systemd's socket and `PATH` lists system directories.
 - [ASM-016](guarantees.md#asm-016): Members of the `fail2zig` group are trusted with everything in the configuration file.
 - [ASM-019](guarantees.md#asm-019): The project's GitHub account, repository and release workflow are under the maintainer's control.
+- [ASM-020](guarantees.md#asm-020): The operator or designated updater controls the blocklist file and its directory.
 
 ## Out of scope
 

@@ -1,5 +1,6 @@
-# Every proof script, the control it proves, and the threats and boundary that control stands against.
-# run.rb runs only the scripts listed here. Ids are those of the published threat model.
+# run.rb selects scripts by primary control id. A case can also support a control in also_covers.
+# Threats belong to the listed controls. Boundaries include those threats and the paths exercised by the script.
+# Cases name the observations. The public control register explains their limits.
 proofs:
   - id: "CTL-081"
     control: "Migration reads a plan only from a regular file owned by its reader or root that no one else can write, and stages imports from the recovery copy whose hash matched the plan."
@@ -151,8 +152,8 @@ proofs:
     control: "Every jail, built-in or custom-rule, excludes the host's own addresses unless ignoreself is off, and every accepted reload re-reads them even when the configuration is unchanged."
     script: "ingestion-detection/host-self-exclusion.rb"
     area: "ingestion-detection"
-    boundaries: ["BND-001", "BND-004"]
-    threats: ["THR-004", "THR-329"]
+    boundaries: ["BND-001", "BND-004", "BND-015"]
+    threats: ["THR-004", "THR-329", "THR-363"]
     needs: ["root", "ruby", "fail2zig executable", "iproute2", "systemd", "fail2zig service account", "nft"]
     cases:
       - "accepted: the daemon reads the namespace's host address at start"
@@ -231,11 +232,12 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-095"
-    control: "Start and reload admit the configuration through one function: a regular file, not a symbolic link, not writable by others or by a non-root group, read from the checked descriptor; a level-only change applies; the log target and every watched path are checked for collisions at start and reload."
+    also_covers: ["CTL-107"]
+    control: "Start and reload admit the configuration through one function: a regular file, not a symbolic link, not writable by others or by a non-root group, read from the checked descriptor; a level-only change applies; the log target and every watched path are checked for collisions at start and reload. The second reload during the storage rebuild also checks CTL-107."
     script: "supply-config-migration/config-admission.rb"
     area: "supply-config-migration"
     boundaries: ["BND-004"]
-    threats: ["THR-320", "THR-324", "THR-325", "THR-326", "THR-327", "THR-330"]
+    threats: ["THR-320", "THR-324", "THR-325", "THR-326", "THR-327", "THR-330", "THR-333"]
     needs: ["root", "ruby", "systemd", "fail2zig service account"]
     cases:
       - "accepted: the daemon starts on the shipped root:fail2zig 0640 configuration"
@@ -267,7 +269,7 @@ proofs:
     script: "operator-surfaces/http-listener-bounds.rb"
     area: "operator-surfaces"
     boundaries: ["BND-003"]
-    threats: ["THR-124"]
+    threats: ["THR-124", "THR-126"]
     needs: ["root", "ruby", "curl", "nsenter", "systemd", "fail2zig service account"]
     cases:
       - "accepted: the health route answers inside the daemon's namespace"
@@ -420,7 +422,7 @@ proofs:
     script: "enforcement-storage/firewall-table-recovery.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
-    threats: ["THR-234"]
+    threats: ["THR-234", "THR-376"]
     needs: ["root", "ruby", "nft", "nsenter", "systemd", "fail2zig service account"]
     cases:
       - "accepted: the daemon's bans are in its own table"
@@ -451,8 +453,8 @@ proofs:
     control: "The admin client refuses a guarded ban when it could not read every host address (more than 256, an interrupted dump, or a failed read), naming the cause, unless the operator passes --force."
     script: "operator-surfaces/client-guard-discovery.rb"
     area: "operator-surfaces"
-    boundaries: ["BND-010"]
-    threats: ["THR-147"]
+    boundaries: ["BND-010", "BND-015"]
+    threats: ["THR-147", "THR-363"]
     needs: ["root", "ruby", "iproute2", "systemd", "fail2zig service account"]
     cases:
       - "accepted: a guarded ban goes through when every host address was read"
@@ -731,8 +733,8 @@ proofs:
     control: "An address in the active built-in exclusion list or the custom ignore snapshot is excluded before retry admission."
     script: "ingestion-detection/exclusion-before-retry.rb"
     area: "ingestion-detection"
-    boundaries: ["BND-001"]
-    threats: ["THR-005"]
+    boundaries: ["BND-001", "BND-015"]
+    threats: ["THR-005", "THR-363"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "nsenter", "nft", "ip"]
     cases:
       - "accepted: built-in jail tracks an eligible peer and enforces at threshold"
@@ -893,7 +895,7 @@ proofs:
     script: "enforcement-storage/external-element-reconciliation.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
-    threats: ["THR-233"]
+    threats: ["THR-233", "THR-376"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
     cases:
       - "accepted: the acknowledged fixture peer is an owned kernel element"
@@ -906,7 +908,7 @@ proofs:
     script: "enforcement-storage/firewall-readback-cadence.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
-    threats: ["THR-233", "THR-241"]
+    threats: ["THR-233", "THR-241", "THR-376"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
       - "accepted: nftables renews complete kernel evidence without a mutation"
@@ -985,11 +987,11 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-063"
-    control: "Treat an element without a matching durable owner as foreign and degrade the protection view without adopting or deleting it."
+    control: "Report foreign members of active ban sets without adopting or deleting them. These cases exercise active bans only."
     script: "enforcement-storage/foreign-firewall-membership.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
-    threats: ["THR-236"]
+    threats: ["THR-236", "THR-379"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
       - "accepted: nftables reports the fixture peer as owned"
@@ -1169,11 +1171,11 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-057"
-    control: "Exclusively create named bundle files with owner-only permissions."
+    control: "Create named support bundles, ban record exports and blocklist exports as complete owner-only files without replacing existing files."
     script: "operator-surfaces/bundle-exclusive-output.rb"
     area: "operator-surfaces"
     boundaries: ["BND-014"]
-    threats: ["THR-164"]
+    threats: ["THR-164", "THR-387"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "setpriv"]
     cases:
       - "accepted: a complete named bundle is a private regular file"
@@ -1300,7 +1302,7 @@ proofs:
     script: "enforcement-storage/confirmed-history-retention.rb"
     area: "enforcement-storage"
     boundaries: ["BND-005"]
-    threats: ["THR-221"]
+    threats: ["THR-221", "THR-374"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "candidate f2z-load-fixture"]
     cases:
       - "accepted: a retention below 30 days is applied as 30 days and reported"
@@ -1311,7 +1313,7 @@ proofs:
     script: "enforcement-storage/storage-capacity-admission.rb"
     area: "enforcement-storage"
     boundaries: ["BND-001", "BND-005"]
-    threats: ["THR-015", "THR-216"]
+    threats: ["THR-015", "THR-216", "THR-374"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3", "df"]
     cases:
       - "accepted: a private database at capacity starts with existing protection"
@@ -1333,8 +1335,8 @@ proofs:
     control: "At the capacity line, shed closed records oldest first before any live ban or tracked failure, and keep admitting new bans."
     script: "enforcement-storage/retry-detail-shedding.rb"
     area: "enforcement-storage"
-    boundaries: ["BND-005"]
-    threats: ["THR-015", "THR-216"]
+    boundaries: ["BND-001", "BND-005"]
+    threats: ["THR-015", "THR-216", "THR-374"]
     needs: ["root", "ruby", "fail2zig service account", "prepared retention-capacity.sqlite or candidate f2z-load-fixture"]
     cases:
       - "accepted: at the capacity line a new detection ban is admitted and confirmed while records are shed"
@@ -1563,7 +1565,7 @@ proofs:
     control: "The storage worker takes its work in a fixed order each turn: active work first, then one group of at most 64 expiries, one list chunk, and one standing batch of at most 4,096 elements. No transaction is held between chunks or batches."
     script: "enforcement-storage/list-worker-order.rb"
     area: "enforcement-storage"
-    boundaries: ["BND-002", "BND-015"]
+    boundaries: ["BND-002", "BND-006", "BND-015"]
     threats: ["THR-382"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
     cases:
@@ -1694,7 +1696,7 @@ proofs:
     control: "One address held by a detection ban and an operator's ban is one kernel entry. Ending one keeps the other's protection and deadline; ending the last waits for the entry to leave the kernel."
     script: "enforcement-storage/shared-firewall-owners.rb"
     area: "enforcement-storage"
-    boundaries: ["BND-006"]
+    boundaries: ["BND-002", "BND-006"]
     threats: ["THR-361"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
@@ -1972,7 +1974,7 @@ proofs:
     control: "One ceiling counts every standing entry (promoted, operator, configured, imported and list entries together): default 1,048,576, settable from 0 to 16,777,216. A request that would pass it is refused whole before anything is written, a fourth strike at the ceiling is held as a 7-day ban, and ipset sets are created at the fixed maximum."
     script: "enforcement-storage/standing-ceiling.rb"
     area: "enforcement-storage"
-    boundaries: ["BND-006", "BND-015"]
+    boundaries: ["BND-004", "BND-006", "BND-015"]
     threats: ["THR-367", "THR-381"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "ipset", "iptables", "journalctl"]
     cases:
@@ -1994,7 +1996,7 @@ proofs:
     control: "A move from active to standing runs in a fixed order: the standing claim is made durable, the kernel is confirmed to hold the standing entry, and only then is the active ban retired; a replay after a kill converges on one standing placement with the strike count unchanged."
     script: "enforcement-storage/standing-move-order.rb"
     area: "enforcement-storage"
-    boundaries: ["BND-006"]
+    boundaries: ["BND-005", "BND-006"]
     threats: ["THR-370"]
     needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "fail2zig -Ddiag executable (FAIL2ZIG_DIAG_BIN)"]
     cases:
@@ -2026,7 +2028,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-131"
-    control: "A marker set holds one token that changes with every change of standing content; a standing set is confirmed only while the marker holds the daemon's current token, and on any other marker every set is reloaded, removing stale members as well as adding missing ones, before it is confirmed again."
+    control: "A shared marker identifies the standing content. A stale marker triggers a reload of every standing set before confirmation. Both copies retain the same probe address."
     script: "enforcement-storage/standing-stale-copy.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
