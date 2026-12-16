@@ -16,9 +16,12 @@ through the socket as uid 0 or the daemon's uid.
 ## HTTP listener
 
 The listener binds `127.0.0.1:9100` by default. `metrics_bind` takes an IPv4
-address only, and a value that does not parse stops the daemon at start.
-`metrics_enabled = false` removes the listener; see the
-[configuration reference](config.md#metrics_enabled).
+address. With the listener enabled, the daemon stops at startup if the address
+is invalid or the bind fails, for example if the address is unavailable or the
+port is already in use. Set `metrics_port` to an available port, set
+`metrics_bind` to a valid local address with the intended reach, or set
+`metrics_enabled = false` to start without HTTP.
+See the [configuration reference](config.md#metrics_enabled).
 
 There is no authentication, no TLS and no peer check. Whoever can reach the
 address can read every endpoint, so the bind address is the only access control.
@@ -206,14 +209,16 @@ A group member asking for ban lists, history or the firewall inventory gets code
 ### Pagination
 
 `history` and `firewall show` return pages. `--limit` takes 1 to 256 and defaults
-to 64. A response with more rows carries `next_cursor`; pass it back with
-`--cursor` to continue.
+to 64. Pass `next_cursor` back with `--cursor` to continue. Stop when
+`next_cursor` is null.
+
+For `history`, keep the same `--jail` and `--address` filters between pages.
+The cursor marks the last record examined. A scan can reach its limit before
+finding a match, so an empty `items` array can still have a `next_cursor`.
 
 - A `firewall show` cursor lives 60 seconds, must be used with the same
   `--limit`, and is void once the retained observation changes.
-- A `history` cursor has no timer. It is void once the configuration generation
-  or the set of owners changes, or once `history_retention` has removed the
-  record it points at.
+- A `history` cursor expires when the record it points to is removed.
 - A void cursor returns code 409, `cursor expired or observation changed; restart
   pagination without a cursor`. Start again without `--cursor`.
 

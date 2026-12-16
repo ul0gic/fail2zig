@@ -281,7 +281,11 @@ create a shared-memory file and an empty WAL beside the database.
 `refuse` and `unknown`. Refusal words are `ipset`, `unsupported_source`,
 `incompatible_development_schema`, `unsupported_page_layout`, `storage_limit`,
 `state_unreadable` and `active_cap`.
-`--output plain` uses the same keys.
+
+The top-level `schema_version` identifies the report format.
+`state.schema_version` and the table report the database schema when known.
+The database has no writer version, so `state.written_by` is always `null`.
+The field remains for compatibility. `--output plain` uses the same keys.
 See the [upgrade guide](../guides/upgrading.md) for what to do with the result.
 
 ## Support bundle

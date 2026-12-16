@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const config = @import("../config/config.zig");
 const detection = @import("../detect/detection_record.zig");
 const effect = @import("../effect/effect.zig");
 const effect_runtime = @import("../runtime/effect_runtime.zig");
@@ -33,7 +34,6 @@ pub fn Methods(comptime Coordinator: type) type {
         const observationMs = Coordinator.observationMs;
         const capacityWaiting = Coordinator.capacityWaiting;
         const OptionalNumber = Coordinator.OptionalNumber;
-        const ControlEscaped = Coordinator.ControlEscaped;
         const shell_safe = Coordinator.shell_safe;
         const quiet_interval_ms = Coordinator.quiet_interval_ms;
         const monotonic = Coordinator.monotonic;
@@ -351,17 +351,17 @@ pub fn Methods(comptime Coordinator: type) type {
                         ),
                         .other => "",
                     };
-                    const repair_line = if (facts.repair_token) |token| try repairCommand(self.allocator, jail.name, facts.path, token[0..facts.repair_token_len]) else null;
+                    const repair_line = if (facts.repair_token) |token| try repairCommand(self.allocator, self.config_path, jail.name, facts.path, token[0..facts.repair_token_len]) else null;
                     defer if (repair_line) |text| self.allocator.free(text);
                     if (repair_line != null and facts.path_absent)
                         std.log.warn(
-                            "native: jail={f} source=file path={f} paused at startup: {s}{s}; the file is absent; other jails enforce; once a file exists at the path, stop fail2zig and run: {f}",
-                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail, ControlEscaped{ .text = repair_line.? } },
+                            "native: jail={f} source=file path={f} paused at startup: {s}{s}; the file is absent; other jails enforce; once a file exists at the path, stop fail2zig and run: {s}",
+                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail, repair_line.? },
                         )
                     else if (repair_line) |text|
                         std.log.warn(
-                            "native: jail={f} source=file path={f} paused at startup: {s}{s}; other jails enforce; to repair, stop fail2zig and run: {f}",
-                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail, ControlEscaped{ .text = text } },
+                            "native: jail={f} source=file path={f} paused at startup: {s}{s}; other jails enforce; to repair, stop fail2zig and run: {s}",
+                            .{ shared.types.fmtEscapes(jail.name), shared.types.fmtEscapes(facts.path), cause, detail, text },
                         )
                     else
                         std.log.warn(
@@ -507,7 +507,7 @@ pub fn Methods(comptime Coordinator: type) type {
                             entry.inode = paused.inode;
                             entry.committed_offset = paused.committed_offset;
                             entry.observed_size = paused.observed_size;
-                            if (paused.repair_token) |token| entry.repair = try repairCommand(arena, jail.name, source.path, token[0..paused.repair_token_len]);
+                            if (paused.repair_token) |token| entry.repair = try repairCommand(arena, self.config_path, jail.name, source.path, token[0..paused.repair_token_len]);
                         } else if (checkpoint) |saved| {
                             entry.inode = saved.inode;
                             entry.committed_offset = saved.offset;
@@ -613,23 +613,31 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.mem.lessThan(u8, a.path orelse "", b.path orelse "");
         }
 
+        // Holds: A repair command is a single printable ASCII line even when a Linux filename contains arbitrary bytes.
         fn writeShellArgument(writer: *std.Io.Writer, argument: []const u8) !void {
-            const bare = argument.len != 0 and for (argument) |byte| {
-                if (std.mem.indexOfScalar(u8, shell_safe, byte) == null) break false;
-            } else true;
+            var bare = argument.len != 0;
+            for (argument) |byte| {
+                if (!std.ascii.isPrint(byte)) return writer.print("$'{f}'", .{shared.types.fmtEscapesSingleQuote(argument)});
+                if (std.mem.indexOfScalar(u8, shell_safe, byte) == null) bare = false;
+            }
             if (bare) return writer.writeAll(argument);
             try writer.writeByte('\'');
             for (argument) |byte| {
-                if (byte == '\'') try writer.writeAll("'\\''") else try writer.writeByte(byte);
+                if (byte == '\'') try writer.writeAll("'\"'\"'") else try writer.writeByte(byte);
             }
             try writer.writeByte('\'');
         }
 
-        fn repairCommand(allocator: std.mem.Allocator, jail: []const u8, path: []const u8, token: []const u8) ![]u8 {
+        fn repairCommand(allocator: std.mem.Allocator, config_path: []const u8, jail: []const u8, path: []const u8, token: []const u8) ![]u8 {
             var text: std.Io.Writer.Allocating = .init(allocator);
             errdefer text.deinit();
             const writer = &text.writer;
-            writer.writeAll("fail2zig repair-source --jail ") catch return error.OutOfMemory;
+            writer.writeAll("fail2zig repair-source") catch return error.OutOfMemory;
+            if (!std.mem.eql(u8, config_path, config.default_path)) {
+                writer.writeAll(" --config ") catch return error.OutOfMemory;
+                writeShellArgument(writer, config_path) catch return error.OutOfMemory;
+            }
+            writer.writeAll(" --jail ") catch return error.OutOfMemory;
             writeShellArgument(writer, jail) catch return error.OutOfMemory;
             writer.writeAll(" --source ") catch return error.OutOfMemory;
             writeShellArgument(writer, path) catch return error.OutOfMemory;

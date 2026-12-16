@@ -7,9 +7,8 @@ const std = @import("std");
 const Color = @import("shared.zig").Color;
 const writeStatusNarrowRow = @import("shared.zig").writeStatusNarrowRow;
 const rowUsed = @import("shared.zig").rowUsed;
-const label_col = @import("shared.zig").label_col;
+const terminalCommand = @import("shared.zig").terminalCommand;
 const diagnostic_max_bytes = @import("shared.zig").diagnostic_max_bytes;
-const escapedLen = @import("shared.zig").escapedLen;
 const writeEscaped = @import("shared.zig").writeEscaped;
 const renderDiagnostic = @import("shared.zig").renderDiagnostic;
 const rowLabel = @import("shared.zig").rowLabel;
@@ -407,7 +406,7 @@ pub fn writeSourcesNarrow(writer: *std.Io.Writer, s: StatusPayload, color: Color
         try writer.writeByte('\n');
         if (source.repair) |repair| {
             try writer.print("  Repair: {s}\n    ", .{repair_steps});
-            try writeEscaped(writer, repair);
+            try writer.writeAll(terminalCommand(repair));
             try writer.writeByte('\n');
             try writeWrapped(writer, repair_restart, "  ", "    ", columns);
         } else {
@@ -434,20 +433,20 @@ pub fn writeSourcesBoxed(writer: *std.Io.Writer, s: StatusPayload, color: Color,
     for (s.sources orelse &.{}) |source| {
         if (!isMissing(source)) continue;
         var value_buffer: [512]u8 = undefined;
-        try rowLabelStyled(writer, color, Color.yellow, "Missing:", missingValue(&value_buffer, source), width, false);
+        try rowLabelStyled(writer, color, Color.yellow, "Missing:", missingValue(&value_buffer, source), width);
     }
     for (s.sources orelse &.{}) |source| {
         if (!isLimited(source)) continue;
         var value_buffer: [512]u8 = undefined;
-        try rowLabelStyled(writer, color, Color.yellow, "Limited:", limitedValue(&value_buffer, source), width, false);
+        try rowLabelStyled(writer, color, Color.yellow, "Limited:", limitedValue(&value_buffer, source), width);
     }
     for (s.sources orelse &.{}) |source| {
         if (!isPaused(source)) continue;
         var value_buffer: [512]u8 = undefined;
-        try rowLabelStyled(writer, color, Color.yellow, "Paused:", pausedValue(&value_buffer, source), width, false);
+        try rowLabelStyled(writer, color, Color.yellow, "Paused:", pausedValue(&value_buffer, source), width);
         if (source.repair) |repair| {
             try rowLabel(writer, "  Repair:", repair_steps, width);
-            try rowLabelStyled(writer, .{ .enabled = false }, "", "", repair, width, true);
+            try rowLabel(writer, "", terminalCommand(repair), width);
             try rowLabel(writer, "", repair_restart, width);
         } else {
             try rowLabel(writer, "  Repair:", repair_none, width);
@@ -456,7 +455,7 @@ pub fn writeSourcesBoxed(writer: *std.Io.Writer, s: StatusPayload, color: Color,
     for (s.sources orelse &.{}) |source| {
         const label = stuckLabel(source) orelse continue;
         var value_buffer: [512]u8 = undefined;
-        try rowLabelStyled(writer, color, Color.yellow, label, pausedValue(&value_buffer, source), width, false);
+        try rowLabelStyled(writer, color, Color.yellow, label, pausedValue(&value_buffer, source), width);
     }
     for (s.sources orelse &.{}) |source| {
         var value_buffer: [512]u8 = undefined;
@@ -476,7 +475,7 @@ pub fn sourcesWidth(s: StatusPayload) usize {
             used = @max(used, rowUsed(pausedValue(&value_buffer, source)));
             if (source.repair) |repair| {
                 used = @max(used, rowUsed(repair_restart));
-                used = @max(used, 2 + label_col + escapedLen(repair));
+                used = @max(used, rowUsed(terminalCommand(repair)));
             } else {
                 used = @max(used, rowUsed(repair_none));
             }

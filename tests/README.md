@@ -1,10 +1,20 @@
 # fail2zig tests
 
+## Contract test prerequisites
+
+Run the contract tests as a regular user on Linux with Ruby installed. Two
+startup cases also need an OpenSSH server executable at a
+[trusted standard path](../docs/reference/config.md#source-and-time-contracts).
+On Debian, the `openssh-server` package supplies `/usr/sbin/sshd`. The tests
+check executable discovery and can run with the SSH service stopped.
+
+## Run the contract tests
+
 ```bash
 zig build test -Doptimize=ReleaseSafe
 ```
 
-This builds the executable and runs the contract tests against it, without root.
+This builds the executable and runs the contract tests against it.
 Pull-request CI runs the same suite on its x86_64 build. The release workflow
 runs it again on the x86_64 executable it publishes.
 

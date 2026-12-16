@@ -13,10 +13,9 @@ const repair = @import("../store/source_repair.zig");
 const files = @import("../source/durable_file_source.zig");
 
 pub const ExitClass = shared.ExitClass;
-pub const default_config = "/etc/fail2zig/config.toml";
 
 pub const Options = struct {
-    config: []const u8 = default_config,
+    config: []const u8 = config_mod.default_path,
     jail: []const u8,
     source: []const u8,
     token: []const u8,
@@ -32,7 +31,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.
 }
 
 fn parseArgs(args: []const []const u8, stderr: *std.Io.Writer) ?Options {
-    var config: []const u8 = default_config;
+    var config: []const u8 = config_mod.default_path;
     var jail: ?[]const u8 = null;
     var source: ?[]const u8 = null;
     var token: ?[]const u8 = null;

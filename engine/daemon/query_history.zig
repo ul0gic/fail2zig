@@ -72,7 +72,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     }
                     const host: ?reads.Scope = if (query.address) |text| reads.Scope.fromEntry(shared.types.IgnoreEntry.parse(text) catch return error.BadCursor) else null;
                     const records = try arena.alloc(Record, query.limit);
-                    const page = try reader.historyPage(query.jail, host, before, if (query.details) arena else null, records);
+                    const page = try reader.historyPage(query.jail, host, before, if (query.details) arena else null, records) orelse return error.InvalidatedCursor;
                     try out.objectField("items");
                     try out.beginArray();
                     for (records[0..page.count]) |record| try writeRecord(out, record, record.match, query.details);

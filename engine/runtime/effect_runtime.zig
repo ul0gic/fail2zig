@@ -487,9 +487,15 @@ pub const Manager = struct {
             self.status.ready = false;
             return .progress;
         }
-        const audit_interval = if (self.events_subscribed) self.verify_interval_ns -| audit_lead_ns else self.verify_interval_ns;
+        // Why: A two-pass inspection can take more than one wake to publish, and status ages it from its start.
+        const lead = if (self.events_subscribed) audit_lead_ns else 2 * self.wake_interval_ns;
+        const audit_interval = self.verify_interval_ns -| lead;
         if (self.status.ready and self.verify_interval_ns != 0) {
-            if (self.last_verified_ns) |last| if (self.monotonic(self.monotonic_context)) |now| if (now -| last < audit_interval) return .idle;
+            if (self.last_verified_ns) |verified| if (self.monotonic(self.monotonic_context)) |now| {
+                // Why: Count at most one lead of elapsed inspection time so slow tools cannot force back-to-back polls.
+                const start = if (self.events_subscribed) verified else @max(self.last_readback_ns orelse verified, verified -| lead);
+                if (now -| start < audit_interval) return .idle;
+            };
         }
         if (self.events_subscribed and self.inventory != null and self.verify_interval_ns != 0) if (self.last_readback_ns) |last| if (self.monotonic(self.monotonic_context)) |now| {
             if (now -| last >= audit_interval) return self.readback(sampled);

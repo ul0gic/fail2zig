@@ -272,9 +272,9 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | A `repair-source` is bound to its token and target in the state file. A repeat with the same token returns the recorded outcome and changes nothing. |
 | Stops | [THR-101](threats.md#thr-101), [THR-205](threats.md#thr-205) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/store/source_repair.zig`](../../engine/store/source_repair.zig) |
+| Where | [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/store/source_repair.zig`](../../engine/store/source_repair.zig) |
 | What you see | The repeated command returns the first outcome. A different token after the repair, or the token used on another source, is refused. |
-| Proven by | [`tests/proofs/operator-surfaces/source-repair-token.rb`](../../tests/proofs/operator-surfaces/source-repair-token.rb): 5 of 5 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/source-repair-token.rb`](../../tests/proofs/operator-surfaces/source-repair-token.rb): 5 of 5 cases passed on 0.5.4. |
 | Limits | Replay of other admin requests by request id is a separate mechanism ([CTL-117](#ctl-117)). |
 
 ### CTL-047
@@ -297,9 +297,9 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | Lookups of an address, ban records, lists and exports are for administrators only. Status shown to a monitoring user hides list names. |
 | Stops | [THR-104](threats.md#thr-104) |
 | Trade | Protects confidentiality. Costs availability. |
-| Where | [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
+| Where | [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
 | What you see | A monitoring user gets a refusal for a private query, or a redacted field. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb): 17 of 17 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/monitor-private-projections.rb`](../../tests/proofs/operator-surfaces/monitor-private-projections.rb): 17 of 17 cases passed on 0.5.4. |
 | Limits | Monitoring peers can still see aggregate counts. |
 
 ### CTL-049
@@ -357,9 +357,9 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | Each admin change carries a request id, so a repeated request is applied once. A repeated list chunk is applied once, by its session and chunk number. |
 | Stops | [THR-358](threats.md#thr-358) |
 | Trade | Protects integrity. |
-| Where | [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
+| Where | [`engine/store/admin.zig`](../../engine/store/admin.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/daemon/admin_list.zig`](../../engine/daemon/admin_list.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
 | What you see | The repeated request returns the recorded outcome. Nothing changes a second time in the state file or the kernel, and the audit shows one change. |
-| Proven by | [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb): 5 of 5 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/admin-request-replay.rb`](../../tests/proofs/operator-surfaces/admin-request-replay.rb): 5 of 5 cases passed on 0.5.4. |
 
 ### CTL-118
 
@@ -434,7 +434,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects availability, at some cost to availability. |
 | Where | [`engine/net/http.zig`](../../engine/net/http.zig) |
 | What you see | Excess connections are closed and oversized headers get 413. |
-| Proven by | [`tests/proofs/operator-surfaces/http-request-limits.rb`](../../tests/proofs/operator-surfaces/http-request-limits.rb): 4 of 4 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/http-request-limits.rb`](../../tests/proofs/operator-surfaces/http-request-limits.rb): 4 of 4 cases passed on 0.5.4. |
 | Not shown | No supported state produces a response over the cap, so that refusal was not exercised. |
 | Limits | A slow reader can receive an incomplete response. |
 
@@ -447,7 +447,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects availability. |
 | Where | [`engine/net/http.zig`](../../engine/net/http.zig), [`engine/runtime/resource_budget.zig`](../../engine/runtime/resource_budget.zig), [`docs/reference/api.md`](../reference/api.md) |
 | What you see | An idle client is closed 5 to 6 seconds after it connects, and a waiting client is still answered after a burst. |
-| Proven by | [`tests/proofs/operator-surfaces/http-listener-bounds.rb`](../../tests/proofs/operator-surfaces/http-listener-bounds.rb): 3 of 3 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/http-listener-bounds.rb`](../../tests/proofs/operator-surfaces/http-listener-bounds.rb): 3 of 3 cases passed on 0.5.4. |
 | Not shown | The listener proof checks idle connections and bursts. [CTL-051](#ctl-051) exercises the routes. A source review compared the dispatcher with the [API reference](../reference/api.md) for [THR-126](threats.md#thr-126). |
 | Limits | The listener's file descriptors count against the daemon's control-connection budget. |
 
@@ -703,7 +703,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects availability. Costs confidentiality. |
 | Where | [`engine/store/record_retention.zig`](../../engine/store/record_retention.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | Expired records leave history. Younger records and live bans remain. |
-| Proven by | [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb): 3 of 3 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/enforcement-storage/confirmed-history-retention.rb`](../../tests/proofs/enforcement-storage/confirmed-history-retention.rb): 3 of 3 cases passed on 0.5.4. |
 | Not shown | This script checks age-based cleanup. [CTL-025](#ctl-025) covers closed records under space pressure. |
 | Limits | The configured retention is a target. State pressure can shorten it. |
 
@@ -741,7 +741,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects availability and integrity. |
 | Where | [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`scripts/install.sh`](../../scripts/install.sh) |
 | What you see | The command reports its verdict, counts by kind and anything blocking. A refusal by the installer leaves the running service available. |
-| Proven by | [`tests/proofs/supply-config-migration/upgrade-check.rb`](../../tests/proofs/supply-config-migration/upgrade-check.rb): 5 of 5 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/supply-config-migration/upgrade-check.rb`](../../tests/proofs/supply-config-migration/upgrade-check.rb): 5 of 5 cases passed on 0.5.4. |
 | Not shown | The proof checks a fixed database. It does not measure checkpoint delay on a running instance. |
 | Limits | The counts describe the state at the time of the check and may change before installation. |
 
@@ -794,7 +794,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | A failed read leaves protection reported as out of date or uncertain until a fresh read succeeds. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 7 of 7 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 7 of 7 cases passed on 0.5.4. |
 | Not shown | The script observes the freshness of active ban readings. [CTL-131](#ctl-131) checks a restore of standing state. |
 | Limits | The standing check confirms a set as a whole, not each entry. |
 
@@ -1142,7 +1142,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity. |
 | Where | [`client/format/errors.zig`](../../client/format/errors.zig), [`client/format/shared.zig`](../../client/format/shared.zig), [`client/format/config.zig`](../../client/format/config.zig) |
 | What you see | Control bytes print as escapes such as `\x1B` and `\n`; JSON output stays valid. |
-| Proven by | [`tests/proofs/operator-surfaces/client-output-escaping.rb`](../../tests/proofs/operator-surfaces/client-output-escaping.rb): 5 of 5 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/client-output-escaping.rb`](../../tests/proofs/operator-surfaces/client-output-escaping.rb): 5 of 5 cases passed on 0.5.4. |
 | Limits | Plain output shows a literal backslash doubled, which a script parsing plain output must expect. |
 
 ### CTL-104

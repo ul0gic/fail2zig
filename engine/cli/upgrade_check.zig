@@ -26,7 +26,6 @@ const Backend = struct {
 };
 const State = struct {
     path: []const u8,
-    written_by: ?[]const u8 = null,
     schema_version: ?i64 = null,
     readable: bool = false,
 };
@@ -118,7 +117,6 @@ fn readState(allocator: std.mem.Allocator, cfg: *const config.Config, result: *R
     var state = durable.Store.openBeforeStart(allocator, result.state.path, authority, .readonly, &diagnostic) catch |failure| {
         if (failure == error.IncompatibleDevelopmentSchema) {
             result.state.schema_version = durable.latest_schema;
-            result.state.written_by = "an earlier 0.5.0 development build";
             result.verdict = .refuse;
             result.refusal = .incompatible_development_schema;
             return;
@@ -132,7 +130,6 @@ fn readState(allocator: std.mem.Allocator, cfg: *const config.Config, result: *R
     };
     defer state.close();
     result.state.schema_version = state.schema_version;
-    result.state.written_by = if (state.schema_version == upgrade.source_schema) "0.4.14" else if (state.schema_version == durable.latest_schema) "0.5.0" else "older";
     if (state.schema_version < upgrade.source_schema) {
         result.state.readable = true;
         result.verdict = .refuse;
@@ -200,7 +197,13 @@ fn writeData(a: std.mem.Allocator, w: *std.Io.Writer, result: Result, ignored: [
     const payload = .{
         .schema_version = @as(u32, 1),
         .version = main.version,
-        .state = result.state,
+        .state = .{
+            .path = result.state.path,
+            // Why: The report format includes a nullable writer field, but the database records no writer version.
+            .written_by = @as(?[]const u8, null),
+            .schema_version = result.state.schema_version,
+            .readable = result.state.readable,
+        },
         .counts = .{
             .permanent_to_standing = result.counts.standing,
             .cut_to_7_days = result.counts.cut,
@@ -242,11 +245,11 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         try w.print("No state file at {f}: a first install, nothing to upgrade.\n", .{path});
     } else {
         try w.print("State file: {f}", .{path});
-        if (result.state.written_by) |written_by| try w.print(", last written by {s}", .{written_by});
+        if (result.state.schema_version) |schema| try w.print(", schema {d}", .{schema});
         try w.writeByte('\n');
     }
     if (result.state.schema_version == durable.latest_schema and result.state.readable)
-        try w.writeAll("This state is already in the 0.5.0 format: nothing to upgrade.\n");
+        try w.writeAll("This state already uses the current schema. No schema conversion is needed.\n");
     if (result.state.schema_version == upgrade.source_schema and result.state.readable) {
         var digits: [6][32]u8 = undefined;
         const grouped = cli_format.formatGrouped;

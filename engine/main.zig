@@ -43,9 +43,9 @@ pub const CliAction = enum {
 
 pub const CliOptions = struct {
     action: CliAction = .run,
-    config_path: []const u8 = "/etc/fail2zig/config.toml",
+    config_path: []const u8 = config_mod.default_path,
     import_path: ?[]const u8 = null,
-    import_output: []const u8 = "/etc/fail2zig/config.toml",
+    import_output: []const u8 = config_mod.default_path,
     foreground: bool = true,
 };
 
@@ -227,9 +227,15 @@ pub fn main(init: std.process.Init) !void {
 
     var cfg_arena = std.heap.ArenaAllocator.init(heap);
     defer cfg_arena.deinit();
+    // Why: An operator can run the printed repair command from a different directory, including after the daemon stops.
+    const config_path = if (opts.action != .run or std.fs.path.isAbsolute(opts.config_path)) opts.config_path else blk: {
+        const cwd = try std.process.currentPathAlloc(shared.runtime.io(), heap);
+        defer heap.free(cwd);
+        break :blk try std.fs.path.join(cfg_arena.allocator(), &.{ cwd, opts.config_path });
+    };
     var cfg_diag: config_mod.Diagnostic = .{};
-    var cfg = config_mod.Config.loadFileDiag(cfg_arena.allocator(), opts.config_path, &cfg_diag) catch |err| {
-        try printConfigLoadError(stderr, opts.config_path, err, &cfg_diag);
+    var cfg = config_mod.Config.loadFileDiag(cfg_arena.allocator(), config_path, &cfg_diag) catch |err| {
+        try printConfigLoadError(stderr, config_path, err, &cfg_diag);
         std.process.exit(shared.ExitClass.usage.code());
     };
     cfg.retained_capacity = cfg_arena.queryCapacity();
@@ -275,7 +281,7 @@ pub fn main(init: std.process.Init) !void {
 
     @import("store/sqlite_page_allocator.zig").install() catch |err|
         std.log.warn("SQLite page allocator unavailable, using the default allocator: {s}", .{@errorName(err)});
-    try runDaemon(heap, &cfg, opts.config_path);
+    try runDaemon(heap, &cfg, config_path);
 }
 
 pub const jail_limit_error = "config: validation failed: NativeJailLimit; " ++ config_mod.enabled_jail_hint ++ "\n";

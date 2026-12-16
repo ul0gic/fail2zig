@@ -72,6 +72,10 @@ pub const Outcome = struct {
     removed: ?RemovedIncarnation = null,
     replaced_file: bool = false,
 
+    pub fn resumedOffset(self: Outcome) ?u64 {
+        return if (self.removed) |removed| removed.current_offset else 0;
+    }
+
     pub fn deinit(self: Outcome, allocator: std.mem.Allocator) void {
         allocator.free(self.source);
     }
@@ -95,7 +99,7 @@ pub const RecordedLoss = struct { wall_us: i64, inode: u64, committed_offset: u6
 
 pub const Diagnostic = struct { shape: ?Shape = null, recorded: ?RecordedLoss = null };
 
-pub fn tokenKey(token: []const u8) [32]u8 {
+fn tokenKey(token: []const u8) [32]u8 {
     var hash = Sha256.init(.{});
     hash.update("fail2zig-source-repair-token-v1\x00");
     hash.update(token);
@@ -132,10 +136,11 @@ const Plan = struct {
 
 pub fn repair(store: *Store, allocator: std.mem.Allocator, request: Request, now_us: i64, diagnostic: *Diagnostic) Error!Outcome {
     diagnostic.* = .{};
-    if (!validRequest(request) or now_us < 0) return error.InvalidRepairRequest;
-    const key = tokenKey(request.token);
-    try requireMigratedSchema(store);
-    if (try replay(store, allocator, request, key)) |prior| return prior;
+    if (now_us < 0) return error.InvalidRepairRequest;
+    const key = switch (try lookup(store, allocator, request)) {
+        .recorded => |prior| return prior,
+        .unused => |key| key,
+    };
 
     const fd = sys.open(request.path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |failure| {
         if (failure != error.FileNotFound) return error.SourceUnreadable;
@@ -164,12 +169,19 @@ fn requireMigratedSchema(store: *Store) Error!void {
     store.requireCurrentSchemaReady() catch |failure| return if (failure == error.UnsupportedSchema) error.LoadRepairMigrationRequired else failure;
 }
 
-fn replay(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8) Error!?Outcome {
+pub const Lookup = union(enum) { recorded: Outcome, unused: [32]u8 };
+
+// Holds: A token lookup never opens the source or starts a write, even for a token with no recorded outcome.
+pub fn lookup(store: *Store, allocator: std.mem.Allocator, request: Request) Error!Lookup {
+    if (!validRequest(request)) return error.InvalidRepairRequest;
+    const key = tokenKey(request.token);
+    try requireMigratedSchema(store);
     try store.beginRead();
     errdefer store.rollback();
     const found = try readRow(store, allocator, request, key);
+    errdefer if (found) |prior| prior.deinit(allocator);
     try store.commitTransaction();
-    return found;
+    return if (found) |prior| .{ .recorded = prior } else .{ .unused = key };
 }
 
 fn readRow(store: *Store, allocator: std.mem.Allocator, request: Request, key: [32]u8) Error!?Outcome {
@@ -190,7 +202,6 @@ fn readRow(store: *Store, allocator: std.mem.Allocator, request: Request, key: [
     if (!std.mem.eql(u8, try row.boundedBytes(0, 64), request.jail) or !named) return error.RepairTokenMismatch;
     return .{
         .replayed = true,
-        .source = try allocator.dupe(u8, stored),
         .generation = try fixed(32, &row, 2),
         .prior_cursor_sha256 = try fixed(32, &row, 3),
         .prior_checkpoint_revision = try unsigned(try row.signed(4)),
@@ -201,6 +212,7 @@ fn readRow(store: *Store, allocator: std.mem.Allocator, request: Request, key: [
         .committed_us = try row.signed(10),
         .removed = if (outcome == outcome_removed_incarnation_acknowledged) .{ .inode = inode, .last_size = null, .committed_offset = null, .current_inode = null, .current_offset = null } else null,
         .replaced_file = outcome == outcome_replaced_file_acknowledged,
+        .source = try allocator.dupe(u8, stored),
     };
 }
 

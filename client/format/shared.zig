@@ -165,21 +165,31 @@ pub fn renderDiagnostic(buffer: []u8, input: []const u8) []const u8 {
     return buffer[0..output_index];
 }
 
-pub fn rowLabel(writer: *std.Io.Writer, label: []const u8, value: []const u8, width: usize) !void {
-    return rowLabelStyled(writer, .{ .enabled = false }, "", label, value, width, false);
+// Why: Escaping a shell command for display can change its arguments, so only printable commands can be copied from a table.
+pub fn terminalCommand(command: []const u8) []const u8 {
+    var rest = command;
+    while (rest.len != 0) {
+        const unit = diagnosticUnit(rest);
+        if (unit.kind != .raw and unit.kind != .slash) return "Repeat this status query with --output json for the exact command";
+        rest = rest[unit.input_len..];
+    }
+    return command;
 }
 
-pub fn rowLabelStyled(writer: *std.Io.Writer, color: Color, style: []const u8, label: []const u8, value: []const u8, width: usize, comptime escape: bool) !void {
+pub fn rowLabel(writer: *std.Io.Writer, label: []const u8, value: []const u8, width: usize) !void {
+    return rowLabelStyled(writer, .{ .enabled = false }, "", label, value, width);
+}
+
+pub fn rowLabelStyled(writer: *std.Io.Writer, color: Color, style: []const u8, label: []const u8, value: []const u8, width: usize) !void {
     try writer.writeAll("| ");
     try writer.writeAll(label);
     if (label.len < label_col) {
         try writeSpaces(writer, label_col - label.len);
     }
     try color.on(writer, style);
-    if (escape) try writeEscaped(writer, value) else try writer.writeAll(value);
+    try writer.writeAll(value);
     try color.off(writer);
-    const value_len = if (escape) escapedLen(value) else value.len;
-    const used = 1 + 1 + @max(label.len, label_col) + value_len;
+    const used = 1 + 1 + @max(label.len, label_col) + value.len;
     if (used < width - 1) {
         try writeSpaces(writer, width - 1 - used);
     }

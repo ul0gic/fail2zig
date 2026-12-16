@@ -1,3 +1,26 @@
+# fail2zig v0.5.4
+
+If a log needs repair, the command printed by fail2zig now includes the
+absolute path to a nondefault configuration file. If you repeat a completed
+repair while the daemon is recovering, it returns the recorded result
+without applying the repair twice.
+
+Upgrading from v0.5.3 requires no configuration or database changes.
+For earlier versions, follow the [upgrade guide](https://github.com/ul0gic/fail2zig/blob/v0.5.4/docs/guides/upgrading.md).
+
+## Other fixes
+
+- `upgrade-check` reports the database schema separately from the report
+  format. The database does not record which version wrote it, so
+  `state.written_by` is now `null`.
+- HTTP read deadlines and connection admission use elapsed time, so
+  adjusting the system clock no longer changes those limits.
+- Polling firewall checks start earlier to allow time for inspection.
+  The age limit for reporting stale results stays the same.
+- If retention removes the history entry a cursor points to, requesting
+  the next page returns a conflict instead of silently ending the results.
+  Run the history query again to start a new read.
+
 # fail2zig v0.5.3
 
 This maintenance release removes unused platform code from the Linux

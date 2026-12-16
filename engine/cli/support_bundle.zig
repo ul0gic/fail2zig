@@ -14,7 +14,6 @@ const reload = @import("../runtime/reload.zig");
 const ipc_auth = @import("../net/ipc_auth.zig");
 
 pub const ExitClass = shared.ExitClass;
-pub const default_config = "/etc/fail2zig/config.toml";
 pub const bundle_schema: i64 = 1;
 const default_log_lines: u16 = 200;
 const max_log_lines: u16 = 2000;
@@ -32,7 +31,7 @@ const nft_path = "/usr/sbin/nft";
 const service_account = "fail2zig";
 
 pub const Options = struct {
-    config: []const u8 = default_config,
+    config: []const u8 = config_mod.default_path,
     socket: ?[]const u8 = null,
     out: ?[]const u8 = null,
     include_addresses: bool = false,
