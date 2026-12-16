@@ -110,5 +110,4 @@ are handled privately.
 
 By submitting a PR, you agree that your contribution is licensed
 **AGPL-3.0-or-later**, the same license as the project. There is no CLA or
-sign-off requirement. The trademark on the fail2zig name and logo is separate;
-see [Trademark](README.md#trademark).
+sign-off requirement.

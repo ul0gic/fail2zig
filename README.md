@@ -269,22 +269,8 @@ for vulnerabilities.
 
 ## License
 
-fail2zig is available under [AGPL-3.0-or-later](LICENSE). Individuals and
-enterprises may use, contribute to and fork it under those terms.
+fail2zig is free and open source software licensed under the
+[GNU Affero General Public License v3.0 or later](LICENSE).
 
-## Trademark
-
-"fail2zig", the fail2zig wordmark, and the fail2zig logo are trademarks of
-the project maintainer. Trademark rights are asserted immediately (™) and
-registration is planned.
-
-You may fork and modify the code under the AGPL-3.0-or-later. You may **not**:
-
-- use the "fail2zig" name, wordmark, or logo for a derived, modified, or
-  repackaged distribution;
-- imply your fork is the official project, endorsed by the maintainer, or
-  affiliated with fail2zig;
-- use the name or branding for a commercial hosted service offering.
-
-If you ship a fork, give it a different name. Contact the maintainer for any
-trademark licensing question.
+Everyone is welcome to use, modify and contribute to fail2zig, including
+individuals, businesses and enterprises, under the terms of the license.
