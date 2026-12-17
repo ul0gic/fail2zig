@@ -921,7 +921,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-005"
-    control: "Limit each durable settlement and its attribution note to the store group width. Verify attribution or refresh the settled rows."
+    control: "After a 65-peer burst, the kernel and the confirmed owner list contain exactly those 65 peers on nftables, ipset and iptables."
     script: "enforcement-storage/settled-backend-burst.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]

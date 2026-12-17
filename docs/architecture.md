@@ -292,19 +292,15 @@ memory as sent. Pending host bans are installed together, up to 1,024 in one dis
 
 ### Recording the outcome
 
-Kernel commit and durable publication are two separate boundaries. The kernel commits
-the batch first. The daemon then records the outcome in the state file in commits of at
-most 64 bans, each carrying the same kernel proof (the acknowledgement time or the
-readback), and halves the commit size, down to one ban, when a commit is rolled back by
-an interruption it can retry.
+After the kernel acknowledges a host batch or the daemon verifies it by readback,
+the daemon records the confirmations in one SQLite transaction. Each confirmation
+applies only to the revision that requested it. A newer revision stays pending.
 
-One acknowledged batch can therefore take several state commits, and an interruption
-between them leaves part of the batch installed in the kernel but not yet recorded as
-settled. Those bans stay pending in the state file and nothing reports them as
-confirmed. When effect work resumes, in the running daemon or at the next start, they
-are dispatched again and settled from that dispatch's proof. On nftables a batch
-replaces an element that is already present by deleting and adding it inside the same
-atomic batch, so the ban stays in the kernel throughout.
+An interruption can leave rules in the kernel before the database records their
+confirmation. For example, iptables installs up to 256 new rules per commit and
+processes IPv4 before IPv6. When work resumes, the daemon checks the kernel,
+skips rules already present and installs any missing rules. On nftables it can
+replace an existing element by deleting and adding it in the same atomic batch.
 
 Other failures resolve as follows:
 
@@ -317,10 +313,6 @@ Other failures resolve as follows:
 - A scoped rule group whose parts are missing, duplicated or dated inconsistently (an
   interrupted multi-command mutation) is repaired by re-dispatch, bounded to rules that
   validate as the daemon's own; anything else remains foreign.
-
-The durable intent is written at ingest; each ban's outcome is one commit that records
-the dispatch time, the observation, the confirmation and the action-target settlement
-together.
 
 ### Expiry and scheduling
 
