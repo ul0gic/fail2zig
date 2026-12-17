@@ -31,7 +31,6 @@ pub fn Text(comptime capacity: usize) type {
         }
     };
 }
-pub const Name = Text(name_cap);
 pub const Key = Text(64);
 pub const Hostname = struct {
     text: Text(253),
@@ -136,13 +135,7 @@ pub const Reason = enum {
 pub const Outcome = struct {
     kind: Kind,
     reason: Reason,
-    rule: Name,
-    source: Name,
-    field: ?Name = null,
-    predicate: ?u8 = null,
     subject: ?Subject = null,
-    subject_origin: ?enum { record, context } = null,
-    work_used: usize = 0,
 };
 pub const Input = struct { source: []const u8, record: []const u8, complete: bool = true };
 pub const Scratch = struct { bytes: [scratch_bytes]u8 = undefined };
@@ -339,81 +332,65 @@ pub const Program = struct {
     pub fn metadata(self: *const Program) Spec {
         return self.parsed.value;
     }
-    pub fn result(self: *const Program, kind: Kind, reason: Reason) Outcome {
-        var rule: Name = .{ .len = @intCast(self.parsed.value.id.len) };
-        var source: Name = .{ .len = @intCast(self.parsed.value.source.len) };
-        @memcpy(rule.bytes[0..rule.len], self.parsed.value.id);
-        @memcpy(source.bytes[0..source.len], self.parsed.value.source);
-        return .{ .kind = kind, .reason = reason, .rule = rule, .source = source };
-    }
     pub fn analyze(self: *const Program, input: Input, scratch: *Scratch) Observation {
-        if (!std.mem.eql(u8, input.source, self.parsed.value.source)) return .{ .outcome = self.result(.no_match, .source_mismatch) };
-        if (!input.complete) return .{ .outcome = self.result(.rejected, .incomplete_record) };
-        if (input.record.len > self.limits.record_bytes) return .{ .outcome = self.result(.rejected, .record_too_large) };
+        if (!std.mem.eql(u8, input.source, self.parsed.value.source)) return .{ .outcome = .{ .kind = .no_match, .reason = .source_mismatch } };
+        if (!input.complete) return rejected(.incomplete_record);
+        if (input.record.len > self.limits.record_bytes) return rejected(.record_too_large);
         var budget: Budget = .{ .remaining = self.limits.work };
-        var out = self.analyzeInner(input.record, scratch, &budget) catch |err| switch (err) {
-            error.ResourceLimit => Observation{ .outcome = self.result(.rejected, .resource_limit) },
-            error.TemplateMismatch => Observation{ .outcome = self.result(.no_match, .template_mismatch) },
-            error.InvalidSubject => Observation{ .outcome = withField(self.result(.rejected, .invalid_subject), self.parsed.value.subject) },
-            error.InvalidRecord, error.ValueTooLong => Observation{ .outcome = self.result(.rejected, .invalid_record) },
+        return self.analyzeInner(input.record, scratch, &budget) catch |err| switch (err) {
+            error.ResourceLimit => rejected(.resource_limit),
+            error.TemplateMismatch => Observation{ .outcome = .{ .kind = .no_match, .reason = .template_mismatch } },
+            error.InvalidSubject => rejected(.invalid_subject),
+            error.InvalidRecord, error.ValueTooLong => rejected(.invalid_record),
         };
-        out.outcome.work_used = self.limits.work - budget.remaining;
-        return out;
     }
     fn analyzeInner(self: *const Program, input: []const u8, scratch: *Scratch, budget: *Budget) !Observation {
         var fixed = std.heap.FixedBufferAllocator.init(&scratch.bytes);
         const fields = try self.decode(fixed.allocator(), input, budget);
         const spec = self.parsed.value;
-        var observation: Observation = .{ .outcome = self.result(.candidate, .matched) };
+        var observation: Observation = .{ .outcome = .{ .kind = .candidate, .reason = .matched } };
         if (spec.correlation) |c| {
-            const key_value = fields.get(c.key) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), c.key) };
-            const phase_value = fields.get(c.phase) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), c.phase) };
-            const key = textValue(key_value) orelse return .{ .outcome = withField(self.result(.rejected, .wrong_type), c.key) };
-            const phase = textValue(phase_value) orelse return .{ .outcome = withField(self.result(.rejected, .wrong_type), c.phase) };
-            if (key.len == 0 or key.len > 64) return .{ .outcome = self.result(.rejected, .invalid_record) };
+            const key_value = fields.get(c.key) orelse return rejected(.missing_field);
+            const phase_value = fields.get(c.phase) orelse return rejected(.missing_field);
+            const key = textValue(key_value) orelse return rejected(.wrong_type);
+            const phase = textValue(phase_value) orelse return rejected(.wrong_type);
+            if (key.len == 0 or key.len > 64) return rejected(.invalid_record);
             try budget.spend(8 * 64 + phase.len + c.start.len + c.finish.len);
             const tag: @FieldType(CorrelationInput, "phase") = if (std.mem.eql(u8, phase, c.start)) .start else if (std.mem.eql(u8, phase, c.finish)) .finish else .other;
             observation.correlation = .{ .key = try Key.init(key), .phase = tag };
             if (tag == .other) {
-                observation.outcome = self.result(.no_match, .condition_failed);
+                observation.outcome = .{ .kind = .no_match, .reason = .condition_failed };
                 return observation;
             }
             observation.outcome.subject = try self.readSubject(&fields, budget);
             if (tag == .start) {
-                if (observation.outcome.subject == null) return .{ .outcome = withField(self.result(.rejected, .missing_field), spec.subject) };
+                if (observation.outcome.subject == null) return rejected(.missing_field);
                 observation.outcome.kind = .awaiting_context;
                 observation.outcome.reason = .context_stored;
                 return self.applyExclusions(fields, observation, budget);
             }
         }
-        for (spec.conditions, 0..) |predicate, i| {
-            const value = fields.get(predicate.field) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), predicate.field) };
-            const matches = try compare(value, predicate, budget) orelse return .{ .outcome = withField(self.result(.rejected, .wrong_type), predicate.field) };
+        for (spec.conditions) |predicate| {
+            const value = fields.get(predicate.field) orelse return rejected(.missing_field);
+            const matches = try compare(value, predicate, budget) orelse return rejected(.wrong_type);
             if (!matches) {
-                observation.outcome = withField(self.result(.no_match, .condition_failed), predicate.field);
-                observation.outcome.predicate = @intCast(i);
+                observation.outcome = .{ .kind = .no_match, .reason = .condition_failed };
                 return observation;
             }
         }
         if (spec.correlation == null) {
-            observation.outcome.subject = try self.readSubject(&fields, budget) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), spec.subject) };
+            observation.outcome.subject = try self.readSubject(&fields, budget) orelse return rejected(.missing_field);
         }
-        observation = try self.applyExclusions(fields, observation, budget);
-        if (observation.outcome.kind != .candidate) return observation;
-        observation.outcome.field = try Name.init(spec.subject);
-        if (observation.outcome.subject != null) observation.outcome.subject_origin = .record;
-        return observation;
+        return self.applyExclusions(fields, observation, budget);
     }
     fn applyExclusions(self: *const Program, fields: Fields, initial: Observation, budget: *Budget) !Observation {
         var observation = initial;
-        for (self.parsed.value.exclude, 0..) |predicate, i| {
-            const value = fields.get(predicate.field) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), predicate.field) };
-            const matches = try compare(value, predicate, budget) orelse return .{ .outcome = withField(self.result(.rejected, .wrong_type), predicate.field) };
+        for (self.parsed.value.exclude) |predicate| {
+            const value = fields.get(predicate.field) orelse return rejected(.missing_field);
+            const matches = try compare(value, predicate, budget) orelse return rejected(.wrong_type);
             if (matches) {
                 observation.outcome.kind = .excluded;
                 observation.outcome.reason = .exclusion_matched;
-                observation.outcome.field = try Name.init(predicate.field);
-                observation.outcome.predicate = @intCast(i);
                 return observation;
             }
         }
@@ -497,10 +474,6 @@ fn parseAddress(text: []const u8) !Ip {
     if (text.len == 0 or text.len > 45) return error.InvalidSubject;
     return Ip.parse(text) catch return error.InvalidSubject;
 }
-fn withField(outcome: Outcome, field: []const u8) Outcome {
-    var out = outcome;
-    var name: Name = .{ .len = @intCast(field.len) };
-    @memcpy(name.bytes[0..name.len], field);
-    out.field = name;
-    return out;
+fn rejected(reason: Reason) Observation {
+    return .{ .outcome = .{ .kind = .rejected, .reason = reason } };
 }
