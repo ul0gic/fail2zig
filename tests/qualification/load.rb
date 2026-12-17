@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
 # Does:  Measures steady offenders, a recurring offender and a permanent ban on nftables through a load and drain.
-# Holds: Every verdict comes from the kernel ruleset, the client's status, list, standing and lookup, and the daemon's memory and state.
+# Holds: Each steady offender is timed from before the log append through the first completed kernel read that includes it.
 
 require_relative "../proofs/proof"
 
@@ -27,60 +27,77 @@ Proof.run(FEATURE ? "feature load" : "load qualification") do
   state = File.join(File.dirname(config), "state.sqlite")
   pid = command("systemctl", "show", fixture.fetch(:unit), "-p", "MainPID", "--value").output.strip
   clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+  sleep_until = lambda do |deadline|
+    rest = deadline - clock.call
+    sleep rest if rest.positive?
+  end
   offender = ->(n) { "198.18.#{(n / 250) % 200}.#{n % 250 + 1}" }
 
   place_standing fixture, PERMANENT
-  appended = {}
+  report_event("wait", name: "the load and drain phases", seconds: LOAD_SECONDS + DRAIN_SECONDS)
+  expected = RATE * LOAD_SECONDS
+  started = clock.call
   writer = Thread.new do
-    started = clock.call
-    n = 0
-    while clock.call - started < LOAD_SECONDS
+    issued = {}
+    expected.times do |n|
+      sleep_until.call(started + n.fdiv(RATE))
       peer = offender.call(n)
+      at = clock.call
+      # Why: Catch-up bursts after a slow write would hide missed input and change the workload.
+      next if at >= started + (n + 1).fdiv(RATE)
       firewall_failures fixture.fetch(:live), [peer]
-      appended[peer] ||= clock.call
+      issued[peer] = at
       firewall_failures fixture.fetch(:live), [HOT] if (n % (RATE * HOT_EVERY)).zero?
-      n += 1
-      sleep 1.0 / RATE
     end
+    [issued, clock.call - started]
   end
+  on_exit { writer.kill.join if writer.alive? }
 
   seen = {}
   permanent_lost = 0
   peak_rss = 0
   peak_state = 0
-  sample = lambda do
-    now = clock.call
-    firewall_peers(fixture).each { |peer| seen[peer] ||= now }
-    permanent_lost += 1 unless standing_kernel(fixture).fetch("hosts4", []).include?(PERMANENT)
-    rss = File.read("/proc/#{pid}/status")[/^VmRSS:\s+(\d+)/, 1].to_i
-    size = [state, "#{state}-wal"].sum { |path| File.exist?(path) ? File.size(path) : 0 }
-    peak_rss = [peak_rss, rss].max
-    peak_state = [peak_state, size].max
+  samples = 0
+  sample_until = lambda do |finish|
+    while (poll = clock.call) < finish
+      peers = firewall_peers(fixture)
+      observed = clock.call
+      peers.each { |peer| seen[peer] ||= observed }
+      permanent_lost += 1 unless standing_kernel(fixture).fetch("hosts4", []).include?(PERMANENT)
+      rss = Integer(File.read("/proc/#{pid}/status")[/^VmRSS:\s+(\d+)/, 1])
+      wal = begin
+        File.size("#{state}-wal")
+      rescue Errno::ENOENT
+        0
+      end
+      peak_rss = [peak_rss, rss].max
+      peak_state = [peak_state, File.size(state) + wal].max
+      samples += 1
+      sleep_until.call([poll + SAMPLE_EVERY, finish].min)
+    end
   end
-  report_event("wait", name: "the load and drain phases", seconds: LOAD_SECONDS + DRAIN_SECONDS)
-  finish = clock.call + LOAD_SECONDS + DRAIN_SECONDS
-  while clock.call < finish
-    sample.call
-    sleep SAMPLE_EVERY
-  end
-  writer.value
+  sample_until.call(started + LOAD_SECONDS)
+  appended, elapsed = writer.value
+  sample_until.call(clock.call + DRAIN_SECONDS)
 
-  holds "refused: an offender in the steady stream never reaches the kernel, or p95 from log line to kernel exceeds #{LATENCY_P95} s" do
-    latencies = appended.map { |peer, at| seen[peer] && seen[peer] - at }
-    missing = latencies.count(&:nil?)
-    sorted = latencies.compact.sort
-    p95 = sorted.empty? ? Float::INFINITY : sorted[(sorted.size * 0.95).ceil - 1]
-    [missing.zero? && p95 <= LATENCY_P95,
-     format("%d offenders, %d never seen; p95 %.2f s, max %.2f s (upper bounds, %d s sampling)",
-            appended.size, missing, p95, sorted.last.to_f, SAMPLE_EVERY)]
+  holds "refused: incomplete steady load, missing kernel observations or p95 above #{LATENCY_P95} s" do
+    sorted = appended.filter_map { |peer, at| seen[peer] - at if seen.key?(peer) }.sort
+    counts = format("%d/%d steady offenders appended in %.3f s, %d observed", appended.size, expected, elapsed, sorted.size)
+    next [false, counts] if sorted.empty?
+
+    p95 = sorted[(sorted.size * 0.95).ceil - 1]
+    [elapsed <= LOAD_SECONDS && sorted.size == expected && p95 <= LATENCY_P95,
+     format("%s; append to kernel observation p95 %.2f s, max %.2f s (%d s target cadence)", counts, p95, sorted.last, SAMPLE_EVERY)]
   end
 
   holds "refused: the permanent ban leaves its standing set at any sample" do
-    [permanent_lost.zero?, "permanent missing from the standing host set in #{permanent_lost} samples"]
+    [permanent_lost.zero?, "permanent missing from the standing host set in #{permanent_lost}/#{samples} samples"]
   end
 
-  holds "refused: daemon memory passes 150 MiB or the state file with its WAL passes 272 MiB" do
-    [peak_rss <= RSS_KIB && peak_state <= STATE_BYTES, format("peak RSS %.1f MiB; peak state %.1f MiB", peak_rss / 1024.0, peak_state / 1048576.0)]
+  holds "refused: sampled RSS or state plus WAL exceeds its budget" do
+    [peak_rss <= RSS_KIB && peak_state <= STATE_BYTES,
+     format("sampled maxima: RSS %.1f/%d MiB, state plus WAL %.1f/%d MiB",
+            peak_rss / 1024.0, RSS_KIB / 1024, peak_state / 1048576.0, STATE_BYTES / 1048576)]
   end
 
   holds "accepted: after the drain only HOT's strike-2 ban is listed, the permanent ban is standing, and protection is healthy and fresh" do
