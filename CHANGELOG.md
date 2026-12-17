@@ -13,6 +13,54 @@ rolling back to them is unsupported. To move between releases, follow the
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
 
+## 0.5.5 — 2026-12-17
+
+**List bans that share an address and distinguish unknown counts from zero**
+
+Upgrading from 0.5.4 requires no configuration or database changes.
+Scripts that read `jails`, `list` or `ignore add` need to handle `null`
+for unavailable counts and confirmations in [JSON reply schema 2](docs/reference/api.md#what-may-change-between-releases).
+Compare the running daemon's reply versions in `version --output json`
+with the new executable's versions in `upgrade-check --output json`.
+
+### Fixed {fix}
+
+- `list` Two bans on the same address in one jail now appear once each
+  across pages. Retiring a jail no longer skips bans in other jails.
+  [#151](https://github.com/ul0gic/fail2zig/issues/151)
+- `jails` When a firewall read fails, enforcing jails show an unknown
+  count until the next successful read. Prometheus omits the affected
+  samples. [#152](https://github.com/ul0gic/fail2zig/issues/152)
+- `startup` Clearing expired bans counts as progress during recovery.
+  This keeps systemd from timing out a large upgrade from 0.4.14 while
+  cleanup is advancing. [#150](https://github.com/ul0gic/fail2zig/issues/150)
+- `nftables` The daemon detects and repairs changes to a ban's deadline
+  even if the address stays in place. It allows for rounding and the
+  time it takes to observe the entry.
+- `custom rules` Only the subject must be eligible for a ban. A rule
+  can match a client even when the logged server address is `127.0.0.1`.
+
+## 0.5.4 — 2026-12-16
+
+**Log repair during recovery and clearer upgrade reports**
+
+Upgrading from 0.5.3 requires no configuration or database changes.
+
+### Fixed {fix}
+
+- `repair-source` The suggested repair command includes the absolute path
+  to a nondefault configuration file. Repeating a completed repair during
+  recovery returns the recorded result without applying the repair twice.
+- `upgrade-check` The report distinguishes the database schema from the
+  report format. The database does not record which version wrote it, so
+  `state.written_by` is `null`.
+- `history` If retention deletes the entry a cursor points to, the next
+  page returns a conflict. Restart the query to read the remaining history.
+- `firewall` Polling starts earlier to allow time for inspection. The
+  threshold for reporting stale results stays the same.
+- `http` Adjusting the system clock no longer changes how long the server
+  waits for a request or how it limits incoming connections.
+
 ## 0.5.3 — 2026-12-16
 
 **Linux cleanup and clearer proof coverage**
@@ -933,9 +981,9 @@ stop leaves installed rules in the kernel.
 - `nftables` **Installs confirmed by the kernel, drift by events.** Each install batch
   is confirmed by the kernel’s acknowledgement and drift is detected from nf_tables
   change events, with a full audit of the owned set every 60 seconds instead of a
-  readback after every mutation. Measured on `f2z-target` (Debian 13, kernel 6.12, 8
-  vCPU, 16 GiB): idle at 65,536 installed bans fell from 21 % to 12 % of one core; with
-  20,000 bans, 3.5 %.
+  readback after every mutation. On Debian 13 (kernel 6.12, 8 vCPU, 16 GiB),
+  idle CPU use at 65,536 installed bans fell from 21 % to 12 % of one core.
+  At 20,000 bans it measured 3.5 %.
 - `ingest` **Grouped commits and batched installs.** Admitted records commit in groups
   with one fsync and pending bans install in batches on all three backends. Ingest
   through one file source went from 5 to 79 records per second on the same host, with
