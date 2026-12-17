@@ -86,12 +86,13 @@ pub const Spec = struct {
     correlation: ?Correlation = null,
 };
 const Capture = enum { word, ip, uint, quoted, hostname };
-const Segment = union(enum) { literal: []const u8, capture: struct { name: []const u8, kind: Capture, delimiter: ?u8 } };
-const Value = union(enum) { text: []const u8, number: u64, address: Ip, hostname: Hostname };
+const Segment = union(enum) { literal: []const u8, capture: struct { name: []const u8, kind: Capture, delimiter: ?u8, is_subject: bool } };
+const Value = union(enum) { text: []const u8, number: u64 };
 const Field = struct { name: []const u8, value: Value };
 const Fields = struct {
     entries: [field_cap]Field = undefined,
     count: usize = 0,
+    subject: ?Subject = null,
     fn add(self: *Fields, name: []const u8, value: Value) !void {
         if (self.count == field_cap) return error.ResourceLimit;
         if (!validName(name) or self.get(name) != null) return error.InvalidRecord;
@@ -243,7 +244,9 @@ pub const Program = struct {
             }
             // Why: A quoted capture reads its own opening and closing quote, so a template quote beside it could never match.
             if (kind == .quoted and ((pos > 0 and template[pos - 1] == '"') or delimiter == '"')) return error.InvalidRule;
-            try self.append(.{ .capture = .{ .name = name, .kind = kind, .delimiter = delimiter } });
+            const is_subject = std.mem.eql(u8, name, self.parsed.value.subject);
+            if (is_subject and kind != (if (self.parsed.value.subject_kind == .ip) Capture.ip else Capture.hostname)) return error.InvalidRule;
+            try self.append(.{ .capture = .{ .name = name, .kind = kind, .delimiter = delimiter, .is_subject = is_subject } });
             pos = close + 1;
             literal_start = pos;
         }
@@ -258,14 +261,6 @@ pub const Program = struct {
                 },
                 else => {},
             };
-        };
-        for (self.segments[0..self.segment_count]) |seg| switch (seg) {
-            .capture => |c| if (std.mem.eql(
-                u8,
-                c.name,
-                self.parsed.value.subject,
-            ) and c.kind != (if (self.parsed.value.subject_kind == .ip) Capture.ip else Capture.hostname)) return error.InvalidRule,
-            else => {},
         };
     }
 
@@ -313,10 +308,21 @@ pub const Program = struct {
                 }
                 const text = input[start..cursor];
                 if (text.len == 0) return error.InvalidRecord;
+                if (capture.is_subject) {
+                    fields.subject = try self.parseSubject(text);
+                    continue;
+                }
                 const value: Value = switch (capture.kind) {
                     .word => .{ .text = text },
-                    .ip => .{ .address = try parseAddress(text) },
-                    .hostname => .{ .hostname = try Hostname.init(text) },
+                    // Why: These captures constrain the record's syntax but cannot be predicates or enforcement targets.
+                    .ip => {
+                        _ = parseAddress(text) catch return error.InvalidRecord;
+                        continue;
+                    },
+                    .hostname => {
+                        _ = Hostname.init(text) catch return error.InvalidRecord;
+                        continue;
+                    },
                     .uint => blk: {
                         for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidRecord;
                         break :blk .{ .number = std.fmt.parseInt(u64, text, 10) catch return error.InvalidRecord };
@@ -372,7 +378,7 @@ pub const Program = struct {
                 observation.outcome = self.result(.no_match, .condition_failed);
                 return observation;
             }
-            observation.outcome.subject = try self.readSubject(fields.get(spec.subject), budget);
+            observation.outcome.subject = try self.readSubject(&fields, budget);
             if (tag == .start) {
                 if (observation.outcome.subject == null) return .{ .outcome = withField(self.result(.rejected, .missing_field), spec.subject) };
                 observation.outcome.kind = .awaiting_context;
@@ -390,7 +396,7 @@ pub const Program = struct {
             }
         }
         if (spec.correlation == null) {
-            observation.outcome.subject = try self.readSubject(fields.get(spec.subject), budget) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), spec.subject) };
+            observation.outcome.subject = try self.readSubject(&fields, budget) orelse return .{ .outcome = withField(self.result(.rejected, .missing_field), spec.subject) };
         }
         observation = try self.applyExclusions(fields, observation, budget);
         if (observation.outcome.kind != .candidate) return observation;
@@ -413,17 +419,18 @@ pub const Program = struct {
         }
         return observation;
     }
-    fn readSubject(self: *const Program, value: ?Value, budget: *Budget) !?Subject {
-        const v = value orelse return null;
-        return switch (v) {
-            .address => |ip| if (self.parsed.value.subject_kind == .ip) Subject{ .address = ip } else error.InvalidSubject,
-            .hostname => |host| if (self.parsed.value.subject_kind == .hostname) Subject{ .hostname = host } else error.InvalidSubject,
-            .text => |text| blk: {
-                try budget.spend(text.len);
-                break :blk if (self.parsed.value.subject_kind == .ip) Subject{ .address = try parseAddress(text) } else Subject{ .hostname = try Hostname.init(text) };
-            },
-            else => error.InvalidSubject,
-        };
+    fn readSubject(self: *const Program, fields: *const Fields, budget: *Budget) !?Subject {
+        if (fields.subject) |subject| return subject;
+        const value = fields.get(self.parsed.value.subject) orelse return null;
+        if (value != .text) return error.InvalidSubject;
+        try budget.spend(value.text.len);
+        return try self.parseSubject(value.text);
+    }
+    fn parseSubject(self: *const Program, text: []const u8) !Subject {
+        if (self.parsed.value.subject_kind == .hostname) return .{ .hostname = try Hostname.init(text) };
+        const ip = try parseAddress(text);
+        if (ip.isUnenforceable()) return error.InvalidSubject;
+        return .{ .address = ip };
     }
 };
 fn decodeQuoted(allocator: std.mem.Allocator, input: []const u8, cursor: *usize, budget: *Budget) ![]const u8 {
@@ -488,9 +495,7 @@ fn compare(value: Value, p: Predicate, budget: *Budget) !?bool {
 fn parseAddress(text: []const u8) !Ip {
     // Why: 45 is INET6_ADDRSTRLEN (46 in <netinet/in.h>) less its terminating NUL.
     if (text.len == 0 or text.len > 45) return error.InvalidSubject;
-    const ip = Ip.parse(text) catch return error.InvalidSubject;
-    if (ip.isUnenforceable()) return error.InvalidSubject;
-    return ip;
+    return Ip.parse(text) catch return error.InvalidSubject;
 }
 fn withField(outcome: Outcome, field: []const u8) Outcome {
     var out = outcome;

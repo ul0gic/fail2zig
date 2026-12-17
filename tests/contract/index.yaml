@@ -51,11 +51,13 @@ contracts:
       - "import-config exits 0 with an enabled jail, 1 with none and 2 on a parse failure"
       - "usage errors exit 2 and a missing daemon exits 3"
       - "rule-test reports the documented custom-rule example, repeats it, and exits 1 for a missing input and 2 without a rule"
+      - "rule-test accepts a loopback server, rejects a malformed server and checks the client before conditions"
       - "help exits 0 when the reader of its output has gone"
     docs:
       - docs/reference/cli-fail2zig.md#configuration-inspection-and-projection
       - docs/reference/cli-fail2zig.md#offline-rule-testing
       - docs/reference/custom-rules.md#a-first-rule
+      - docs/reference/custom-rules.md#template-rules
       - docs/reference/cli-fail2zig.md#exit-classes
       - docs/reference/cli-fail2zig-client.md#exit-classes
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks the documented exit classes of the offline commands and of a client with no daemon behind its socket.
+# Does:  Checks offline rule outcomes, command exit classes and a client with no daemon behind its socket.
 # Holds: No case starts a daemon; every child runs in the case's scratch directory.
 
 require_relative "../contract"
@@ -66,16 +66,17 @@ Contract.run do
     [wrong.empty?, wrong.empty? ? "#{usage.length} usage exits 2; #{unavailable.length} unavailable exits 3" : wrong.inspect]
   end
 
+  # Why: event_time_us is the receipt time for undated input, so only line, outcome, reason and identity are compared.
+  rows = lambda do |result|
+    result.stdout.lines.map { |line| line.chomp.split("\t") }.select { |cells| cells.first.match?(/\A\d+\z/) }.map { |cells| cells[0, 4] }
+  end
+
   test "rule-test reports the documented custom-rule example, repeats it, and exits 1 for a missing input and 2 without a rule" do |fixture|
     log = File.join(fixture.root, "app.log")
     rule = File.join(fixture.root, "app-rule.json")
     File.write(log, APP_LOG)
     File.write(rule, APP_RULE)
     args = ["rule-test", "--file", log, "--rule-file", rule, "--timestamp", "undated", "--output", "table"]
-    # Why: event_time_us is the receipt time for undated input, so only line, outcome, reason and identity are compared.
-    rows = lambda do |result|
-      result.stdout.lines.map { |line| line.chomp.split("\t") }.select { |cells| cells.first.match?(/\A\d+\z/) }.map { |cells| cells[0, 4] }
-    end
     first = fixture.command(*args)
     second = fixture.command(*args)
     counts = first.stdout.lines.find { |line| line.start_with?("counts") }&.chomp
@@ -92,6 +93,33 @@ Contract.run do
          rows.call(second) == expected && missing.exit_code == 1 && usage.exit_code == 2
     [ok, "exit #{first.exit_code}; #{counts.inspect}; rows #{rows.call(first).inspect}; repeat same=#{rows.call(second) == expected}; " \
          "missing=#{missing.exit_code} usage=#{usage.exit_code}"]
+  end
+
+  test "rule-test accepts a loopback server, rejects a malformed server and checks the client before conditions" do |fixture|
+    rule = File.join(fixture.root, "client.json")
+    File.write(rule, <<~JSON)
+      {
+        "id": "client-denied",
+        "source": "application",
+        "format": "template",
+        "template": "{event:word} {client:ip} connected to {server:ip}",
+        "subject": "client",
+        "conditions": [{ "field": "event", "text": "deny" }]
+      }
+    JSON
+    File.write(fixture.log_path, <<~LOG)
+      deny 203.0.113.8 connected to 127.0.0.1
+      deny 203.0.113.8 connected to bad-ip
+      allow 127.0.0.1 connected to 192.0.2.7
+    LOG
+    result = fixture.command("rule-test", "--file", fixture.log_path, "--rule-file", rule, "--timestamp", "undated", "--output", "table")
+    expected = [
+      %w[1 match matched 203.0.113.8],
+      %w[2 reject invalid_record -],
+      %w[3 reject invalid_subject -]
+    ]
+    observed = rows.call(result)
+    [result.exit_code.zero? && observed == expected, "exit #{result.exit_code}; rows #{observed.inspect}"]
   end
 
   test "help exits 0 when the reader of its output has gone" do |fixture|
