@@ -24,7 +24,6 @@ const sd_notify = @import("../platform/sd_notify.zig");
 const daemon = @import("daemon.zig");
 const max_sources_per_jail = daemon.max_sources_per_jail;
 const Source = daemon.Source;
-const EffectMark = daemon.EffectMark;
 const Jail = daemon.Jail;
 const SourceStatus = daemon.SourceStatus;
 const SourceSignature = daemon.SourceSignature;
@@ -98,19 +97,6 @@ pub fn Methods(comptime Coordinator: type) type {
             jail.summary = .{ .decisions = jail.totals.decisions, .failures = jail.totals.failures };
         }
 
-        fn effectMark(self: *const Coordinator, enforces: bool) EffectMark {
-            const epoch = self.store.effect_publication_epoch;
-            const manager = self.effects orelse return .{ .view_revision = 0, .epoch = epoch, .trusted = false, .enforces = enforces };
-            const trusted = !manager.status.uncertain or (manager.status.cause != null and effect_runtime.transientCause(manager.status.cause.?));
-            return .{ .view_revision = manager.view_revision, .epoch = epoch, .trusted = trusted, .enforces = enforces };
-        }
-
-        fn ownerConfirmed(self: *const Coordinator, owner: daemon.OperatorOwner, now: i64) bool {
-            const manager = self.effects orelse return false;
-            if (manager.cached_epoch == null or manager.cached_epoch.? != self.store.effect_publication_epoch) return false;
-            return owner.lease.live(now) and manager.confirmedScope(owner.scope.canonical, now);
-        }
-
         // Does:  Shows an active claim as its jail's owner of its kernel entry, an import with no jail; null for a list's claim.
         fn ownerOf(manager: *const effect_runtime.Manager, claim: ban_records.ActiveClaim) !?daemon.OperatorOwner {
             const origin: shared.types.Origin = switch (claim.origin) {
@@ -143,7 +129,7 @@ pub fn Methods(comptime Coordinator: type) type {
             return switch (std.mem.order(u8, a.jail.slice(), b.jail.slice())) {
                 .lt => true,
                 .gt => false,
-                .eq => std.mem.order(u8, &a.key, &b.key) == .lt,
+                .eq => daemon.OperatorOwner.comparePosition(a.position(), b) == .lt,
             };
         }
 
@@ -194,15 +180,17 @@ pub fn Methods(comptime Coordinator: type) type {
                 self.owner_rebuild = null;
                 self.owner_publication_pending = false;
                 @memset(self.owner_confirmed[0..self.owner_count], false);
-                self.published_owners_mark = null;
+                // Why: A readback of an empty withdrawn firewall rules out every match without a retained inventory.
+                self.owner_confirmation_revision = if (manager.last_readback_ns != null and manager.installed_live == 0) manager.view_revision else null;
                 return;
             }
             const expected_epoch = manager.cached_epoch orelse return error.StaleEffect;
             const fatal = manager.status.uncertain and !(manager.status.cause != null and effect_runtime.transientCause(manager.status.cause.?));
             if (fatal or expected_epoch != self.store.effect_publication_epoch) return error.StaleEffect;
-            const mark = effectMark(self, true);
+            // Why: Losing the inventory clears matches without changing the store epoch or the last successful readback revision.
+            const revision = if (manager.inventory != null) manager.view_revision else null;
             const reread = self.owner_read_epoch != expected_epoch;
-            if (self.owner_rebuild == null and !reread and std.meta.eql(self.published_owners_mark, mark)) return;
+            if (self.owner_rebuild == null and !reread and self.owner_confirmation_revision == revision) return;
             const now = self.clock.wallUs();
             var count: usize = 0;
             if (self.owner_rebuild) |state| {
@@ -235,7 +223,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     self.effect_backlog = true;
                     return;
                 }
-                // Why: Each jail's range and the key search inside it rely on owners sorted by jail name, then by kernel key.
+                // Why: The list cursor and firewall origin lookup share the order by jail, scope and placement id.
                 std.sort.pdq(daemon.OperatorOwner, self.owner_scratch[0..state.count], {}, ownerLess);
                 for (self.owner_scratch[0..state.count]) |owner| if (owner.lease.live(now)) {
                     self.owner_scratch[count] = owner;
@@ -243,7 +231,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 self.owner_rebuild = null;
             }
-            for (self.owner_scratch[0..count], 0..) |owner, i| self.owner_scratch_confirmed[i] = ownerConfirmed(self, owner, now);
+            for (self.owner_scratch[0..count], 0..) |owner, i| {
+                self.owner_scratch_confirmed[i] = revision != null and manager.confirmedScope(owner.scope.canonical, now);
+            }
             if (expected_epoch != self.store.effect_publication_epoch or manager.cached_epoch == null or manager.cached_epoch.? != expected_epoch) return error.StaleEffect;
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
@@ -252,7 +242,7 @@ pub fn Methods(comptime Coordinator: type) type {
             @memcpy(self.owner_confirmed[0..count], self.owner_scratch_confirmed[0..count]);
             self.owner_count = count;
             self.owner_read_epoch = expected_epoch;
-            self.published_owners_mark = mark;
+            self.owner_confirmation_revision = revision;
             self.owner_publication_pending = false;
         }
 

@@ -48,7 +48,6 @@ pub const PerJail = struct {
     name_buf: [max_jail_name_len]u8 = @as([max_jail_name_len]u8, @splat(0)),
     name_len: u8 = 0,
     bans_total: Counter = .{},
-    active_bans: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     failures_counted: Counter = .{},
     ignored_detections: Counter = .{},
     pool_evictions: Counter = .{},
@@ -59,7 +58,7 @@ pub const PerJailSnapshot = struct {
     name_buf: [max_jail_name_len]u8,
     name_len: u8,
     bans_total: u64,
-    active_bans: u32,
+    active_bans: ?u32 = null,
     failures_counted: u64,
     ignored_detections: u64,
     pool_evictions: u64,
@@ -232,7 +231,6 @@ pub const Metrics = struct {
                 .name_buf = slot.name_buf,
                 .name_len = slot.name_len,
                 .bans_total = slot.bans_total.load(),
-                .active_bans = slot.active_bans.load(counter_order),
                 .failures_counted = slot.failures_counted.load(),
                 .ignored_detections = slot.ignored_detections.load(),
                 .pool_evictions = slot.pool_evictions.load(),
@@ -319,9 +317,10 @@ pub fn renderPrometheus(snapshot: *const Snapshot, writer: *std.Io.Writer) !void
     inline for (jail_series) |series| {
         try family(writer, series.name, series.kind, series.help);
         for (jails) |*jail| {
+            const value = if (series.field == .active_bans) jail.active_bans orelse continue else @field(jail, @tagName(series.field));
             try writer.print("{s}{{jail=\"", .{series.name});
             try writeLabelValue(writer, jail.name());
-            try writer.print("\"}} {d}\n", .{@field(jail, @tagName(series.field))});
+            try writer.print("\"}} {d}\n", .{value});
         }
     }
 }

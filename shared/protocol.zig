@@ -10,6 +10,13 @@ pub const IpAddress = types.IpAddress;
 pub const JailId = types.JailId;
 pub const Duration = types.Duration;
 
+// Holds: Commands absent from the map still use reply schema 1. Request versions are independent.
+pub const admin_schemas = .{
+    .jails = @as(u32, 2),
+    .list = @as(u32, 2),
+    .ignore_add = @as(u32, 2),
+};
+
 pub const max_payload_size: u32 = 1 << 20;
 pub const max_success_payload = max_payload_size - responseBodySize(.{ .ok = .{ .payload = "" } });
 pub const max_request_body: u32 = 16 * 1024;

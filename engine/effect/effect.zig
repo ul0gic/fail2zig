@@ -54,10 +54,6 @@ pub const NamespaceAdmission = struct { selector: []const u8, disposition: enum 
 pub const Scope = struct {
     canonical: ban_scope.Scope,
     pub const encoded_bytes = 24;
-    pub fn exact(value: ban_scope.Scope) Error!Scope {
-        if (!value.valid()) return error.InvalidEffect;
-        return .{ .canonical = value };
-    }
     pub fn validate(self: Scope) Error!void {
         if (!self.canonical.valid()) return error.InvalidEffect;
         if (self.canonical.range()) return;

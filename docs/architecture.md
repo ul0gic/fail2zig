@@ -517,6 +517,12 @@ on the tool transports the last complete readback.
 | `stale`     | After an overflow, a missed audit or a foreign change to the table, until the audit that follows                                                          | Keeps the last count; protection is `degraded`              |
 | `none`      | Before the first readback, while a lost table is installed again, or under a fatal backend cause                                                          | The count is absent, never zero; protection is `unknown`    |
 
+One kernel entry can enforce several placements. The daemon matches live
+placements to a fresh inventory for the per-jail counts and the confirmation
+shown by `list`. A new placement can arrive while the inventory is stale.
+Until the next successful read, the last kernel count is still available
+but confirmation for individual placements is unknown.
+
 `pending_bans`, `overdue_removals`, `overdue_bookkeeping` and their oldest ages describe
 work not yet confirmed; a served backlog does not degrade protection. Expiry is split by
 what the kernel holds:

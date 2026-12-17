@@ -7,6 +7,8 @@ const std = @import("std");
 const shared = @import("shared");
 const ban_scope = @import("../ban/scope.zig");
 const ban_limits = @import("../ban/limits.zig");
+const detection = @import("../detect/detection_record.zig");
+const native_banip = @import("../config/banip.zig");
 const inspection = @import("../firewall/inspection.zig");
 const firewall_observation = @import("../runtime/firewall_observation.zig");
 const standing_check = @import("../runtime/standing_check.zig");
@@ -20,7 +22,7 @@ pub const max_records_per_page: u32 = 1_024;
 pub const max_entries_per_page: u32 = ban_limits.examine_rows;
 pub const default_limit: u32 = 64;
 const name_message = std.fmt.comptimePrint("name must be 1..{d} bytes of a-z, 0-9, '.', '_' or '-', starting with a letter or digit", .{ban_limits.list_name_bytes});
-pub const max_jail_bytes: usize = 64;
+pub const max_jail_bytes: usize = shared.JailId.max_len;
 pub const max_cursor_bytes: usize = 128;
 
 pub const Kind = enum { status, config, health, scopes, history, firewall, stats, ignore, continuity, records, activity, activity_offenders, activity_candidates, lookup, standing, blocklists, blocklist_plan, blocklist_entries };
@@ -130,28 +132,13 @@ pub fn projectScope(scope: ban_scope.Scope) ScopeProjectionError!ScopeFields {
     };
 }
 
-pub const ItemKey = struct {
-    len: u8 = 0,
-    bytes: [33]u8 = @as([33]u8, @splat(0)),
-
-    pub fn init(source: []const u8) ItemKey {
-        var result = ItemKey{ .len = @intCast(source.len) };
-        @memcpy(result.bytes[0..source.len], source);
-        return result;
-    }
-    pub fn slice(self: *const ItemKey) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
-
 pub const ScopeItem = struct {
     scope: ScopeFields,
     lease: LeaseKind,
     deadline_us: ?i64,
     decision_id: ?[32]u8,
-    confirmed: bool,
+    confirmed: ?bool,
     ban_count: ?u64 = null,
-    key: ItemKey = .{},
     origin: ?shared.types.Origin = null,
     expired: bool = false,
     match: ?[]const u8 = null,
@@ -428,40 +415,74 @@ const no_list_reply = "{\"schema_version\":1,\"kind\":\"blocklist_entries\",\"ou
 const list_replaced_reply = "{\"schema_version\":1,\"kind\":\"blocklist_entries\",\"outcome\":\"rejected\",\"refusal\":\"list_replaced\"," ++
     "\"reasons\":[\"list replaced during the read: read it again from the start\"]}";
 
-// Does:  Opaque scopes page position: base64url of `k:<jail index>:<key hex>`.
-pub const Cursor = union(enum) {
-    keyset: struct { jail: u32, key: ItemKey },
+// Holds: The cursor names the last returned placement or original banip entry, independent of runtime jail slots.
+pub const Cursor = struct {
+    jail: detection.Name,
+    after: Position,
 
-    pub fn encode(self: Cursor, buffer: *[max_cursor_bytes]u8) []const u8 {
-        // Why: 96 raw bytes encode to exactly max_cursor_bytes of unpadded base64url.
-        var raw: [96]u8 = undefined;
-        const text = switch (self) {
-            .keyset => |k| std.fmt.bufPrint(&raw, "k:{d}:{x}", .{ k.jail, k.key.slice() }) catch return "",
-        };
-        return std.base64.url_safe_no_pad.Encoder.encode(buffer, text);
+    pub const Live = struct { scope: ban_scope.Scope, id: i64 };
+    const RowKind = enum(u8) { live = 1, expired = 2 };
+    pub const Position = union(RowKind) { live: Live, expired: u16 };
+
+    // Why: Kind and name length precede the name, then at most an encoded IPv6 range and a placement id.
+    const raw_capacity = 2 + @sizeOf(@FieldType(detection.Name, "bytes")) + 18 + @sizeOf(i64);
+    comptime {
+        if (std.base64.url_safe_no_pad.Encoder.calcSize(raw_capacity) > max_cursor_bytes)
+            @compileError("a scopes cursor must fit the query and client cursor limit");
+        if (native_banip.max_banip_entries - 1 > std.math.maxInt(u16))
+            @compileError("a banip entry index must fit an expired cursor");
     }
 
-    pub fn decode(text: []const u8) error{BadCursor}!Cursor {
-        if (text.len == 0 or text.len > max_cursor_bytes) return error.BadCursor;
-        var raw: [max_cursor_bytes]u8 = undefined;
-        const len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(text) catch return error.BadCursor;
-        if (len > raw.len) return error.BadCursor;
-        std.base64.url_safe_no_pad.Decoder.decode(raw[0..len], text) catch return error.BadCursor;
-        const decoded = raw[0..len];
-        if (decoded.len < 3 or decoded[1] != ':') return error.BadCursor;
-        switch (decoded[0]) {
-            'k' => {
-                const rest = decoded[2..];
-                const split = std.mem.indexOfScalar(u8, rest, ':') orelse return error.BadCursor;
-                const jail = std.fmt.parseInt(u32, rest[0..split], 10) catch return error.BadCursor;
-                const hex = rest[split + 1 ..];
-                if (hex.len % 2 != 0 or hex.len / 2 > 33) return error.BadCursor;
-                var key = ItemKey{ .len = @intCast(hex.len / 2) };
-                _ = std.fmt.hexToBytes(key.bytes[0..key.len], hex) catch return error.BadCursor;
-                return .{ .keyset = .{ .jail = jail, .key = key } };
+    pub fn encode(self: Cursor, buffer: *[max_cursor_bytes]u8) []const u8 {
+        var raw: [raw_capacity]u8 = undefined;
+        raw[0] = @backingInt(std.meta.activeTag(self.after));
+        raw[1] = self.jail.len;
+        const start = 2 + self.jail.len;
+        @memcpy(raw[2..start], self.jail.slice());
+        const end = switch (self.after) {
+            .live => |live| blk: {
+                const n = live.scope.encode(raw[start..][0..18]).len;
+                std.mem.writeInt(i64, raw[start + n ..][0..8], live.id, .big);
+                break :blk start + n + 8;
             },
-            else => return error.BadCursor,
-        }
+            .expired => |index| blk: {
+                std.mem.writeInt(u16, raw[start..][0..2], index, .big);
+                break :blk start + 2;
+            },
+        };
+        return std.base64.url_safe_no_pad.Encoder.encode(buffer, raw[0..end]);
+    }
+
+    pub fn decode(text: []const u8) error{ BadCursor, InvalidatedCursor }!Cursor {
+        const decoder = std.base64.url_safe_no_pad.Decoder;
+        const len = decoder.calcSizeForSlice(text) catch return error.BadCursor;
+        var raw: [raw_capacity]u8 = undefined;
+        if (len < 2 or len > raw.len) return error.BadCursor;
+        decoder.decode(raw[0..len], text) catch return error.BadCursor;
+        // Why: A previous daemon issued slot and hash positions that cannot resume in placement order.
+        if (std.mem.startsWith(u8, raw[0..len], "k:")) return error.InvalidatedCursor;
+        const kind = std.enums.fromInt(RowKind, raw[0]) orelse return error.BadCursor;
+        const start = 2 + @as(usize, raw[1]);
+        if (start > len) return error.BadCursor;
+        const jail = if (raw[1] == 0) detection.Name{ .len = 0 } else detection.Name.init(raw[2..start]) catch return error.BadCursor;
+        const data = raw[start..len];
+        const after: Position = switch (kind) {
+            .live => blk: {
+                if (data.len < 8) return error.BadCursor;
+                const split = data.len - 8;
+                const scope = ban_scope.Scope.decode(data[0..split]) catch return error.BadCursor;
+                const id = std.mem.readInt(i64, data[split..][0..8], .big);
+                if (id <= 0) return error.BadCursor;
+                break :blk .{ .live = .{ .scope = scope, .id = id } };
+            },
+            .expired => blk: {
+                if (data.len != 2 or jail.len == 0) return error.BadCursor;
+                const index = std.mem.readInt(u16, data[0..2], .big);
+                if (index >= native_banip.max_banip_entries) return error.BadCursor;
+                break :blk .{ .expired = index };
+            },
+        };
+        return .{ .jail = jail, .after = after };
     }
 };
 
@@ -550,7 +571,7 @@ fn renderContinuity(arena: std.mem.Allocator, writer: *std.Io.Writer, view: ?Con
 
 fn openKindObject(out: anytype, kind: []const u8, redact: bool, generation_hex: []const u8) !void {
     try out.beginObject();
-    try envelope(out, generation_hex);
+    try envelope(out, generation_hex, schema_version);
     try field(out, "kind", kind);
     try field(out, "redacted", redact);
 }
@@ -589,7 +610,7 @@ fn renderConfig(writer: *std.Io.Writer, view: ?ConfigView, peer_class: PeerClass
     const redact = peer_class == .monitor;
     var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
-    envelope(&out, generation_hex) catch |err| return mapWrite(err);
+    envelope(&out, generation_hex, schema_version) catch |err| return mapWrite(err);
     field(&out, "redacted", redact) catch |err| return mapWrite(err);
     out.objectField("jails") catch |err| return mapWrite(err);
     out.beginArray() catch |err| return mapWrite(err);
@@ -628,8 +649,8 @@ fn renderConfig(writer: *std.Io.Writer, view: ?ConfigView, peer_class: PeerClass
     out.endObject() catch |err| return mapWrite(err);
 }
 
-fn envelope(out: anytype, generation_hex: []const u8) !void {
-    try field(out, "schema_version", schema_version);
+fn envelope(out: anytype, generation_hex: []const u8, reply_version: u32) !void {
+    try field(out, "schema_version", reply_version);
     try field(out, "generation", generation_hex);
 }
 
@@ -658,7 +679,7 @@ fn renderScopes(writer: *std.Io.Writer, view: ?ScopesView, details: bool, genera
     const scopes = view orelse return error.SourceUnavailable;
     var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
-    envelope(&out, generation_hex) catch |err| return mapWrite(err);
+    envelope(&out, generation_hex, shared.protocol.admin_schemas.list) catch |err| return mapWrite(err);
     out.objectField("items") catch |err| return mapWrite(err);
     out.beginArray() catch |err| return mapWrite(err);
     for (scopes.groups) |group| for (group.items) |item| {
@@ -785,7 +806,7 @@ pub fn writeStandingSets(out: *JsonStream, published: ?standing_check.View) !voi
 fn writeUnavailableFirewall(writer: *std.Io.Writer, generation_hex: []const u8, reason: FirewallUnavailableReason, standing: ?standing_check.View) RenderError!void {
     var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
-    envelope(&out, generation_hex) catch |err| return mapWrite(err);
+    envelope(&out, generation_hex, schema_version) catch |err| return mapWrite(err);
     field(&out, "kind", "firewall") catch |err| return mapWrite(err);
     field(&out, "available", false) catch |err| return mapWrite(err);
     field(&out, "unavailable_reason", @tagName(reason)) catch |err| return mapWrite(err);
@@ -817,7 +838,7 @@ fn writeFirewallPage(
     const available = metadata.state != .unavailable;
     var out = std.json.Stringify{ .writer = writer };
     out.beginObject() catch |err| return mapWrite(err);
-    envelope(&out, generation_hex) catch |err| return mapWrite(err);
+    envelope(&out, generation_hex, schema_version) catch |err| return mapWrite(err);
     field(&out, "kind", "firewall") catch |err| return mapWrite(err);
     field(&out, "available", available) catch |err| return mapWrite(err);
     out.objectField("unavailable_reason") catch |err| return mapWrite(err);

@@ -99,7 +99,7 @@ is required and must not substitute fabricated zero values.
 | (no equivalent) | `fail2zig firewall show [--limit 1..256] [--cursor <token>] [--details]` | 0 / 3 | retained fail2zig-owned observation with bounded `items[]`, optional `structure`, per-item `placement` and `next_cursor` |
 | `get <jail> ...` history queries | `fail2zig history [--jail <jail>] [--limit 1..256] [--cursor <token>]` | 0 / 3 | `schema_version` 1, `generation`, `items[]`, `next_cursor` |
 | `set <jail> unbanip` to forget an address | `fail2zig history reset <ip> (--jail <jail> \| --all)` | 0 / 1 | `kind` `history_reset` |
-| `version` | `fail2zig version` (daemon) / `fail2zig --version` (local) | 0 / 3 | `client_version`, `daemon.daemon_version` |
+| `version` | `fail2zig version` (daemon) / `fail2zig --version` (local) | 0 / 3 | `client_version`, `daemon.daemon_version`, `daemon.admin_schemas` |
 | `get dbfile`, `get loglevel`, `get logtarget` | `fail2zig config` | 0 / 3 | `schema_version` 1, `generation`, `redacted`, `global{…}`, `jails[]`; paths and address lists are redacted for non-administrators |
 | `set loglevel`, `set logtarget` | edit `global.log_level` (live via reload) or `global.log_target` (restart) | | |
 | `fail2ban-regex <log> <filter>` | `fail2zig rule-test --file <log> --service <name>` or `--rule-file <rule.json>` | 0 / 1 / 2 | `schema_version` 1, `input{kind,path,lines_read}`, `rule{kind,name}`, `counts{matched,missed,ignored,rejected}`, `samples[]` |

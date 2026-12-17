@@ -9,9 +9,16 @@ last_verified: 2026-11-16
 
 ## Which releases can upgrade
 
-This version uses schema 30. Upgrading from 0.5.2 requires no schema or
-configuration changes. For 0.5.0 and 0.5.1, check the space requirements
-below.
+This version uses database schema 30. Upgrading from 0.5.2 through 0.5.4
+requires no database or configuration changes. For 0.5.0 and 0.5.1, check
+the space requirements below.
+
+Before upgrading to 0.5.5, update scripts that read `jails`, `list` or
+`ignore add` to handle [schema 2](../reference/api.md#nullable-firewall-confirmations).
+When fail2zig cannot verify enforcement, the affected counts and
+confirmations can be `null` in JSON. Prometheus omits the
+`fail2zig_jail_bans_active` sample for an enforcing jail until its count
+is known.
 
 On first start the daemon converts a 0.4.14 database from schema 29.
 For an older database, install and start
@@ -57,6 +64,20 @@ See [ban lengths and ignored settings](../reference/config.md#ban-lengths-and-ig
 ```bash
 sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml
 ```
+
+If you use automation, compare the running daemon with the downloaded
+executable before replacing it.
+
+```bash
+fail2zig version --output json
+sudo ./fail2zig upgrade-check --config /etc/fail2zig/config.toml --output json
+```
+
+Compare `daemon.admin_schemas` in the first reply with `admin_schemas`
+in the second. A supported command missing from either map uses schema 1
+on that version. Releases through 0.5.4 omit the map. Check the commands
+your scripts read. A `proceed` verdict covers the state upgrade and
+cannot verify your scripts.
 
 | Result | What to do |
 | --- | --- |
@@ -119,6 +140,11 @@ Permanent bans move to standing. Finite deadlines up to seven days away stay
 as they are. A longer deadline is reduced to seven days from the recorded
 upgrade instant. Each carried detection ban counts as strike one. Earlier
 escalation counts are discarded.
+
+Clearing a large backlog of expired bans can take longer than the systemd
+startup timeout. Each time the daemon saves a batch of removals, it counts
+that work as progress when asking systemd for more time. If recovery stalls,
+the timeout still applies.
 
 On the iptables backend, an upgrade that carries permanent bans refills the
 active rule chain after publishing the standing bans. Temporary rules are

@@ -1034,8 +1034,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 defer out = aw.toArrayList();
                 const w = &aw.writer;
                 try w.print(
-                    "{{\"schema_version\":1,\"kind\":\"{s}\",\"outcome\":\"{s}\",\"request_id\":\"{s}\",\"generation\":\"{s}\",\"mutation_revision\":{d},\"enforced\":{},\"reasons\":[",
+                    "{{\"schema_version\":{d},\"kind\":\"{s}\",\"outcome\":\"{s}\",\"request_id\":\"{s}\",\"generation\":\"{s}\",\"mutation_revision\":{d},\"enforced\":{},\"reasons\":[",
                     .{
+                        if (kind == .ignore_add) shared.protocol.admin_schemas.ignore_add else @as(u32, 1),
                         @tagName(view.kind),
                         if (final and !Coordinator.listPending(kind, view.outcome)) @tagName(view.outcome) else "pending",
                         &std.fmt.bytesToHex(request.request_id, .lower),
@@ -1126,10 +1127,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 try std.json.Stringify.encodeJsonString(try formatListSubject(ban.canonical, &scope_buffer), .{}, w);
                 try w.writeAll(",\"deadline_us\":");
                 if (ban.deadline_us) |deadline| try w.print("{d}", .{deadline}) else try w.writeAll("null");
-                try w.print(
-                    ",\"permanent\":{},\"confirmed\":{},\"relation\":\"{s}\",\"lift\":\"{s}\",\"lift_reason\":",
-                    .{ ban.deadline_us == null, ban.confirmed, @tagName(ban.relation), @tagName(ban.lift) },
-                );
+                try w.print(",\"permanent\":{},\"confirmed\":", .{ban.deadline_us == null});
+                try std.json.Stringify.value(ban.confirmed, .{}, w);
+                try w.print(",\"relation\":\"{s}\",\"lift\":\"{s}\",\"lift_reason\":", .{ @tagName(ban.relation), @tagName(ban.lift) });
                 if (ban.reason) |text| try std.json.Stringify.encodeJsonString(text, .{}, w) else try w.writeAll("null");
                 try w.writeAll("}");
             };

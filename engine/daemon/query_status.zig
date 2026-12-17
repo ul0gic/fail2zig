@@ -135,15 +135,6 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             try writer.writeByte(']');
         }
-        fn rangeConfirmed(self: *const Coordinator, jail: *const Jail, now: i64, known: bool) u32 {
-            if (!known or !self.jailEnforces(jail)) return 0;
-            const range = jail.owner_range;
-            var count: u32 = 0;
-            for (self.owner_active[range.start..][0..range.len], self.owner_confirmed[range.start..][0..range.len]) |owner, confirmed| {
-                if (confirmed and owner.lease.live(now)) count += 1;
-            }
-            return count;
-        }
         pub const Protection = enum { active, @"log-only", unknown, degraded };
         pub const ProtectionView = struct { protection: Protection, cause: []const u8 };
 
@@ -386,12 +377,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     snapshot.pool_ban_limit = pool.ban_limit;
                 }
                 const now = self.observationWall() orelse self.start_us;
-                const effect_ms = monotonic(self);
+                const known = self.confirmationKnown(monotonic(self));
                 var live: usize = 0;
                 for (snapshot.perJail()) |series| {
                     const jail = self.findJail(series.name()) orelse continue;
                     var kept = series;
-                    kept.active_bans = rangeConfirmed(self, jail, now, self.confirmationKnown(effect_ms));
+                    kept.active_bans = self.confirmedCount(jail, now, known);
                     kept.source_state = sourceState(jail);
                     snapshot.jails[live] = kept;
                     live += 1;

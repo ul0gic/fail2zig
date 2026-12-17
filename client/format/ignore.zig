@@ -21,7 +21,7 @@ const IgnoreBan = struct {
     scope: []const u8 = "",
     deadline_us: ?i64 = null,
     permanent: bool = false,
-    confirmed: bool = false,
+    confirmed: ?bool = null,
     relation: []const u8 = "",
     lift: []const u8 = "",
     lift_reason: ?[]const u8 = null,
@@ -167,7 +167,8 @@ fn writeIgnoreOutcomePlain(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
             } else {
                 try writer.writeAll("-");
             }
-            try printEscaped(writer, "\t{}\t{}\t{}\n", .{ if (ban.confirmed) "confirmed" else "pending", ban.relation, ban.lift });
+            const status = if (ban.confirmed) |yes| (if (yes) "confirmed" else "pending") else "unknown";
+            try printEscaped(writer, "\t{}\t{}\t{}\n", .{ status, ban.relation, ban.lift });
         }
     }
     for (o.reasons) |reason| try printEscaped(writer, "reason\t{}\n", .{reason});
@@ -311,7 +312,7 @@ fn writeIgnoreKeptBans(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
         for (o.bans) |ban| {
             if (!isInsideEntry(ban) or !isKept(ban)) continue;
             try printEscaped(writer, "{} ", .{ban.scope});
-            try writer.writeAll(if (ban.confirmed) "is banned" else "has a pending ban");
+            try writer.writeAll(if (ban.confirmed) |yes| (if (yes) "is banned" else "has a pending ban") else "has a ban with unknown enforcement");
             try printEscaped(writer, " in {}", .{o.jail});
             try writeBanDeadline(writer, ban, ". The ban stays until then.\n");
         }
@@ -337,11 +338,13 @@ fn writeIgnoreKeptBans(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
             try writer.writeAll("  ");
             try writeEscaped(writer, ban.scope);
             try writeSpaces(writer, scope_width + ignore_ban_column_gap - escapedLen(ban.scope));
+            if (ban.confirmed == null) try writer.writeAll("enforcement unknown, ");
+            if (ban.confirmed == false) try writer.writeAll("pending, ");
             if (ban.permanent) {
-                try writer.writeAll(if (ban.confirmed) "permanent\n" else "pending, permanent\n");
+                try writer.writeAll("permanent\n");
             } else {
                 var buffer: [32]u8 = undefined;
-                try writer.print("{s}until {s} UTC\n", .{ if (ban.confirmed) "" else "pending, ", formatUtc(&buffer, ban.deadline_us) });
+                try writer.print("until {s} UTC\n", .{formatUtc(&buffer, ban.deadline_us)});
             }
         }
         if (total > listed) {
@@ -355,8 +358,9 @@ fn writeIgnoreKeptBans(writer: *std.Io.Writer, o: IgnoreOutcome) !void {
     for (o.bans) |ban| {
         if (isInsideEntry(ban) or !isKept(ban)) continue;
         try printEscaped(writer, "{} is inside the ", .{o.address});
-        try writer.writeAll(if (ban.confirmed) "network ban " else "pending network ban ");
+        try writer.writeAll(if (ban.confirmed == false) "pending network ban " else "network ban ");
         try printEscaped(writer, "{} in {}", .{ ban.scope, o.jail });
+        if (ban.confirmed == null) try writer.writeAll(" (enforcement unknown)");
         try writeBanDeadline(writer, ban, ". The ban stays until then.\n");
         try writer.writeAll("--unban does not lift a ban wider than the entry. To lift it: ");
         try writeWiderBanLift(writer, o, ban);
