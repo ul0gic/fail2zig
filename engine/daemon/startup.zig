@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const shared = @import("shared");
+const ban_limits = @import("../ban/limits.zig");
 const config = @import("../config/config.zig");
 const consumer_bridge = @import("../detect/consumer_coordinator.zig");
 const durable = @import("../store/store.zig");
@@ -42,7 +43,11 @@ pub fn Methods(comptime Coordinator: type) type {
             for (report.components, 0..) |state, i| {
                 if (state == .ok) verified += 1 else if (pending == null) pending = @fromBackingInt(@intCast(i));
             }
-            const done = verified +| if (self.effects) |manager| manager.counters.install_batches else 0;
+            // Why: Expired claims can block readiness after installation, but new intake cannot extend startup beyond one pool of closures.
+            const done = if (self.effects) |manager|
+                verified +| manager.counters.install_batches +| @min(manager.counters.expiries_prepared, ban_limits.active_cap)
+            else
+                verified;
             const now = shared.clock.nanoTimestamp();
             if (self.readiness_progress_started_ns == null or done != self.readiness_progress_done) {
                 self.readiness_progress_started_ns = now;
