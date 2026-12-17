@@ -247,11 +247,13 @@ The whole table is read back as one audit every 60 s, and at once:
 An interrupted dump is retried. On iptables and ipset the inventory is the two-pass
 agreement over tool output, re-read on a 5 s cadence or as soon as a ban deadline passes.
 
-A foreign removal of a live ban's element, for example after `nft flush set` or `nft
-destroy element`, is seen in the event stream and the ban is dispatched again within the
-next effect slice; a foreign element added to the owned set is reported as an unowned
-entry. Status reports the age of the last audit and whether the event stream is healthy,
-so the actual detection latency is visible.
+On nftables, a removal event for a live ban schedules the missing element for
+repair. A replacement can change the deadline without changing the address.
+The daemon compares the reported lifetime with the time left on the stored ban,
+allowing for the duration of the observation and one second of rounding. It
+repairs deadlines outside that window. An unexpected address in an owned set
+is reported as unowned. Status reports the age of the last audit and the
+health of the event stream.
 
 ### When the table disappears
 

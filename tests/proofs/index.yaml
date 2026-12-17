@@ -891,7 +891,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-002"
-    control: "Apply recognized external element changes to the in-memory inventory and schedule reconciliation when membership changes."
+    control: "fail2zig restores a live nftables ban after external removal and keeps the owned inet table separate from an IPv4 table of the same name."
     script: "enforcement-storage/external-element-reconciliation.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]

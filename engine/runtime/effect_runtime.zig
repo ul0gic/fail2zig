@@ -201,7 +201,6 @@ pub const Manager = struct {
     last_readback_ns: ?u64 = null,
     events_subscribed: bool = false,
     events_healthy: bool = false,
-    events_dirty: bool = false,
     last_generation: ?u32 = null,
     view_revision: u64 = 0,
     last_readback_wall_us: ?i64 = null,
