@@ -38,8 +38,8 @@ runs:
         archive="$RUNNER_TEMP/zig-archive/zig.tar.xz"
         if [ ! -f "$archive" ]; then
           mkdir -p "$RUNNER_TEMP/zig-archive"
-          # Why: A cold download took 235 s, and four minutes across retries leaves one minute for the rest of Source checks.
-          timeout 240s curl --fail --silent --show-error --location --retry 3 \
+          # Why: A verified download took 348 seconds, so the job deadline bounds the total time while curl detects stalls.
+          curl --fail --silent --show-error --location --retry 3 \
             --connect-timeout 10 --speed-time 45 \
             "https://ziglang.org/download/$VERSION/zig-x86_64-linux-$VERSION.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
           mv "$RUNNER_TEMP/zig.tar.xz" "$archive"
