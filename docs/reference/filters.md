@@ -101,11 +101,22 @@ volume.
 
 ## Web
 
+For the address-first access logs below, use `timestamp = "undated"`.
+fail2zig counts events when it reads them. The `common_log` time setting
+expects a bracketed timestamp at the start of the record. It rejects these
+logs because the peer comes first.
+
+The access-log filters read the numeric peer from the first field. They
+check the raw path up to the first `?` and ignore the query string, referrer
+and user agent. For example, a 404 for `/blog/wp-login.php?next=home` counts.
+A 404 for `/help?next=/wp-login.php` does not. Neither filter detects login
+failures on a live WordPress site.
+
 ### `nginx-http-auth`
 
 **What it matches:** nginx basic authentication failures from the nginx error log.
-Covers: no credentials provided, user not found in htpasswd file, and password
-mismatch.
+An unknown user or a password mismatch counts. A request without credentials
+can be the first step of a successful login, so it does not count.
 
 The peer is the numeric `client:` field that nginx appends to the error message.
 The peer is the first `client:` field after the password filename's closing
@@ -120,7 +131,7 @@ count. [nginx basic authentication](https://nginx.org/en/docs/http/ngx_http_auth
 **Example matching lines:**
 
 ```text
-2013/07/24 17:47:43 [error] 5912#0: *20 no user/password was provided for basic authentication, client: 192.0.2.31, server: _, request: "GET /supervisor/ HTTP/1.1", host: "localhost:3306"
+2026/12/18 04:06:10 [error] 3186893#3186893: *4 user "other" was not found in "/etc/nginx/htpasswd", client: 192.0.2.85, server: local.invalid, request: "GET /basic/index.html HTTP/1.1", host: "local.invalid"
 2011/11/04 14:01:22 [error] 26969#0: *6 user "alice": password mismatch, client: 198.51.100.32, server: site.example, request: "GET /guides/index.html HTTP/1.1", host: "site.example", referrer: "http://site.example/report/chapter-1.html"
 ```
 
@@ -140,10 +151,13 @@ maxretry = 5
 
 ### `nginx-limit-req`
 
-**What it matches:** nginx request-rate-limit violations from `limit_req_zone`
-and connection-rate violations from `limit_conn_zone`. Useful for banning clients
-that repeatedly trigger rate limits, indicating automated abuse rather than
-accidental misconfiguration.
+**What it matches:** nginx rejections for exceeding a request rate or a
+concurrent connection limit. Delays and dry runs do not count.
+
+Use a log that contains only per-client limit events for enforcement. The
+filter accepts all zone names. With a [server-wide limit](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html#limit_req),
+one client can exhaust the budget and another client's first request can
+trigger the rejection.
 
 The peer is the numeric `client:` field following the rate-limit message and zone.
 
@@ -177,10 +191,10 @@ sustained traffic.
 
 ### `nginx-botsearch`
 
-**What it matches:** Bots probing well-known attack paths in the nginx access
-log. Covers: WordPress `wp-login.php`, `xmlrpc.php`, phpMyAdmin, `.env` files,
-and `.git` directories. A request counts only when its status is 404 or 403 and
-the path fragment is followed by the end of the path, `/`, `.` or `?`.
+**What it matches:** Requests with status 403 or 404 for paths containing
+`/wp-login`, `/xmlrpc`, `/phpmyadmin`, `/.env` or `/.git`. The fragment must
+end the path or be followed by `/` or `.`. A partial name such as `/.envoy`
+does not count or hide a later `/.env` in the same path.
 
 **Log file:** `/var/log/nginx/access.log`
 
@@ -251,19 +265,19 @@ maxretry = 5
 
 ### `apache-badbots`
 
-**What it matches:** Well-known abusive user-agents in the Apache access log
-(AhrefsBot, SemrushBot, MJ12bot, DotBot) and access-log 404s for WordPress
-`wp-login.php` and `xmlrpc.php`. The user-agent is read from the combined log
-format, so the common log format without it does not match.
+**What it matches:** Requests with status 404 for paths containing
+`/wp-login` or `/xmlrpc`. The same path boundaries as
+[`nginx-botsearch`](#nginx-botsearch) apply. Both common and combined logs
+work when the first field is the peer address. Existing jails keep the name
+`apache-badbots`. Crawler names no longer count toward a ban.
 
 **Log file:** `/var/log/apache2/access.log` (Debian/Ubuntu); `/var/log/httpd/access_log` (RHEL)
 
 **Example matching lines:**
 
 ```text
-1.2.3.4 - - [21/Apr/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 1024 "-" "Mozilla/5.0 (compatible; AhrefsBot/7.0)"
-5.6.7.8 - - [21/Apr/2026:12:00:00 +0000] "GET / HTTP/1.1" 200 512 "-" "SemrushBot/7~bl"
-1.2.3.4 - - [21/Apr/2026] "GET /wp-login.php HTTP/1.1" 404 162 "-" "curl/7.0"
+192.0.2.85 - - [18/Dec/2026:04:07:00 +0000] "GET /blog/wp-login.php HTTP/1.1" 404 162 "-" "browser"
+2001:db8::85 - - [18/Dec/2026:04:07:00 +0000] "GET /xmlrpc.php HTTP/1.1" 404 162
 ```
 
 **Recommended jail settings:**
@@ -285,10 +299,14 @@ maxretry = 2
 
 ### `apache-overflows`
 
-**What it matches:** Malformed or oversized HTTP requests from the Apache error
-log. Covers: invalid URI, URI too long (414), and error reading headers — patterns
-associated with buffer overflow probes and scanner tooling. The peer is the
-address in Apache's bracketed client field before the diagnostic.
+**What it matches:** Apache error-log diagnostics for invalid URIs, oversized
+request lines (414) and errors reading request headers. The peer comes from
+Apache's bracketed client field before the diagnostic.
+
+Apache 2.4.72 logs the request-line limit (`AH00565`) and header-size limit
+(`AH00561`) at `info`. The default [`LogLevel warn`](https://httpd.apache.org/docs/2.4/mod/core.html#loglevel)
+omits both. Check which messages your server emits and whether legitimate
+clients exceed those limits before enabling bans.
 
 **Log file:** `/var/log/apache2/error.log` (Debian/Ubuntu); `/var/log/httpd/error_log` (RHEL)
 
@@ -296,9 +314,10 @@ address in Apache's bracketed client field before the diagnostic.
 
 ```text
 [Fri Feb 13 13:54:00.615892 2015] [core:info] [pid 7227:tid 140524568680192] [client 2001:db8::1:54944] AH00560: Request header exceeds LimitRequestFieldSize after merging: If
+[Fri Dec 18 04:23:10.663852 2026] [core:info] [pid 3190257:tid 3190257] [client 192.0.2.85:51331] AH00565: request failed: client's request-line exceeds LimitRequestLine (longer than 8190)
 ```
 
-Apache's default 2.4 format appends the port to an IPv6 address. Here the peer
+Apache's default 2.4 format appends the port to an IPv6 address. In the first example the peer
 is `2001:db8::1` and the port is `54944`. [Producer log excerpt](https://issues.apache.org/jira/browse/SVN-4557)
 
 **Recommended jail settings:**

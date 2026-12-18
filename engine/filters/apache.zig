@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Lists the built-in patterns for Apache authentication failures, bad bots and oversized or invalid requests.
+// Does:  Lists the built-in patterns for Apache authentication failures, path probes and oversized or invalid requests.
 // Holds: Error-log events use the client field in the Apache header, before the message or any request data.
 
 const std = @import("std");
@@ -17,22 +17,6 @@ pub const auth_patterns = [_]PatternDef{
 };
 
 pub const badbots_patterns = [_]PatternDef{
-    .{
-        .name = "ahrefs",
-        .match = access.agentMatcher("AhrefsBot"),
-    },
-    .{
-        .name = "semrush",
-        .match = access.agentMatcher("SemrushBot"),
-    },
-    .{
-        .name = "mj12",
-        .match = access.agentMatcher("MJ12bot"),
-    },
-    .{
-        .name = "dot",
-        .match = access.agentMatcher("DotBot"),
-    },
     .{
         .name = "wp-login-404",
         .match = access.pathMatcher("/wp-login", false),
@@ -101,7 +85,8 @@ fn matchEvent(comptime event: Event, msg: []const u8) bool {
             std.mem.startsWith(u8, msg, "AH00126: Invalid URI in request ") or
             std.mem.startsWith(u8, msg, "AH00566: request failed: invalid characters in URI"),
         .long_uri => return std.mem.startsWith(u8, msg, "request failed: URI too long") or
-            std.mem.startsWith(u8, msg, "AH00565: request failed: URI too long"),
+            std.mem.startsWith(u8, msg, "AH00565: request failed: URI too long") or
+            std.mem.startsWith(u8, msg, "AH00565: request failed: client's request-line exceeds LimitRequestLine (longer than "),
         .headers => {
             inline for (.{
                 "request failed: error reading the headers",

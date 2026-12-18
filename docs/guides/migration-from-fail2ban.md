@@ -22,6 +22,13 @@ repeat offenders across jails. Review which services the remaining jails cover
 before changing the source configuration and rebuilding the plan.
 `--import-config` keeps the jail disabled and warns about the replacement.
 
+An enabled `apache-badbots` jail that selects clients by user agent has no
+equivalent native policy. Inspection reports
+`unsupported-user-agent-filter:apache-badbots` and configuration import
+disables the jail. The native [`apache-badbots` filter](../reference/filters.md#apache-badbots)
+counts 404 responses for specific paths. Review the original policy before
+switching.
+
 The legacy same-named Fail2ban `portsentry` filter does not map to the new
 PortSentry v2.0.7 history integration. Set it up separately using the
 [qualified recipe](portsentry.md). Upgrading an existing native fail2zig

@@ -457,7 +457,7 @@ fn compatibilityBlocker(doc: *const Document) Error!?[]const u8 {
         const mapping = group.object.get("mapping") orelse return error.PlanInvalid;
         if (mapping != .object) return error.PlanInvalid;
         const name = jsonString(mapping.object, "builtin_filter") orelse continue;
-        if (registry.isRetired(name)) return registry.retired_blocker;
+        if (registry.migrationBlocker(name)) |reason| return reason;
     }
     return null;
 }
