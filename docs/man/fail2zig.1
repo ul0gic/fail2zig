@@ -617,8 +617,11 @@ While the jail holds a log line until a DNS lookup is answered, table output sho
 \fBwaiting (DnsUnresolved: \fIcause\fB, held \fIage\fB)\fR and JSON adds \fBdns_held\fR,
 \fBdns_cause\fR and \fBdns_held_ms\fR; only an exclusion lookup holds a line, and the hold
 clears on the resolver's first definite or unusable answer.
-Plain output retains its 11 columns and enforcing Boolean position; an unknown ban
-count is shown as \fB-\fR, while a known zero remains \fB0\fR. Table output shows state, source health, enforcement, bans and
+Plain output retains its 11 columns and enforcing Boolean position.
+Each jail counts live placements confirmed in the kernel. Several placements can share one kernel entry.
+When confirmation is unavailable, an enforcing jail shows \fB-\fR in plain output
+and \fBnull\fR in JSON. A known zero remains \fB0\fR.
+Table output shows state, source health, enforcement, bans and
 FAILURES, the log lines the jail has matched and counted toward a ban since the daemon started; the count
 stays cumulative across a reload, equals the metric \fBfail2zig_jail_failures_counted_total\fR, and is the
 additive JSON key \fBfailures\fR and the eleventh column of plain output. Add
@@ -627,9 +630,13 @@ for thresholds and effective action. When the detailed table does not fit the
 terminal width, all detail fields are shown in stacked rows per jail.
 .TP
 .BI list " [--jail name] [--origin detection|manual|config] [--details] [--sort]"
-Active bans, optionally for one jail. Table output shows STRIKE after ORIGIN.
+Active bans, optionally for one jail. Imports without a jail come first.
+The remaining bans are grouped by jail name, then ordered by address scope and placement ID.
+Expired entries follow the live bans in each jail in configuration order.
+Table output shows STRIKE after ORIGIN.
 JSON includes the placement ID, strike and held reason alongside the active
-ban fields.
+ban fields. When the daemon cannot confirm enforcement, \fBconfirmed\fR and
+\fBenforced\fR are \fBnull\fR for live bans.
 .B permanent
 is false. Expired timed configuration entries still in the file appear as
 expired and have no open placement. Use
@@ -642,9 +649,8 @@ includes the matched log line where retained.
 sorts returned rows client-side in every output format: IPv4 before IPv6, numeric
 address ascending, prefix length ascending, host before an explicit equal-width
 network, jail name bytewise, then original row position. IPv4-mapped IPv6 remains
-IPv6. It preserves duplicate rows and additive JSON fields. Without the flag, the
-existing order is unchanged. Malformed or missing address/jail sort keys fail before
-output.
+IPv6. It preserves duplicate rows and additive JSON fields. Imports without a jail
+sort before named jails at the same address. Invalid sort keys fail before output.
 .TP
 .BI "firewall show" " [--limit 1..256] [--cursor token] [--details]"
 Read the last sampled fail2zig-owned
@@ -1290,6 +1296,13 @@ Daemon version over the socket. It contacts the daemon, unlike
 Table output combines matching client and daemon versions on one
 line and labels each separately when they differ. Plain and JSON output retain
 separate client and daemon fields.
+JSON includes the running daemon's reply versions in
+.BR daemon.admin_schemas .
+A supported command absent from the map uses schema 1.
+Releases through 0.5.4 omit the map.
+The keys
+.BR jails ", " list " and " ignore_add
+identify schema 2 replies that allow unknown firewall counts or confirmations.
 .TP
 .BI completions " bash|zsh|fish"
 Shell completion script on stdout.
@@ -1485,6 +1498,13 @@ configuration or arguments exit 2. Use
 or
 .B --output plain
 for structured output.
+The JSON field
+.B admin_schemas
+lists the administrative reply versions above 1 in this executable.
+Compare it with
+.B daemon.admin_schemas
+from the running daemon's version command before upgrading scripts.
+The report and database schema versions are independent of these reply versions.
 .
 .SH REPAIR-SOURCE
 A file source truncated in place below its committed position (for example a

@@ -155,7 +155,6 @@ const SourceSnapshot = union(enum) {
     }
 };
 pub const MaintenanceMark = struct { committed: u64, epoch: u64 };
-pub const EffectMark = struct { view_revision: u64, epoch: u64, trusted: bool, enforces: bool };
 const RetirementPass = struct {
     after: ?detection.Subject = null,
     next_us: ?i64 = null,
@@ -231,11 +230,18 @@ pub const OperatorOwner = struct {
     strike: u8,
     held: ?enum { ceiling, unavailable },
 
+    pub fn position(self: *const OperatorOwner) query_v1.Cursor.Live {
+        return .{ .scope = self.scope.canonical, .id = self.placement_id };
+    }
+    pub fn comparePosition(key: query_v1.Cursor.Live, owner: OperatorOwner) std.math.Order {
+        const order = effect_runtime.scopeOrder(key.scope, owner.scope.canonical);
+        return if (order == .eq) std.math.order(key.id, owner.placement_id) else order;
+    }
     pub fn jailRange(owners: []const OperatorOwner, name: []const u8) OwnerRange {
         const first = std.sort.partitionPoint(OperatorOwner, owners, name, beforeJail);
         return .{ .start = first, .len = std.sort.partitionPoint(OperatorOwner, owners[first..], name, throughJail) };
     }
-    fn beforeJail(name: []const u8, owner: OperatorOwner) bool {
+    pub fn beforeJail(name: []const u8, owner: OperatorOwner) bool {
         return std.mem.order(u8, owner.jail.slice(), name) == .lt;
     }
     pub fn throughJail(name: []const u8, owner: OperatorOwner) bool {
@@ -483,9 +489,9 @@ pub const Coordinator = struct {
     owner_scratch_confirmed: []bool = &.{},
     owner_confirmed: []bool = &.{},
     owner_count: usize = 0,
-    // Does:  Owner runs no configured jail holds: the import run first, possibly empty, then each other jail name in name order.
     owner_read_epoch: ?u64 = null,
-    published_owners_mark: ?EffectMark = null,
+    // Holds: A missing inventory leaves the placements readable but their confirmation unknown.
+    owner_confirmation_revision: ?u64 = null,
     owner_publication_pending: bool = true,
     owner_rebuild: ?struct { epoch: u64, count: usize = 0, after: ?durable.ban_records.ClaimCursor = null } = null,
     clock: clock_mod.Clock,
@@ -771,7 +777,7 @@ pub const Coordinator = struct {
         canonical: @import("../ban/scope.zig").Scope,
         key: [32]u8,
         deadline_us: ?i64,
-        confirmed: bool,
+        confirmed: ?bool,
         relation: IgnoreRelation,
         lift: IgnoreLift = .kept,
         reason: ?[]const u8 = null,
@@ -1490,7 +1496,6 @@ pub const Coordinator = struct {
     pub const beginConfigRead = QueryMethods.beginConfigRead;
     pub const unchanged = QueryMethods.unchanged;
     pub const queryResponse = QueryMethods.queryResponse;
-    pub const keysetStart = QueryMethods.keysetStart;
     const QueryStatusMethods = @import("query_status.zig").Methods(@This());
     pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
     pub const metrics = QueryStatusMethods.metrics;

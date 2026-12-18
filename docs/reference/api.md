@@ -85,7 +85,7 @@ for presence before reading a value.
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | Identity           | `version`, `runtime` (`"native"`), `generation` (64 hex digits), `mutation_revision`, `schema_version` (`1`).                                   |
 | Protection         | `state` and `protection` share a value of `active`, `degraded`, `log-only` or `unknown`. `cause` reports the overall cause, including a storage error or, when nothing else explains it, an unhealthy unpaused source's error. It is `"none"` when clear. `protection_cause` identifies a firewall backend failure. |
-| Bans               | `active_bans` (omitted when kernel knowledge is `none`), `total_bans` (first kernel confirmations of active placements since daemon start), `decisions_total`. |
+| Bans               | `active_bans` (kernel entries, last known count when `stale`, omitted when `none`), `total_bans` (first kernel confirmations of active placements since daemon start), `decisions_total`. |
 | Firewall knowledge | `knowledge` (`fresh`, `stale` or `none`), `confirmed_at_us`, `knowledge_age_ms`, `pending_bans`, `oldest_pending_ms`, `overdue_removals`, `oldest_overdue_ms`, `overdue_bookkeeping`, `dump_interrupted`. |
 | Storage            | `storage` (the phase, `healthy` in normal operation), `sqlite_code`, `next_retry_ms`, `committed_records`.                                      |
 | Sources            | `jails_active`, `unhealthy_sources`, `missing_sources`, `paused_sources`, and the `sources` array.                                             |
@@ -148,7 +148,7 @@ added by a reload and stop when it is removed.
 
 | Metric                                   | Type    | Meaning                                                              |
 | ---------------------------------------- | ------- | -------------------------------------------------------------------- |
-| `fail2zig_jail_bans_active`              | gauge   | Live bans confirmed in the kernel.                                   |
+| `fail2zig_jail_bans_active`              | gauge   | Live placements confirmed in the kernel. An enforcing jail omits this sample while confirmation is unavailable. |
 | `fail2zig_jail_bans_total`               | counter | Bans issued.                                                         |
 | `fail2zig_jail_failures_counted_total`   | counter | Failures counted toward a ban.                                       |
 | `fail2zig_jail_ignored_detections_total` | counter | Detections skipped by an exclusion or ignore policy.                 |
@@ -184,15 +184,46 @@ the [administration reference](cli-fail2zig-client.md).
 
 ### What may change between releases
 
-A script that reads this JSON can rely on one rule:
+Each command has its own reply schema. A release can add commands or keys
+without changing existing schema versions. Read the keys you know and
+ignore the rest. Removing or renaming a key, changing its type or meaning,
+or changing the shape of a reply requires a new `schema_version` for that
+command.
 
-- A release may add a key to a reply, or to the items of an array in it, without
-  changing `schema_version`. Read the keys you know and ignore the rest.
-- A key is removed or renamed, or changes its type or meaning, only together with
-  a new `schema_version`.
+Check the commands your script uses before upgrading.
 
-`schema_version` is 1. `jails` and `list` print an array and `version` an object
-without it; the rule covers their keys too.
+- Run the new executable's `upgrade-check --output json` and read
+  `admin_schemas` for the versions it will serve.
+- Run `fail2zig version --output json` and read `daemon.admin_schemas`
+  for the versions the running daemon serves.
+
+The map lists commands whose replies have moved past schema 1. If a
+supported command is absent, its schema is 1. Releases through 0.5.4
+omit the entire map. Check that the command succeeded before reading it.
+If your reader does not support a reported version, update the reader
+before upgrading. Each command emits one current format.
+
+`jails` and `list` return arrays, including `[]` when empty. Their versions
+come from the map. An `ignore add` outcome also carries its own
+`schema_version`.
+
+### Nullable firewall confirmations
+
+In 0.5.5 three commands use schema 2.
+
+| Command | Map key | Fields that can be `null` when firewall confirmation is unavailable |
+| --- | --- | --- |
+| `jails` | `jails` | `active_bans` for an enforcing jail |
+| `list` | `list` | `confirmed` and `enforced` on a live ban |
+| `ignore add` | `ignore_add` | `confirmed` on a related ban |
+
+Treat `null` as unknown. A count of zero means the jail has no confirmed
+bans. On a live ban, `confirmed: false` means confirmation is pending.
+The top-level `enforced` on an `ignore add` outcome remains a Boolean.
+
+Direct socket clients still send version 1 requests. The `scopes` pages
+used by `list` and the `ignore_add` outcomes carry reply version 2, even
+when all values are known.
 
 ### Who may ask what
 
@@ -207,6 +238,12 @@ A group member asking for ban lists, history or the firewall inventory gets code
 403, `administrator required for ban, history and firewall details`.
 
 ### Pagination
+
+`list` fetches its own pages. If a socket client resumes a `scopes` query
+with a cursor from before 0.5.5, the daemon returns code 409. Restart the
+query without a cursor. Each page reflects the bans at the time of that
+request. A new ban that sorts before the cursor can be absent from the
+remaining pages.
 
 `history` and `firewall show` return pages. `--limit` takes 1 to 256 and defaults
 to 64. Pass `next_cursor` back with `--cursor` to continue. Stop when
@@ -320,7 +357,8 @@ other refusal exits 1.
 
 `ban`, `unban`, `ignore add`, `ignore remove`, the `jail` controls, `history reset`,
 the online `repair-source`, `firewall withdraw`, the migration steps and `reload`
-print one outcome object with `schema_version` 1. A ban looks like this:
+print one outcome object. The `schema_version` is 2 for `ignore add` and
+1 for the other commands. A ban returns an object like this one.
 
 ```json
 {"schema_version":1,"kind":"ban","outcome":"applied","request_id":"5a7e915a52680c0d8277b795c673dd4267605d7ba1d441984066c0dc501652c3","generation":"c7494c561ce8305611a9f8400696e77ab4cfe21b853525039676cf992dcb0ae1","mutation_revision":42,"enforced":true,"reasons":[]}

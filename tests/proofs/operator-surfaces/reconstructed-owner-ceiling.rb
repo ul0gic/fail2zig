@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks all configured-jail active identities and a distinct standing owner at the active-owner ceiling across restart.
+# Does:  Checks active ownership at the ceiling across restart and distinct placements sharing one address across pages.
 # Holds: The generated database, daemon and private firewall belong to this proof run; ceiling startup has a three-minute bound.
 
 require "ipaddr"
@@ -46,5 +46,33 @@ Proof.run "CTL-015" do
     [identities == expected_identities && !expected.include?(standing) && kernel == expected && published && status.fetch("protection") == "active",
      "listed=#{owners.size}; every active identity=#{identities == expected_identities}; kernel set exact=#{kernel == expected}; " \
        "distinct standing owner published after restart=#{published}; protection=#{status.fetch('protection')}" ]
+  end
+
+  holds "accepted: one-item pages include both placements of the same address in one jail exactly once" do
+    fixture = firewall_fixture("nftables", name: "owner-pages")
+    require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start owner pagination fixture")
+    peer = "192.0.2.115"
+    %w[1h 2h].each do |term|
+      require_success(fixture.fetch(:client).call("ban", peer, "--jail", "live", "--duration", term), "place #{term} ban")
+    end
+    expected = standing_lookup(fixture, peer).fetch("placements").map { |row| row.fetch("id") }.sort
+    raise "expected two distinct placements, found #{expected.inspect}" unless expected.size == 2 && expected.first != expected.last
+
+    page = lambda do |**fields|
+      reply = query_request(fixture, "scopes", jail: "live", limit: 1, **fields)
+      raise "scopes request failed: #{reply.code} #{reply.text}" unless reply.code.zero?
+      items = reply.body.fetch("items")
+      raise "expected one placement, got #{items.size}" unless items.size == 1
+      item = items.first
+      raise "wrong placement on page" unless item.fetch("jail") == "live" && item.dig("scope", "address") == peer && item.fetch("lease") == "finite"
+
+      [item.fetch("id"), reply.body.fetch("next_cursor")]
+    end
+    first, cursor = page.call
+    raise "missing second page" unless cursor.is_a?(String) && !cursor.empty?
+    second, tail = page.call(cursor: cursor)
+    kernel = firewall_peers(fixture)
+    [[first, second].sort == expected && tail.nil? && kernel == [peer],
+     "lookup IDs=#{expected.inspect}, page IDs=#{[first, second].inspect}, end=#{tail.nil?}, kernel=#{kernel.inspect}"]
   end
 end

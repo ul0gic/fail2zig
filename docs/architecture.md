@@ -247,11 +247,13 @@ The whole table is read back as one audit every 60 s, and at once:
 An interrupted dump is retried. On iptables and ipset the inventory is the two-pass
 agreement over tool output, re-read on a 5 s cadence or as soon as a ban deadline passes.
 
-A foreign removal of a live ban's element, for example after `nft flush set` or `nft
-destroy element`, is seen in the event stream and the ban is dispatched again within the
-next effect slice; a foreign element added to the owned set is reported as an unowned
-entry. Status reports the age of the last audit and whether the event stream is healthy,
-so the actual detection latency is visible.
+On nftables, a removal event for a live ban schedules the missing element for
+repair. A replacement can change the deadline without changing the address.
+The daemon compares the reported lifetime with the time left on the stored ban,
+allowing for the duration of the observation and one second of rounding. It
+repairs deadlines outside that window. An unexpected address in an owned set
+is reported as unowned. Status reports the age of the last audit and the
+health of the event stream.
 
 ### When the table disappears
 
@@ -290,19 +292,15 @@ memory as sent. Pending host bans are installed together, up to 1,024 in one dis
 
 ### Recording the outcome
 
-Kernel commit and durable publication are two separate boundaries. The kernel commits
-the batch first. The daemon then records the outcome in the state file in commits of at
-most 64 bans, each carrying the same kernel proof (the acknowledgement time or the
-readback), and halves the commit size, down to one ban, when a commit is rolled back by
-an interruption it can retry.
+After the kernel acknowledges a host batch or the daemon verifies it by readback,
+the daemon records the confirmations in one SQLite transaction. Each confirmation
+applies only to the revision that requested it. A newer revision stays pending.
 
-One acknowledged batch can therefore take several state commits, and an interruption
-between them leaves part of the batch installed in the kernel but not yet recorded as
-settled. Those bans stay pending in the state file and nothing reports them as
-confirmed. When effect work resumes, in the running daemon or at the next start, they
-are dispatched again and settled from that dispatch's proof. On nftables a batch
-replaces an element that is already present by deleting and adding it inside the same
-atomic batch, so the ban stays in the kernel throughout.
+An interruption can leave rules in the kernel before the database records their
+confirmation. For example, iptables installs up to 256 new rules per commit and
+processes IPv4 before IPv6. When work resumes, the daemon checks the kernel,
+skips rules already present and installs any missing rules. On nftables it can
+replace an existing element by deleting and adding it in the same atomic batch.
 
 Other failures resolve as follows:
 
@@ -315,10 +313,6 @@ Other failures resolve as follows:
 - A scoped rule group whose parts are missing, duplicated or dated inconsistently (an
   interrupted multi-command mutation) is repaired by re-dispatch, bounded to rules that
   validate as the daemon's own; anything else remains foreign.
-
-The durable intent is written at ingest; each ban's outcome is one commit that records
-the dispatch time, the observation, the confirmation and the action-target settlement
-together.
 
 ### Expiry and scheduling
 
@@ -522,6 +516,12 @@ on the tool transports the last complete readback.
 | `fresh`     | The last audit is within the verification cadence plus one wake (60 s on nftables with events, 5 s otherwise) and, on nftables, the event stream is healthy |                                                             |
 | `stale`     | After an overflow, a missed audit or a foreign change to the table, until the audit that follows                                                          | Keeps the last count; protection is `degraded`              |
 | `none`      | Before the first readback, while a lost table is installed again, or under a fatal backend cause                                                          | The count is absent, never zero; protection is `unknown`    |
+
+One kernel entry can enforce several placements. The daemon matches live
+placements to a fresh inventory for the per-jail counts and the confirmation
+shown by `list`. A new placement can arrive while the inventory is stale.
+Until the next successful read, the last kernel count is still available
+but confirmation for individual placements is unknown.
 
 `pending_bans`, `overdue_removals`, `overdue_bookkeeping` and their oldest ages describe
 work not yet confirmed; a served backlog does not degrade protection. Expiry is split by

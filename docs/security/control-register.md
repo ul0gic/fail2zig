@@ -233,13 +233,13 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | At start, active bans are read and validated in order before they are reported. Standing bans are handled separately. |
+| What fail2zig does | At startup the daemon checks stored active bans before publishing them. To resume after a live ban, the cursor identifies it by jail, address scope and ban ID. |
 | Stops | [THR-111](threats.md#thr-111) |
 | Trade | Protects availability. |
-| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig) |
-| What you see | At the limit, the list includes all 16,384 active bans. A standing ban does not appear in it. |
-| Proven by | [`tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb`](../../tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb): 1 of 1 case passed on 0.5.2. |
-| Not shown | The internal order of the read. The proof observes all 16,384 active bans and a separate standing ban after a restart. |
+| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/daemon/query.zig`](../../engine/daemon/query.zig), [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig) |
+| What you see | After a restart the list includes all 16,384 active bans and excludes standing bans. Two bans on the same address in one jail appear once each across pages. |
+| Proven by | [`tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb`](../../tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb): 2 of 2 cases passed on 0.5.5. |
+| Not shown | These checks do not cover changes to the ban list between requests. |
 
 ### CTL-016
 
@@ -776,13 +776,13 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | The daemon reconciles changes to active firewall entries. A foreign nftables event on a standing set schedules a check of that set. |
+| What fail2zig does | The daemon checks active nftables entries after another tool changes them. A change to a standing set schedules a check of that set. |
 | Stops | [THR-233](threats.md#thr-233), [THR-376](threats.md#thr-376) |
-| Trade | Protects integrity. |
-| Where | [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
-| What you see | The firewall view changes after another tool alters an entry. |
-| Proven by | [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb): 3 of 3 cases passed on 0.5.2. |
-| Not shown | These cases change active entries. [CTL-102](#ctl-102) covers standing marker recovery. |
+| Trade | Protects integrity. Costs availability. |
+| Where | [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/firewall/inspection_entries.zig`](../../engine/firewall/inspection_entries.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
+| What you see | The daemon restores a missing live ban and repairs a changed deadline outside the allowance for observation time and rounding. |
+| Proven by | [`tests/proofs/enforcement-storage/external-element-reconciliation.rb`](../../tests/proofs/enforcement-storage/external-element-reconciliation.rb): 3 of 3 cases passed on 0.5.5. Separate checks at one and 16,384 bans observed one repair for each shortened or extended deadline and none for an equivalent deadline. |
+| Not shown | The script does not change a deadline or a standing set. [CTL-102](#ctl-102) covers recovery of the standing marker. |
 | Limits | Firewall changes made by another administrator can occur between confirmations. |
 
 ### CTL-003
@@ -792,10 +792,10 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | The daemon reads active ban state periodically and after losing events. It checks the standing sets using a shared marker and a probe for each nonempty set. |
 | Stops | [THR-233](threats.md#thr-233), [THR-241](threats.md#thr-241), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
-| What you see | A failed read leaves protection reported as out of date or uncertain until a fresh read succeeds. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 7 of 7 cases passed on 0.5.4. |
-| Not shown | The script observes the freshness of active ban readings. [CTL-131](#ctl-131) checks a restore of standing state. |
+| Where | [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/daemon/command.zig`](../../engine/daemon/command.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig) |
+| What you see | After a failed read, status marks the last kernel count as stale. Individual confirmations and enforcing jail counts stay unknown until a fresh read succeeds. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 9 of 9 cases passed on 0.5.5. |
+| Not shown | The script checks stale counts on ipset and iptables only. [CTL-131](#ctl-131) checks a restore of standing state. |
 | Limits | The standing check confirms a set as a whole, not each entry. |
 
 ### CTL-004
@@ -813,12 +813,12 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Kernel answers are processed in groups. An out-of-date answer cannot confirm a different version of a ban. |
+| What fail2zig does | After the kernel acknowledges a batch or the daemon verifies it, the daemon saves the confirmations in one transaction. Each answer applies only to the revision that requested it. |
 | Stops | [THR-232](threats.md#thr-232) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig) |
-| What you see | A change that cannot be attributed forces a fresh read before status is updated. |
-| Proven by | [`tests/proofs/enforcement-storage/settled-backend-burst.rb`](../../tests/proofs/enforcement-storage/settled-backend-burst.rb): 3 of 3 cases passed on 0.5.2. |
+| Where | [`engine/runtime/effect_dispatch.zig`](../../engine/runtime/effect_dispatch.zig), [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/firewall/inspection_tool_change.zig`](../../engine/firewall/inspection_tool_change.zig) |
+| What you see | After a burst of 65 bans, the kernel and the confirmed list contain the same 65 addresses on nftables, ipset and iptables. |
+| Proven by | [`tests/proofs/enforcement-storage/settled-backend-burst.rb`](../../tests/proofs/enforcement-storage/settled-backend-burst.rb): 3 of 3 cases passed on 0.5.2. Separate checks interrupted an iptables installation and forced an IPv6 restore failure. Unconfirmed bans stayed pending. After restart, the rules matched the stored bans without duplicates. |
 
 ### CTL-006
 

@@ -43,7 +43,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const view = self.published_view;
             if (effects.uncertain and !view.transient_uncertain) return .none;
             const readback = view.readback_ns orelse return if (effects.ready) .fresh else .none;
-            if (view.events_subscribed and !view.events_healthy) return .stale;
+            if (view.transient_uncertain or (view.events_subscribed and !view.events_healthy)) return .stale;
             const now = now_ms orelse return .stale;
             const age_ns = (now *| std.time.ns_per_ms) -| readback;
             return if (age_ns <= view.verify_interval_ns +| view.wake_interval_ns) .fresh else .stale;
@@ -56,14 +56,13 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         pub fn confirmationKnown(self: *const Coordinator, now_ms: ?u64) bool {
-            if (self.owner_publication_pending or self.published_owners_mark == null) return false;
-            return if (self.knowledge(now_ms)) |known| known != .none else false;
+            if (self.owner_publication_pending or self.owner_confirmation_revision == null) return false;
+            return self.knowledge(now_ms) == .fresh;
         }
 
-        pub fn confirmedCount(self: *const Coordinator, jail: Jail, now: i64, now_ms: ?u64) ?u32 {
-            if (!self.jailEnforces(&jail)) return 0;
-            if (!self.confirmationKnown(now_ms)) return null;
-            if (self.knowledge(now_ms)) |known| if (known == .none) return null;
+        pub fn confirmedCount(self: *const Coordinator, jail: *const Jail, now: i64, known: bool) ?u32 {
+            if (!self.jailEnforces(jail)) return 0;
+            if (!known) return null;
             var count: u32 = 0;
             const range = jail.owner_range;
             for (self.owner_active[range.start..][0..range.len], self.owner_confirmed[range.start..][0..range.len]) |owner, confirmed| if (confirmed and owner.lease.live(now)) {
@@ -158,25 +157,26 @@ pub fn Methods(comptime Coordinator: type) type {
                 const wall = self.observationWall();
                 const observation = self.worker_observation.read(observationMs(), wall);
                 const effect_ms = monotonic(self);
-                for (self.jails, 0..) |jail, i| rows[i] = .{
+                const known = self.confirmationKnown(effect_ms);
+                for (self.jails, 0..) |*jail, i| rows[i] = .{
                     .name = try detection.Name.init(jail.name),
                     .healthy = jail.healthy and self.published_health.phase == .healthy and observationSound(observation),
                     .enabled = jail.admin_enabled,
                     .paused = jail.admin_paused,
                     .disable_cleanup_pending = jail.disable_cleanup_pending,
-                    .active_bans = self.confirmedCount(jail, wall orelse self.start_us, effect_ms),
+                    .active_bans = self.confirmedCount(jail, wall orelse self.start_us, known),
                     .maxretry = jail.policy.maxretry,
                     .findtime = @divTrunc(jail.policy.window_us, 1_000_000),
                     .bantime = switch (jail.policy.duration) {
                         .finite_us => |value| @divTrunc(value, 1_000_000),
                         .permanent => null,
                     },
-                    .action = if (self.jailEnforces(&jail)) self.published_backend else "log-only",
+                    .action = if (self.jailEnforces(jail)) self.published_backend else "log-only",
                     .enforce_configured = jail.policy.enforce,
-                    .enforcing = self.jailEnforces(&jail) and enforcementActive(self, observation, effect_ms),
+                    .enforcing = self.jailEnforces(jail) and enforcementActive(self, observation, effect_ms),
                     .source = std.meta.activeTag(jail.plan),
                     .source_healthy = jail.healthy,
-                    .source_paused = jailPaused(&jail),
+                    .source_paused = jailPaused(jail),
                     .source_missing = jail.source_missing,
                     .revision = jail.revision,
                     .decisions = jail.summary.decisions,
@@ -246,7 +246,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 .version => {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(a, &output);
                     defer output = aw.toArrayList();
-                    std.json.Stringify.value(.{ .daemon_version = version }, .{}, &aw.writer) catch return error.OutOfMemory;
+                    std.json.Stringify.value(.{
+                        .daemon_version = version,
+                        .admin_schemas = shared.protocol.admin_schemas,
+                    }, .{}, &aw.writer) catch return error.OutOfMemory;
                 },
                 .list => |selected| try self.writeBans(&output, a, selected.jail),
                 .list_jails => try writeJails(self, &output, a),

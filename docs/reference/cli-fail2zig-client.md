@@ -139,7 +139,7 @@ fail2zig version
 | `history [--jail <name>] [--limit 1..256] [--cursor <token>] [--details]`        | Confirmed history with bounded pagination; each event carries the ban's origin. `--details` adds the matched line. |
 | `firewall show [--limit 1..256] [--cursor <token>] [--details]`                  | Latest retained observation of fail2zig-owned kernel protection, with the owning ban's origin per entry.      |
 | `config`                                                                         | Effective configuration; paths and address lists are redacted for non-administrators.                         |
-| `version`                                                                        | The client's version and the running daemon's (JSON `client_version` and `daemon`); exits 3 when the daemon is unreachable. `--version` reports only the local executable. |
+| `version`                                                                        | JSON reports `client_version`, `daemon.daemon_version` and the running daemon's [reply schemas](api.md#what-may-change-between-releases) in `daemon.admin_schemas`. Exits 3 when the daemon is unreachable. `--version` reports only the local executable. |
 
 A policy decision, installed protection and an uncertain effect are different
 states. Inspect storage and enforcement causes when the daemon is degraded.
@@ -253,9 +253,14 @@ also adds:
 A healthy journal source whose latest `journalctl` run exited 0 but wrote to standard
 error stays `ok` with `source_stderr_present` `true`; the text itself is never shown
 ([journal reader](config.md#source-and-time-contracts)). In `jails`, MODE is configured
-enforcement and PROTECTION is observed protection. A plain-output ban count of `-` is
-unknown; `0` means known empty. See the [log file lifecycle](../guides/log-lifecycle.md)
-for the source states.
+enforcement and PROTECTION is observed protection. See the
+[log file lifecycle](../guides/log-lifecycle.md) for the source states.
+
+`jails` counts live placements confirmed in the kernel. Two bans on the same
+address can count twice in a jail and share one kernel entry in `status`.
+When firewall evidence goes stale, `status` keeps the last kernel count.
+An enforcing jail shows `-` in plain output and `null` in JSON until confirmation
+is available again. A count of `0` means the jail has no confirmed bans.
 
 ### Failures in `jails`
 
@@ -328,7 +333,9 @@ the detection strike and `held` gives the reason a fourth strike stayed active
 (`ceiling` or `unavailable`). `permanent` is always false. An expired timed configuration entry still in the
 configuration has `expired: true` and no placement ID. `expiry_us` and
 `ban_expiry` give the deadline in microseconds and seconds since the epoch.
-`confirmed` and `enforced` describe kernel enforcement.
+`confirmed` and `enforced` describe kernel enforcement. For a live ban, `true`
+means confirmed, `false` means pending and `null` means the daemon cannot tell
+from the current firewall evidence.
 
 `history --output json` returns a page with `schema_version`, `generation`,
 `items` and `next_cursor`. `lookup`, `standing`, `history` and `export` share
@@ -361,8 +368,12 @@ code 413; lower `--limit` and page with `--cursor`.
 
 Origins are `detection`, `manual`, `config`, `import` and `list`. Active bans
 are listed by `list`. Standing bans and list editions are listed by `standing`.
-`list --origin detection|manual|config` filters the active view. `list --sort`
-sorts numerically by address, IPv4 before IPv6.
+`list --origin detection|manual|config` filters the active view.
+
+`list` shows imports without a jail first, then groups bans by jail name.
+Within each jail, live bans appear in address scope order. Bans on the same
+scope appear in placement ID order. Expired entries follow in configuration
+order. Use `list --sort` for numeric address order across jails, IPv4 before IPv6.
 
 ## Active bans, standing bans and strikes
 
@@ -763,7 +774,9 @@ given; the output names the ban and the exact command that lifts it. `--unban`
 lifts that jail's bans inside the entry, at most 256, and never a wider network
 ban or another jail's ban. `--for <duration>` gives the entry a life; at the
 deadline the daemon deletes it. Without `--for` the entry takes the jail's
-`ignoretime` when set and is permanent otherwise.
+`ignoretime` when set and is permanent otherwise. If the daemon cannot verify
+a related ban, the output marks its enforcement as unknown and JSON reports
+`confirmed` as `null`.
 
 `ignore remove` removes runtime entries only. A configured entry is edited in
 `ignoreip` and applied with `reload`; the refusal names the file. `ignore list`

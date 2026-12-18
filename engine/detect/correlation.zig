@@ -127,10 +127,8 @@ pub const Session = struct {
                         outcome.kind = .rejected;
                         outcome.reason = why;
                         outcome.subject = null;
-                        outcome.subject_origin = null;
                     } else {
                         outcome.subject = entry.subject;
-                        outcome.subject_origin = .context;
                         valid_until_us = entry.deadline_us;
                         next.entries[index] = null;
                     }
@@ -138,7 +136,6 @@ pub const Session = struct {
                     outcome.kind = .rejected;
                     outcome.reason = .context_missing;
                     outcome.subject = null;
-                    outcome.subject_origin = null;
                 }
             }
         }

@@ -92,13 +92,14 @@ pub fn Methods(comptime Coordinator: type) type {
             ignore_state.bans_total = count;
             ignore_state.inside_total = inside;
             ignore_state.ban_count = @min(count, if (request.unban) ignore_state.bans.len else max_listed_bans);
+            const known = self.confirmationKnown(monotonic(self));
             for (found[0..ignore_state.ban_count], ignore_state.bans[0..ignore_state.ban_count]) |item, *slot| {
                 const owner = self.owner_active[item.index];
                 slot.* = .{
                     .canonical = owner.scope.canonical,
                     .key = owner.key,
                     .deadline_us = leaseDeadline(owner.lease),
-                    .confirmed = self.owner_confirmed[item.index] and self.confirmationKnown(monotonic(self)),
+                    .confirmed = if (known) self.owner_confirmed[item.index] else null,
                     .relation = item.relation,
                 };
             }

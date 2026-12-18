@@ -15,7 +15,7 @@ pub fn Methods(comptime Manager: type) type {
             if (!self.events_subscribed or self.inventory == null or !self.admitted) return;
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.events) else {};
             defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-            self.events_dirty = false;
+            const before = self.counters.events_applied;
             _ = self.inspector.drainEvents(.{ .context = self, .apply = applyKernelEvent }, 256) catch |failure| {
                 if (failure == error.EventsLost) {
                     self.counters.events_dropped += 1;
@@ -25,7 +25,8 @@ pub fn Methods(comptime Manager: type) type {
                 self.loseEvents();
                 return;
             };
-            if (!self.events_dirty) return;
+            // Why: A replacement can change a deadline without changing membership.
+            if (self.counters.events_applied == before) return;
             const held = &self.inventory.?;
             self.validateInventory(&held.snapshot) catch {
                 self.loseEvents();
@@ -76,7 +77,6 @@ pub fn Methods(comptime Manager: type) type {
                     const applied = delta.added + delta.replaced + delta.removed;
                     self.counters.events_applied += applied;
                     if (comptime build_options.diag) diag_mod.count(.events_applied, applied);
-                    if (delta.added != 0 or delta.removed != 0) self.events_dirty = true;
                 },
                 .structure => |structure| {
                     // Why: A foreign change to the owned table, chain, rules or sets carries no element events, so only an audit shows it.

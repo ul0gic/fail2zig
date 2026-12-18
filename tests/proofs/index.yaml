@@ -891,7 +891,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-002"
-    control: "Apply recognized external element changes to the in-memory inventory and schedule reconciliation when membership changes."
+    control: "fail2zig restores a live nftables ban after external removal and keeps the owned inet table separate from an IPv4 table of the same name."
     script: "enforcement-storage/external-element-reconciliation.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
@@ -915,13 +915,15 @@ proofs:
       - "accepted: ipset renews complete kernel evidence without a mutation"
       - "refused: ipset treats retained readback as fresh across helper failure"
       - "accepted: ipset retries a helper that exits nonzero once"
+      - "refused: ipset reports live placements as confirmed or absent while readback is stale"
       - "accepted: iptables renews complete kernel evidence without a mutation"
       - "refused: iptables treats retained readback as fresh across helper failure"
       - "accepted: iptables retries a helper that exits nonzero once"
+      - "refused: iptables reports live placements as confirmed or absent while readback is stale"
     also_proven_by: null
 
   - id: "CTL-005"
-    control: "Limit each durable settlement and its attribution note to the store group width. Verify attribution or refresh the settled rows."
+    control: "After a 65-peer burst, the kernel and the confirmed owner list contain exactly those 65 peers on nftables, ipset and iptables."
     script: "enforcement-storage/settled-backend-burst.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
@@ -1351,6 +1353,7 @@ proofs:
     needs: ["root", "ruby", "systemd", "iproute2", "nft", "fail2zig service account", "f2z-load-fixture"]
     cases:
       - "accepted: reconstruction lists every active owner and excludes a distinct standing entry"
+      - "accepted: one-item pages include both placements of the same address in one jail exactly once"
     also_proven_by: null
 
   - id: "CTL-026"

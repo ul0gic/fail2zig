@@ -271,7 +271,7 @@ create a shared-memory file and an empty WAL beside the database.
 | 1 | Refused for more than 16,384 temporary bans, state below schema 29, an incompatible development layout, an unsupported page layout, too many allocated pages, or standing needed on iptables without ipset. An unreadable state also exits 1 with an unknown verdict. |
 | 2 | Invalid configuration or command line |
 
-`--output json` returns an object with `schema_version` (1), `version`,
+`--output json` returns an object with `schema_version` (1), `version`, `admin_schemas`,
 `state` (`path`, `written_by`, `schema_version`, `readable`), `counts`
 (`permanent_to_standing`, `cut_to_7_days`, `unchanged`, `config_permanent`),
 `active` (`temporary`, `removal_owed`, `cap`, `tracked`,
@@ -284,6 +284,10 @@ create a shared-memory file and an empty WAL beside the database.
 
 The top-level `schema_version` identifies the report format.
 `state.schema_version` and the table report the database schema when known.
+`admin_schemas` lists the [administrative reply schemas](api.md#what-may-change-between-releases)
+above version 1 in the executable running the check. Compare this map
+with `daemon.admin_schemas` from `fail2zig version --output json` before
+upgrading. The check cannot tell which versions your scripts support.
 The database has no writer version, so `state.written_by` is always `null`.
 The field remains for compatibility. `--output plain` uses the same keys.
 See the [upgrade guide](../guides/upgrading.md) for what to do with the result.

@@ -21,6 +21,10 @@ runtime; journal and legacy firewall backends still use their documented host to
 
 ## Quick start
 
+For an existing installation, follow the [upgrade guide](docs/guides/upgrading.md).
+From v0.4.7 through v0.4.13, upgrade to v0.4.14 and start it before
+installing the latest release. Versions before v0.4.7 require a fresh state.
+
 ```bash
 # Download the installer once and read it.
 curl -fsSLO https://github.com/ul0gic/fail2zig/raw/main/scripts/install.sh
@@ -36,11 +40,9 @@ sudo fail2zig status
 ```
 
 The installer creates a dedicated `fail2zig` service account, preserves existing
-configuration and installs the unit, man pages and example config. For a dry run,
-manual installation, source build or upgrade, see
-[installation and upgrades](docs/operations/installation.md). The latest release
-is recommended; **v0.4.7 is the minimum supported upgrade source**. States last
-written by an earlier release cannot be upgraded; start them from a fresh state.
+configuration and installs the unit, man pages and example config. See the
+[installation guide](docs/operations/installation.md) for dry runs, manual
+installation and source builds.
 
 ## Why fail2zig
 
@@ -101,9 +103,13 @@ fail2zig holds two kinds of ban. An **active ban** is temporary and lasts at
 most seven days. A **standing ban** is permanent: it has no end and stays until
 you release it.
 
-Detection bans follow one strike ladder, counted for an address across jails:
-1 hour, then 1 day, then 7 days. A fourth detection within 30 days of the
-previous ban ending becomes a standing ban. The ban length is not configurable.
+Strikes count across jails for each address. The first three detection bans
+last 1 hour, 1 day and 7 days. A new detection advances the strike count
+if it qualifies within 30 days after the previous ban ends. The fourth
+strike triggers a standing ban if there is room. If standing protection
+is full or unavailable, fail2zig applies another 7-day active ban and
+reports why. These durations are fixed.
+
 The daemon holds up to 16,384 active bans and, separately, 1,048,576 standing
 entries by default (`standing_ceiling`). See the
 [strike ladder](docs/reference/cli-fail2zig-client.md#active-bans-standing-bans-and-strikes).
@@ -131,14 +137,13 @@ intent. `jails` reports that configured mode separately from observed protection
 per-jail kernel verification. The older `banaction` setting remains accepted as a
 deprecated compatibility input.
 
-Every ban shows its origin, `detection`, `manual` or `config`, in `list`, `history`
-and `firewall show`; `list --origin manual` shows one origin only. `reload` adds and
-removes jails live: a removed jail's bans are lifted at once and its history is kept.
+`reload` can add and remove jails while the daemon runs. When you remove
+a jail, the reload can succeed before fail2zig finishes
+[retiring its bans](docs/architecture.md#reload-and-jail-retirement).
+The daemon removes the jail's active bans and configured standing bans.
+Standing bans from detections and the jail's history survive. Another ban
+can keep the same address blocked.
 
-`list --sort` orders returned rows by numeric IP address (IPv4 before IPv6), then
-prefix length, host before an explicit equal-width network, jail name and original
-row position. IPv4-mapped IPv6 stays IPv6; duplicate rows are retained. Without the
-flag the existing order is retained.
 `stats` reports one retained worker snapshot. Its ages and knowledge state make
 staleness visible; it does not trigger a firewall readback. Use `status` for the
 current protection and health decision. Snapshot counters start at zero when the
@@ -156,6 +161,23 @@ sudo fail2zig list --origin config         # bans that come from banip
 sudo fail2zig ignore add 192.0.2.30 --jail sshd --for 2h   # exclusion that lapses
 sudo fail2zig rule-test --file /var/log/auth.log --service sshd --output table
 ```
+
+Use `list` for active bans and `standing` for permanent bans and blocklists.
+[Ban origins](docs/reference/cli-fail2zig-client.md#ban-origins) include
+`detection`, `manual`, `config`, `import` and `list`.
+
+By default, `list` shows imports without a jail first, then groups bans by
+jail name. Within each jail, live bans appear in address scope order, with
+ties broken by ban ID. Expired entries follow in configuration order.
+Use `list --sort` for numeric address order across jails, IPv4 before IPv6.
+Both views keep separate bans on the same address.
+
+If a firewall read fails, `status` marks the last known kernel count as
+stale. An enforcing jail shows `-` in `jails` until a fresh read succeeds.
+In JSON, `jails`, `list` and `ignore add` use `null` for unknown ban counts
+or confirmations.
+Check [JSON compatibility](docs/reference/api.md#what-may-change-between-releases)
+before upgrading.
 
 `firewall show` is a bounded, read-only snapshot from the daemon's last complete
 readback; it does not refresh the kernel on demand or prove end-to-end packet
@@ -225,19 +247,18 @@ interfaces: commands, the admin socket, configuration files, logs and the kernel
 firewall. Expected results come from the docs, never from the code. The
 [test layout](tests/README.md) lists every suite and where it runs.
 
-- **Contract tests** ([`tests/contract/`](tests/contract/)) check documented
-  behaviour: configuration diagnostics, commands, exit classes, status fields,
-  signals and saved state. They run without root, on any development host and on
-  every pull request: `zig build test -Doptimize=ReleaseSafe`.
-- **Control proofs** ([`tests/proofs/`](tests/proofs/)) show that each control in
-  the [threat model](docs/security/threat-model.md) holds. A proof runs the accepted
-  case first, then the attacks the control must refuse, against an installed
-  fail2zig on a disposable Debian 13 host. The
-  [control register](docs/security/control-register.md) names each control's proof
-  and when it last ran, or says why it has none.
-- **Every pull request** also checks formatting, the installer and workflow files,
-  builds both release targets and checks that each executable is static, with no
-  shared-library dependencies.
+- [Contract tests](tests/contract/) check configuration diagnostics, commands,
+  exit classes, status fields, signals and saved state. Run them without root
+  with `zig build test -Doptimize=ReleaseSafe`.
+- [Control proofs](tests/proofs/) exercise an installed fail2zig on a
+  disposable Debian 13 host. The [control register](docs/security/control-register.md)
+  distinguishes repeatable proofs, release workflow checks and one-time
+  observations. It also records what each check leaves unverified.
+- [Pull request checks](docs/operations/releases.md#pull-request-checks)
+  always cover formatting, the installer and workflow files. The full checks
+  verify static linking on both release targets and run the contract tests on
+  x86_64. Changes confined to the website or designated documentation files
+  skip the builds and contract tests.
 
 ### Why Ruby
 

@@ -89,7 +89,7 @@ pub fn Methods(comptime Coordinator: type) type {
                                     .expiry_us = if (owner.lease == .finite) owner.lease.finite else null,
                                     .permanent = owner.lease == .permanent,
                                     .ordinal = owner.ordinal,
-                                    .confirmed = confirmed and known,
+                                    .confirmed = if (known) confirmed else null,
                                     .expired = false,
                                 },
                             );

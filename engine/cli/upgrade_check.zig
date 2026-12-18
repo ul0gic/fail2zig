@@ -197,6 +197,7 @@ fn writeData(a: std.mem.Allocator, w: *std.Io.Writer, result: Result, ignored: [
     const payload = .{
         .schema_version = @as(u32, 1),
         .version = main.version,
+        .admin_schemas = shared.protocol.admin_schemas,
         .state = .{
             .path = result.state.path,
             // Why: The report format includes a nullable writer field, but the database records no writer version.

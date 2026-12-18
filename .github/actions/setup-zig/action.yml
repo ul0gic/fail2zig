@@ -38,8 +38,11 @@ runs:
         archive="$RUNNER_TEMP/zig-archive/zig.tar.xz"
         if [ ! -f "$archive" ]; then
           mkdir -p "$RUNNER_TEMP/zig-archive"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://ziglang.org/download/$VERSION/zig-x86_64-linux-$VERSION.tar.xz" -o "$archive"
+          # Why: A cold download took 235 s, and four minutes across retries leaves one minute for the rest of Source checks.
+          timeout 240s curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 10 --speed-time 45 \
+            "https://ziglang.org/download/$VERSION/zig-x86_64-linux-$VERSION.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+          mv "$RUNNER_TEMP/zig.tar.xz" "$archive"
         fi
         # Why: A restored archive is checked exactly like a downloaded one, so the cache cannot change the compiler.
         printf '%s  %s\n' "$DIGEST" "$archive" | sha256sum --check --strict

@@ -466,7 +466,7 @@ pub fn Methods(comptime Coordinator: type) type {
             defer self.mutex.unlock(shared.runtime.io());
             self.published_pool = .{};
             self.owner_publication_pending = true;
-            self.published_owners_mark = null;
+            self.owner_confirmation_revision = null;
             self.owner_read_epoch = null;
             self.owner_rebuild = null;
             self.metrics_state.setPoolSample(false, true, null);

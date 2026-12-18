@@ -40,11 +40,18 @@ pub fn sortPayload(allocator: std.mem.Allocator, payload_json: []const u8) ![]u8
             .string => |value| value,
             else => return error.InvalidListPayload,
         };
-        const jail = switch (object.get("jail") orelse return error.InvalidListPayload) {
-            .string => |value| value,
+        const jail: []const u8 = switch (object.get("jail") orelse return error.InvalidListPayload) {
+            .string => |value| blk: {
+                _ = shared.JailId.fromSlice(value) catch return error.InvalidListPayload;
+                break :blk value;
+            },
+            .null => blk: {
+                const origin = object.get("origin") orelse return error.InvalidListPayload;
+                if (origin != .string or !std.mem.eql(u8, origin.string, "import")) return error.InvalidListPayload;
+                break :blk "";
+            },
             else => return error.InvalidListPayload,
         };
-        _ = shared.JailId.fromSlice(jail) catch return error.InvalidListPayload;
         const scope = parseScope(ip) catch return error.InvalidListPayload;
         entries[index] = .{
             .row = row,

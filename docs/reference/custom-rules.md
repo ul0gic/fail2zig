@@ -144,6 +144,10 @@ varies. It must match the whole record from its first byte to its last.
 - `subject` must name an `ip` capture, or a `hostname` capture when `subject_kind`
   is `"hostname"`.
 
+Only the subject has to be eligible for a ban. If the client is the subject,
+a server address of `127.0.0.1` can still match. A malformed `ip` or `hostname`
+in another capture rejects the record as `invalid_record`.
+
 The jail's `timestamp` setting decides how much of each line the template sees.
 With `undated` the template must match the whole line. A rule has no time field;
 the event time comes from the jail's timestamp contract.
@@ -255,8 +259,8 @@ When one rule exceeds its field, value, scratch or work limit, it rejects
 the record with `resource_limit`. Other rules still evaluate it. Once the
 outcomes and source position commit, reading continues at the next record.
 
-Addresses that can never be enforced are rejected as `invalid_subject`:
-`0.0.0.0/8`, `127.0.0.0/8`, `::` and `::1`.
+An IP subject in `0.0.0.0/8` or `127.0.0.0/8`, or equal to `::` or `::1`,
+rejects the record as `invalid_subject`.
 
 ## Outcomes and reasons
 

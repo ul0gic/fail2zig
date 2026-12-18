@@ -1,3 +1,54 @@
+# fail2zig v0.5.5
+
+**Before upgrading, check scripts that read `jails`, `list` or `ignore add`.**
+These commands use JSON reply schema 2. Ban counts and confirmations can
+be `null` when fail2zig cannot verify enforcement. Readers that require
+a number or a Boolean can fail during a firewall outage.
+
+Two bans on the same address in one jail can share a firewall entry.
+`fail2zig list` now returns both ban IDs even when they fall on separate
+pages. A jail that finishes retiring between pages no longer causes the
+list to skip bans in other jails. [#151](https://github.com/ul0gic/fail2zig/issues/151)
+
+If a firewall read fails, `status` keeps the last known kernel count and
+marks it stale. Until a fresh read succeeds, `jails` shows `-` for an
+enforcing jail whose count is unknown. A zero means the jail has no
+confirmed bans. [#152](https://github.com/ul0gic/fail2zig/issues/152)
+
+Upgrading from v0.5.4 requires no configuration or database changes.
+For earlier releases, follow the [upgrade guide](https://github.com/ul0gic/fail2zig/blob/v0.5.5/docs/guides/upgrading.md).
+
+## What changes for scripts
+
+- Compare `daemon.admin_schemas` from `fail2zig version --output json`
+  with `admin_schemas` from the new executable's `upgrade-check --output json`.
+  A supported command missing from the map uses schema 1. Releases through
+  v0.5.4 omit the map.
+- Allow `null` for `active_bans` in `jails`, `confirmed` and `enforced`
+  in `list`, and `confirmed` on related bans in `ignore add`. Treat it as
+  unknown. Both `jails` and `list` still return arrays.
+- Prometheus omits the `fail2zig_jail_bans_active` sample for each
+  enforcing jail whose count is unknown.
+- `list` shows imports without a jail first, then groups bans by jail
+  name. Use `list --sort` for numeric address order across jails.
+  Socket clients that saved a `scopes` cursor from an earlier version
+  receive code 409 and must restart the query without a cursor.
+
+## Other fixes
+
+- During a large upgrade from v0.4.14, systemd could stop the daemon
+  while it was clearing expired bans. Each batch of expired bans saved
+  to the database now counts as startup progress. The timeout for a
+  stalled startup stays the same. [#150](https://github.com/ul0gic/fail2zig/issues/150)
+- On nftables, replacing an entry can change its timeout while leaving
+  the address in place. The daemon repairs a shortened or extended
+  deadline when the difference exceeds the time needed to observe the
+  entry plus one second for rounding.
+- A custom rule that captures both client and server addresses can
+  match a client when the server is `127.0.0.1`. Only the subject must
+  be eligible for a ban. A malformed IP address or hostname in another
+  capture still rejects the record as `invalid_record`.
+
 # fail2zig v0.5.4
 
 If a log needs repair, the command printed by fail2zig now includes the
@@ -1059,7 +1110,7 @@ the state-file and tracking-pool fields.
 
 ## Verification scope
 
-One campaign on `f2z-target` (Debian 13, kernel 6.12, nftables, PortSentry
+One campaign on a Debian 13 host (kernel 6.12, nftables, PortSentry
 2.0.7; 8 vCPU and 16 GiB for the large-state runs) covered: the schema 26
 upgrade of a 2,040-ban and a 65,536-ban v0.4.7 state; a 65,536-ban cold restart,
 idle and stop; a 60-second PortSentry burst against the pre-change binary with
