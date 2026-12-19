@@ -109,8 +109,26 @@ logs because the peer comes first.
 The access-log filters read the numeric peer from the first field. They
 check the raw path up to the first `?` and ignore the query string, referrer
 and user agent. For example, a 404 for `/blog/wp-login.php?next=home` counts.
-A 404 for `/help?next=/wp-login.php` does not. Neither filter detects login
-failures on a live WordPress site.
+A 404 for `/help?next=/wp-login.php` does not.
+
+### WordPress
+
+fail2zig has no WordPress filter. WordPress answers a failed login with
+status 200 and writes no log line for it, so no filter can count login
+failures on a live site. fail2zig counts the requests that the web server
+itself rejects:
+
+| Web server setup | Filter that counts it |
+|---|---|
+| nginx denies `/xmlrpc.php` and answers 403 | [`nginx-botsearch`](#nginx-botsearch) |
+| nginx rate limits `/wp-login.php` with a per-client `limit_req` zone | [`nginx-limit-req`](#nginx-limit-req) |
+| nginx basic authentication in front of `/wp-login.php` | [`nginx-http-auth`](#nginx-http-auth) |
+| Apache Basic or Digest authentication in front of `/wp-login.php` | [`apache-auth`](#apache-auth) |
+
+[`apache-badbots`](#apache-badbots) counts 404 only, so a 403 from Apache
+for a denied `/xmlrpc.php` does not count. Jetpack and the WordPress mobile
+apps use `/xmlrpc.php`; allow their addresses in the web server before
+denying it.
 
 ### `nginx-http-auth`
 
