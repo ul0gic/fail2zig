@@ -525,12 +525,65 @@ tracked and banned as IPv4 addresses and will match IPv4 CIDR entries in `ignore
 
 ### `named-refused`
 
-**What it matches:** BIND (named) query denials and refusals, including
-`query failed (REFUSED)`. The address immediately before `#port` in the
-initial `client` field is the peer. A hexadecimal client-object identifier
-can precede it.
+**What it matches:** Queries that BIND (named) refuses. The records are
+`query … denied`, `query (cache) … denied` and `query failed (REFUSED)`. The
+address immediately before `#port` in the initial `client` field is the peer. A
+hexadecimal client-object identifier can precede it. Denied zone transfers and
+denied dynamic updates do not count.
 
-**Log file:** `/var/log/named/default` or `/var/log/syslog` depending on BIND configuration.
+**Before you enforce:** Keep this jail log-only on a server that the internet can
+reach. Anyone can forge the source address of a UDP query, and BIND's record does
+not say whether the query used UDP or TCP. With `enforce = true` and the limits
+below, ten forged packets in a minute can ban an address that never contacted
+your server, on every port. Use BIND's
+[`rate-limit`](https://bind9.readthedocs.io/en/stable/reference.html#response-rate-limiting)
+option there instead, and enforce only on a network that blocks forged source
+addresses.
+
+Real resolvers are refused too. This happens when a domain still points to your
+server but the server no longer hosts it. A ban would also stop those resolvers
+from looking up the zones that you do host.
+
+**Log file:** A file that BIND writes itself. On Debian 13, BIND logs to the
+systemd journal by default, and this filter cannot read the journal. To make BIND
+write the file:
+
+1. Create a directory that BIND can write to. This command is for Debian, where
+   BIND runs as `bind`:
+
+   ```bash
+   sudo install -d -o bind -g bind -m 0755 /var/log/named
+   ```
+
+2. Add this block to the BIND configuration. If the configuration already has a
+   `logging` block, add the channel and the category to that block, because BIND
+   accepts only one.
+
+   ```text
+   logging {
+       channel refused_queries {
+           file "/var/log/named/default" versions 3 size 30m;
+           print-time yes;
+           print-category yes;
+           print-severity yes;
+       };
+       category security { refused_queries; default_syslog; };
+   };
+   ```
+
+3. Check the configuration and load it:
+
+   ```bash
+   sudo named-checkconf && sudo systemctl reload named
+   ```
+
+Send only the `security` category to this file. With `querylog yes`, BIND adds a
+`query failed (REFUSED)` record in the `query-errors` category, so a file that
+holds both categories counts most refusals twice.
+
+A server with `recursion no` writes no `security` record when it refuses a name
+outside its zones. To count those refusals, set `querylog yes` and send
+`query-errors` to the file instead of `security`.
 
 **Example matching lines:**
 
@@ -547,13 +600,18 @@ enabled  = true
 filter   = "named-refused"
 source = "file"
 timestamp = "undated"
-logpath  = ["/var/log/named/default", "/var/log/syslog"]
-maxretry = 10     # DNS resolvers have high query rates; tune carefully
+logpath  = ["/var/log/named/default"]
+maxretry = 10
 findtime = 60
+enforce  = false  # log-only: a UDP source address can be forged
 ```
 
-When to tune: Misconfigured resolvers and CDN nodes may legitimately query your
-DNS server. Consider monitoring ban events before committing to low thresholds.
+Keep `timestamp = "undated"` for a file that BIND writes. The `iso8601` setting
+rejects those lines, even when BIND uses `print-time iso8601`.
+
+When to tune: Run `sudo fail2zig history --jail named-refused` to see which clients
+reach the limit. One lookup can count twice, because many clients ask for the
+IPv4 and the IPv6 address of a name in separate queries.
 
 ---
 
