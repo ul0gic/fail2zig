@@ -357,22 +357,51 @@ maxretry = 2
 
 ## Mail
 
+These jails read a log file. Debian 12 and later do not install a syslog daemon
+by default, so `/var/log/mail.log` exists only after you install one, such as
+`rsyslog`.
+
 ### `postfix`
 
-**What it matches:** Postfix SMTP-level abuse. Covers: RCPT address rejection
-(`NOQUEUE: reject`), SASL authentication failures, and lost-connection-after-AUTH
-patterns indicating credential stuffing. The peer is the address inside
-`hostname[address]` in the SMTP client field, which can also include a port
-after the closing bracket. On a postscreen RCPT rejection, the field is
-`[address]:port` immediately after `RCPT from`.
+**What it matches:** Two kinds of record from Postfix `smtpd` and `postscreen`:
+
+- **Refused recipients.** A `RCPT` or `VRFY` command refused with a permanent
+  (5xx) reply, whether or not the message already has a queue ID. A relay
+  attempt also counts when Postfix refuses it with its default
+  `454 4.7.1 ... Relay access denied`.
+- **Failed logins.** A `SASL ... authentication failed` warning. It does not
+  count when the reason shows that no password was checked:
+  `Invalid authentication mechanism`, `no mechanism available` or
+  `generic failure`.
+
+The peer is the address inside `hostname[address]` in the SMTP client field,
+which can also include a port after the closing bracket. In a postscreen
+record the field is `[address]:port`.
+
+Temporary (4xx) refusals do not count, because the reply asks the client to try
+again. They include greylisting, failed lookups and the `450 4.3.2` that
+[postscreen](https://www.postfix.org/POSTSCREEN_README.html) gives a good server on
+its first visit when deep protocol tests are on. With
+`reject_unknown_client_hostname`, Postfix also replies 450 by default to a client
+whose reverse DNS does not match. To count those refusals, set
+[`unknown_client_reject_code`](https://www.postfix.org/postconf.5.html#unknown_client_reject_code)
+to 550 in Postfix.
+
+A dropped connection does not count by itself, since clients also disconnect
+without `QUIT` after a successful login.
+
+`Connection lost to authentication server` counts as a failed login. Postfix
+logs it when Dovecot takes more than ten seconds to answer, which happens to
+clients that keep sending wrong passwords. It logs the same text when Dovecot
+stops, so an outage can count against a client with the right password.
 
 **Log file:** `/var/log/mail.log` (Debian/Ubuntu); `/var/log/maillog` (RHEL)
 
 **Example matching lines:**
 
 ```text
-Feb 22 13:59:16 myhost postfix/smtpd[6702]: lost connection after AUTH from unknown[192.0.2.31]
-Jun  4 15:58:09 kopernikus postfix/smtpd[14668]: warning: client.example.org[198.51.100.31]: SASL LOGIN authentication failed: authentication failure
+2026-12-22T01:36:58.625161+00:00 mail postfix/submission/smtpd[176]: warning: unknown[192.0.2.14]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=reader
+2026-12-22T01:36:58.625358+00:00 mail postfix/smtpd[157]: B49ECFE: reject: RCPT from unknown[192.0.2.6]: 550 5.1.1 <a1@example.test>: Recipient address rejected: User unknown in local recipient table; from=<sender@example.net> to=<a1@example.test> proto=ESMTP helo=<client.example.net>
 ```
 
 **Recommended jail settings:**
@@ -400,15 +429,24 @@ getting banned. Add well-known transactional mail provider IP ranges to
 
 ### `dovecot`
 
-**What it matches:** Dovecot IMAP and POP3 authentication failures. Covers:
-`imap-login: Disconnected (auth failed)`, `pop3-login: Disconnected (auth failed)`,
-and PAM authentication failures. A disconnect without authentication attempts is
-not one of the built-in failure patterns.
+**What it matches:** Failed logins on Dovecot IMAP, POP3, ManageSieve and
+submission. Dovecot writes one record when the connection ends, `Login aborted`
+in 2.4 and `Disconnected` or `Aborted login` in 2.3. It counts when the reason
+is `auth failed`, or when a Dovecot proxy reports that the destination refused
+the login. A connection counts once however many passwords it tried.
+
+Disconnects without a login attempt, canceled logins and TLS errors do not
+count. Neither does a wrong password followed by a successful login on the same
+connection.
+
+With PAM and `auth_verbose = yes`, Dovecot 2.3 also logs a
+`pam_authenticate() failed` record for each attempt. That record counts in
+addition to the one above.
 
 The address comes from one of two places:
 
-- IMAP and POP3 login messages use the comma-separated `rip=` field.
-- PAM worker messages use the address after the user name in `pam(user,address)` or
+- Login records use the comma-separated `rip=` field.
+- PAM worker records use the address after the user name in `pam(user,address)` or
   `pam(user,address,<session>)`.
 
 The login log format must emit a nonempty `rip` from Dovecot's `remote_ip` for each
@@ -422,6 +460,7 @@ That layout is unqualified. [Dovecot login log format](https://doc.dovecot.org/l
 **Example matching lines:**
 
 ```text
+2026-12-22T01:36:58.711514+00:00 mail dovecot: imap-login: Login aborted: Logged out (auth failed, 1 attempts in 4 secs) (auth_failed): user=<reader>, method=PLAIN, rip=192.0.2.29, lip=192.0.2.1, session=<KJItFy9jK6bAAAId>
 Sep 05 13:49:47 imap-login: Info: Disconnected (auth failed, 1 attempts in 6 secs): user=<reader@example.org>, method=PLAIN, rip=192.0.2.21, lip=192.0.2.21, secured
 ```
 

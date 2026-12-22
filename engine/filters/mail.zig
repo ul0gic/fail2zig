@@ -10,15 +10,16 @@ const parser = @import("../detect/parser.zig");
 pub const PatternDef = types.PatternDef;
 
 pub const postfix_patterns = [_]PatternDef{
-    .{ .name = "rcpt-reject", .match = postfixMatcher("NOQUEUE: reject: RCPT from ", .reject) },
-    .{ .name = "sasl-auth-failed", .match = postfixMatcher("warning: ", .sasl) },
-    .{ .name = "lost-connection-auth", .match = postfixMatcher("lost connection after AUTH from ", .lost) },
+    .{ .name = "rcpt-reject", .match = postfixReject },
+    .{ .name = "sasl-auth-failed", .match = postfixSasl },
 };
 
 pub const dovecot_patterns = [_]PatternDef{
     .{ .name = "imap-auth-failed", .match = dovecotLogin("imap-login: ") },
     .{ .name = "pop3-auth-failed", .match = dovecotLogin("pop3-login: ") },
     .{ .name = "pam-auth-failed", .match = dovecotPam },
+    .{ .name = "sieve-auth-failed", .match = dovecotLogin("managesieve-login: ") },
+    .{ .name = "submission-auth-failed", .match = dovecotLogin("submission-login: ") },
 };
 
 pub const courier_patterns = [_]PatternDef{
@@ -31,7 +32,7 @@ fn after(text: []const u8, prefix: []const u8) ?[]const u8 {
     return if (std.mem.startsWith(u8, text, prefix)) text[prefix.len..] else null;
 }
 
-const Service = enum { postfix, postfix_reject, dovecot, courier };
+const Service = enum { postfix, dovecot, courier };
 
 fn body(line: []const u8, service: Service) []const u8 {
     const text = parser.serviceBody(line);
@@ -43,8 +44,10 @@ fn body(line: []const u8, service: Service) []const u8 {
         tag = tag[0..open];
     }
     const known = switch (service) {
-        .postfix, .postfix_reject => std.mem.endsWith(u8, tag, "/smtpd") or std.mem.eql(u8, tag, "smtpd") or
-            (service == .postfix_reject and (std.mem.endsWith(u8, tag, "/postscreen") or std.mem.eql(u8, tag, "postscreen"))),
+        .postfix => program: {
+            const name = tag[if (std.mem.lastIndexOfScalar(u8, tag, '/')) |slash| slash + 1 else 0..];
+            break :program std.mem.eql(u8, name, "smtpd") or std.mem.eql(u8, name, "postscreen");
+        },
         .dovecot => std.mem.eql(u8, tag, "dovecot"),
         .courier => for ([_][]const u8{ "imapd", "imapd-ssl", "pop3d", "pop3d-ssl", "courieresmtpd", "authdaemond" }) |name| {
             if (std.mem.eql(u8, name, tag)) break true;
@@ -52,8 +55,6 @@ fn body(line: []const u8, service: Service) []const u8 {
     };
     return if (known) text[boundary + 1 ..] else text;
 }
-
-const PostfixEvent = enum { reject, sasl, lost };
 
 fn queueId(id: []const u8) bool {
     if (std.mem.eql(u8, id, "NOQUEUE")) return true;
@@ -69,51 +70,65 @@ fn queueId(id: []const u8) bool {
     return true;
 }
 
-fn postfixMatcher(comptime prefix: []const u8, comptime event: PostfixEvent) parser.MatchFn {
-    return struct {
-        fn match(line: []const u8) ?parser.ParseResult {
-            var log = body(line, if (event == .reject) .postfix_reject else .postfix);
-            if (event == .lost) {
-                // Why: Postfix 3.10 prefixes abnormal disconnects with their queue ID or NOQUEUE.
-                if (std.mem.indexOf(u8, log, ": ")) |separator| {
-                    if (!queueId(log[0..separator])) return null;
-                    log = log[separator + 2 ..];
-                }
-            }
-            const text = after(log, prefix) orelse return null;
-            const close = std.mem.indexOfScalar(u8, text, ']') orelse return null;
-            const peer = parser.bindPeer(text[0 .. close + 1], "[", "]") orelse return null;
-            if (peer.before.len == 0 and event != .reject) return null;
-            for (peer.before) |c| {
-                if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.' and c != '_') return null;
-            }
+// Does:  Reads `name[address]: ` or `name[address]:port: ` and leaves the text after it.
+fn postfixClient(text: []const u8) ?parser.PeerField {
+    const close = std.mem.indexOfScalar(u8, text, ']') orelse return null;
+    var client = parser.bindPeer(text[0 .. close + 1], "[", "]") orelse return null;
+    for (client.before) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.' and c != '_') return null;
+    }
+    const tail = text[close + 1 ..];
+    client.after = after(tail, ": ") orelse afterDecimal(after(tail, ":") orelse return null, ": ") orelse return null;
+    return client;
+}
 
-            var tail = text[close + 1 ..];
-            if (tail.len > 1 and tail[0] == ':' and std.ascii.isDigit(tail[1])) {
-                var end: usize = 2;
-                while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
-                if (peer.before.len == 0) {
-                    _ = std.fmt.parseInt(u16, tail[1..end], 10) catch return null;
-                    const reply = after(tail[end..], ": ") orelse return null;
-                    if (reply.len < 4 or (reply[0] != '4' and reply[0] != '5') or
-                        !parser.decimal(reply[1..3]) or reply[3] != ' ') return null;
-                }
-                tail = tail[end..];
-            } else if (peer.before.len == 0) return null;
-            switch (event) {
-                .lost => if (tail.len != 0) return null,
-                .reject => if (!std.mem.startsWith(u8, tail, ": ")) return null,
-                .sasl => {
-                    const sasl = after(tail, ": SASL ") orelse return null;
-                    const space = std.mem.indexOfScalar(u8, sasl, ' ') orelse return null;
-                    if (space == 0) return null;
-                    const detail = after(sasl[space..], " authentication failed") orelse return null;
-                    if (detail.len != 0 and detail[0] != ':') return null;
-                },
-            }
-            return .{ .ip = peer.ip };
-        }
-    }.match;
+fn postfixReject(line: []const u8) ?parser.ParseResult {
+    const log = body(line, .postfix);
+    const id = std.mem.indexOf(u8, log, ": reject: ") orelse return null;
+    if (!queueId(log[0..id])) return null;
+    const command = log[id + ": reject: ".len ..];
+    const peer = after(command, "RCPT from ") orelse after(command, "VRFY from ") orelse return null;
+    const client = postfixClient(peer) orelse return null;
+    if (!refusedForGood(client.after)) return null;
+    return .{ .ip = client.ip };
+}
+
+fn refusedForGood(reply: []const u8) bool {
+    if (reply.len < 4 or !parser.decimal(reply[0..3]) or reply[3] != ' ') return false;
+    // Why: RFC 5321 section 4.2.1 tells the client to retry after a 4yz reply, so a correct sender would count repeatedly.
+    if (reply[0] == '5') return true;
+    // Why: Postfix postconf(5) defer_unauth_destination, the default relay policy, refuses relaying with a 4yz code.
+    const relay = after(reply, "454 4.7.1 <") orelse return false;
+    return std.mem.indexOf(u8, relay, ">: Relay access denied; ") != null;
+}
+
+// Why: No password was checked. A lost server connection still counts: Dovecot's delay on repeated failures also causes it.
+const unchecked = [_][]const u8{
+    "Invalid authentication mechanism",
+    "generic failure",
+    "no mechanism available",
+};
+
+fn postfixSasl(line: []const u8) ?parser.ParseResult {
+    const client = postfixClient(after(body(line, .postfix), "warning: ") orelse return null) orelse return null;
+    const sasl = after(client.after, "SASL ") orelse return null;
+    const space = std.mem.indexOfScalar(u8, sasl, ' ') orelse return null;
+    if (space == 0) return null;
+    const detail = after(sasl[space..], " authentication failed") orelse return null;
+    if (detail.len != 0 and detail[0] != ':') return null;
+    const reason = std.mem.trimStart(u8, detail, ": ");
+    for (unchecked) |stop| if (std.mem.startsWith(u8, reason, stop)) return null;
+    return .{ .ip = client.ip };
+}
+
+const login_refusals = [_][]const u8{ " (auth failed", " (proxy dest auth failed", " (proxy dest authentication failure" };
+
+// Does:  True when the text holds no part of a client field, which Dovecot writes as `name=value` or `name=<value>`.
+fn serverText(text: []const u8) bool {
+    // Why: Dovecot reports a reset connection as `read(size=N) failed`, the one server message that holds a field character.
+    const read = std.mem.indexOf(u8, text, "read(size=") orelse return std.mem.indexOfAny(u8, text, "<>=") == null;
+    const rest = afterDecimal(text[read + "read(size=".len ..], ")") orelse return false;
+    return std.mem.indexOfAny(u8, text[0..read], "<>=") == null and std.mem.indexOfAny(u8, rest, "<>=") == null;
 }
 
 fn dovecotLogin(comptime process: []const u8) parser.MatchFn {
@@ -124,10 +139,11 @@ fn dovecotLogin(comptime process: []const u8) parser.MatchFn {
             const event = after(log, "Disconnected") orelse after(log, "Aborted login") orelse after(log, "Login aborted") orelse return null;
             const end = std.mem.indexOf(u8, event, "): ") orelse return null;
             const reason = event[0..end];
-            const failure = std.mem.indexOf(u8, reason, " (auth failed") orelse return null;
+            const failure, const details = for (login_refusals) |refusal| {
+                if (std.mem.indexOf(u8, reason, refusal)) |at| break .{ at, reason[at + refusal.len ..] };
+            } else return null;
             if (failure != 0 and !std.mem.startsWith(u8, reason, ": ")) return null;
-            if (std.mem.indexOfAny(u8, reason[0..failure], "<>=") != null) return null;
-            const details = reason[failure + " (auth failed".len ..];
+            if (!serverText(reason[0..failure])) return null;
             if (details.len != 0 and !std.mem.startsWith(u8, details, ", ") and !std.mem.startsWith(u8, details, ") (")) return null;
 
             const peer = parser.bindPeer(event[end + "): ".len ..], "rip=", ",") orelse return null;
