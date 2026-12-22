@@ -722,9 +722,33 @@ address following only `from '` does not identify a numeric login peer.
 **Log file:** `/var/log/mysql/error.log` (Debian/Ubuntu);
 `/var/log/mysqld.log` (RHEL); MariaDB: `/var/log/mariadb/mariadb.log`
 
+**Server settings:** With default settings, a failed login can be missing from the
+log or can lack the client's address. Set these options in the `[mysqld]` section
+of the server configuration, then restart the server.
+
+| Server | Setting | Reason |
+| --- | --- | --- |
+| MySQL | `log_error_verbosity = 3` | The default value, 2, leaves out failed logins. |
+| MariaDB on Debian | `log_error = /var/log/mysql/error.log` | MariaDB logs to the systemd journal there, and this filter cannot read the journal. |
+| Both | `skip_name_resolve = ON` | The server otherwise logs a client's host name when it finds one. A record without the address does not count. |
+
+Debian's MariaDB package does not create the log directory. Create it before you
+restart the server:
+
+```bash
+sudo install -d -o mysql -g adm -m 2750 /var/log/mysql
+```
+
+Before you set `skip_name_resolve`, check your accounts. An account that is granted
+to a host name, such as `'app'@'web.example.com'`, can no longer log in.
+
+If the server logs to a syslog file, set `timestamp` to the format of that file,
+such as `iso8601`. The `undated` setting below is for the server's own error log.
+
 **Example matching lines:**
 
 ```text
+2026-12-22  4:55:11 9 [Warning] Access denied for user 'reader'@'192.0.2.51' (using password: NO)
 2013-12-17T15:38:22.008027Z 11 [Note] Access denied for user 'reader'@'192.0.2.51' (using password: NO)
 2026-02-25T14:32:13.747552Z 125 [Note] [MY-010926] [Server] Access denied for user 'router'@'198.51.100.51' (using password: YES)
 ```
@@ -747,8 +771,9 @@ maxretry = 5
 
 When to tune: MySQL access-denied messages are also emitted for
 application-level credential errors (misconfigured app connecting with wrong
-password). Confirm the IPs being banned are not your own application servers
-before setting a tight `maxretry`.
+password). A health check that connects without a login, such as
+`mysqladmin ping`, also counts. Confirm the IPs being banned are not your own
+application servers or load balancers before setting a tight `maxretry`.
 
 ---
 

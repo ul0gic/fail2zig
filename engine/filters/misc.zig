@@ -241,10 +241,20 @@ fn mysqlBlocked(text: []const u8) bool {
         (parser.decimal(remaining) or std.mem.eql(u8, remaining, "unlimited"));
 }
 
+fn mysqlBody(line: []const u8) []const u8 {
+    if (line.len > 19 and line[11] == ' ' and line[19] == ' ') {
+        // Why: MariaDB pads a single-digit hour with a space, and extractTimestamp accepts only two digits.
+        var stamp = line[0..19].*;
+        stamp[11] = '0';
+        if (parser.extractTimestamp(&stamp) != null) return line[20..];
+    }
+    return parser.serviceBody(line);
+}
+
 fn mysqlDenied(comptime coded: bool) parser.MatchFn {
     return &struct {
         fn match(line: []const u8) ?parser.ParseResult {
-            var body = parser.serviceBody(line);
+            var body = mysqlBody(line);
             if (body.len != 0 and std.ascii.isDigit(body[0])) {
                 const thread = through(&body, " ") orelse return null;
                 if (!parser.decimal(thread)) return null;
