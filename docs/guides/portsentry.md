@@ -80,10 +80,18 @@ enforce = true
 on_truncation = "restart"
 ```
 
-This excerpt inherits your configured ban duration and firewall policy. Review
-them in the [configuration reference](../reference/config.md). With `maxretry = 1`,
-one accepted event can trigger a ban. Automatic bans cover the source across host
-ports and protocols; they are not restricted to the sensor port.
+This excerpt inherits your configured firewall policy. Ban lengths follow the
+fixed [strike ladder](../reference/config.md#ban-lengths-and-ignored-settings):
+1 hour, 1 day, 7 days, then a standing ban. The loader ignores `bantime`. With
+`maxretry = 1`, one accepted event can trigger a ban. Automatic bans cover the
+source across host ports and protocols; they are not restricted to the sensor port.
+
+PortSentry reports the source address that a packet carries, and that address can
+be forged. In stealth mode, and for UDP ports in either mode, one forged packet
+can ban a client that never connected. A TCP port in `--connect` mode reports a
+client only after a completed handshake. Add the addresses this host depends on,
+such as its gateway, DNS servers and monitoring, to `ignoreip`. An `ignoreip` list
+in the jail replaces the defaults list, so repeat the loopback entries in it.
 
 PortSentry 2.0.7 empties its history file at every process start, not only at
 reboot. Without `on_truncation`, the default `refuse` pauses the source after each
