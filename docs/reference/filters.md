@@ -561,6 +561,14 @@ message lacks that peer field and does not count.
 
 **Log file:** `/var/log/vsftpd.log`
 
+Two vsftpd settings leave failed logins out of this file:
+
+- `xferlog_std_format=YES` writes only the transfer log, which has no login
+  records. Add `dual_log_enable=YES` to write both logs. The configuration that
+  Red Hat packages sets `xferlog_std_format=YES`.
+- `userlist_enable=YES` refuses listed names before the password. By default
+  those refusals are not logged.
+
 **Example matching lines:**
 
 ```text
@@ -583,12 +591,35 @@ maxretry = 5
 
 ### `proftpd`
 
-**What it matches:** Unknown users, failed `USER` logins and denied root
-logins. The peer is the bracketed address in ProFTPD's session prefix,
+**What it matches:** Three kinds of record, over FTP and over SFTP through
+`mod_sftp`:
+
+- **Unknown users.** `no such user`.
+- **Failed logins.** `USER <name> (Login failed): <reason>`, when the reason is a
+  wrong password, an unknown user or an account the server does not admit:
+  expired, disabled, listed in `ftpusers`, or denied by a `<Limit>` rule. A user
+  name that is too long and `Max authentication service attempts reached` also
+  count.
+- **Denied root logins.** `SECURITY VIOLATION: Root login attempted`.
+
+The peer is the bracketed address in ProFTPD's session prefix,
 `server (remote-name[address])`. A diagnostic with only a trailing
 `from <IP>` does not establish the session peer.
-The `USER` form requires `(Login failed)` immediately before the final
-`: ` separator. A reason containing a further `: ` falls outside that format.
+
+ProFTPD writes `(Login failed)` for other reasons too. These do not count:
+
+- **SSH keys.** `mod_sftp` logs one failure for every key that the account does
+  not list. An SSH client offers its keys one after another, so a person with
+  several keys can fail a few times and then log in. A client that offers only
+  wrong keys never counts.
+- **Server faults,** such as `Unavailable authentication service`. ProFTPD could
+  not check the login.
+- **A correct password that is not enough,** such as
+  `New authentication token required` or `Invalid shell`.
+
+With the optional `mod_sftp_pam` module, a wrong password sent through
+keyboard-interactive login is logged as `PAM authentication error`. This filter
+does not read that record.
 
 **Log file:** `/var/log/proftpd/proftpd.log` or `/var/log/auth.log` depending on
 ProFTPD's `SystemLog` directive.
@@ -598,6 +629,7 @@ ProFTPD's `SystemLog` directive.
 ```text
 ftp.example (192.0.2.31[192.0.2.31]) - no such user 'reader'
 Nov 12 13:21:01 host.example proftpd[19260] ftp.example (198.51.100.32[198.51.100.32]): USER guest: no such user found from 198.51.100.32 [198.51.100.32] to 192.0.2.1:21
+2026-12-22 02:30:37,928 host.example proftpd[305] ftp.example (192.0.2.33[192.0.2.33]): USER reader (Login failed): Incorrect password
 ```
 
 **Recommended jail settings:**
