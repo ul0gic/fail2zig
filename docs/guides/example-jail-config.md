@@ -36,7 +36,6 @@ ignoreip = ["127.0.0.1/8", "::1"]
 enabled = true
 filter = "sshd"
 source = "journald"
-journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 maxretry = 3
 
 [jails.nginx-http-auth]
@@ -49,9 +48,11 @@ logpath = ["/var/log/nginx/error.log"]
 
 ## Why these settings
 
-SSH journal origins include both Debian 13 listener/session executable paths.
-Check paths on your own installation; do not substitute a journal tag for origin
-validation.
+The `sshd` jail leaves out `journal_executables`, so fail2zig finds the standard
+SSH programs itself and accepts journal records only from them. If your existing
+jail sets it, keep that line: removing it makes the next start fail with
+`RetryGenerationMismatch` until you restore it. A nonstandard SSH installation
+needs [the explicit list](../reference/config.md#source-and-time-contracts).
 
 The optional nginx jail stays disabled until you verify its source and matcher.
 For enforcement, the source must preserve [nginx event boundaries](../reference/filters.md#which-address-counts).

@@ -90,9 +90,15 @@ maximum authentication attempts exceeded for root from 198.51.100.1 port 22 ssh2
 enabled  = true
 filter   = "sshd"
 source = "journald"
-journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 maxretry = 3      # SSH is high-value; tighten the threshold
 ```
+
+fail2zig finds the standard SSH programs itself, so this jail does not set
+`journal_executables`. If your jail already sets it, keep the line as it is.
+Adding, removing or changing it on an existing installation makes the next start
+fail with `RetryGenerationMismatch` until you restore the previous value. A
+nonstandard SSH installation needs
+[the explicit list](config.md#source-and-time-contracts).
 
 When to tune: Lower `maxretry` to 2 on servers that see constant brute-force
 volume.
