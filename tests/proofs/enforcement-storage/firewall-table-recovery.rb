@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a deleted nftables table ends claimed freshness at once; it or a deleted marker set returns with every entry unrestarted.
+# Does:  Proves a deleted nftables table, or marker set, returns unrestarted with its chains and every entry, the published layout included.
 # Holds: The daemon enforces in its own network namespace, so every destructive nft command touches only that namespace's ruleset.
 
 require "securerandom"
@@ -127,5 +127,68 @@ Proof.run "CTL-102" do
     fail2zig "--socket", socket, "firewall", "withdraw"
     line = journal(unit).lines.grep(/audit: command="firewall withdraw"/).first.to_s.strip
     [!line.empty?, line.empty? ? "no audit line" : line[0, 120]]
+  end
+
+  # Why: With the setting on, the table holds two more chains, so a second daemon proves that recovery builds that layout.
+  published_run = scratch_dir "run-published", owner: "fail2zig", mode: 0o750
+  published_unit = "f2z-proof-table-published-#{SecureRandom.hex(4)}.service"
+  published_socket = "#{published_run}/fail2zig.sock"
+  published_config = "#{published_run}/config.toml"
+  File.write published_config, File.read(config).gsub("#{run_dir}/", "#{published_run}/")
+                                   .sub("[global]\n", "[global]\nprotect_published_ports = true\n")
+  published = { socket: published_socket,
+                client: ->(*args) { fail2zig "--socket", published_socket, "--output", "json", *args } }
+  main_pid = -> { command("systemctl", "show", published_unit, "--property=MainPID", "--value").output.strip }
+  published_nft = ->(*args) { require_success(command("nsenter", "--net=/proc/#{main_pid.call}/ns/net", "nft", *args), "nft #{args.first(3).join(' ')}") }
+  timed = %w[198.51.100.31 198.51.100.32 2001:db8:31::1]
+  timed_range = "198.51.100.128/27"
+  permanent = %w[198.51.100.40 198.51.100.64/26]
+  listed = %w[203.0.113.50 203.0.113.51 203.0.113.128/26]
+  kept = nil
+
+  holds "accepted: with the setting on, the table holds the chains input, banned and published with every ban" do
+    require_success(start_daemon(published_unit, published_config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH]),
+                    "start with the setting on")
+    (timed + [timed_range]).each do |target|
+      require_success(published.fetch(:client).call("ban", target, "--jail", "sshd", "--duration", "1h", "--force"), "ban #{target}")
+    end
+    permanent.each { |entry| place_standing(published, entry) }
+    load_list(published, "proof", listed)
+    table = nil
+    wait_until(30, "every ban and entry in the table") do
+      table = daemon_table(published_nft)
+      content = ban_content(table)
+      content.fetch("addresses") == timed.sort && content.fetch("ranges").size == 1 &&
+        (permanent + listed - content.fetch("standing").values.flatten).empty?
+    end
+    kept = ban_content(table)
+    [layout_of(table) == "published", "layout #{layout_of(table)}; #{timed.size} timed addresses, 1 timed range, " \
+                                      "#{permanent.size + listed.size} standing and list entries"]
+  end
+
+  holds "accepted: with the setting on, a deleted table comes back with the chains input, banned and published and every ban, without a restart" do
+    raise "no earlier table to compare with" unless kept
+
+    pid = main_pid.call
+    wait_until(70, "status to be fresh before the deletion") { firewall_status(published).fetch("knowledge") == "fresh" }
+    published_nft.call("delete", "table", "inet", daemon_table(published_nft).fetch(:name))
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    since = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) - started }
+    table = nil
+    wait_until(60, "both chains and the active bans to return") do
+      table = daemon_table(published_nft)
+      layout_of(table) == "published" && ban_content(table).values_at("addresses", "ranges") == kept.values_at("addresses", "ranges")
+    end
+    active_after = since.call
+    wait_until(120 - active_after, "the standing and list entries to return") do
+      table = daemon_table(published_nft)
+      layout_of(table) == "published" && ban_content(table) == kept
+    end
+    entries_after = since.call
+    coverage = nil
+    wait_until(15, "the returned table to be confirmed") { (coverage = firewall_status(published)["coverage"]) == "host_and_published" }
+    [main_pid.call == pid && active_after <= 60 && entries_after <= 120,
+     format("active bans back after %.1f s, standing and list entries after %.1f s; coverage %s; same process=%s",
+            active_after, entries_after, coverage, main_pid.call == pid)]
   end
 end

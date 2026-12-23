@@ -88,6 +88,7 @@ pub fn Methods(comptime Manager: type) type {
             self.counters.full_readbacks += 1;
             self.counters.dump_interrupted = self.inspector.dump_interruptions;
             self.last_readback_ns = held.start_ns;
+            self.last_layout = held.snapshot.layout;
             self.last_readback_wall_us = held.end_us;
             if (comptime build_options.diag) diag_mod.readbackSucceeded();
             self.events_healthy = self.events_subscribed;
@@ -174,6 +175,7 @@ pub fn Methods(comptime Manager: type) type {
             self.admitted = false;
             // Why: Status reports protection unknown, not stale, while no readback of the new table exists.
             self.last_readback_ns = null;
+            self.last_layout = null;
             self.recordFirewallDirect(.readback, error.InstallationLost);
             self.status.ready = false;
             self.backOff();

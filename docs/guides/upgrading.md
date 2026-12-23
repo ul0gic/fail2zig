@@ -171,6 +171,37 @@ beside it. If the next start reports that the backup already exists, stop
 the service, preserve the backup under a different name and start again.
 Keep the backup until you have checked the upgraded service.
 
+## Return to a release without `protect_published_ports`
+
+Skip this section if `protect_published_ports` was never on and is not in the
+configuration. Follow the steps **before** you install the older release. Releases up
+to 0.5.5 refuse a configuration that contains the key, so setting it to `false` is not
+enough. They also refuse a firewall table that has the rules for published ports.
+
+1. Delete the `protect_published_ports` line from the configuration. The default is
+   off.
+2. Restart the current release once. It changes the firewall table back to the layout
+   that the older release knows.
+
+   ```bash
+   sudo systemctl restart fail2zig
+   ```
+
+3. Check that `status` shows `Covers: this host only`.
+
+   ```bash
+   sudo fail2zig status
+   ```
+
+4. Stop the daemon. Then install and start the older release.
+
+For 0.5.5 the state file stays valid, because the database schema does not change. For
+a release with another schema, also [roll back](#roll-back) the state.
+
+If you installed the older release first, it refuses to start and adds no new bans. The
+rules that are already in the kernel stay. Install the newer release again and follow
+the four steps.
+
 ## Roll back
 
 Stop the new daemon and all other writers. Preserve the upgraded database with

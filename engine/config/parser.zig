@@ -584,6 +584,8 @@ pub const Parser = struct {
         } else if (std.mem.eql(u8, key, "firewall")) {
             const s = try asString(v);
             self.global.firewall = try parseFirewallSelection(s);
+        } else if (std.mem.eql(u8, key, "protect_published_ports")) {
+            self.global.protect_published_ports = try asBool(v);
         } else if (std.mem.eql(u8, key, "dns_server")) {
             self.global.dns_server = try asString(v);
         } else if (std.mem.eql(u8, key, "dns_port")) {

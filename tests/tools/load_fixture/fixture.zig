@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds schema-30 state files of active bans, closed records or standing entries through the production Store, for scale scenarios.
+// Does:  Builds schema-30 states of active bans, closed records or standing entries for scale scenarios, and installs their range rules.
 // Holds: Generated states and manifests are never overwritten: an existing one is refused, and new ones are created owner-only.
 
 const std = @import("std");
@@ -8,15 +8,18 @@ const shared = @import("shared");
 const sys = @import("shared").sys;
 const engine = @import("engine_test");
 const durable = engine.core.record_store;
+const effect = engine.core.effect;
+const effect_runtime = engine.core.effect_runtime;
+const firewall = engine.core.firewall;
 
 const usage =
-    \\usage: f2z-load-fixture active <out-dir> count=N [jail=NAME sync=full|off]
+    \\usage: f2z-load-fixture active <out-dir> count=N [kind=host|range list=N list_ranges=N jail=NAME sync=full|off]
     \\       f2z-load-fixture records <out-dir> count=N|fill=1 age=DURATION [step_ms=N match=BYTES jail=NAME sync=full|off]
     \\       f2z-load-fixture standing <out-dir> count=N [family=ipv4|ipv6 kind=host|range origin=manual|config|import|detection sync=full|off]
+    \\       f2z-load-fixture rules <state-file>
     \\
 ;
 const second_us: i64 = 1_000_000;
-// Why: Active fixture addresses fill 198.19.0.0/16, one address per ban.
 const batch_records = durable.Store.attribution_batch;
 
 const SyncMode = enum { full, off };
@@ -25,10 +28,13 @@ const SyncMode = enum { full, off };
 const active_term_s: i64 = 3_600;
 const active_ban_tables = [_][]const u8{ "placement", "placement_work", "membership", "active_evidence" };
 
-// Does:  Writes count confirmed strike-1 detection bans of one jail into a new schema-30 state through the store's placement methods.
+// Does:  Writes count confirmed bans of one jail, strike-1 hosts or an operator's ranges, and optional lists, into a new schema-30 state.
 // Holds: The manifest's written counts are the fixture's own tally, never read back, so a SELECT count(*) of each table checks them.
 fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const []const u8) !u8 {
     var count: u32 = 0;
+    var kind: Kind = .host;
+    var listed: u32 = 0;
+    var listed_ranges: u32 = 0;
     var jail: []const u8 = "sshd";
     var sync_off = false;
     for (arguments) |argument| {
@@ -37,6 +43,12 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
         const value = argument[split + 1 ..];
         if (std.mem.eql(u8, key, "count")) {
             count = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, key, "kind")) {
+            kind = std.meta.stringToEnum(Kind, value) orelse return error.InvalidOption;
+        } else if (std.mem.eql(u8, key, "list")) {
+            listed = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, key, "list_ranges")) {
+            listed_ranges = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, key, "jail")) {
             if (value.len == 0 or value.len > 64) return error.InvalidOption;
             jail = value;
@@ -45,6 +57,7 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
         } else return error.InvalidOption;
     }
     if (count == 0 or count > engine.core.ban_limits.active_cap) return error.InvalidOption;
+    if (@as(u64, listed) + listed_ranges > engine.core.ban_limits.standing_ceiling_max) return error.InvalidOption;
     _ = std.c.umask(0o077);
     const io = shared.runtime.io();
     try std.Io.Dir.cwd().createDirPath(io, dir);
@@ -76,7 +89,7 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
         const batch: u32 = @min(batch_records, count - written);
         try db.beginWrite();
         for (written..written + batch) |index| {
-            placeFirstStrike(&db, placer, activeScope(@intCast(index)), deadline, now) catch |failure| {
+            placeOne(&db, placer, kind, activeScope(kind, @intCast(index)), deadline, now) catch |failure| {
                 db.rollback();
                 return failure;
             };
@@ -84,7 +97,7 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
         try db.commitTransaction();
         try db.beginWrite();
         for (written..written + batch) |index| {
-            if (!(db.confirmActive(activeScope(@intCast(index)), 1, .{ .present = deadline }, now) catch |failure| {
+            if (!(db.confirmActive(activeScope(kind, @intCast(index)), 1, .{ .present = deadline }, now) catch |failure| {
                 db.rollback();
                 return failure;
             })) {
@@ -119,7 +132,15 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
     try ws.objectField("connection_synchronous");
     try ws.write(if (sync_off) "OFF on the generator connection (construction speed only; not a durability or timing result)" else "FULL (runtime default)");
     try ws.objectField("ban");
-    try ws.write(.{ .jail = jail, .origin = "detection", .strike = 1, .term_s = active_term_s, .placed_us = now, .deadline_us = deadline, .first_address = "198.19.0.0" });
+    try ws.write(.{
+        .jail = jail,
+        .origin = if (kind == .host) "detection" else "operator",
+        .strike = @as(u8, @intFromBool(kind == .host)),
+        .term_s = active_term_s,
+        .placed_us = now,
+        .deadline_us = deadline,
+        .first_entry = if (kind == .host) "198.19.0.0" else "198.18.0.0/30",
+    });
     try ws.objectField("written");
     try ws.write(.{ .placer = 1, .placement = written, .membership = written, .active_evidence = written });
     try ws.objectField("footprint");
@@ -150,12 +171,53 @@ fn runActive(allocator: std.mem.Allocator, dir: []const u8, arguments: []const [
     try ws.write(@as(f64, @floatFromInt(try db.integer("SELECT (SELECT count(*) FROM placement)+(SELECT count(*) FROM membership)+(SELECT count(*) FROM active_evidence);"))) /
         @as(f64, @floatFromInt(written)));
     try ws.endObject();
+    if (listed != 0 or listed_ranges != 0) {
+        // Why: The table sizes above walk every page of their trees, so the list is written only after they are read.
+        const lists = try loadLists(&db, .host, listed, now) + try loadLists(&db, .range, listed_ranges, now);
+        try ws.objectField("lists");
+        try ws.write(.{
+            .count = lists,
+            .hosts = listed,
+            .ranges = listed_ranges,
+            .first_host = "240.0.0.0",
+            .first_range = "244.0.0.0/30",
+            .file_bytes = try db.integer("PRAGMA page_count;") * page_bytes,
+        });
+    }
     try ws.objectField("runtime_ms");
     try ws.write(timer.read() / std.time.ns_per_ms);
     try ws.endObject();
     try output.writer.writeByte('\n');
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = output.written(), .flags = .{ .permissions = .fromMode(0o600), .exclusive = true } });
     return 0;
+}
+
+// Why: A load reserves pages for the widest rows before it writes one, so a single list of 8,388,608 entries is refused.
+const list_entries: u32 = 4 * 1024 * 1024;
+
+// Does:  Loads count IPv4 hosts or ranges as lists of at most list_entries through the store's begin, chunk and commit; returns how many.
+fn loadLists(db: *durable.Store, kind: Kind, count: u32, now: i64) !u32 {
+    const methods = engine.core.list_load.Methods(durable.Store);
+    var scopes: [engine.core.ban_limits.chunk_entries]durable.ban_records.Scope = undefined;
+    var name: [32]u8 = undefined;
+    var lists: u32 = 0;
+    var next: u32 = 0;
+    while (next < count) {
+        const end = next + @min(list_entries, count - next);
+        const declared = end - next;
+        lists += 1;
+        const begun = try methods.beginListLoad(db, try std.fmt.bufPrint(&name, "fixture-{s}-{d}", .{ @tagName(kind), lists }), declared, @splat(0), 0, now);
+        var staged: u64 = 0;
+        while (next < end) {
+            const chunk = scopes[0..@min(scopes.len, end - next)];
+            for (chunk, next..) |*scope, index| scope.* = standingScope(.ipv4, kind, @intCast(index));
+            staged += try methods.stageListChunk(db, begun.load_id, chunk);
+            next += @intCast(chunk.len);
+        }
+        if (staged != declared) return error.FixtureUnexpectedValue;
+        _ = try methods.commitListLoad(db, begun.load_id, begun.placer, staged, engine.core.list_load.setBit(if (kind == .host) .ipv4_host else .ipv4_range), now);
+    }
+    return lists;
 }
 
 // Why: Ends a whole jail ban term after placement, the length of strike 1, so every record reads as a first detection that expired.
@@ -477,10 +539,17 @@ fn placeFirstStrike(db: *durable.Store, placer: i64, scope: durable.ban_records.
     _ = try db.placeActive(.{ .origin = .detection, .placer = placer, .scope = scope, .strike = 1, .deadline_us = deadline }, now);
 }
 
-fn activeScope(index: u32) durable.ban_records.Scope {
+// Does:  Places one active ban: a host as a jail's first strike, a range as an operator's, since no detection bans a range.
+fn placeOne(db: *durable.Store, placer: i64, kind: Kind, scope: durable.ban_records.Scope, deadline: i64, now: i64) !void {
+    if (kind == .host) return placeFirstStrike(db, placer, scope, deadline, now);
+    _ = try db.placeActive(.{ .origin = .operator, .placer = placer, .scope = scope, .deadline_us = deadline, .uid = 0 }, now);
+}
+
+// Why: 198.18.0.0/15 is reserved for benchmarking (RFC 2544), and 16,384 ranges of four addresses fill its first half exactly.
+fn activeScope(kind: Kind, index: u32) durable.ban_records.Scope {
     var addr: [16]u8 = @splat(0);
-    addr[0..4].* = .{ 198, 19, @intCast(index >> 8), @truncate(index) };
-    return .{ .set = .ipv4_host, .addr = addr, .prefix = 32 };
+    std.mem.writeInt(u32, addr[0..4], if (kind == .host) 0xc613_0000 + index else 0xc612_0000 + index * 4, .big);
+    return .{ .set = if (kind == .host) .ipv4_host else .ipv4_range, .addr = addr, .prefix = if (kind == .host) 32 else 30 };
 }
 
 fn fileSha256(path: []const u8, out: *[64]u8) !void {
@@ -501,6 +570,41 @@ fn fileSha256(path: []const u8, out: *[64]u8) !void {
     _ = try std.fmt.bufPrint(out, "{x}", .{&digest});
 }
 
+// Why: The daemon adds one range at a time and reads every rule before each, so 16,384 ranges would take it hours.
+fn runRules(allocator: std.mem.Allocator, path: []const u8) !u8 {
+    var db = try durable.Store.openRuntime(allocator, path);
+    defer db.close();
+    db.runtime_path = path;
+    try db.configureRuntimeLimits();
+    const installation = try db.readInstallation() orelse created: {
+        var id: [16]u8 = undefined;
+        shared.runtime.io().random(&id);
+        const fresh = try effect.Installation.init(id, .nftables, "/proc/self/ns/net");
+        try db.admitInstallation(fresh, .{ .selector = fresh.selector(), .disposition = .verified_absent });
+        break :created fresh;
+    };
+    const manager = try effect_runtime.Manager.create(allocator, &db, installation);
+    defer manager.destroy();
+    manager.inspector.standing_available = true;
+    try manager.admit();
+    while (try manager.syncView()) {}
+    var found = try manager.inspector.inspect();
+    defer found.deinit();
+    const held = found.entries;
+    defer found.entries = held;
+    var ranges: std.ArrayList(firewall.Entry) = .empty;
+    defer ranges.deinit(allocator);
+    for (manager.rows[0..manager.count]) |row| {
+        const scope = row.evidence.scope;
+        if (!scope.range()) continue;
+        try ranges.append(allocator, .{ .address = scope.address(), .scope = scope, .effect_id = row.key, .deadline_us = row.evidence.wanted.present });
+    }
+    found.entries = ranges.items;
+    var timer = try shared.clock.Timer.start();
+    var progress: firewall.MutationProgress = .{};
+    try manager.inspector.changeLayoutNft(&found, &timer, &progress);
+    return 0;
+}
 pub fn main(init: std.process.Init) !u8 {
     shared.runtime.set(init.io);
     var gpa: std.heap.DebugAllocator(.{}) = .init;
@@ -513,6 +617,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, argv[1], "active")) return runActive(allocator, argv[2], argv[3..]);
         if (std.mem.eql(u8, argv[1], "records")) return runRecords(allocator, argv[2], argv[3..], stderr);
         if (std.mem.eql(u8, argv[1], "standing")) return runStanding(allocator, argv[2], argv[3..]);
+        if (std.mem.eql(u8, argv[1], "rules")) return runRules(allocator, argv[2]);
     }
     try stderr.writeAll(usage);
     return 2;

@@ -16,6 +16,7 @@ pub const NFT_MSG = struct {
     pub const GETTABLE: u16 = 1;
     pub const NEWCHAIN: u16 = 3;
     pub const GETCHAIN: u16 = 4;
+    pub const DELCHAIN: u16 = 5;
     pub const NEWRULE: u16 = 6;
     pub const GETRULE: u16 = 7;
     pub const DELRULE: u16 = 8;
@@ -145,7 +146,22 @@ pub const NFTA_CMP = struct {
 
 pub const NFT_CMP = struct {
     pub const EQ: u32 = 0;
+    pub const NEQ: u32 = 1;
 };
+
+pub const NFTA_CT = struct {
+    pub const DREG: u16 = 1;
+    pub const KEY: u16 = 2;
+};
+
+pub const NFT_CT = struct {
+    pub const DIRECTION: u32 = 1;
+    pub const STATUS: u32 = 2;
+};
+
+// Why: IPS_DST_NAT is from nf_conntrack_common.h and IP_CT_DIR_ORIGINAL from nf_conntrack_tuple_common.h.
+const IPS_DST_NAT: u32 = 1 << 5;
+const IP_CT_DIR_ORIGINAL: u8 = 0;
 
 pub const NFTA_BITWISE = struct {
     pub const SREG: u16 = 1;
@@ -532,27 +548,29 @@ pub fn buildJumpRulePayload(buf: []u8, table_name: []const u8, chain_name: []con
     offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
     const exprs_start = try beginNested(buf, offset, NFTA_RULE.EXPRESSIONS);
     offset = exprs_start;
-    const expr_start = try beginNested(buf, offset, NFTA_LIST_ELEM);
-    offset = expr_start;
-    offset = try appendStringNul(buf, offset, NFTA_EXPR.NAME, "immediate");
-    const data = try beginNested(buf, offset, NFTA_EXPR.DATA);
-    offset = data;
-    offset = try appendU32BE(buf, offset, NFTA_IMMEDIATE.DREG, NFT_REG.VERDICT);
-    const data_attr = try beginNested(buf, offset, NFTA_IMMEDIATE.DATA);
-    offset = data_attr;
-    const verdict = try beginNested(buf, offset, NFTA_DATA.VERDICT);
-    offset = verdict;
-    offset = try appendU32BE(buf, offset, NFTA_VERDICT.CODE, NF_VERDICT.JUMP);
-    offset = try appendStringNul(buf, offset, NFTA_VERDICT.CHAIN, target);
-    offset = try endNested(buf, verdict, offset);
-    offset = try endNested(buf, data_attr, offset);
-    offset = try endNested(buf, data, offset);
-    offset = try endNested(buf, expr_start, offset);
+    offset = try appendJump(buf, offset, target);
     offset = try endNested(buf, exprs_start, offset);
     return buf[0..offset];
 }
 
-// Does:  Builds a chain with no hook, reached only by a jump.
+// Does:  Builds a rule that jumps for a packet of a connection whose destination was rewritten, sent by the side that opened it.
+pub fn buildRedirectedJumpRulePayload(buf: []u8, table_name: []const u8, chain_name: []const u8, target: []const u8) netlink.Error![]const u8 {
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
+    offset = try appendStringNul(buf, offset, NFTA_RULE.TABLE, table_name);
+    offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
+    const exprs_start = try beginNested(buf, offset, NFTA_RULE.EXPRESSIONS);
+    offset = try appendTrackingLoad(buf, exprs_start, NFT_CT.STATUS);
+    // Why: The kernel loads the status word in its own byte order (nft_ct.c), unlike the address bytes of a packet.
+    offset = try appendBitwiseMask(buf, offset, mem.asBytes(&IPS_DST_NAT));
+    offset = try appendCompare(buf, offset, NFT_CMP.NEQ, &.{ 0, 0, 0, 0 });
+    offset = try appendTrackingLoad(buf, offset, NFT_CT.DIRECTION);
+    offset = try appendCompare(buf, offset, NFT_CMP.EQ, &.{IP_CT_DIR_ORIGINAL});
+    offset = try appendJump(buf, offset, target);
+    offset = try endNested(buf, exprs_start, offset);
+    return buf[0..offset];
+}
+
+// Does:  Builds a chain with no hook, reached only by a jump; the same two names delete a chain of either kind.
 pub fn buildRegularChainPayload(buf: []u8, table_name: []const u8, chain_name: []const u8) netlink.Error![]const u8 {
     var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
     offset = try appendStringNul(buf, offset, NFTA_CHAIN.TABLE, table_name);
@@ -593,6 +611,13 @@ fn appendMetaLoad(buf: []u8, offset: usize, key: u32) netlink.Error!usize {
     var expression = try appendExpressionStart(buf, offset, "meta");
     expression.offset = try appendU32BE(buf, expression.offset, NFTA_META.DREG, NFT_REG.REG_1);
     expression.offset = try appendU32BE(buf, expression.offset, NFTA_META.KEY, key);
+    return appendExpressionEnd(buf, expression);
+}
+
+fn appendTrackingLoad(buf: []u8, offset: usize, key: u32) netlink.Error!usize {
+    var expression = try appendExpressionStart(buf, offset, "ct");
+    expression.offset = try appendU32BE(buf, expression.offset, NFTA_CT.DREG, NFT_REG.REG_1);
+    expression.offset = try appendU32BE(buf, expression.offset, NFTA_CT.KEY, key);
     return appendExpressionEnd(buf, expression);
 }
 
@@ -641,6 +666,18 @@ fn appendDrop(buf: []u8, offset: usize) netlink.Error!usize {
     return appendExpressionEnd(buf, expression);
 }
 
+fn appendJump(buf: []u8, offset: usize, target: []const u8) netlink.Error!usize {
+    var expression = try appendExpressionStart(buf, offset, "immediate");
+    expression.offset = try appendU32BE(buf, expression.offset, NFTA_IMMEDIATE.DREG, NFT_REG.VERDICT);
+    const data = try beginNested(buf, expression.offset, NFTA_IMMEDIATE.DATA);
+    const verdict = try beginNested(buf, data, NFTA_DATA.VERDICT);
+    expression.offset = try appendU32BE(buf, verdict, NFTA_VERDICT.CODE, NF_VERDICT.JUMP);
+    expression.offset = try appendStringNul(buf, expression.offset, NFTA_VERDICT.CHAIN, target);
+    expression.offset = try endNested(buf, verdict, expression.offset);
+    expression.offset = try endNested(buf, data, expression.offset);
+    return appendExpressionEnd(buf, expression);
+}
+
 pub fn buildScopedDropRulePayload(
     buf: []u8,
     table_name: []const u8,
@@ -669,6 +706,14 @@ pub fn buildScopedDropRulePayload(
     offset = try appendDrop(buf, offset);
     offset = try endNested(buf, expressions, offset);
     offset = try appendAttr(buf, offset, NFTA_RULE.USERDATA, userdata);
+    return buf[0..offset];
+}
+
+// Does:  Builds the delete request that empties a chain; a delete that names no handle removes every rule of its chain (nf_tables_api.c).
+pub fn buildChainFlushPayload(buf: []u8, table_name: []const u8, chain_name: []const u8) netlink.Error![]const u8 {
+    var offset = try writeFamilyHeader(buf, netlink.NFPROTO.INET);
+    offset = try appendStringNul(buf, offset, NFTA_RULE.TABLE, table_name);
+    offset = try appendStringNul(buf, offset, NFTA_RULE.CHAIN, chain_name);
     return buf[0..offset];
 }
 

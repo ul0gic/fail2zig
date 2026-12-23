@@ -199,6 +199,8 @@ pub const Manager = struct {
     last_mutation_wall_us: ?i64 = null,
     installed_live: u32 = 0,
     last_readback_ns: ?u64 = null,
+    // Does:  The layout that readback found; the inventory can be dropped while its evidence is still fresh.
+    last_layout: ?firewall.Layout = null,
     events_subscribed: bool = false,
     events_healthy: bool = false,
     last_generation: ?u32 = null,

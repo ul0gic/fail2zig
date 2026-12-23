@@ -368,6 +368,16 @@ pub fn nameThread(thread: std.Thread, name: []const u8) void {
     thread.setName(shared.runtime.io(), name) catch |failure| std.log.debug("native: thread {s} not named: {s}", .{ name, @errorName(failure) });
 }
 
+fn logPublishedPortsConflict(cfg: *const config.Config, backend: firewall_backend.BackendTag, recorded: bool) void {
+    const message = "firewall: protect_published_ports works only with nftables, but this {s} uses {s}; {s}";
+    const args = .{
+        if (recorded) "installation" else "host",
+        @tagName(backend),
+        if (recorded) "an installation cannot change its backend, so remove the setting" else "make nftables available with firewall = \"auto\" or \"nftables\", or remove the setting",
+    };
+    if (cfg.global.on_no_backend == .@"fail-closed") std.log.err(message, args) else std.log.warn(message, args);
+}
+
 pub fn logStateOpenFailure(operation: []const u8, path: []const u8, failure: anyerror, detail: durable.OpenDiagnostic) void {
     const prefix = path[0..@min(path.len, 256)];
     std.log.warn("native: state {s} failed: {s}; stage={s}; posix_cause={s}; sqlite_code={?d}; path='{f}'{s}", .{
@@ -402,6 +412,11 @@ pub fn preflightBackend(a: std.mem.Allocator, cfg: *const config.Config, operati
     }
     const requested = if (persisted) |saved| transportBackend(saved.backend) else requestedBackend(cfg.global.firewall);
     const selected = firewall_backend.detect(requested, action) catch |cause| return .{ .unavailable = cause };
+    // Why: Removing the bans of an installation that no jail uses any more adds no claim about published ports, so it goes on.
+    if (cfg.global.protect_published_ports and action == .enforce and selected.backend != .nftables) {
+        logPublishedPortsConflict(cfg, selected.backend, persisted != null);
+        return .{ .unavailable = error.PublishedPortsNeedNftables };
+    }
     var id: [16]u8 = undefined;
     shared.runtime.io().random(&id);
     const candidate = persisted orelse effect.Installation.init(id, effectBackend(selected.backend), cfg.global.firewall_namespace) catch |cause| return .{ .unavailable = cause };
@@ -450,8 +465,12 @@ const PublishedView = struct {
     transient_uncertain: bool = false,
     events_subscribed: bool = false,
     events_healthy: bool = false,
+    // Does:  The table layout the last readback found; null when no readback is held.
+    layout: ?inspection.Layout = null,
 };
 pub const Knowledge = enum { fresh, stale, none };
+// Does:  Which connections a ban is confirmed to stop; the tag name is the value in JSON replies.
+pub const Coverage = enum { unconfirmed, host, host_published_unconfirmed, host_and_published };
 pub const MaintenanceGates = struct {
     slow: u64 = 0,
     due: u64 = 0,
@@ -1666,6 +1685,7 @@ pub const Coordinator = struct {
     const CommandMethods = @import("command.zig").Methods(@This());
     pub const status = CommandMethods.status;
     pub const knowledge = CommandMethods.knowledge;
+    pub const coverage = CommandMethods.coverage;
     pub const confirmationKnown = CommandMethods.confirmationKnown;
     pub const confirmedCount = CommandMethods.confirmedCount;
     pub const formatListSubject = CommandMethods.formatListSubject;

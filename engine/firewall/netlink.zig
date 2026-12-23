@@ -126,8 +126,11 @@ pub fn recvEvents(sock: *NetlinkSocket, scratch: []u8) Error!?[]const u8 {
     return scratch[0..rc];
 }
 
+// Does:  The longest one send or one acknowledgement may be waited for, which is also the longest a whole firewall inspection may take.
+pub const max_wait_ms: u64 = 5000;
+
 pub fn sendKernel(sock: *NetlinkSocket, bytes: []const u8, timeout_ms: u64) Error!void {
-    if (timeout_ms == 0 or timeout_ms > 2000) return error.InvalidArgument;
+    if (timeout_ms == 0 or timeout_ms > max_wait_ms) return error.InvalidArgument;
     const value = posix.timeval{ .sec = @intCast(timeout_ms / 1000), .usec = @intCast((timeout_ms % 1000) * 1000) };
     posix.setsockopt(sock.fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, mem.asBytes(&value)) catch return error.SocketFailed;
     var address = linux.sockaddr.nl{ .pid = 0, .groups = 0 };
@@ -232,7 +235,7 @@ pub const Acknowledgments = struct {
 };
 
 pub fn receiveAcknowledgments(sock: *NetlinkSocket, required: []const u32, related: []const u32, timeout_ms: u64) Error!void {
-    if (timeout_ms == 0 or timeout_ms > 2000) return error.InvalidArgument;
+    if (timeout_ms == 0 or timeout_ms > max_wait_ms) return error.InvalidArgument;
     var state = try Acknowledgments.init(required, related, sock.port_id);
     var timer = shared.clock.Timer.start() catch return error.SocketFailed;
     var bytes: [8192]u8 = undefined;

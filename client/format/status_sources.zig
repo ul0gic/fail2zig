@@ -38,6 +38,7 @@ pub const StatusPayload = struct {
     parse_rate: ?f64 = null,
     protection: ?[]const u8 = null,
     protection_cause: ?[]const u8 = null,
+    coverage: ?[]const u8 = null,
     backend: ?[]const u8 = null,
     jails_active: ?u32 = null,
     generation: ?[]const u8 = null,

@@ -140,7 +140,7 @@ pub fn Methods(comptime Coordinator: type) type {
             try out.endArray();
         }
         pub const Protection = enum { active, @"log-only", unknown, degraded };
-        pub const ProtectionView = struct { protection: Protection, cause: []const u8 };
+        pub const ProtectionView = struct { protection: Protection, cause: []const u8, firewall_cause: ?[]const u8 };
 
         // Holds: fail2zig status and the systemd status line take protection and cause only from here, so they never disagree.
         pub fn protectionView(self: *const Coordinator, observation: health.WorkerStatus, known: ?Knowledge) ProtectionView {
@@ -166,16 +166,22 @@ pub fn Methods(comptime Coordinator: type) type {
             if (self.published_effects) |effects| healthy = healthy and !(effects.uncertain and !self.published_view.transient_uncertain);
             if (self.backend_failure != null) healthy = false;
             const withdrawn = if (self.published_effects) |effects| effects.withdrawn else false;
-            const protection: Protection = if (!healthy or withdrawn) .degraded else if (self.published_effects == null) .@"log-only" else if (known.? == .none) .unknown else if (known.? == .stale or self.overBlocking()) .degraded else .active;
+            const layout_missed = if (self.coverage(known)) |covered| switch (covered) {
+                .host_published_unconfirmed => true,
+                .host_and_published => !self.cfg.global.protect_published_ports,
+                .host, .unconfirmed => false,
+            } else false;
+            const layout_cause: ?[]const u8 = if (layout_missed) "FirewallLayoutNotApplied" else null;
+            const protection: Protection = if (!healthy or withdrawn) .degraded else if (self.published_effects == null) .@"log-only" else if (known.? == .none) .unknown else if (known.? == .stale or self.overBlocking() or layout_missed) .degraded else .active;
             const knowledge_cause: ?[]const u8 = if (known) |k| switch (k) {
                 .stale => "ReadbackStale",
                 .none => if (self.published_effects.?.cause == null) "ReadbackPending" else null,
                 .fresh => null,
             } else null;
             const standing_cause: ?[]const u8 = if (self.published_standing) |standing| if (standing.not_confirmed) "StandingNotConfirmed" else null else null;
-            const none_cause: []const u8 = standing_cause orelse if (paused_sources != 0 and unpaused_unhealthy == 0) "SourcePaused" else blocked_source orelse source_cause orelse "none";
+            const none_cause: []const u8 = layout_cause orelse standing_cause orelse if (paused_sources != 0 and unpaused_unhealthy == 0) "SourcePaused" else blocked_source orelse source_cause orelse "none";
             const cause: []const u8 = if (gate.phase == .intervention and gate.last_failure != null) @errorName(gate.last_failure.?.cause) else if (observation.clock_uncertain) "ClockUncertain" else if (observation.stalled) "WorkerStalled" else if (withdrawn) "FirewallWithdrawn" else if (known != null and known.? == .none and knowledge_cause != null) knowledge_cause.? else if (self.overBlocking()) "EffectRemovalOverdue" else if (knowledge_cause) |value| value else if (gate.last_failure) |failure| @errorName(failure.cause) else if (self.published_effects) |effects| if (effects.cause) |value| @errorName(value) else none_cause else if (self.backend_failure) |failure| @errorName(failure) else none_cause;
-            return .{ .protection = protection, .cause = cause };
+            return .{ .protection = protection, .cause = cause, .firewall_cause = if (self.backend_failure) |failure| @errorName(failure) else layout_cause };
         }
         // Does:  Appends one status page to out, for the readers that keep their own buffer and limit.
         pub fn statusPayload(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, redact: bool, limit: usize) !void {
@@ -229,10 +235,11 @@ pub fn Methods(comptime Coordinator: type) type {
                         .mutation_revision = self.published_revision,
                         .state = protection,
                         .protection = protection,
-                        .protection_cause = if (self.backend_failure) |failure| @as(?[]const u8, @errorName(failure)) else null,
+                        .protection_cause = view.firewall_cause,
                         .active_bans = active_bans,
                         .total_bans = self.published_confirmations,
                         .knowledge = if (known) |k| @as(?[]const u8, @tagName(k)) else null,
+                        .coverage = if (self.coverage(known)) |covered| @as(?[]const u8, @tagName(covered)) else null,
                         .confirmed_at_us = if (known != null and known.? != .none) self.published_view.readback_wall_us else null,
                         .knowledge_age_ms = if (known != null and known.? != .none) self.knowledgeAgeMs(effect_ms) else null,
                         .pending_bans = if (known != null) @as(?u64, self.published_view.pending) else null,

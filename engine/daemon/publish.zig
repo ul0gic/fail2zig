@@ -781,6 +781,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .transient_uncertain = manager.status.uncertain and manager.status.cause != null and effect_runtime.transientCause(manager.status.cause.?),
                     .events_subscribed = manager.events_subscribed,
                     .events_healthy = manager.events_healthy,
+                    .layout = manager.last_layout,
                 };
                 self.published_stats = .{
                     .available = true,

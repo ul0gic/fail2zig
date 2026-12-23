@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Renders a lookup reply: a headline of where the address stands and its strikes, then one block per placement that covers it.
+// Does:  Renders a lookup reply: where the address stands, its strikes, what a ban covers, then one block per placement.
 // Holds: A standing block says only that the ban is recorded and whether its set is confirmed, never that the kernel holds the address.
 
 const std = @import("std");
@@ -14,12 +14,14 @@ const plainOpt = @import("shared.zig").plainOpt;
 const plainValue = @import("shared.zig").plainValue;
 const formatSpan = @import("shared.zig").formatSpan;
 const formatUtcZone = @import("shared.zig").formatUtcZone;
+const coverageLine = @import("shared.zig").coverageLine;
 const record = @import("record.zig");
 const Record = record.Record;
 
 const LookupPayload = struct {
     address: ?[]const u8 = null,
     state: ?[]const u8 = null,
+    coverage: ?[]const u8 = null,
     strike: ?struct { count: ?u8 = null, window_ends_us: ?i64 = null } = null,
     ignored: ?struct { source: ?[]const u8 = null } = null,
     placements: []const Record = &.{},
@@ -58,6 +60,7 @@ fn writeLookupPlain(writer: *std.Io.Writer, value: std.json.Value) !void {
     if (value != .object) return error.UnexpectedPayload;
     const object = value.object;
     for ([_][]const u8{ "address", "state" }) |key| try plainValue(writer, key, object.get(key) orelse .null);
+    if (object.get("coverage")) |covered| try plainValue(writer, "coverage", covered);
     const strike = object.get("strike") orelse .null;
     const strike_object = if (strike == .object) strike.object else null;
     for ([_][]const u8{ "count", "window_ends_us" }, [_][]const u8{ "strike.count", "strike.window_ends_us" }) |key, name|
@@ -84,6 +87,10 @@ const indent = "  ";
 
 fn writeLookupTable(writer: *std.Io.Writer, payload: LookupPayload, color: Color, now_us: i64) !void {
     try writeHeadline(writer, payload, color, now_us);
+    if (payload.coverage) |value| {
+        const line = coverageLine(value);
+        try writer.print("{s}{s}\n", .{ line.label, line.text });
+    }
     const total = payload.placements_total orelse payload.placements.len;
     var told_kernel = false;
     for (payload.placements, 1..) |item, number| {

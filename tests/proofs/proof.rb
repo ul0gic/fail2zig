@@ -100,6 +100,106 @@ class Proof
     end
   RUBY
 
+  # Why: One end of a traffic case echoes, the other sends a fresh token, so "open" means this exchange's own bytes came back.
+  AGENT = <<~'RUBY'
+    require "json"
+    require "socket"
+    require "securerandom"
+
+    held = {}
+    now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+    exchange = lambda do |socket|
+      token = SecureRandom.hex(8)
+      socket.send(token, 0)
+      seen = "".b
+      deadline = now.call + 1
+      loop do
+        left = deadline - now.call
+        break "blocked" unless left.positive? && IO.select([socket], nil, nil, left)
+
+        chunk = socket.recv(4096)
+        break "closed" if chunk.to_s.empty?
+
+        seen << chunk
+        break "open" if seen.include?(token)
+      end
+    rescue SystemCallError => e
+      "refused #{e.class.name.split("::").last}"
+    end
+    dial = lambda do |proto, source, target, port|
+      kind = proto == "tcp" ? :STREAM : :DGRAM
+      socket = Socket.new(target.include?(":") ? :INET6 : :INET, kind)
+      socket.bind(Addrinfo.public_send(proto, source, 0))
+      begin
+        socket.connect_nonblock(Addrinfo.public_send(proto, target, port))
+      rescue IO::WaitWritable
+        next [socket, "blocked"] unless IO.select(nil, [socket], nil, 1)
+
+        error = socket.getsockopt(:SOCKET, :ERROR).int
+        raise SystemCallError.new(nil, error) unless error.zero?
+      end
+      [socket, exchange.call(socket)]
+    rescue SystemCallError => e
+      [socket, "refused #{e.class.name.split("::").last}"]
+    end
+    together = ->(map, &work) { map.map { |name, value| [name, Thread.new { work.call(value) }] }.to_h { |name, thread| [name, thread.value] } }
+    serve = lambda do |proto, address, port|
+      if proto == "tcp"
+        server = TCPServer.new(address, port)
+        Thread.new do
+          loop do
+            Thread.new(server.accept) do |client|
+              loop { client.write(client.readpartial(4096)) }
+            rescue IOError, SystemCallError
+              client.close
+            end
+          end
+        end
+      else
+        server = UDPSocket.new(address.include?(":") ? Socket::AF_INET6 : Socket::AF_INET)
+        server.bind(address, port)
+        Thread.new do
+          loop do
+            data, from = server.recvfrom(4096)
+            server.send(data, 0, from[3], from[1])
+          rescue SystemCallError
+            next
+          end
+        end
+      end
+    end
+
+    $stdout.sync = true
+    while (line = $stdin.gets)
+      request = JSON.parse(line)
+      reply = begin
+        items = request.fetch("items")
+        result = case request.fetch("op")
+                 when "serve" then items.each { |item| serve.call(*item) }.size
+                 when "probe"
+                   together.call(items) do |spec|
+                     socket, outcome = dial.call(*spec)
+                     socket&.close
+                     outcome
+                   end
+                 when "open"
+                   together.call(items) { |spec| dial.call(*spec) }.to_h do |name, (socket, outcome)|
+                     held[name] = socket
+                     [name, outcome]
+                   end
+                 when "ping" then together.call(items.to_h { |name| [name, held.fetch(name)] }) { |socket| exchange.call(socket) }
+                 when "close" then items.each { |name| held.delete(name)&.close }.size
+                 end
+        { result: result }
+      rescue StandardError => e
+        { error: "#{e.class}: #{e.message}" }
+      end
+      puts JSON.generate(reply)
+    end
+  RUBY
+  # Why: The routed cases use documentation addresses (RFC 5737, RFC 3849) for the links between client, router, this host and server.
+  ROUTED_HOST = { "IPv4" => "192.0.2.1", "IPv6" => "2001:db8:a::1" }.freeze
+
   Result = Struct.new(:output, :status) do
     def success? = status.success?
     def first_line = output.lines.first.to_s.strip
@@ -192,7 +292,9 @@ class Proof
   end
 
   # Does:  Starts a daemon as a transient systemd unit under the service account in its own network namespace, stopped when the proof ends.
-  def start_daemon(unit, config, capabilities: [], network: "PrivateNetwork=yes", binary: F2Z, extra: [], startup_timeout: 15)
+  # Holds: A start that does not wait (block false) returns before readiness and checks no identity.
+  def start_daemon(unit, config, capabilities: [], network: "PrivateNetwork=yes", binary: F2Z, extra: [], startup_timeout: 15,
+                   wrapper: [], block: true)
     on_exit do
       command "systemctl", "stop", unit
       command "systemctl", "reset-failed", unit
@@ -201,8 +303,10 @@ class Proof
     caps = capabilities.join(" ")
     properties += ["AmbientCapabilities=#{caps}", "CapabilityBoundingSet=#{caps}"] unless capabilities.empty?
     properties += extra
-    result = command "systemd-run", "--unit=#{unit}", *properties.map { |p| "--property=#{p}" }, binary, "--config", config, seconds: startup_timeout + 5
-    verify_unit_binary!(unit, binary) if result.success?
+    wait = block ? [] : ["--no-block"]
+    result = command "systemd-run", "--unit=#{unit}", *wait, *properties.map { |p| "--property=#{p}" }, *wrapper, binary, "--config", config,
+                     seconds: startup_timeout + 5
+    verify_unit_binary!(unit, binary) if block && result.success?
     result
   end
 
@@ -483,10 +587,10 @@ class Proof
     require_success(command("ip", "netns", "add", namespace), "create private firewall namespace")
     on_exit { require_success(command("ip", "netns", "delete", namespace), "delete private firewall namespace") }
     require_success(command("ip", "-n", namespace, "link", "set", "lo", "up"), "enable private loopback")
-    launch = lambda do |unit, selected_config = config, binary: executable, environment: []|
+    launch = lambda do |unit, selected_config = config, binary: executable, environment: [], **options|
       start_daemon unit, selected_config, capabilities: %w[CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_READ_SEARCH],
                    network: "NetworkNamespacePath=/run/netns/#{namespace}", binary: binary,
-                   extra: extra + environment.map { |pair| "Environment=#{pair}" }
+                   extra: extra + environment.map { |pair| "Environment=#{pair}" }, **options
     end
     {
       unit: "#{namespace}-first.service", unit_prefix: namespace, launch: launch, backend: backend,
@@ -798,6 +902,229 @@ class Proof
     wait_until(10, "the fixture listener") { listening.all? { |address| local.call(address, address) == "open" } }
     { peer: peer, reach: ->(source, target) { probe.call(peer, source, target) }, local: local }
   end
+
+  # Does:  Starts the echo-and-probe agent in a namespace and returns a call that sends it one operation over its items.
+  def agent(namespace)
+    io = IO.popen(["ip", "netns", "exec", namespace, "ruby", "-e", AGENT], "r+")
+    on_exit do
+      Process.kill("KILL", io.pid)
+      io.close
+    end
+    lambda do |op, items|
+      io.puts JSON.generate(op: op, items: items)
+      reply = JSON.parse(Timeout.timeout(30) { io.gets } || raise("the agent in #{namespace} stopped"))
+      raise "agent #{op}: #{reply['error']}" if reply.key?("error")
+
+      reply.fetch("result")
+    end
+  end
+
+  # Does:  Repeats the block until it gives the expected value or the time ends, and returns what it gave last.
+  def observe(expected, seconds = 8)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    loop do
+      seen = yield
+      return seen if seen == expected || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+      sleep 0.1
+    end
+  end
+
+  # Does:  Judges a map of outcomes against the wanted one and names each entry that differs.
+  def tally(seen, wanted)
+    wrong = wanted.keys.reject { |name| seen[name] == wanted[name] }
+    [!wanted.empty? && wrong.empty?,
+     "#{wanted.size - wrong.size} of #{wanted.size} as expected#{wrong.map { |name| "; #{name}: #{seen[name]}" }.join}"]
+  end
+
+  # Does:  Puts a client behind a router namespace, and a server if addresses are given, around a fixture's namespace, which forwards.
+  # Holds: A banned client address is never on a link of this host, so a ban cannot stop the neighbour discovery the path needs.
+  def routed_network(fixture, clients:, servers: [], client_prefixes: [])
+    host = fixture.fetch(:unit_prefix)
+    client = "#{host}-c"
+    router = "#{host}-r"
+    server = "#{host}-s"
+    ip = ->(*args) { require_success(command("ip", *args), "ip #{args.join(' ')}") }
+    [client, router, (server unless servers.empty?)].compact.each do |space|
+      ip.call("netns", "add", space)
+      on_exit { require_success(command("ip", "netns", "delete", space), "delete namespace #{space}") }
+      ip.call("-n", space, "link", "set", "lo", "up")
+    end
+    links = [[client, "f2z-c", router, "f2z-rc"], [router, "f2z-rh", host, "f2z-hr"]]
+    links << [host, "f2z-hs", server, "f2z-s"] unless servers.empty?
+    links.each { |near, a, far, b| ip.call("-n", near, "link", "add", a, "type", "veth", "peer", "name", b, "netns", far) }
+    address = ->(space, link, text) { ip.call("-n", space, "address", "add", "#{text}/#{text.include?(':') ? 64 : 24}", "dev", link, "nodad") }
+    clients.each { |text| address.call(client, "f2z-c", text) }
+    %w[198.51.100.1 2001:db8:c::1].each { |text| address.call(router, "f2z-rc", text) }
+    %w[192.0.2.2 2001:db8:a::2].each { |text| address.call(router, "f2z-rh", text) }
+    ROUTED_HOST.each_value { |text| address.call(host, "f2z-hr", text) }
+    unless servers.empty?
+      %w[203.0.113.1 2001:db8:5::1].each { |text| address.call(host, "f2z-hs", text) }
+      servers.each { |text| address.call(server, "f2z-s", text) }
+    end
+    links.each do |near, a, far, b|
+      ip.call("-n", near, "link", "set", a, "up")
+      ip.call("-n", far, "link", "set", b, "up")
+    end
+    routes = [[client, "default", "via", "198.51.100.1"], [client, "default", "via", "2001:db8:c::1"],
+              [router, "default", "via", "192.0.2.1"], [router, "default", "via", "2001:db8:a::1"],
+              [host, "198.51.100.0/24", "via", "192.0.2.2"], [host, "2001:db8:c::/64", "via", "2001:db8:a::2"]]
+    routes.push([server, "default", "via", "203.0.113.1"], [server, "default", "via", "2001:db8:5::1"]) unless servers.empty?
+    client_prefixes.each { |prefix| routes.push([router, prefix, "dev", "f2z-rc"], [host, prefix, "via", "192.0.2.2"]) }
+    routes.each do |space, destination, kind, hop|
+      ip.call("-n", space, *(hop.include?(":") ? ["-6"] : []), "route", "add", destination, kind, hop)
+    end
+    [host, router].each do |space|
+      ip.call("netns", "exec", space, "sh", "-c",
+              "echo 1 > /proc/sys/net/ipv4/ip_forward && echo 1 > /proc/sys/net/ipv6/conf/all/forwarding")
+    end
+    { client: client, router: router, server: (server unless servers.empty?) }
+  end
+
+  # Does:  Rewrites destinations in this host's prerouting from a table of the proof's own, and masquerades what the server opens.
+  def publish_ports(fixture, forwards)
+    rules = forwards.flat_map do |address, port, target, target_port|
+      family = address.include?(":") ? "ip6" : "ip"
+      to = address.include?(":") ? "[#{target}]:#{target_port}" : "#{target}:#{target_port}"
+      %w[tcp udp].map { |proto| "#{family} daddr #{address} #{proto} dport #{port} dnat #{family} to #{to}" }
+    end
+    file = "#{scratch_dir("publish-#{fixture.fetch(:unit_prefix)}")}/rules.nft"
+    File.write file, <<~NFT
+      table inet proof_nat {
+        chain prerouting {
+          type nat hook prerouting priority -100; policy accept;
+          #{rules.join("\n    ")}
+        }
+        chain postrouting {
+          type nat hook postrouting priority 100; policy accept;
+          oifname "f2z-hr" masquerade
+        }
+      }
+    NFT
+    netns_nft(fixture, "-f", file)
+  end
+
+  def netns_nft(fixture, *args)
+    require_success(netns_command(fixture, "nft", *args, seconds: 120), "nft #{args.first(4).join(' ')}")
+  end
+
+  # Does:  Reads the daemon's own table through the given nft call as chain attributes, each chain's rules and each set's elements.
+  # Holds: Handles, counters and the time left on an element are left out, so two reads of one state compare equal.
+  def daemon_table(nft)
+    named = JSON.parse(nft.call("-j", "list", "tables")).fetch("nftables").filter_map { |object| object["table"] }
+    table = named.find { |row| row.fetch("family") == "inet" && row.fetch("name").start_with?("f2z_") }
+    return { name: nil, chains: {}, rules: {}, sets: {} } unless table
+
+    name = table.fetch("name")
+    found = { name: name, chains: {}, rules: {}, sets: {} }
+    JSON.parse(nft.call("-j", "list", "table", "inet", name)).fetch("nftables").each do |object|
+      if (chain = object["chain"])
+        found[:chains][chain.fetch("name")] = chain.values_at("type", "hook", "prio", "policy")
+        found[:rules][chain.fetch("name")] ||= []
+      elsif (rule = object["rule"])
+        (found[:rules][rule.fetch("chain")] ||= []) << JSON.generate(rule.fetch("expr").reject { |part| part.key?("counter") })
+      elsif (set = object["set"])
+        found[:sets][set.fetch("name")] = set.fetch("elem", []).map { |entry| set_element(entry) }.sort
+      end
+    end
+    found
+  end
+
+  def set_element(entry)
+    entry = entry.fetch("elem").fetch("val") if entry.is_a?(Hash) && entry.key?("elem")
+    return entry.fetch("range").join("-") if entry.is_a?(Hash) && entry.key?("range")
+
+    standing_element(entry)
+  end
+
+  # Does:  Says which of the two layouts the table holds, by its chains, hooks and fixed rules, or describes what else it holds.
+  def layout_of(table)
+    fixed = ->(chain) { table[:rules].fetch(chain, []).reject { |rule| range_rule?(rule) } }
+    shared = lambda do |chain|
+      rules = fixed.call(chain)
+      rules.size == 3 && rules[0].include?('"@banned_ipv6"') && rules[1].include?('"@banned_ipv4"') &&
+        rules[0..1].all? { |rule| rule.include?('"drop"') } && rules[2].include?('"jump":{"target":"standing"}')
+    end
+    hooked = ->(chain, hook) { table[:chains].fetch(chain, []).drop(1) == [hook, -1, "accept"] }
+    into = ->(chain) { fixed.call(chain).size == 1 && table[:rules].fetch(chain).size == 1 && fixed.call(chain)[0].include?('"jump":{"target":"banned"}') }
+    names = table[:chains].keys.sort
+    return "host" if names == %w[input standing] && hooked.call("input", "input") && shared.call("input")
+
+    redirected = ['"key":"status"', '"dnat"', '"key":"direction"', '"original"']
+    return "published" if names == %w[banned input published standing] && table[:chains]["banned"].compact.empty? &&
+                          shared.call("banned") && hooked.call("input", "input") && into.call("input") &&
+                          hooked.call("published", "forward") && into.call("published") &&
+                          redirected.all? { |part| fixed.call("published")[0].include?(part) }
+
+    "other: #{table[:rules].map { |chain, rules| "#{chain}=#{rules.size}" }.join(',')}"
+  end
+
+  # Does:  Tells the rule of one timed range from the fixed rules: it drops and names no set.
+  def range_rule?(rule) = rule.include?('"drop"') && !rule.include?('"@')
+
+  # Does:  Gives every ban the table enforces, wherever the layout keeps it: active addresses, range rules and standing sets.
+  # Holds: The two slots of a range or ignore set count as one, because a rebuild moves entries between them.
+  def ban_content(table)
+    ranges = %w[input banned].flat_map { |chain| table[:rules].fetch(chain, []).select { |rule| range_rule?(rule) } }
+    standing = table[:sets].reject { |name, _| name.start_with?("banned_") || name == "standing_marker" }
+                           .group_by { |name, _| name.sub(/_[ab]\z/, "") }
+                           .transform_values { |slots| slots.flat_map(&:last).uniq.sort }
+    { "addresses" => table[:sets].values_at("banned_ipv4", "banned_ipv6").compact.flatten.sort,
+      "ranges" => ranges.sort, "standing" => standing }
+  end
+
+  # Does:  Reads the coverage line and JSON value from status and lookup, as text and JSON; "absent" is a reply without the key.
+  def coverage_view(fixture, address)
+    [["status"], ["lookup", address]].to_h do |verb|
+      text = require_success(list_cli(fixture, *verb), "read #{verb.first}")
+      lines = text.lines.map { |line| line.gsub(/[│┃|]/, " ").split.join(" ") }.grep(/\A(?:Covers|Coverage):/)
+      json = proof_json(fixture.fetch(:client).call(*verb), "read #{verb.first} as JSON")
+      [verb.first, [lines, json.fetch("coverage", "absent")]]
+    end
+  end
+
+  # Does:  Gives the view that both commands must show for one line and JSON value, or no line and no key for nil.
+  def coverage_expected(line, value)
+    %w[status lookup].to_h { |verb| [verb, [line ? [line] : [], value || "absent"]] }
+  end
+
+  # Does:  Gives the strace prefix that records the named system calls, sendto whole, and can fail or delay one numbered call.
+  # Holds: With -D the tracer is not the unit's main process, so readiness and the identity check still see the daemon.
+  def sendto_trace(path, follow: true, inject: nil, calls: "sendto", on: "sendto")
+    argv = ["/usr/bin/strace", "-D", "-qq", "-xx", "-s", "16000000", "-e", "trace=#{calls}", "-e", "verbose=none", "-o", path]
+    argv += ["-f", "--seccomp-bpf"] if follow
+    argv += ["-e", "inject=#{on}:#{inject}"] if inject
+    argv
+  end
+
+  # Does:  Reads a trace as one entry per sendto or setsockopt: its thread, its number there, sent bytes and whether strace made it fail.
+  # Why: strace counts the calls that an injection's when= selects separately for each thread and each system call.
+  # Why: A layout batch is megabytes on one line, so the bytes are matched by a character class, which does not backtrack.
+  def traced_calls(path)
+    counts = Hash.new(0)
+    last = {}
+    calls = []
+    File.foreach(path) do |line|
+      if (match = line.match(/\A(?:(\d+)\s+)?(sendto|setsockopt)\((?:\d+, "([\\x\h]*)")?/))
+        thread, name, sent = match.captures
+        key = [thread, name]
+        counts[key] += 1
+        bytes = [sent.to_s.gsub("\\x", "")].pack("H*")
+        last[key] = { call: name, thread: thread, number: counts[key], bytes: bytes, injected: line.include?("(INJECTED)") }
+        calls << last[key]
+      elsif (match = line.match(/\A(\d+)\s+<\.\.\. (sendto|setsockopt) resumed.*\(INJECTED\)/))
+        last.fetch(match.captures)[:injected] = true
+      end
+    end
+    calls
+  end
+
+  def sendto_calls(path) = traced_calls(path).select { |call| call.fetch(:call) == "sendto" }
+
+  # Does:  Tells the netlink batch that adds or removes the chain for published ports: a batch start (type 16) that names it.
+  def layout_batch?(call) = netlink_type(call) == 0x10 && call.fetch(:bytes).include?("published\0".b)
+
+  def netlink_type(call) = call.fetch(:bytes).byteslice(4, 2).to_s.ljust(2, "\0").unpack1("S")
 
   # Does:  Starts one connect attempt from source to target every 100 ms in the peer namespace; the lambda returned stops it and gives each outcome.
   def probe_series(network, source, target)

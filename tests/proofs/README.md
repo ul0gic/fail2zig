@@ -36,7 +36,9 @@ executable built with `-Ddiag` from the same revision. The service account
 must be able to execute it. CTL-027, for example, observes a new revision
 after the kernel change and before the daemon records confirmation.
 
-CTL-009, CTL-015, CTL-025 and CTL-110 use `f2z-load-fixture` built from the candidate tree. Set `FAIL2ZIG_LOAD_FIXTURE` to the helper's absolute path on the proof host, or place it at `/usr/local/bin/f2z-load-fixture`. The `fail2zig` service account must be able to execute it. The CTL-024 capacity case needs two GiB free under `/var/tmp`. [Build the fixture generator](../tools/load_fixture/README.md).
+CTL-009, CTL-015, CTL-025 and CTL-110, and the firewall layout change under CTL-062, use `f2z-load-fixture` built from the candidate tree. Set `FAIL2ZIG_LOAD_FIXTURE` to the helper's absolute path on the proof host, or place it at `/usr/local/bin/f2z-load-fixture`. The `fail2zig` service account must be able to execute it. The CTL-024 capacity case needs two GiB free under `/var/tmp`. [Build the fixture generator](../tools/load_fixture/README.md).
+
+`enforcement-storage/firewall-layout-change.rb` prepares 32 timed ranges. Set `FAIL2ZIG_PROOF_TIMED_RANGES` to run it with more, up to 16,384. It and the published-port cases of CTL-116 need `strace`, which fails or delays one of the daemon's netlink sends.
 
 CTL-026 and CTL-112 take a fresh schema-29 database and configuration under
 `FAIL2ZIG_UPGRADE_FIXTURES/small-0414/`. Release 0.4.14 creates this input.

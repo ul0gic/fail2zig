@@ -32,6 +32,7 @@ const sourcesWidth = @import("status_sources.zig").sourcesWidth;
 const writeLossTable = @import("status_sources.zig").writeLossTable;
 const standingRows = @import("status_standing.zig").standingRows;
 const plainValue = @import("shared.zig").plainValue;
+const coverageLine = @import("shared.zig").coverageLine;
 
 pub fn formatStatus(
     allocator: std.mem.Allocator,
@@ -132,6 +133,7 @@ fn writeStatusPlain(writer: *std.Io.Writer, s: StatusPayload) !void {
     if (s.parse_rate) |p| try writer.print("parse_rate\t{d:.2}\n", .{p});
     if (s.protection) |p| try writer.print("protection\t{s}\n", .{renderDiagnostic(&diagnostic_buffer, p)});
     if (s.protection_cause) |c| try writer.print("protection_cause\t{s}\n", .{renderDiagnostic(&diagnostic_buffer, c)});
+    if (s.coverage) |c| try writer.print("coverage\t{s}\n", .{renderDiagnostic(&diagnostic_buffer, c)});
     if (s.backend) |b| try writer.print("backend\t{s}\n", .{renderDiagnostic(&diagnostic_buffer, b)});
     if (s.jails_active) |j| try writer.print("jails_active\t{d}\n", .{j});
     if (s.generation) |g| try writer.print("generation\t{s}\n", .{renderDiagnostic(&diagnostic_buffer, g)});
@@ -215,6 +217,10 @@ fn writeStatusSummary(writer: *std.Io.Writer, s: StatusPayload, color: Color, co
     try writer.writeAll(" status\n");
     try color.off(writer);
     try writeStatusNarrowRow(writer, "Protection: ", formatProtection(&protection, s), columns);
+    if (s.coverage) |value| {
+        const line = coverageLine(value);
+        try writeStatusNarrowRow(writer, line.label, line.text, columns);
+    }
     try writeStatusNarrowRow(writer, "Backend: ", if (s.backend) |value| renderDiagnostic(&backend, value) else "unknown", columns);
     if (s.storage) |value| try writeStatusNarrowRow(writer, "Storage: ", renderDiagnostic(&diagnostic, value), columns);
     try writeStatusNarrowRow(writer, "Jails: ", formatOptU32(s.jails_active), columns);
@@ -324,6 +330,10 @@ fn banRows(s: StatusPayload, sink: anytype) !void {
 fn protectionRows(s: StatusPayload, sink: anytype) !void {
     var protection_buffer: [diagnostic_max_bytes + 16]u8 = undefined;
     try sink.row("Protection: ", formatProtection(&protection_buffer, s));
+    if (s.coverage) |value| {
+        const line = coverageLine(value);
+        try sink.row(line.label, line.text);
+    }
     var backend_buffer: [diagnostic_max_bytes]u8 = undefined;
     try sink.row("Backend: ", if (s.backend) |backend| renderDiagnostic(&backend_buffer, backend) else "-");
 }

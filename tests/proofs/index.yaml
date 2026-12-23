@@ -437,6 +437,8 @@ proofs:
       - "accepted: a ban removed with nft destroy element returns without waiting for the audit"
       - "refused: rebuilding a table whose rules another tool flushed"
       - "accepted: firewall withdraw writes an audit line"
+      - "accepted: with the setting on, the table holds the chains input, banned and published with every ban"
+      - "accepted: with the setting on, a deleted table comes back with the chains input, banned and published and every ban, without a restart"
     also_proven_by: null
 
   - id: "CTL-103"
@@ -959,6 +961,25 @@ proofs:
       - "refused: iptables reports live placements as confirmed or absent while readback is stale"
     also_proven_by: null
 
+  - id: "CTL-003"
+    control: "Coverage of published ports is read from the kernel's rules, never from the setting: status and lookup claim it only while a fresh complete readback shows the installed layout."
+    script: "enforcement-storage/firewall-coverage.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-233", "THR-241", "THR-376"]
+    needs: ["root", "ruby", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft"]
+    cases:
+      - "accepted: with the setting off, status and lookup say bans cover this host only"
+      - "accepted: with the setting on, status and lookup say bans cover this host and its published ports"
+      - "accepted: a daemon that only logs shows no coverage line in status or lookup, with the setting off or on"
+      - "refused: with the setting on, coverage is still claimed after the rule for published ports is deleted"
+      - "refused: with the setting on, coverage is still claimed after the rule for published ports is changed"
+      - "refused: with the setting on, coverage is still claimed after a rule is added to the chain for published ports"
+      - "refused: with the setting on, coverage is still claimed after the chain that holds the ban rules is emptied"
+      - "refused: with the setting off, coverage is still claimed after the input rules are deleted"
+      - "refused: coverage is still claimed after firewall withdraw"
+    also_proven_by: null
+
   - id: "CTL-005"
     control: "After a 65-peer burst, the kernel and the confirmed owner list contain exactly those 65 peers on nftables, ipset and iptables."
     script: "enforcement-storage/settled-backend-burst.rb"
@@ -1023,6 +1044,30 @@ proofs:
       - "refused: ipset adopts or modifies a foreign namesake"
       - "refused: an iptables start over a damaged standing chain runs or repairs it"
       - "refused: iptables adopts or modifies a foreign namesake"
+    also_proven_by: null
+
+  - id: "CTL-062"
+    control: "A change between the two layouts of the owned table is one kernel transaction: no banned client gets through during it, a kill leaves one complete layout, and a failed change keeps the installed layout, shows DEGRADED and reports what bans still cover."
+    script: "enforcement-storage/firewall-layout-change.rb"
+    area: "enforcement-storage"
+    boundaries: ["BND-006"]
+    threats: ["THR-230"]
+    needs: ["root", "ruby", "fail2zig executable", "f2z-load-fixture (FAIL2ZIG_LOAD_FIXTURE)", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "setpriv", "strace"]
+    cases:
+      - "accepted: before any restart every banned source is refused and the other sources arrive"
+      - "refused: a restart that turns the setting on lets a packet from a banned source through"
+      - "refused: a restart that turns the setting off lets a packet from a banned source through"
+      - "accepted: each of 20 SIGKILLs during a change of layout leaves one complete layout with every ban"
+      - "accepted: the start after each of the 20 SIGKILLs reaches active protection in the wanted layout with every ban"
+      - "accepted: the SIGKILLs landed on both sides of the change in both directions"
+      - "refused: the change that turns the setting on fails and alters the installed table"
+      - "accepted: after the change that turns the setting on fails, status is DEGRADED with FirewallLayoutNotApplied and status and lookup cover this host only, published ports unconfirmed"
+      - "accepted: the start in which the change that turns the setting on fails logs one warning more than a start that makes the change"
+      - "refused: after the change that turns the setting on fails, a client banned before the start or after it reaches this host"
+      - "refused: the change that turns the setting off fails and alters the installed table"
+      - "accepted: after the change that turns the setting off fails, status is DEGRADED with FirewallLayoutNotApplied and status and lookup cover this host and its published ports"
+      - "accepted: the start in which the change that turns the setting off fails logs one warning more than a start that makes the change"
+      - "refused: after the change that turns the setting off fails, a client banned before the start or after it reaches this host"
     also_proven_by: null
 
   - id: "CTL-063"
@@ -1505,12 +1550,12 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-116"
-    control: "With an enforcing jail and no usable firewall backend the daemon refuses to start, unless on_no_backend is log-only, which runs DEGRADED and says so; an explicit backend or the backend recorded for auto is never replaced by another."
+    control: "With an enforcing jail and no usable firewall backend the daemon refuses to start, unless on_no_backend is log-only, which runs DEGRADED and says so; an explicit backend or the backend recorded for auto is never replaced by another. With protect_published_ports it refuses to start on any backend but nftables, except under on_no_backend = log-only."
     script: "supply-config-migration/backend-admission-policy.rb"
     area: "supply-config-migration"
     boundaries: ["BND-006"]
     threats: ["THR-356", "THR-357"]
-    needs: ["root", "ruby", "fail2zig executable", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "journalctl", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
+    needs: ["root", "ruby", "fail2zig executable", "fail2zig 0.4.14 executable (FAIL2ZIG_OLD_BIN)", "systemd", "journalctl", "strace", "fail2zig service account", "ip", "nft", "ipset", "iptables"]
     cases:
       - "accepted: a usable explicitly selected backend starts"
       - "refused: forced unusable ipset never falls back to usable nftables"
@@ -1522,6 +1567,12 @@ proofs:
       - "refused: a permanent banip entry on iptables without ipset starts"
       - "refused: a stored standing entry on iptables starts once ipset is gone"
       - "refused: a schema-29 state with permanent bans cannot upgrade on iptables without ipset"
+      - "accepted: with the setting on, nftables starts and reports coverage of published ports"
+      - "refused: with the setting on, firewall = \"ipset\" starts or changes a rule"
+      - "refused: with the setting on, an installation recorded on ipset starts or changes a rule"
+      - "refused: with the setting on, firewall = \"iptables\" starts or changes a rule"
+      - "refused: with the setting on, an installation recorded on iptables starts or changes a rule"
+      - "refused: with the setting on, a host where nftables cannot be used starts or changes a rule"
     also_proven_by: null
 
   - id: "CTL-125"
@@ -1921,7 +1972,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-120"
-    control: "Each backend hooks its drop for banned addresses on the input path of the daemon's network namespace for both address families, so a confirmed ban refuses the peer's new connections and its removal restores them."
+    control: "Each backend hooks its drop for banned addresses on the input path of the daemon's network namespace for both address families, so a confirmed ban refuses the peer's new connections and its removal restores them. On nftables with protect_published_ports, the same bans also refuse connections to ports this host publishes, and leave other routed traffic alone."
     script: "enforcement-storage/traffic-enforcement.rb"
     area: "enforcement-storage"
     boundaries: ["BND-006"]
@@ -1976,6 +2027,21 @@ proofs:
       - "accepted: release on iptables lets the IPv6 source of a standing entry connect again"
       - "refused: a standing iptables range 2001:db8::150/124 lets the IPv6 source 2001:db8::150 inside it connect"
       - "accepted: release of the iptables range lets the IPv6 source inside it connect again"
+      - "accepted: with the setting on and before any ban, every source uses the published port and reaches this host"
+      - "refused: with the setting on, a timed ban of an address lets its source use the published port on a new or an open connection"
+      - "accepted: with the setting on, ending a timed ban of an address opens the published port again"
+      - "refused: with the setting on, a timed ban of a range lets its source use the published port on a new or an open connection"
+      - "accepted: with the setting on, ending a timed ban of a range opens the published port again"
+      - "refused: with the setting on, a permanent ban of an address lets its source use the published port on a new or an open connection"
+      - "accepted: with the setting on, ending a permanent ban of an address opens the published port again"
+      - "refused: with the setting on, a permanent ban of a range lets its source use the published port on a new or an open connection"
+      - "accepted: with the setting on, ending a permanent ban of a range opens the published port again"
+      - "refused: with the setting on, a port forward written by hand to another machine lets a banned source through"
+      - "accepted: with the setting on, the bans for the comparison refuse this host and the published port"
+      - "refused: with the setting off, a banned source reaches a service on this host"
+      - "accepted: with the setting off, a banned source still uses the published port, on a new or an open connection"
+      - "accepted: plain routed traffic from a banned client is the same with the setting on and off"
+      - "accepted: connections the inner server opens itself are the same with the setting on and off"
       - "refused: with 210 offenders arriving at 4 per second, a ban takes over 10 seconds to reach the kernel or health drops"
     also_proven_by: null
 

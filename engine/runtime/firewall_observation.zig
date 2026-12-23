@@ -44,6 +44,7 @@ pub const Metadata = struct {
     sequence: u64 = 0,
     state: enum { unavailable, owned, absent } = .unavailable,
     structure_proof: inspection.StructureProof = .unverified,
+    layout: inspection.Layout = .host,
     standing: inspection.standing.Structure = .absent,
     observed_mono_ms: ?u64 = null,
     observed_wall_us: ?i64 = null,
@@ -104,6 +105,7 @@ pub const Cache = struct {
             .absent => .absent,
         };
         self.metadata.structure_proof = if (snapshot.state == .owned) snapshot.structure_proof else .unverified;
+        self.metadata.layout = snapshot.layout;
         self.metadata.standing = snapshot.standing;
         self.metadata.observed_mono_ms = stamp.monotonic_ms;
         self.metadata.observed_wall_us = stamp.wall_us;

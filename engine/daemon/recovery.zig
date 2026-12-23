@@ -164,6 +164,8 @@ pub fn Methods(comptime Coordinator: type) type {
             const manager = try effect_runtime.Manager.create(self.allocator, &self.store, installation);
             errdefer manager.destroy();
             manager.inspector.standing_available = self.startup_standing;
+            // Why: A manager made only to remove old bans can hold a tool backend, which has no second layout.
+            if (self.cfg.global.protect_published_ports and manager.inspector.installation.transport == .nftables) manager.inspector.layout_wanted = .published;
             manager.wall_context = &self.clock;
             manager.wall = clock_mod.wallRead;
             manager.monotonic_context = &self.clock;

@@ -28,6 +28,7 @@ const fixedScopedMetadata = @import("inspection_tool_read.zig").fixedScopedMetad
 const setName = @import("inspection_tool_read.zig").setName;
 const parseMarkerSave = @import("inspection_tool_read.zig").parseMarkerSave;
 const standing = @import("standing.zig");
+const Layout = @import("layout.zig").Layout;
 const command = @import("command.zig");
 const ban_scope = @import("../ban/scope.zig");
 const Token = @import("../ban/marker.zig").Token;
@@ -88,11 +89,11 @@ pub fn Methods(comptime Inspector: type) type {
             defer result.deinit(self.allocator);
             if (result.stdout.len != 0) return error.UnknownState;
         }
-        pub fn mutateExact(self: *Inspector, token: DispatchToken, existing: ?Entry, units: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
+        pub fn mutateExact(self: *Inspector, token: DispatchToken, existing: ?Entry, layout: Layout, units: u64, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             var name_buf: [28]u8 = undefined;
             const name = self.installation.name(&name_buf);
             if (self.installation.transport == .nftables) {
-                try self.mutateNft(token, name, existing != null, units, timer, progress);
+                try self.mutateNft(token, name, layout, existing != null, units, timer, progress);
 
                 return;
             }
@@ -317,10 +318,10 @@ pub fn Methods(comptime Inspector: type) type {
             return parseMarkerSave(result.stdout, marker_name);
         }
         // Does:  Adds the standing objects missing from an admitted installation.
-        pub fn createStanding(self: *Inspector, seen: u32, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
+        pub fn createStanding(self: *Inspector, seen: u32, layout: Layout, timer: *shared.clock.Timer, progress: *MutationProgress) Error!void {
             if (self.installation.transport != .nftables) return self.createStandingTools(seen, timer, progress);
             var name_buf: [28]u8 = undefined;
-            try self.createStandingNft(self.installation.name(&name_buf), seen != 0, timer, progress);
+            try self.createStandingNft(self.installation.name(&name_buf), layout, seen != 0, timer, progress);
         }
     };
 }

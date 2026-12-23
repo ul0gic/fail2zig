@@ -1497,6 +1497,8 @@ pub const help_status =
     \\
     \\ROWS:
     \\    Protection          active, log-only, mixed, unknown or DEGRADED (cause)
+    \\    Covers              What a ban covers: this host, or also its published ports;
+    \\                        Coverage: unconfirmed while the kernel state is not confirmed
     \\    Active bans         What the kernel inventory holds right now
     \\    Standing            Standing entries held against the ceiling, or unavailable
     \\    Standing sets       Whether every standing set is confirmed (--details: each set)
@@ -1510,9 +1512,10 @@ pub const help_status =
     \\    Paused / Repair     Each paused file source and the exact repair command
     \\    State file          Size and page use against the configured ceiling
     \\
-    \\Protection is DEGRADED while any source is paused, storage is recovering or the
-    \\kernel readback is stale; the Cause row says which. A missing log file does not
-    \\degrade protection: jails shows it as missing (FileNotFound).
+    \\Protection is DEGRADED while any source is paused, storage is recovering, the
+    \\kernel readback is stale, or the rules for published ports could not be added
+    \\or removed; the Cause row says which. A missing log file does not degrade
+    \\protection: jails shows it as missing (FileNotFound).
     \\
     \\--output json carries every field; --output plain prints one key per line.
     \\Exit 0 is reported state, not healthy protection: read the Protection row.
@@ -1696,10 +1699,11 @@ pub const help_lookup =
     \\    fail2zig lookup <address>
     \\
     \\The headline says whether the address is STANDING, ACTIVE or NOT BANNED and
-    \\gives its strikes; one block follows for each placement that covers it, at most
-    \\64. For a standing entry, Assurance says the ban is recorded and whether its
-    \\standing set is confirmed; a standing entry is not checked in the kernel one
-    \\address at a time. A network is refused (exit 2): look up one address in it.
+    \\gives its strikes, and Covers says whether a ban also reaches published ports.
+    \\One block follows for each placement that covers it, at most 64. For a standing
+    \\entry, Assurance says the ban is recorded and whether its standing set is
+    \\confirmed; a standing entry is not checked in the kernel one address at a time.
+    \\A network is refused (exit 2): look up one address in it.
     \\
 ;
 

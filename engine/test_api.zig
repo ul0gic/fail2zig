@@ -6,6 +6,10 @@
 pub const core = struct {
     pub const ban_limits = @import("ban/limits.zig");
     pub const durable_file_source = @import("source/durable_file_source.zig");
+    pub const effect = @import("effect/effect.zig");
+    pub const effect_runtime = @import("runtime/effect_runtime.zig");
+    pub const firewall = @import("firewall/inspection.zig");
+    pub const list_load = @import("store/list_load.zig");
     pub const journal_policy = @import("source/journal_policy.zig");
     pub const record_pipeline = @import("source/record_pipeline.zig");
     pub const record_store = @import("store/store.zig");

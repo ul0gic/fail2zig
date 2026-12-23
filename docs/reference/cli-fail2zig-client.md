@@ -175,6 +175,8 @@ The other capacity lines include:
   for one address in one jail. An active ban uses a slot until the daemon
   processes its expiry, retires it or confirms its promotion to standing.
 
+`Covers` says [what a ban covers](#what-a-ban-covers).
+
 A source that needs attention gets its own row:
 
 - `Paused:` A paused file source, with the jail, path and cause. For a repairable loss
@@ -209,6 +211,25 @@ A source that needs attention gets its own row:
 If the daemon could not read the host's addresses for `ignoreself` at start, `status`
 shows `Host addresses: unreadable (<cause>); retrying` until a retry or a reload reads
 them ([configuration reference](config.md#self-exclusion)).
+
+### What a ban covers
+
+`status` and `lookup` both say what a ban covers, from the same kernel readback that
+decides `Knowledge`:
+
+| Line | JSON `coverage` | Meaning |
+| --- | --- | --- |
+| `Covers: this host only` | `host` | A ban stops the client's traffic to this host. Ports that this host publishes stay open to the client. |
+| `Covers: this host and its published ports` | `host_and_published` | A ban also stops the client at published ports. |
+| `Covers: this host only (published ports unconfirmed)` | `host_published_unconfirmed` | `protect_published_ports` is on, but the kernel does not hold its rules. Protection is DEGRADED with the cause `FirewallLayoutNotApplied`. |
+| `Coverage: unconfirmed` | `unconfirmed` | The kernel state is not confirmed now, or the rules were withdrawn. Nothing is claimed, not even for this host. |
+
+Published ports include port forwards that you wrote by hand, and leave out a
+container reached at its own address. See
+[Published ports](config.md#published-ports). The line and the JSON value are left
+out when the daemon only logs, because then a ban stops nothing. If the setting is
+off and its rules could not be removed, `Covers` still names the published ports and
+protection is DEGRADED with the same cause.
 
 ### `status` in JSON and plain output
 
@@ -434,6 +455,7 @@ fail2zig lookup 203.0.113.7
 
 ```text
 203.0.113.7 is ACTIVE: banned for 59m 59s more. Strikes: 1.
+Covers: this host only
 
 Placement 1 of 1: active
   Placed by:  jail sshd
@@ -444,7 +466,8 @@ Placement 1 of 1: active
   Ends:       2026-12-08 23:50:22 UTC (1h term)
 ```
 
-The headline gives the time remaining. Each placement shows its own cause,
+The headline gives the time remaining. The second line says
+[what a ban covers](#what-a-ban-covers). Each placement shows its own cause,
 deadline and kernel confirmation. A placement awaiting confirmation shows
 `Confirmed: not yet`.
 
@@ -456,6 +479,7 @@ fail2zig lookup 203.0.113.8
 
 ```text
 203.0.113.8 is STANDING: banned until released. Strikes: 0.
+Covers: this host only
 
 Placement 1 of 1: standing
   Placed by:  operator (uid 0)
@@ -483,6 +507,7 @@ fail2zig lookup 203.0.113.9
 
 ```text
 203.0.113.9 is NOT BANNED. Strikes: 0.
+Covers: this host only
 ```
 
 `NOT BANNED` is a successful lookup and exits 0. A CIDR network such as
@@ -523,6 +548,11 @@ owned tables, chains, sets and attachment rules plus sampled-entry placement. Th
 structures appear only for a complete, stable, exactly verified owned readback; older
 or incomplete observations report them as unavailable. JSON exposes additive nullable
 structure and placement fields independently of `--details`.
+
+On nftables the chains show which rules the last readback found. The chain `input`
+alone holds the bans when `protect_published_ports` is off. When it is on, the chain
+`banned` holds them, and the chains `input` and `published` each jump to it. See
+[the two table layouts](../architecture.md#table-layouts).
 
 ### Withdraw enforcement
 

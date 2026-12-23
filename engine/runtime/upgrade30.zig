@@ -46,6 +46,10 @@ pub fn run(manager: *Manager, phase: Progress, startup: ?sd_notify.Hook) !void {
     defer manager.inspector.limits = default_limits;
     manager.upgrade_carry = true;
     defer manager.upgrade_carry = false;
+    const layout_wanted = manager.inspector.layout_wanted;
+    // Why: Rules for whole addresses remain until the last page below, and a change of layout cannot rebuild those.
+    manager.inspector.layout_wanted = .host;
+    defer manager.inspector.layout_wanted = layout_wanted;
     try manager.admit();
 
     var cursor = phase.cursor;
@@ -87,6 +91,8 @@ pub fn run(manager: *Manager, phase: Progress, startup: ?sd_notify.Hook) !void {
         }
     }
     try upgrade.finish(manager.store, cursor);
+    // Why: Only an admission changes the layout, so one more must follow when the configuration asks for another one.
+    if (layout_wanted != .host) manager.admitted = false;
 }
 
 fn lastPlacement(store: *Store, instant_us: i64) Error!i64 {

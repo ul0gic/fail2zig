@@ -20,6 +20,7 @@ pub fn Methods(comptime Manager: type) type {
                 self.status.ready = false;
                 self.status.withdrawn = true;
                 self.last_readback_ns = null;
+                self.last_layout = null;
                 for (self.rows[0..self.count]) |*row| row.matched = false;
                 self.view_revision +%= 1;
             }
@@ -131,6 +132,7 @@ pub fn Methods(comptime Manager: type) type {
             self.readback_failures = 0;
             self.counters.full_readbacks += 1;
             self.last_readback_ns = start_ns;
+            self.last_layout = snapshot.layout;
             self.last_readback_wall_us = (try self.clock()).prepared_us;
             self.installed_live = std.math.cast(u32, snapshot.entries.len) orelse return error.LimitExceeded;
             self.status.ready = false;
