@@ -96,12 +96,7 @@ pub fn run(
         },
         .list => |l| {
             _ = parseJailId(l.jail, stderr) catch return .client_error;
-            if (l.sort) {
-                if (l.details) return doList(allocator, parsed.globals, l.jail, l.origin, l.details, stdout, stderr, color, formatSortedListDetailsCmd);
-                return doList(allocator, parsed.globals, l.jail, l.origin, l.details, stdout, stderr, color, formatSortedListCmd);
-            }
-            if (l.details) return doList(allocator, parsed.globals, l.jail, l.origin, l.details, stdout, stderr, color, formatListDetailsCmd);
-            return doList(allocator, parsed.globals, l.jail, l.origin, l.details, stdout, stderr, color, formatListCmd);
+            return doList(allocator, parsed.globals, l, stdout, stderr, color);
         },
         .jails => |options| {
             if (options.details) return doRequest(allocator, parsed.globals, .{ .list_jails = {} }, stdout, stderr, color, formatJailsDetailsCmd);
@@ -517,85 +512,52 @@ fn pageContinuity(allocator: std.mem.Allocator, arena: std.mem.Allocator, global
 
 const max_list_pages: usize = 512;
 const list_page_limit: u32 = 256;
-const max_list_payload_bytes: usize = 64 * 1024 * 1024;
+const max_list_bytes: usize = 64 * 1024 * 1024;
 
-const ListScopeView = struct {
-    address: ?[]const u8 = null,
-    prefix: ?u8 = null,
-    subject_kind: ?[]const u8 = null,
-};
+// Holds: A field without a default must be on the page, so a page that lost one is refused and never read as fewer bans.
+const ListPage = struct { generation: []const u8, items: []const format.Ban, next_cursor: ?[]const u8 };
 
-const ListScopeItem = struct {
-    jail: ?[]const u8 = null,
-    scope: ?ListScopeView = null,
-    lease: ?[]const u8 = null,
-    deadline_us: ?i64 = null,
-    confirmed: ?bool = null,
-    ban_count: ?u32 = null,
-    origin: ?[]const u8 = null,
-    expired: ?bool = null,
-    matches: ?[]const []const u8 = null,
-    id: ?[]const u8 = null,
-    strike: ?u8 = null,
-    held: ?[]const u8 = null,
-};
-
-const ListScopePage = struct {
-    generation: ?[]const u8 = null,
-    items: []const ListScopeItem = &.{},
-    next_cursor: ?[]const u8 = null,
-};
-
-fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8, origin_filter: ?shared.types.Origin, details: bool, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color, comptime formatter: anytype) ExitCode {
+fn doList(allocator: std.mem.Allocator, globals: args.Globals, request: args.Command.ListArgs, stdout: *std.Io.Writer, stderr: *std.Io.Writer, color: format.Color) ExitCode {
     // Why: The table ends with the standing count, which the active list does not carry, so status is read once before the walk.
     const standing_entries: ?u64 = if (globals.output == .table) switch (readStandingEntries(allocator, globals, stderr, color)) {
         .entries => |count| count,
         .exit => |code| return code,
     } else null;
+    var kept_arena = std.heap.ArenaAllocator.init(allocator);
+    defer kept_arena.deinit();
     var page_arena = std.heap.ArenaAllocator.init(allocator);
     defer page_arena.deinit();
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
-    defer payload.deinit(allocator);
-    payload.append(allocator, '[') catch return walkOutOfMemory(stderr);
+    var kept_bytes: usize = 0;
     var cursor_buffer: [128]u8 = undefined;
-    var generation_buffer: [64]u8 = undefined;
-    var generation_len: usize = 0;
+    var bans: std.ArrayListUnmanaged(format.Ban) = .empty;
+    defer bans.deinit(allocator);
+    var generation: ?[]const u8 = null;
     var cursor: ?[]const u8 = null;
-    var first_entry = true;
     const now_us = shared.clock.microTimestamp();
-    const page_limit = if (details) @as(u32, 64) else list_page_limit;
+    const page_limit = if (request.details) @as(u32, 64) else list_page_limit;
     // Why: Detail pages hold fewer rows, so the page bound grows in proportion and the row ceiling stays the same.
     const page_bound = max_list_pages * (list_page_limit / page_limit);
-    var pages: usize = 0;
-    while (pages < page_bound) : (pages += 1) {
+    var pages: usize = 1;
+    while (pages <= page_bound) : (pages += 1) {
         _ = page_arena.reset(.retain_capacity);
-        const arena = page_arena.allocator();
-        var body_bytes: [shared.protocol.max_request_body]u8 = undefined;
-        var stream: std.Io.Writer = .fixed(&body_bytes);
-        std.json.Stringify.value(
-            .{ .schema_version = @as(u32, 1), .kind = "scopes", .jail = jail, .limit = page_limit, .cursor = cursor, .details = @as(?bool, if (details) true else null) },
-            .{ .emit_null_optional_fields = false },
-            &stream,
-        ) catch return .client_error;
-        const body = shared.Command.Body.init(stream.buffered()) catch return .client_error;
-
+        const command = queryCommand(.{ .kind = "scopes", .jail = request.jail, .limit = page_limit, .cursor = cursor, .details = request.details }) catch return .client_error;
         var diag: socket.DiagBuf = .{};
         var client = socket.connect(allocator, globals.socket_path, globals.timeout_ms, &diag) catch {
             stderr.print("error: {s}\n", .{diag.message()}) catch {};
             return .connection_failed;
         };
-        const resp = client.sendCommand(.{ .query_v1 = body }) catch {
+        const resp = client.sendCommand(command) catch {
             stderr.print("error: {s}\n", .{client.errorMessage()}) catch {};
             client.close();
             return .connection_failed;
         };
         client.close();
         defer resp.deinit(allocator);
-        const page_payload = switch (resp) {
+        const payload = switch (resp) {
             .ok => |ok| ok.payload,
             .err => |e| {
-                if (pages == 0) {
-                    if (e.code == 404 and std.mem.eql(u8, e.message, "unknown jail") and globals.output == .table) if (jail) |name| {
+                if (pages == 1) {
+                    if (e.code == 404 and std.mem.eql(u8, e.message, "unknown jail") and globals.output == .table) if (request.jail) |name| {
                         format.formatUnknownJail(stderr, name, globals.output, color) catch {};
                         return .daemon_error;
                     };
@@ -603,111 +565,78 @@ fn doList(allocator: std.mem.Allocator, globals: args.Globals, jail: ?[]const u8
                 } else {
                     stderr.print(
                         "error: list stopped at page {d}: {s} (code {d}){s}\n",
-                        .{ pages + 1, e.message, e.code, if (e.code == 409) "; the ban set changed during the walk, rerun the command" else "" },
+                        .{ pages, e.message, e.code, if (e.code == 409) "; the ban set changed during the walk, rerun the command" else "" },
                     ) catch {};
                 }
                 return .daemon_error;
             },
         };
-        const page = std.json.parseFromSliceLeaky(ListScopePage, arena, page_payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
-            stderr.print("error: malformed scopes response from daemon at page {d}\n", .{pages + 1}) catch {};
+        const page = std.json.parseFromSliceLeaky(ListPage, page_arena.allocator(), payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| {
+            if (err == error.OutOfMemory) return walkOutOfMemory(stderr);
+            stderr.print("error: malformed scopes response from daemon at page {d}\n", .{pages}) catch {};
             return .daemon_error;
         };
-        const page_generation = page.generation orelse "";
-        if (pages == 0) {
-            if (page_generation.len > generation_buffer.len) {
-                stderr.writeAll("error: daemon returned an oversized generation\n") catch {};
-                return .daemon_error;
-            }
-            @memcpy(generation_buffer[0..page_generation.len], page_generation);
-            generation_len = page_generation.len;
-        } else if (!std.mem.eql(u8, generation_buffer[0..generation_len], page_generation)) {
-            stderr.print("error: list stopped at page {d}: the daemon generation changed during the walk (restart or configuration change), rerun the command\n", .{pages + 1}) catch {};
+        if (!std.mem.eql(u8, generation orelse page.generation, page.generation)) {
+            stderr.print("error: list stopped at page {d}: the daemon generation changed during the walk (restart or configuration change), rerun the command\n", .{pages}) catch {};
             return .daemon_error;
         }
-        {
-            var payload_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &payload);
-            defer payload = payload_writer.toArrayList();
-            const writer = &payload_writer.writer;
-            for (page.items) |item| {
-                const scope = item.scope orelse continue;
-                const address = scope.address orelse continue;
-                if (origin_filter) |wanted| {
-                    const origin = item.origin orelse continue;
-                    if (!std.mem.eql(u8, origin, @tagName(wanted))) continue;
-                }
-                const expired = item.expired orelse false;
-                const permanent = if (item.lease) |lease| std.mem.eql(u8, lease, "permanent") else false;
-                if (!permanent and !expired) if (item.deadline_us) |deadline| if (deadline <= now_us) continue;
-                var subject_buffer: [64]u8 = undefined;
-                const network = if (scope.subject_kind) |kind| std.mem.eql(u8, kind, "network") else false;
-                const subject = (if (network)
-                    std.fmt.bufPrint(&subject_buffer, "{s}/{d}", .{ address, scope.prefix orelse 0 })
-                else
-                    std.fmt.bufPrint(&subject_buffer, "{s}", .{address})) catch continue;
-                const expiry_us: ?i64 = if (permanent) null else item.deadline_us;
-                if (!first_entry) writer.writeByte(',') catch return walkOutOfMemory(stderr);
-                first_entry = false;
-                const entry = .{
-                    .ip = subject,
-                    .jail = item.jail,
-                    .origin = item.origin,
-                    .expired = expired,
-                    .expiry_us = expiry_us,
-                    .ban_expiry = if (expiry_us) |value| @divFloor(value, 1_000_000) else null,
-                    .permanent = permanent,
-                    .ban_count = item.ban_count,
-                    .enforced = item.confirmed,
-                    .confirmed = item.confirmed,
-                    .id = item.id,
-                    .strike = item.strike,
-                    .held = item.held,
-                };
-                if (details) {
-                    var json: std.json.Stringify = .{ .writer = writer, .options = .{} };
-                    json.beginObject() catch return walkOutOfMemory(stderr);
-                    inline for (@typeInfo(@TypeOf(entry)).@"struct".field_names) |field_name| {
-                        json.objectField(field_name) catch return walkOutOfMemory(stderr);
-                        json.write(@field(entry, field_name)) catch return walkOutOfMemory(stderr);
-                    }
-                    json.objectField("matches") catch return walkOutOfMemory(stderr);
-                    json.write(item.matches orelse &.{}) catch return walkOutOfMemory(stderr);
-                    json.endObject() catch return walkOutOfMemory(stderr);
-                } else std.json.Stringify.value(entry, .{}, writer) catch return walkOutOfMemory(stderr);
-                if (payload_writer.written().len > max_list_payload_bytes) {
-                    stderr.writeAll("error: list exceeds its 64 MiB client bound; narrow it with --jail or --origin\n") catch {};
-                    return .client_error;
-                }
-            }
-        }
-        const next = page.next_cursor orelse {
-            payload.append(allocator, ']') catch return walkOutOfMemory(stderr);
-            formatter(allocator, stdout, payload.items, globals.output, color) catch |format_err| {
-                const e = outputError(format_err, stdout);
-                if (e == error.BrokenPipe) return .success;
-                stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
+        if (generation == null) generation = kept_arena.allocator().dupe(u8, page.generation) catch return walkOutOfMemory(stderr);
+        for (page.items) |ban| {
+            if (request.origin) |wanted| if (!std.mem.eql(u8, ban.origin orelse "", @tagName(wanted))) continue;
+            if (!ban.expired) if (ban.expiryUs()) |deadline| if (deadline <= now_us) continue;
+            const kept = keepBan(kept_arena.allocator(), ban, &kept_bytes) catch return walkOutOfMemory(stderr);
+            bans.append(allocator, kept) catch return walkOutOfMemory(stderr);
+            if (kept_bytes > max_list_bytes) {
+                stderr.writeAll("error: list exceeds its 64 MiB client bound; narrow it with --jail or --origin\n") catch {};
                 return .client_error;
-            };
-            if (standing_entries) |count| if (count > 0) {
-                var count_buffer: [32]u8 = undefined;
-                stdout.print("Standing entries: {s}. See: fail2zig standing\n", .{format.formatGrouped(&count_buffer, count)}) catch |write_err| {
-                    const e = outputError(write_err, stdout);
-                    if (e == error.BrokenPipe) return .success;
-                    stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
-                    return .client_error;
-                };
-            };
-            return .success;
-        };
+            }
+        }
+        const next = page.next_cursor orelse break;
         if (next.len > cursor_buffer.len) {
-            stderr.print("error: list stopped at page {d}: daemon returned an oversized cursor\n", .{pages + 1}) catch {};
+            stderr.print("error: list stopped at page {d}: daemon returned an oversized cursor\n", .{pages}) catch {};
             return .daemon_error;
         }
         @memcpy(cursor_buffer[0..next.len], next);
         cursor = cursor_buffer[0..next.len];
+    } else {
+        stderr.print("error: list exceeds {d} pages; narrow it with --jail\n", .{page_bound}) catch {};
+        return .client_error;
     }
-    stderr.print("error: list exceeds {d} pages; narrow it with --jail\n", .{page_bound}) catch {};
-    return .client_error;
+    writeList(allocator, stdout, bans.items, request, standing_entries orelse 0, globals.output, color) catch |format_err| {
+        const e = outputError(format_err, stdout);
+        if (e == error.BrokenPipe) return .success;
+        stderr.print("error: failed to format response: {s}\n", .{@errorName(e)}) catch {};
+        return .client_error;
+    };
+    return .success;
+}
+
+// Does:  Copies one ban out of the page it was read from and adds its size to bytes.
+fn keepBan(arena: std.mem.Allocator, ban: format.Ban, bytes: *usize) error{OutOfMemory}!format.Ban {
+    var kept = ban;
+    bytes.* += @sizeOf(format.Ban);
+    inline for (.{ &kept.jail, &kept.origin, &kept.id, &kept.held }) |field| if (field.*) |text| {
+        field.* = try arena.dupe(u8, text);
+        bytes.* += text.len;
+    };
+    inline for (.{ &kept.lease, &kept.scope.address, &kept.scope.subject_kind }) |field| {
+        bytes.* += field.len;
+        field.* = try arena.dupe(u8, field.*);
+    }
+    const lines = try arena.alloc([]const u8, ban.matches.len);
+    for (ban.matches, lines) |line, *copy| {
+        copy.* = try arena.dupe(u8, line);
+        bytes.* += line.len + @sizeOf([]const u8);
+    }
+    kept.matches = lines;
+    return kept;
+}
+
+fn writeList(allocator: std.mem.Allocator, stdout: *std.Io.Writer, bans: []format.Ban, request: args.Command.ListArgs, standing_entries: u64, output: format.OutputFormat, color: format.Color) !void {
+    if (request.sort) try list_order.sort(allocator, bans);
+    try format.formatList(stdout, bans, output, color, request.details);
+    var buffer: [32]u8 = undefined;
+    if (standing_entries > 0) try stdout.print("Standing entries: {s}. See: fail2zig standing\n", .{format.formatGrouped(&buffer, standing_entries)});
 }
 
 fn walkOutOfMemory(stderr: *std.Io.Writer) ExitCode {
@@ -1223,32 +1152,6 @@ fn formatStatusCmd(
     color: format.Color,
 ) !void {
     return format.formatStatus(allocator, writer, payload, fmt, color);
-}
-
-fn formatListCmd(
-    allocator: std.mem.Allocator,
-    writer: *std.Io.Writer,
-    payload: []const u8,
-    fmt: format.OutputFormat,
-    color: format.Color,
-) !void {
-    return format.formatList(allocator, writer, payload, fmt, color);
-}
-
-fn formatListDetailsCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
-    return format.formatListDetailed(allocator, writer, payload, fmt, color);
-}
-
-fn formatSortedListCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
-    const sorted = try list_order.sortPayload(allocator, payload);
-    defer allocator.free(sorted);
-    try format.formatList(allocator, writer, sorted, fmt, color);
-}
-
-fn formatSortedListDetailsCmd(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload: []const u8, fmt: format.OutputFormat, color: format.Color) !void {
-    const sorted = try list_order.sortPayload(allocator, payload);
-    defer allocator.free(sorted);
-    try format.formatListDetailed(allocator, writer, sorted, fmt, color);
 }
 
 fn formatJailsCmd(

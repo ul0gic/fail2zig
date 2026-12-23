@@ -375,6 +375,13 @@ Within each jail, live bans appear in address scope order. Bans on the same
 scope appear in placement ID order. Expired entries follow in configuration
 order. Use `list --sort` for numeric address order across jails, IPv4 before IPv6.
 
+`list` prints nothing until every page has arrived. If a page lacks a part the
+daemon always sends, the command stops with
+`error: malformed scopes response from daemon at page N`, exit class 1. It never
+prints a shorter list or `No active bans.` in that case. Check that the running
+daemon and the `fail2zig` executable are the same version with `fail2zig version`,
+then restart the service if they differ.
+
 ## Active bans, standing bans and strikes
 
 An **active ban** carries a deadline, at most seven days from placement. A

@@ -878,6 +878,19 @@ proofs:
       - "refused: a declaration over one MiB waits for its reply body"
     also_proven_by: null
 
+  - id: "CTL-134"
+    control: "The client refuses a page of active bans that lacks a part the daemon always sends, and prints no ban from it."
+    script: "operator-surfaces/incomplete-ban-page.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-398"]
+    needs: ["root", "ruby", "systemd", "iproute2", "nft", "fail2zig service account"]
+    cases:
+      - "accepted: complete pages from the running daemon list both bans, and a complete empty page reports none"
+      - "refused: a page without its generation, items or next cursor"
+      - "refused: a ban without any part the daemon always sends"
+    also_proven_by: null
+
   - id: "CTL-001"
     control: "Require a successful batch-end acknowledgement with no earlier operation error before settling an atomic nftables batch."
     script: "enforcement-storage/nft-install-acknowledgement.rb"
@@ -1353,6 +1366,7 @@ proofs:
     needs: ["root", "ruby", "systemd", "iproute2", "nft", "fail2zig service account", "f2z-load-fixture"]
     cases:
       - "accepted: reconstruction lists every active owner and excludes a distinct standing entry"
+      - "accepted: the sorted list holds every active owner in numeric address order"
       - "accepted: one-item pages include both placements of the same address in one jail exactly once"
     also_proven_by: null
 
