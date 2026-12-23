@@ -6,7 +6,6 @@
 const std = @import("std");
 const native_record = @import("../time/time_record.zig");
 const detection = @import("../detect/detection_record.zig");
-const budget = @import("budget.zig");
 const group_commit = @import("group_commit.zig");
 const Position = group_commit.Position;
 const store = @import("store.zig");
@@ -14,7 +13,6 @@ const Error = store.Error;
 const Limits = store.Limits;
 const Record = store.Record;
 const CommitResult = store.CommitResult;
-const latest_schema = store.latest_schema;
 const max_native_detections = store.max_native_detections;
 
 pub fn Methods(comptime Store: type) type {
@@ -36,16 +34,16 @@ pub fn Methods(comptime Store: type) type {
         pub fn commitRecord(self: *Store, record: Record, pending: *?store.RecordDelta) Error!CommitResult {
             try self.usable();
             const detections = try validateRecord(&record);
-            try self.beginIntakeWrite(budget.record_pages);
-            errdefer self.rollback();
-            var position: Position = .{};
-            const result = try self.commitRecordStep(&record, detections, &position, null);
-            if (result == .already_committed) {
-                try self.commitTransaction();
-                return .already_committed;
+            var frame = try self.beginBatch();
+            {
+                errdefer self.rollback();
+                const result = try self.commitRecordStep(&record, detections, &frame.position, &frame.clocks, null);
+                if (result == .already_committed) {
+                    try self.commitTransaction();
+                    return .already_committed;
+                }
             }
-            if (position.previous) |range| try self.releasePreviousRecords(range);
-            try self.commitRecordTransaction(pending);
+            try self.commitBatch(&frame, null, pending);
             return .committed;
         }
         pub fn validateRecord(record: *const Record) Error![]const detection.Outcome {
@@ -65,11 +63,10 @@ pub fn Methods(comptime Store: type) type {
             record: *const Record,
             detections: []const detection.Outcome,
             position: *Position,
+            clocks: *store.ClockFloors,
             progress: ?group_commit.Reservation,
         ) Error!CommitResult {
-            const schema = try self.integer("PRAGMA user_version;");
-            if (schema < 2 or schema > latest_schema) return error.UnsupportedSchema;
-            self.schema_version = schema;
+            const schema = self.schema_version;
             const source_generation = if (schema >= 14) try recordGeneration(record) else null;
             if (schema >= 9) {
                 const registered = try self.readRetryPolicy(record.jail);
@@ -165,17 +162,17 @@ pub fn Methods(comptime Store: type) type {
                 if (record.consumer_manifest) |manifest| {
                     if (record.receipt == null and detections.len != 0) return error.ReceiptRequired;
                     const batch = record.consumers orelse return error.ConsumerManifestRequired;
-                    try self.checkManifestBatch(manifest, batch, true);
+                    try self.checkManifestBatch(manifest, batch, true, clocks);
                 } else if (record.consumers != null) return error.ConsumerManifestRequired;
             } else if (record.consumer_manifest != null) return error.ConsumerStorageRequired;
             if (record.consumers) |batch| {
                 if (schema < 10) return error.ConsumerStorageRequired;
-                try self.checkConsumerBatch(batch);
+                try self.checkConsumerBatch(batch, clocks);
             }
             position.unwritten += 1;
             if (progress == null) try writeAnchor(self, record, source_generation, native_values, position);
             if (record.native_retry) |admission| {
-                if (!record.retry_suspended) try self.commitDetections(record, detections, admission);
+                if (!record.retry_suspended) try self.commitDetections(record, detections, admission, clocks);
             }
             if (progress == null) try writeCheckpoint(self, record, position);
             if (record.receipt != null and progress == null) {
@@ -188,10 +185,11 @@ pub fn Methods(comptime Store: type) type {
                 try self.fault(.after_receipt_delete);
             }
             try self.fault(.before_commit);
-            if (record.consumers) |batch| try self.commitConsumerClock(batch);
+            if (record.consumers) |batch| clocks.consumer = try self.checkConsumerTime(batch, clocks);
             if (record.effects_clock) |clock| {
                 if (schema < 11) return error.EffectStorageRequired;
-                _ = try self.commitEffectClock(clock);
+                const floor = clocks.maximum();
+                clocks.effect = try clock.checked(if (floor) |value| value.us else null);
             }
             self.ban_delta.intake.revision = record.expected_revision + 1;
             self.ban_delta.intake.records += 1;

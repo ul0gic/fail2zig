@@ -57,6 +57,8 @@ pub const FileCheckpoint = struct {
 };
 
 pub const Frame = struct {
+    original: store.ClockFloors,
+    clocks: store.ClockFloors,
     cause: ?Error = null,
     open: ?RecordSavepoint = null,
     position: Position = .{},
@@ -86,7 +88,12 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         pub fn beginBatch(self: *Store) Error!Frame {
             try self.beginIntakeWrite(budget.record_pages);
-            return .{};
+            errdefer self.rollback();
+            const schema = try self.integer("PRAGMA user_version;");
+            if (schema < 2 or schema > store.latest_schema) return error.UnsupportedSchema;
+            self.schema_version = schema;
+            const floors = try self.readClockFloors(schema);
+            return .{ .original = floors, .clocks = floors };
         }
 
         pub fn openBatchRecord(self: *Store, frame: *Frame) Error!void {
@@ -97,6 +104,7 @@ pub fn Methods(comptime Store: type) type {
         pub fn closeBatchRecord(
             self: *Store,
             frame: *Frame,
+            clocks: *store.ClockFloors,
             record: store.Record,
             fresh: ?Reservation,
             progress_only: bool,
@@ -106,10 +114,11 @@ pub fn Methods(comptime Store: type) type {
             if (progress_only and fresh == null) return error.ReceiptRequired;
             if (!progress_only) if (fresh) |reservation| try self.writePendingReceipt(reservation.identity, reservation.first);
             var position = frame.position;
-            const result = try self.commitRecordStep(&record, detections, &position, if (progress_only) fresh else null);
+            const result = try self.commitRecordStep(&record, detections, &position, clocks, if (progress_only) fresh else null);
             if (result == .already_committed) return .already_committed;
             try frame.release(self, .record);
             frame.position = position;
+            frame.clocks = clocks.*;
             return .committed;
         }
 
@@ -128,6 +137,7 @@ pub fn Methods(comptime Store: type) type {
             if (tail) |*progress| try self.writeFileCheckpoint(progress, &frame.position);
             if (frame.position.unwritten != 0) return error.InvalidRecord;
             if (frame.position.previous) |range| try self.releasePreviousRecords(range);
+            try frame.clocks.flush(self, &frame.original);
             if (frame.pending_receipt and self.ban_delta.intake.records == 0) return self.commitTransaction();
             try self.commitRecordTransaction(pending);
         }

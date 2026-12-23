@@ -103,18 +103,17 @@ pub const Pipeline = struct {
     }
 
     pub fn admit(self: *Pipeline) !void {
-        try self.admitClock(false);
+        try self.admitClock(null);
     }
 
-    fn admitClock(self: *Pipeline, in_transaction: bool) !void {
+    fn admitClock(self: *Pipeline, clocks: ?*const durable.ClockFloors) !void {
         if (self.gate) |gate| try gate.admit(self.recovery_generation);
         if (!self.ready) {
             self.park();
             return error.RestoreRequired;
         }
         if (self.store.schema_version >= 7) if (self.receipts) |admission| {
-            const read = if (in_transaction) self.store.readAdmissionClock(self.store.schema_version) else self.store.admissionClock();
-            const floor = read catch |failure| {
+            const floor = if (clocks) |staged| staged.maximum() else self.store.admissionClock() catch |failure| {
                 self.failed(failure);
                 return failure;
             };
@@ -351,6 +350,8 @@ pub const Pipeline = struct {
             return failure;
         };
         errdefer self.store.dropBatchRecord(frame);
+        // Why: Only a successful savepoint release publishes this line's times to the next line.
+        var clocks = frame.clocks;
         var observed = record;
         var receipt: ?durable.Receipt = null;
         var new_receipt: ?group_commit.Reservation = null;
@@ -363,7 +364,7 @@ pub const Pipeline = struct {
                     return error.RestoreRequired;
                 }
             } else self.candidate_receipt = .{ .identity = key, .time = try admission.clock(admission.clock_context) };
-            const reserved = self.store.reserveReceiptStep(identity, self.candidate_receipt.?.time, saved_revision) catch |failure| {
+            const reserved = self.store.reserveReceiptStep(identity, self.candidate_receipt.?.time, saved_revision, &clocks) catch |failure| {
                 const cause = if (failure == error.ReceiptAlreadyCommitted) error.ConcurrentWriter else failure;
                 self.failed(cause);
                 return cause;
@@ -371,7 +372,7 @@ pub const Pipeline = struct {
             observed.receipt_time = reserved.time;
             if (reserved.reserved) new_receipt = .{ .identity = identity, .first = reserved.time };
             receipt = .{ .time = reserved.time, .generation = admission.generation };
-            try self.admitClock(true);
+            try self.admitClock(&clocks);
         };
         const prepared = self.processor.prepare(observed, self.processor.context) catch |failure| {
             // Why: A context can expire during a restart, so keep the first receipt before any record or checkpoint write.
@@ -385,10 +386,10 @@ pub const Pipeline = struct {
             return failure;
         };
         defer prepared.release(prepared.context);
-        try self.admitClock(true);
+        try self.admitClock(&clocks);
         const progress = if (new_receipt) |fresh| FileProgress.capture(record, prepared, fresh.identity.generation) else null;
         const stored = self.storeRecord(record, prepared, receipt);
-        const result = self.store.closeBatchRecord(frame, stored, new_receipt, progress != null) catch |err| {
+        const result = self.store.closeBatchRecord(frame, &clocks, stored, new_receipt, progress != null) catch |err| {
             if (err == error.RetryCapacity) if (new_receipt) |reservation| {
                 self.store.restoreReceipt(frame, reservation.identity, reservation.first) catch |failure| {
                     self.failed(failure);
