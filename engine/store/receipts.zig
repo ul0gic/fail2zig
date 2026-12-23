@@ -158,11 +158,15 @@ pub fn Methods(comptime Store: type) type {
             try self.beginWrite();
             errdefer self.rollback();
             const step = try self.reserveReceiptStep(identity, proposed, expected_revision);
-            if (step.reserved) try self.fault(.before_receipt_commit);
+            if (step.reserved) {
+                try writePendingReceipt(self, identity, step.time);
+                try self.fault(.before_receipt_commit);
+            }
             try self.commitTransaction();
             if (step.reserved) try self.fault(.after_receipt_commit);
             return step.time;
         }
+        // Holds: The writer keeps its lock through completion or storing the first receipt for a wait.
         pub fn reserveReceiptStep(self: *Store, identity: ReceiptIdentity, proposed: native_time.Timestamp, expected_revision: u64) Error!ReceiptStep {
             try Store.validateReceiptIdentity(identity);
             const maximum = self.receipt_limit orelse return error.ReceiptStorageRequired;
@@ -175,30 +179,32 @@ pub fn Methods(comptime Store: type) type {
             if (try self.hasRecord(identity.jail, identity.source, identity.occurrence, identity.raw_hash)) return error.ReceiptAlreadyCommitted;
             if (try self.pendingReceipt(identity)) |saved| return .{ .time = saved, .reserved = false };
             if (try self.pendingReceiptCount() >= maximum) return error.ReceiptLimit;
-            try writeReservation(self, identity, proposed);
+            try advanceReceiptClock(self, proposed);
             return .{ .time = proposed, .reserved = true };
         }
 
         pub fn restoreReceipt(self: *Store, frame: *Frame, identity: ReceiptIdentity, first: native_time.Timestamp) Error!void {
             // Why: Rewinding restores the exact state in which this writer admitted the receipt, including the limit and revision.
             try frame.rewind(self);
-            try writeReservation(self, identity, first);
+            try advanceReceiptClock(self, first);
+            try writePendingReceipt(self, identity, first);
             try frame.release(self, .receipt);
         }
 
-        fn writeReservation(self: *Store, identity: ReceiptIdentity, proposed: native_time.Timestamp) Error!void {
-            {
-                var row = try self.statement("INSERT INTO pending_receipts VALUES(?1,?2,?3,?4,?5,?6,?7);");
-                defer row.deinit();
-                try row.text(1, identity.jail);
-                try row.text(2, identity.source);
-                try row.blob(3, &identity.generation);
-                try row.text(4, identity.occurrence);
-                try row.blob(5, &identity.raw_hash);
-                try row.blob(6, identity.cursor);
-                try row.int(7, proposed.us);
-                try row.done();
-            }
+        pub fn writePendingReceipt(self: *Store, identity: ReceiptIdentity, first: native_time.Timestamp) Error!void {
+            var row = try self.statement("INSERT INTO pending_receipts VALUES(?1,?2,?3,?4,?5,?6,?7);");
+            defer row.deinit();
+            try row.text(1, identity.jail);
+            try row.text(2, identity.source);
+            try row.blob(3, &identity.generation);
+            try row.text(4, identity.occurrence);
+            try row.blob(5, &identity.raw_hash);
+            try row.blob(6, identity.cursor);
+            try row.int(7, first.us);
+            try row.done();
+        }
+
+        fn advanceReceiptClock(self: *Store, proposed: native_time.Timestamp) Error!void {
             if (self.schema_version >= 7) {
                 var clock = try self.statement("UPDATE receipt_clock SET floor_us=CASE WHEN floor_us IS NULL OR floor_us<?1 THEN ?1 ELSE floor_us END WHERE id=1;");
                 defer clock.deinit();

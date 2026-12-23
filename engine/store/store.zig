@@ -871,12 +871,14 @@ pub const Store = struct {
     pub const validateReceiptGeneration = ReceiptsMethods.validateReceiptGeneration;
     pub const beginReceipt = ReceiptsMethods.beginReceipt;
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
+    pub const writePendingReceipt = ReceiptsMethods.writePendingReceipt;
     pub const restoreReceipt = ReceiptsMethods.restoreReceipt;
 
     const RecordCommitMethods = @import("record_commit.zig").Methods(@This());
     pub const commitRecord = RecordCommitMethods.commitRecord;
     pub const validateRecord = RecordCommitMethods.validateRecord;
     pub const commitRecordStep = RecordCommitMethods.commitRecordStep;
+    pub const writeFileCheckpoint = RecordCommitMethods.writeFileCheckpoint;
 
     const SourcePositionsMethods = @import("source_positions.zig").Methods(@This());
     pub const SourceMaintenance = SourcePositionsMethods.SourceMaintenance;
@@ -886,7 +888,6 @@ pub const Store = struct {
     pub const sourceMaintenance = SourcePositionsMethods.sourceMaintenance;
     pub const recordSequence = SourcePositionsMethods.recordSequence;
     pub const recordGeneration = SourcePositionsMethods.recordGeneration;
-    pub const previousRange = SourcePositionsMethods.previousRange;
     pub const advanceSourceSequence = SourcePositionsMethods.advanceSourceSequence;
     pub const sourceCursor = SourcePositionsMethods.sourceCursor;
     pub const revision = SourcePositionsMethods.revision;

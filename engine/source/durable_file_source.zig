@@ -891,7 +891,7 @@ pub const FileSource = struct {
             const cursor = try std.json.Stringify.valueAlloc(self.allocator, r, .{});
             defer self.allocator.free(cursor);
             var id_buf: [128]u8 = undefined;
-            const id = try std.fmt.bufPrint(&id_buf, "file:baseline:{x}:{d}", .{ &r.incarnation, r.offset });
+            const id = try records.fileCheckpointId(&id_buf, r.incarnation, r.offset);
             callback(.{ .kind = .checkpoint, .source = self.source_id, .source_path = self.path, .occurrence = id, .cursor = cursor, .message = "", .raw_hash = @as([32]u8, @splat(0)) }, userdata) catch |err| {
                 self.health = .commit_failed;
                 return err;
@@ -1085,6 +1085,7 @@ pub const FileSource = struct {
             .cursor = cursor,
             .message = line.message,
             .raw_hash = line.hash,
+            .file_incarnation = r.incarnation,
             .byte_start = r.offset,
             .byte_end = offset,
             .oversized_bytes = line.oversized_bytes,

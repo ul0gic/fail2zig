@@ -62,7 +62,7 @@ and still need more headroom to reload.
 
 ## Durable state is part of the budget
 
-SQLite stores complete record receipts, source checkpoints, retry state, policy,
+SQLite stores pending receipts, source checkpoints, retry state, policy,
 protection ownership, effect intent and confirmed history. Database pages and the
 SQLite heap are bounded separately from Zig-owned allocations. Retention can
 reclaim eligible history while required recovery anchors remain pinned.
@@ -70,10 +70,10 @@ reclaim eligible history while required recovery anchors remain pinned.
 ```mermaid
 flowchart LR
   A[Source record] --> B[Bounded admission]
-  B --> C[Durable receipt and checkpoint]
+  B --> C[Receipt time]
   C --> D[Detection and policy]
-  D --> E[Durable effect intent]
-  E --> F[Dispatch and kernel readback]
+  D --> E[Commit progress and decisions]
+  E -->|Firewall work| F[Dispatch and kernel readback]
 ```
 
 New work is admitted only while the state file's used pages, plus the pages

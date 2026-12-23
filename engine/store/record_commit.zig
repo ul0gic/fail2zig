@@ -7,6 +7,8 @@ const std = @import("std");
 const native_record = @import("../time/time_record.zig");
 const detection = @import("../detect/detection_record.zig");
 const budget = @import("budget.zig");
+const group_commit = @import("group_commit.zig");
+const Position = group_commit.Position;
 const store = @import("store.zig");
 const Error = store.Error;
 const Limits = store.Limits;
@@ -36,12 +38,13 @@ pub fn Methods(comptime Store: type) type {
             const detections = try validateRecord(&record);
             try self.beginIntakeWrite(budget.record_pages);
             errdefer self.rollback();
-            const result = try self.commitRecordStep(&record, detections);
+            var position: Position = .{};
+            const result = try self.commitRecordStep(&record, detections, &position, null);
             if (result == .already_committed) {
                 try self.commitTransaction();
                 return .already_committed;
             }
-            if (try self.previousRange(&record)) |range| try self.releasePreviousRecords(range);
+            if (position.previous) |range| try self.releasePreviousRecords(range);
             try self.commitRecordTransaction(pending);
             return .committed;
         }
@@ -57,7 +60,13 @@ pub fn Methods(comptime Store: type) type {
             if (record.consumers) |batch| try batch.validate();
             return detections;
         }
-        pub fn commitRecordStep(self: *Store, record: *const Record, detections: []const detection.Outcome) Error!CommitResult {
+        pub fn commitRecordStep(
+            self: *Store,
+            record: *const Record,
+            detections: []const detection.Outcome,
+            position: *Position,
+            progress: ?group_commit.Reservation,
+        ) Error!CommitResult {
             const schema = try self.integer("PRAGMA user_version;");
             if (schema < 2 or schema > latest_schema) return error.UnsupportedSchema;
             self.schema_version = schema;
@@ -102,28 +111,21 @@ pub fn Methods(comptime Store: type) type {
             }
             if (self.schema_version >= 3) {
                 if (record.receipt) |receipt| {
-                    const saved = try self.pendingReceipt(.{
+                    const identity = store.ReceiptIdentity{
                         .jail = record.jail,
                         .source = record.source,
                         .occurrence = record.occurrence,
                         .cursor = record.cursor,
                         .raw_hash = record.raw_hash,
                         .generation = receipt.generation,
-                    });
-                    if (saved) |value| {
-                        if (value.us != receipt.time.us) return error.ReceiptConflict;
-                    } else {
-                        const committed = (try self.committedReceipt(.{
-                            .jail = record.jail,
-                            .source = record.source,
-                            .occurrence = record.occurrence,
-                            .cursor = record.cursor,
-                            .raw_hash = record.raw_hash,
-                            .generation = receipt.generation,
-                        })) orelse return error.ReceiptRequired;
-                        if (committed.us != receipt.time.us) return error.ReceiptConflict;
-                    }
+                    };
+                    const first = if (progress) |fresh| blk: {
+                        if (!identity.sameRecord(fresh.identity)) return error.ReceiptConflict;
+                        break :blk fresh.first;
+                    } else try self.pendingReceipt(identity) orelse try self.committedReceipt(identity) orelse return error.ReceiptRequired;
+                    if (first.us != receipt.time.us) return error.ReceiptConflict;
                 } else {
+                    if (progress != null) return error.ReceiptRequired;
                     var pending = try self.statement("SELECT 1 FROM pending_receipts WHERE jail=?1 AND source=?2;");
                     defer pending.deinit();
                     try pending.text(1, record.jail);
@@ -156,19 +158,9 @@ pub fn Methods(comptime Store: type) type {
                     return .already_committed;
                 }
             }
-            {
-                const expected = record.expected_revision;
-                var current = try self.statement("SELECT revision FROM checkpoints WHERE jail=?1;");
-                defer current.deinit();
-                try current.text(1, record.jail);
-                var current_revision: u64 = 0;
-                if (try current.row()) {
-                    const stored_revision = self.api.column_int64(current.ptr, 0);
-                    if (stored_revision <= 0) return error.DatabaseFailure;
-                    current_revision = @intCast(stored_revision);
-                }
-                if (current_revision != expected or current_revision >= std.math.maxInt(i64)) return error.StaleCheckpoint;
-            }
+            const expected = record.expected_revision;
+            if (expected >= std.math.maxInt(i64) or (try self.revision(record.jail)) + position.unwritten != expected)
+                return error.StaleCheckpoint;
             if (schema >= 12) {
                 if (record.consumer_manifest) |manifest| {
                     if (record.receipt == null and detections.len != 0) return error.ReceiptRequired;
@@ -180,6 +172,48 @@ pub fn Methods(comptime Store: type) type {
                 if (schema < 10) return error.ConsumerStorageRequired;
                 try self.checkConsumerBatch(batch);
             }
+            position.unwritten += 1;
+            if (progress == null) try writeAnchor(self, record, source_generation, native_values, position);
+            if (record.native_retry) |admission| {
+                if (!record.retry_suspended) try self.commitDetections(record, detections, admission);
+            }
+            if (progress == null) try writeCheckpoint(self, record, position);
+            if (record.receipt != null and progress == null) {
+                var pending = try self.statement("DELETE FROM pending_receipts WHERE jail=?1 AND source=?2;");
+                defer pending.deinit();
+                try pending.text(1, record.jail);
+                try pending.text(2, record.source);
+                try pending.done();
+                if (self.api.changes(self.db) != 1) return error.ReceiptRequired;
+                try self.fault(.after_receipt_delete);
+            }
+            try self.fault(.before_commit);
+            if (record.consumers) |batch| try self.commitConsumerClock(batch);
+            if (record.effects_clock) |clock| {
+                if (schema < 11) return error.EffectStorageRequired;
+                _ = try self.commitEffectClock(clock);
+            }
+            self.ban_delta.intake.revision = record.expected_revision + 1;
+            self.ban_delta.intake.records += 1;
+            return .committed;
+        }
+
+        pub fn writeFileCheckpoint(self: *Store, tail: *const group_commit.FileCheckpoint, position: *Position) Error!void {
+            _ = try validateRecord(&tail.marker);
+            try writeAnchor(self, &tail.marker, tail.generation, null, position);
+            try writeCheckpoint(self, &tail.marker, position);
+        }
+
+        fn writeAnchor(
+            self: *Store,
+            record: *const Record,
+            source_generation: ?[32]u8,
+            native_values: ?native_record.Stored,
+            position: *Position,
+        ) Error!void {
+            const schema = self.schema_version;
+            const count = position.unwritten;
+            if (count == 0) return error.InvalidRecord;
             {
                 var stmt = try self.statement(if (record.receipt != null)
                     "INSERT INTO records(jail,source,occurrence,raw_hash,cursor,event_time,timestamp_us,disposition,receipt_us,receipt_generation) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);"
@@ -209,7 +243,10 @@ pub fn Methods(comptime Store: type) type {
                 }
                 try stmt.done();
             }
-            if (source_generation) |value| _ = try self.advanceSourceSequence(record, value);
+            if (source_generation) |value| {
+                const previous = try self.advanceSourceSequence(record, value, count);
+                if (position.previous == null) position.previous = previous;
+            }
             try self.fault(.after_record);
             if (native_values) |values| {
                 var row = try self.statement(if (schema >= 5)
@@ -240,14 +277,16 @@ pub fn Methods(comptime Store: type) type {
                 try row.int(7, @intFromBool(zone.fold_selected));
                 try row.done();
             }
-            if (record.native_retry) |admission| {
-                if (!record.retry_suspended) try self.commitDetections(record, detections, admission);
-            }
+        }
+
+        // Holds: The cursor and processor checkpoint advance together through exactly the completed prefix.
+        fn writeCheckpoint(self: *Store, record: *const Record, position: *Position) Error!void {
             {
-                var stmt = try self.statement("INSERT INTO checkpoints VALUES(?1,?2,1) ON CONFLICT(jail) DO UPDATE SET payload=excluded.payload,revision=checkpoints.revision+1;");
+                var stmt = try self.statement("INSERT INTO checkpoints VALUES(?1,?2,?3) ON CONFLICT(jail) DO UPDATE SET payload=excluded.payload,revision=checkpoints.revision+excluded.revision;");
                 defer stmt.deinit();
                 try stmt.text(1, record.jail);
                 try stmt.blob(2, record.checkpoint);
+                try stmt.int(3, position.unwritten);
                 try stmt.done();
             }
             try self.fault(.after_checkpoint);
@@ -263,24 +302,7 @@ pub fn Methods(comptime Store: type) type {
                 if (record.source_path) |path| try stmt.text(5, path) else try self.check(self.api.bind_null(stmt.ptr, 5));
                 try stmt.done();
             }
-            if (record.receipt != null) {
-                var pending = try self.statement("DELETE FROM pending_receipts WHERE jail=?1 AND source=?2;");
-                defer pending.deinit();
-                try pending.text(1, record.jail);
-                try pending.text(2, record.source);
-                try pending.done();
-                if (self.api.changes(self.db) != 1) return error.ReceiptRequired;
-                try self.fault(.after_receipt_delete);
-            }
-            try self.fault(.before_commit);
-            if (record.consumers) |batch| try self.commitConsumerClock(batch);
-            if (record.effects_clock) |clock| {
-                if (schema < 11) return error.EffectStorageRequired;
-                _ = try self.commitEffectClock(clock);
-            }
-            self.ban_delta.intake.revision = record.expected_revision + 1;
-            self.ban_delta.intake.records += 1;
-            return .committed;
+            position.unwritten = 0;
         }
     };
 }

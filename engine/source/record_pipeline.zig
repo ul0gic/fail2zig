@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Commits each source record with its receipt, processed outcome and checkpoint to the store, singly or in a batch frame.
+// Does:  Commits source progress with its decisions and keeps the first receipt of a waiting entry.
 // Holds: Records are refused until restore loads the committed checkpoint, and a failed frame or a revision mismatch forces it again.
 
 const std = @import("std");
@@ -257,6 +257,49 @@ pub const Pipeline = struct {
         };
     }
 
+    const FileProgress = struct {
+        const counter_bytes = @import("source_processor.zig").checkpoint_bytes;
+
+        source: []const u8,
+        path: ?[]const u8,
+        cursor: []const u8,
+        incarnation: [16]u8,
+        offset: u64,
+        generation: [32]u8,
+        counters: [counter_bytes]u8,
+
+        fn capture(record: records.Record, prepared: Prepared, generation: [32]u8) ?FileProgress {
+            const detection = prepared.native_detection orelse return null;
+            const outcome = prepared.native_time orelse return null;
+            if (record.oversized_bytes != null or outcome != .eligible or detection.kind != .no_match or
+                prepared.consumers != null or prepared.consumer_manifest != null or prepared.retry_suspended or
+                prepared.retry_evidence.text != null or prepared.checkpoint.len != counter_bytes) return null;
+            return .{
+                .source = record.source,
+                .path = record.source_path,
+                .cursor = record.cursor,
+                .incarnation = record.file_incarnation orelse return null,
+                .offset = record.byte_end orelse return null,
+                .generation = generation,
+                // Why: The batch owns the cursor, but preparing the next line overwrites the processor's counter bytes.
+                .counters = prepared.checkpoint[0..counter_bytes].*,
+            };
+        }
+
+        fn checkpoint(self: *const FileProgress, jail: []const u8, id: *[128]u8) !group_commit.FileCheckpoint {
+            return .{ .generation = self.generation, .marker = .{
+                .jail = jail,
+                .source = self.source,
+                .source_path = self.path,
+                .occurrence = try records.fileCheckpointId(id, self.incarnation, self.offset),
+                .cursor = self.cursor,
+                .raw_hash = @splat(0),
+                .disposition = "source-checkpoint",
+                .checkpoint = &self.counters,
+            } };
+        }
+    };
+
     fn acknowledgeFrame(self: *Pipeline, batch: []const records.Record, acknowledged: *usize) !void {
         const diag_span = if (comptime build_options.diag) diag_mod.enter(.detect) else {};
         defer if (comptime build_options.diag) diag_mod.leave(diag_span);
@@ -266,8 +309,9 @@ pub const Pipeline = struct {
             return failure;
         };
         var staged: usize = 0;
+        var tail: ?FileProgress = null;
         const refusal: ?anyerror = for (batch) |record| {
-            self.stageInFrame(&frame, record) catch |cause| break cause;
+            self.stageInFrame(&frame, &tail, batch[0..staged], record) catch |cause| break cause;
             staged += 1;
         } else null;
         if (frame.cause) |broken| {
@@ -280,14 +324,28 @@ pub const Pipeline = struct {
             if (refusal) |cause| return cause;
             return;
         }
-        self.store.commitBatch(&frame, &self.totals.pending) catch |failure| return self.frameFailed(failure);
+        var id: [128]u8 = undefined;
+        const marker = if (tail) |*last| last.checkpoint(self.jail, &id) catch |failure| {
+            self.store.rollback();
+            return self.frameFailed(failure);
+        } else null;
+        self.store.commitBatch(&frame, marker, &self.totals.pending) catch |failure| return self.frameFailed(failure);
         self.settleIntake();
         acknowledged.* = staged;
         if (refusal) |cause| return cause;
     }
 
-    fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, record: records.Record) !void {
-        if (try self.alreadyAdmitted(record)) return;
+    fn stageInFrame(self: *Pipeline, frame: *group_commit.Frame, tail: *?FileProgress, prior: []const records.Record, record: records.Record) !void {
+        if (tail.*) |*last| if (!std.mem.eql(u8, last.source, record.source)) return error.InvalidRecord;
+        const saved_revision = self.revision - frame.position.unwritten;
+        if (try self.alreadyAdmitted(record, saved_revision)) return;
+        // Why: An earlier line in this bounded batch can be covered by a checkpoint without an occurrence row.
+        if (record.file_incarnation != null) for (prior) |earlier| {
+            if (earlier.byte_start != record.byte_start or !std.mem.eql(u8, earlier.occurrence, record.occurrence) or
+                !std.mem.eql(u8, earlier.source, record.source)) continue;
+            if (!std.mem.eql(u8, &earlier.raw_hash, &record.raw_hash)) return error.OccurrenceConflict;
+            return;
+        };
         self.store.openBatchRecord(frame) catch |failure| {
             self.failed(failure);
             return failure;
@@ -295,7 +353,7 @@ pub const Pipeline = struct {
         errdefer self.store.dropBatchRecord(frame);
         var observed = record;
         var receipt: ?durable.Receipt = null;
-        var new_receipt: ?struct { identity: durable.ReceiptIdentity, first: time.Timestamp } = null;
+        var new_receipt: ?group_commit.Reservation = null;
         if (self.receipts) |admission| if (record.kind == .data) {
             const identity = self.receiptIdentity(record, admission);
             const key = receiptKey(identity);
@@ -305,7 +363,7 @@ pub const Pipeline = struct {
                     return error.RestoreRequired;
                 }
             } else self.candidate_receipt = .{ .identity = key, .time = try admission.clock(admission.clock_context) };
-            const reserved = self.store.reserveReceiptStep(identity, self.candidate_receipt.?.time, self.revision) catch |failure| {
+            const reserved = self.store.reserveReceiptStep(identity, self.candidate_receipt.?.time, saved_revision) catch |failure| {
                 const cause = if (failure == error.ReceiptAlreadyCommitted) error.ConcurrentWriter else failure;
                 self.failed(cause);
                 return cause;
@@ -317,18 +375,20 @@ pub const Pipeline = struct {
         };
         const prepared = self.processor.prepare(observed, self.processor.context) catch |failure| {
             // Why: A context can expire during a restart, so keep the first receipt before any record or checkpoint write.
-            if (failure == error.ContextCapacity and new_receipt != null) {
-                frame.release(self.store, .receipt) catch |err| {
+            if (failure == error.ContextCapacity) if (new_receipt) |reservation| {
+                self.store.restoreReceipt(frame, reservation.identity, reservation.first) catch |err| {
                     self.failed(err);
                     return err;
                 };
-            }
+            };
             self.prepareFailed(failure, observed.receipt_time);
             return failure;
         };
         defer prepared.release(prepared.context);
         try self.admitClock(true);
-        const result = self.store.closeBatchRecord(frame, self.storeRecord(record, prepared, receipt)) catch |err| {
+        const progress = if (new_receipt) |fresh| FileProgress.capture(record, prepared, fresh.identity.generation) else null;
+        const stored = self.storeRecord(record, prepared, receipt);
+        const result = self.store.closeBatchRecord(frame, stored, new_receipt, progress != null) catch |err| {
             if (err == error.RetryCapacity) if (new_receipt) |reservation| {
                 self.store.restoreReceipt(frame, reservation.identity, reservation.first) catch |failure| {
                     self.failed(failure);
@@ -344,6 +404,7 @@ pub const Pipeline = struct {
             self.failed(error.ConcurrentWriter);
             return error.ConcurrentWriter;
         }
+        tail.* = progress;
         self.candidate_receipt = null;
         self.revision += 1;
         // Why: The next record can finish a correlation started by this one, before the outer commit.
@@ -353,7 +414,7 @@ pub const Pipeline = struct {
     fn acknowledgeAdmitted(self: *Pipeline, record: records.Record) !void {
         const diag_span = if (comptime build_options.diag) diag_mod.enter(.detect) else {};
         defer if (comptime build_options.diag) diag_mod.leave(diag_span);
-        if (try self.alreadyAdmitted(record)) return;
+        if (try self.alreadyAdmitted(record, self.revision)) return;
         var observed = record;
         var receipt: ?durable.Receipt = null;
         if (self.receipts) |admission| if (record.kind == .data) {
@@ -423,7 +484,7 @@ pub const Pipeline = struct {
         };
     }
 
-    fn alreadyAdmitted(self: *Pipeline, record: records.Record) !bool {
+    fn alreadyAdmitted(self: *Pipeline, record: records.Record, saved_revision: u64) !bool {
         const exists = self.store.hasRecord(self.jail, record.source, record.occurrence, record.raw_hash) catch |failure| {
             self.failed(failure);
             return failure;
@@ -443,7 +504,7 @@ pub const Pipeline = struct {
             self.failed(failure);
             return failure;
         };
-        if (revision != self.revision) {
+        if (revision != saved_revision) {
             self.ready = false;
             self.failed(error.RestoreRequired);
             return error.RestoreRequired;
