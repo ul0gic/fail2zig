@@ -100,7 +100,7 @@ pub fn Methods(comptime Manager: type) type {
             }
             var placed: [runtime.sync_rows]usize = undefined;
             try merge(self, changed, self.scratch[0..found], now_us, placed[0..found]);
-            for (placed[0..found]) |index| self.rows[index].matched = try self.compareRow(self.rows[index]);
+            for (placed[0..found]) |index| self.rows[index].matched = (try self.compareRow(self.rows[index])).matches_desired;
             self.cached_epoch = current;
             self.counters.incremental_updates += 1;
             self.view_revision +%= 1;

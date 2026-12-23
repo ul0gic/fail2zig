@@ -48,31 +48,32 @@ pub fn Methods(comptime Manager: type) type {
             if (held.start_ns) |start| if (self.last_mutation_ns) |sent| return start > sent;
             return held.start_us > sent_wall;
         }
-        // Does:  Tells whether the held inventory matches the row's wanted entry; false with no inventory or once the row has lapsed.
-        pub fn compareRow(self: *Manager, row: Row) !bool {
-            const held = &(self.inventory orelse return false);
-            if (runtime.lapsed(row, held.end_us)) return false;
-            const result = self.inspector.compareSnapshot(&held.snapshot, try self.token(row, runtime.wantedOperation(row)), held.start_us, held.end_us) catch |failure| {
+        // Does:  Returns the live presence and match from one lookup, or neither when there is no current comparison.
+        pub fn compareRow(self: *Manager, row: Row) !firewall.Comparison {
+            const none: firewall.Comparison = .{ .present = false, .matches_desired = false };
+            const held = &(self.inventory orelse return none);
+            if (runtime.lapsed(row, held.end_us)) return none;
+            return self.inspector.compareSnapshot(&held.snapshot, try self.token(row, runtime.wantedOperation(row)), held.start_us, held.end_us) catch |failure| {
                 if (transientReadback(failure)) {
                     self.recordFirewallDirect(.readback, failure);
                     self.dropInventory();
-                    return false;
+                    return none;
                 }
                 self.recordObservationFailure(.readback, failure);
-                return propagateFirewall(bool, failure);
+                return propagateFirewall(firewall.Comparison, failure);
             };
-            return result.matches_desired;
         }
         // Does:  Matches every row against the held inventory and counts the confirmed rows and the live entries installed.
         pub fn recount(self: *Manager) !bool {
             var confirmed_count: usize = 0;
             var installed: u32 = 0;
             for (self.rows[0..self.count]) |*row| {
-                row.matched = try self.compareRow(row.*);
+                const comparison = try self.compareRow(row.*);
+                row.matched = comparison.matches_desired;
                 const held = &(self.inventory orelse return false);
                 if (row.evidence.wanted == .absent or runtime.lapsed(row.*, held.end_us)) continue;
                 if (!runtime.owed(row.*) and row.matched) confirmed_count += 1;
-                if (try Manager.presentIn(held, row.*)) installed += 1;
+                if (comparison.present) installed += 1;
             }
             if (self.inventory == null) return false;
             self.installed_live = installed;
