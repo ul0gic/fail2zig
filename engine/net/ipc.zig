@@ -59,23 +59,14 @@ pub const Peer = struct {
 // Does:  A handler's answer: a response to write now, or deferred, when the handler later calls completeDeferred with the peer's ticket.
 pub const Reply = union(enum) { now: shared.Response, deferred };
 
-pub const DispatchFn = *const fn (
-    ctx: ?*anyopaque,
-    cmd: shared.Command,
-    allocator: std.mem.Allocator,
-) anyerror!shared.Response;
-
-pub const DispatchAuthFn = *const fn (
-    ctx: ?*anyopaque,
-    cmd: shared.Command,
-    peer: Peer,
-    allocator: std.mem.Allocator,
-) anyerror!Reply;
-
 pub const CommandHandler = struct {
-    ctx: ?*anyopaque = null,
-    dispatch: DispatchFn,
-    dispatch_auth: ?DispatchAuthFn = null,
+    ctx: ?*anyopaque,
+    dispatch: *const fn (
+        ctx: ?*anyopaque,
+        cmd: shared.Command,
+        peer: Peer,
+        allocator: std.mem.Allocator,
+    ) anyerror!Reply,
 };
 
 const ClientReg = struct {
@@ -129,10 +120,7 @@ pub const IpcServer = struct {
     clock: ClockFn = monotonicMs,
     deadline_timer: event_loop_mod.TimerHandle = .invalid,
     next_serial: u64 = 1,
-    handler: CommandHandler = .{
-        .ctx = null,
-        .dispatch = defaultDispatch,
-    },
+    handler: CommandHandler,
     pool: []u8 = &.{},
     clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     slots: [max_clients]ClientReg = undefined,
@@ -141,6 +129,7 @@ pub const IpcServer = struct {
         allocator: std.mem.Allocator,
         loop: *EventLoop,
         socket_path: []const u8,
+        handler: CommandHandler,
     ) Error!IpcServer {
         if (builtin.os.tag != .linux) return error.NotLinux;
         // Why: sockaddr_un.sun_path holds 108 bytes including the terminating NUL (unix(7)).
@@ -193,6 +182,7 @@ pub const IpcServer = struct {
             .listen_fd = fd,
             .self_uid = self_uid,
             .pool = pool,
+            .handler = handler,
         };
     }
 
@@ -244,10 +234,6 @@ pub const IpcServer = struct {
         if (self.socket_path.len != 0) std.Io.Dir.cwd().deleteFile(shared.runtime.io(), self.socket_path) catch {};
         self.allocator.free(self.pool);
         self.* = undefined;
-    }
-
-    pub fn setCommandHandler(self: *IpcServer, h: CommandHandler) void {
-        self.handler = h;
     }
 
     pub fn isServing(self: *const IpcServer) bool {
@@ -571,25 +557,9 @@ pub const IpcServer = struct {
             .request_id = request_id,
             .ticket = .{ .slot = cli.slot, .serial = cli.serial },
         };
-        // Why: The plain dispatch path carries no peer identity, so a mutation without dispatch_auth installed is refused.
-        const result: anyerror!Reply = if (self.handler.dispatch_auth) |f|
-            f(self.handler.ctx, cmd, peer, self.allocator)
-        else if (auth.classifyTag(tag) == .mutation)
-            error.MutationHandlerNotInstalled
-        else if (self.handler.dispatch(self.handler.ctx, cmd, self.allocator)) |now|
-            .{ .now = now }
-        else |err|
-            err;
-
-        const reply = result catch |err| switch (err) {
-            error.MutationHandlerNotInstalled => {
-                std.log.warn("ipc: mutation tag {d} refused: no authenticated handler installed", .{tag});
-                return self.queueErr(cli, 403, "mutation requires root or daemon uid");
-            },
-            else => {
-                std.log.warn("ipc: handler error fd={d}: {s}", .{ cli.fd, @errorName(err) });
-                return self.queueErr(cli, 500, "handler error");
-            },
+        const reply = self.handler.dispatch(self.handler.ctx, cmd, peer, self.allocator) catch |err| {
+            std.log.warn("ipc: handler error fd={d}: {s}", .{ cli.fd, @errorName(err) });
+            return self.queueErr(cli, 500, "handler error");
         };
         const resp = switch (reply) {
             .now => |value| value,
@@ -716,15 +686,4 @@ fn readPeerCred(fd: posix.fd_t) !auth.PeerCred {
             return error.PeerCredFailed;
         },
     }
-}
-
-fn defaultDispatch(
-    ctx: ?*anyopaque,
-    cmd: shared.Command,
-    allocator: std.mem.Allocator,
-) anyerror!shared.Response {
-    _ = ctx;
-    _ = cmd;
-    const msg = try allocator.dupe(u8, "no command handler installed");
-    return .{ .err = .{ .code = 503, .message = msg } };
 }

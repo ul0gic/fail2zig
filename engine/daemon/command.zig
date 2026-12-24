@@ -77,30 +77,6 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.fmt.bufPrint(buffer, "{f}/{d}", .{ scope.address(), scope.prefix });
         }
 
-        pub fn commandAuth(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {
-            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            return switch (cmd) {
-                .admin_v1 => |request| self.adminSubmit(a, request, peer),
-                .reload_v1 => self.reloadSubmit(a, peer),
-                .load_v1 => |body| self.loadSubmit(a, body, peer),
-                else => .{ .now = try commandNow(self, cmd, peer, a) },
-            };
-        }
-
-        fn commandNow(self: *Coordinator, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !shared.Response {
-            if (cmd == .query_v1) return self.queryResponse(a, cmd.query_v1.slice(), switch (peer.class) {
-                .admin => .admin,
-                .monitor => .monitor,
-            });
-            if (cmd == .status) {
-                var output: std.ArrayListUnmanaged(u8) = .empty;
-                defer output.deinit(a);
-                try self.statusPayload(&output, a, peer.class == .monitor, legacy_allowance);
-                return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
-            }
-            return command(self, cmd, a);
-        }
-
         fn readinessInputs(self: *Coordinator, jails: *[max_jails]readiness.Jail) readiness.Inputs {
             const observation = self.observedWorker();
             for (self.jails, 0..) |jail, i| jails[i] = .{
@@ -245,12 +221,19 @@ pub fn Methods(comptime Coordinator: type) type {
             w.writeByte(']') catch |raw| return sink.failure orelse raw;
         }
 
-        pub fn command(ctx: ?*anyopaque, cmd: shared.Command, a: std.mem.Allocator) !shared.Response {
+        pub fn command(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             var output: std.ArrayListUnmanaged(u8) = .empty;
             defer output.deinit(a);
             switch (cmd) {
-                .status => try self.statusPayload(&output, a, true, legacy_allowance),
+                .admin_v1 => |request| return self.adminSubmit(a, request, peer),
+                .reload_v1 => return self.reloadSubmit(a, peer),
+                .load_v1 => |body| return self.loadSubmit(a, body, peer),
+                .query_v1 => |body| return .{ .now = try self.queryResponse(a, body.slice(), switch (peer.class) {
+                    .admin => .admin,
+                    .monitor => .monitor,
+                }) },
+                .status => try self.statusPayload(&output, a, peer.class == .monitor, legacy_allowance),
                 .version => {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(a, &output);
                     defer output = aw.toArrayList();
@@ -260,14 +243,12 @@ pub fn Methods(comptime Coordinator: type) type {
                     }, .{}, &aw.writer) catch return error.OutOfMemory;
                 },
                 .list_jails => try writeJails(self, &output, a),
-                .reload_v1, .admin_v1, .load_v1 => return error.MutationHandlerNotInstalled,
-                .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
-                .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{
+                .diag_v1 => |body| return .{ .now = if (comptime build_options.diag) try diagResponse(self, a, body.slice()) else .{ .err = .{
                     .code = 400,
                     .message = try a.dupe(u8, "diag commands need a diag build"),
-                } },
+                } } },
             }
-            return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
+            return .{ .now = .{ .ok = .{ .payload = try output.toOwnedSlice(a) } } };
         }
 
         fn diagResponse(self: *Coordinator, a: std.mem.Allocator, body: []const u8) !shared.Response {

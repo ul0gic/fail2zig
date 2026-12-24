@@ -1630,7 +1630,6 @@ pub const Coordinator = struct {
     pub const confirmationKnown = CommandMethods.confirmationKnown;
     pub const confirmedCount = CommandMethods.confirmedCount;
     pub const formatListSubject = CommandMethods.formatListSubject;
-    pub const commandAuth = CommandMethods.commandAuth;
     pub const readinessLocked = CommandMethods.readinessLocked;
     pub const readinessReport = CommandMethods.readinessReport;
     pub const healthReport = CommandMethods.healthReport;
@@ -1691,9 +1690,8 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     _ = try loop.addTimer(250, drainLogs, null, false);
     try path_guard.validate(a, cfg);
     try coordinator.verifyStateIdentity();
-    var server = try ipc.IpcServer.init(a, &loop, cfg.global.socket_path);
+    var server = try ipc.IpcServer.init(a, &loop, cfg.global.socket_path, .{ .ctx = coordinator, .dispatch = Coordinator.command });
     defer server.deinit();
-    server.setCommandHandler(.{ .ctx = coordinator, .dispatch = Coordinator.command, .dispatch_auth = Coordinator.commandAuth });
     coordinator.admin_serving = &server.serving;
     coordinator.reply_loop = &loop;
     coordinator.reply_server = &server;
@@ -1702,12 +1700,15 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     var web: ?http.HttpServer = null;
     defer if (web) |*value| value.deinit();
     if (cfg.global.metrics_enabled) {
-        web = http.HttpServer.init(a, &loop, cfg.global.metrics_port, cfg.global.metrics_bind, .{ .ctx = coordinator, .report = Coordinator.healthReport }) catch |err| {
+        web = http.HttpServer.init(a, &loop, cfg.global.metrics_port, cfg.global.metrics_bind, .{
+            .ctx = coordinator,
+            .metrics = Coordinator.metrics,
+            .status = Coordinator.status,
+            .health = Coordinator.healthReport,
+        }) catch |err| {
             std.log.err("native: HTTP listener {s}:{d}: {s}", .{ cfg.global.metrics_bind, cfg.global.metrics_port, @errorName(err) });
             return err;
         };
-        web.?.setStatusSource(.{ .ctx = coordinator, .write = Coordinator.status });
-        web.?.setMetricsSource(.{ .ctx = coordinator, .write = Coordinator.metrics });
         try web.?.start();
     } else {
         std.log.info("http: disabled by config", .{});

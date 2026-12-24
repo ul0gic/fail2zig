@@ -49,48 +49,14 @@ pub const Error = error{
     NotLinux,
 } || sys.BindError;
 
-pub const MetricsSource = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (
-        ctx: ?*anyopaque,
-        out: *std.ArrayListUnmanaged(u8),
-        a: std.mem.Allocator,
-    ) anyerror!void = defaultWriteMetrics,
-};
+const WriteFn = *const fn (ctx: ?*anyopaque, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) anyerror!void;
 
-pub const StatusSource = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (
-        ctx: ?*anyopaque,
-        out: *std.ArrayListUnmanaged(u8),
-        a: std.mem.Allocator,
-    ) anyerror!void = defaultWriteStatus,
-};
-
-pub const HealthSource = struct {
+pub const Sources = struct {
     ctx: ?*anyopaque,
-    report: *const fn (ctx: ?*anyopaque) readiness.Report,
+    metrics: WriteFn,
+    status: WriteFn,
+    health: *const fn (ctx: ?*anyopaque) readiness.Report,
 };
-
-fn defaultWriteMetrics(
-    ctx: ?*anyopaque,
-    out: *std.ArrayListUnmanaged(u8),
-    a: std.mem.Allocator,
-) anyerror!void {
-    _ = ctx;
-    try out.appendSlice(a, "# HELP fail2zig_up 1 when the daemon is running\n");
-    try out.appendSlice(a, "# TYPE fail2zig_up gauge\n");
-    try out.appendSlice(a, "fail2zig_up 1\n");
-}
-
-fn defaultWriteStatus(
-    ctx: ?*anyopaque,
-    out: *std.ArrayListUnmanaged(u8),
-    a: std.mem.Allocator,
-) anyerror!void {
-    _ = ctx;
-    try out.appendSlice(a, "{\"status\":\"ok\"}");
-}
 
 const ClientReg = struct {
     server: *HttpServer,
@@ -117,9 +83,7 @@ pub const HttpServer = struct {
     port: u16,
     listen_fd: posix.fd_t = -1,
     started: bool = false,
-    metrics_source: MetricsSource = .{},
-    status_source: StatusSource = .{},
-    health_source: HealthSource,
+    sources: Sources,
     clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     accept_bucket_epoch_s: i64 = 0,
     accept_bucket_count: u32 = 0,
@@ -130,7 +94,7 @@ pub const HttpServer = struct {
         loop: *EventLoop,
         port: u16,
         bind_addr: []const u8,
-        health_source: HealthSource,
+        sources: Sources,
     ) Error!HttpServer {
         if (builtin.os.tag != .linux) return error.NotLinux;
 
@@ -160,7 +124,7 @@ pub const HttpServer = struct {
             .loop = loop,
             .port = port,
             .listen_fd = fd,
-            .health_source = health_source,
+            .sources = sources,
         };
     }
 
@@ -186,14 +150,6 @@ pub const HttpServer = struct {
             self.listen_fd = -1;
         }
         self.* = undefined;
-    }
-
-    pub fn setMetricsSource(self: *HttpServer, s: MetricsSource) void {
-        self.metrics_source = s;
-    }
-
-    pub fn setStatusSource(self: *HttpServer, s: StatusSource) void {
-        self.status_source = s;
     }
 
     pub fn start(self: *HttpServer) Error!void {
@@ -382,7 +338,7 @@ pub const HttpServer = struct {
     fn respondMetrics(self: *HttpServer, fd: posix.fd_t) !void {
         var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
-        self.metrics_source.write(self.metrics_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
+        self.sources.metrics(self.sources.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
                 try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "metrics body too large\n");
                 return;
@@ -400,7 +356,7 @@ pub const HttpServer = struct {
     fn respondStatus(self: *HttpServer, fd: posix.fd_t) !void {
         var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
-        self.status_source.write(self.status_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
+        self.sources.status(self.sources.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
                 try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "status body too large\n");
                 return;
@@ -415,7 +371,7 @@ pub const HttpServer = struct {
     }
 
     fn respondHealth(self: *HttpServer, fd: posix.fd_t) !void {
-        const report = self.health_source.report(self.health_source.ctx);
+        const report = self.sources.health(self.sources.ctx);
         // Why: A report is six component names and states and one fixed cause, under 300 bytes in all.
         var buffer: [1024]u8 = undefined;
         var body: std.Io.Writer = .fixed(&buffer);
