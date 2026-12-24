@@ -322,7 +322,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | Paged queries, export pages and the bans returned by lookup are limited in size. |
 | Stops | [THR-110](threats.md#thr-110) |
 | Trade | Protects availability, at some cost to availability. |
-| Where | [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
+| Where | [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig), [`engine/daemon/query_history.zig`](../../engine/daemon/query_history.zig), [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | The caller gets a limited page or a limit response. |
 | Proven by | [`tests/proofs/operator-surfaces/history-response-bound.rb`](../../tests/proofs/operator-surfaces/history-response-bound.rb): 2 of 2 cases passed on 0.5.2. |
 
@@ -1001,7 +1001,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | The matched log line behind a ban is shown to administrators only. |
 | Stops | [THR-033](threats.md#thr-033) |
 | Trade | Protects confidentiality. |
-| Where | [`engine/daemon/query_bans.zig`](../../engine/daemon/query_bans.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
+| Where | [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig), [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig) |
 | What you see | A monitoring user is refused before reading it. An administrator may see a retained matching line. |
 | Proven by | [`tests/proofs/ingestion-detection/matched-text-access.rb`](../../tests/proofs/ingestion-detection/matched-text-access.rb): 6 of 6 cases passed on 0.5.2. |
 
