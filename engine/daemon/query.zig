@@ -44,7 +44,7 @@ pub const SourceJson = struct {
 
 pub const legacy_allowance = shared.protocol.max_payload_size - 16;
 pub const BanCapture = struct { name: []const u8, entries: []const shared.types.TimedEntry };
-const capture_padding = (max_jails * 12 + 4) * (@alignOf(u128) - 1);
+const capture_padding = capturePadding(max_jails);
 pub const status_capture_bytes = query_v1.max_response_bytes + max_jails * daemon.max_source_status_per_jail * @sizeOf(SourceJson) + capture_padding;
 // Why: Every JSON string costs at least two quote bytes, so a config view that fits the response bound has at most half as many strings.
 const config_capture_bytes = query_v1.max_response_bytes + (query_v1.max_response_bytes / 2) * @sizeOf([]const u8) + max_jails * @sizeOf(query_v1.JailConfig) + capture_padding;
@@ -56,13 +56,22 @@ const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
 // Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
 const scopes_page_attempts: usize = 3;
 pub const ignore_string_bytes = max_jails * (custom_ignore.max_entries * 254 + 4096 + 64) + custom_ignore.max_hostnames * 254;
-const ignore_builtin_workspace: usize = custom_ignore.max_entries * (3 * @sizeOf([]const u8) + 3 * @sizeOf(?i64) + @sizeOf(shared.types.TimedEntry)) +
-    2 * (2 * ignore_set.max_entries_per_part + shared.self_addresses.max_self_addresses) * @sizeOf(ignore_set.Item) + @sizeOf(ignore_set.EffectiveIgnore);
+// Does:  What one configured literal of a jail that is not running takes besides its text, while its list is built.
+pub const ignore_literal_bytes: usize = 3 * @sizeOf([]const u8) + 3 * @sizeOf(?i64) + @sizeOf(shared.types.TimedEntry);
+// Does:  What building one list takes at its largest, whatever its number of literals.
+pub const ignore_list_bytes: usize = 2 * (2 * ignore_set.max_entries_per_part + shared.self_addresses.max_self_addresses) * @sizeOf(ignore_set.Item) +
+    @sizeOf(ignore_set.EffectiveIgnore);
+const ignore_builtin_workspace: usize = custom_ignore.max_entries * ignore_literal_bytes + ignore_list_bytes;
 const ignore_custom_workspace: usize = custom_ignore.max_entries * (@sizeOf(ignore_set.Item) + @sizeOf([]const u8)) + custom_ignore.max_hostnames * @sizeOf([]const u8);
 pub const ignore_capture_bytes = ignore_string_bytes + max_jails * @as(usize, @max(ignore_builtin_workspace, ignore_custom_workspace)) +
     shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + max_jails * @sizeOf(IgnoreProjection) + capture_padding;
 const lists_capture_bytes = @import("query_lists.zig").capture_bytes + capture_padding;
 const capture_bytes = @max(status_capture_bytes, @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
+
+// Does:  The most that alignment can add to the copies of this many jails.
+pub fn capturePadding(jails: usize) usize {
+    return (jails * 12 + 4) * (@alignOf(u128) - 1);
+}
 
 pub fn queryCaptureCost() resource.Cost {
     // Why: A rendered response and its final owned copy are live at once, so two response bounds are charged.
@@ -86,6 +95,8 @@ pub const IgnoreProjection = struct { items: []ignore_set.Item, hostnames: [][]c
 pub const CaptureMemory = struct {
     backing: []u8,
     fixed: std.heap.FixedBufferAllocator,
+    // Why: The store reports SQLITE_NOMEM as the same error.OutOfMemory, so only this field tells that the block was too small.
+    full: bool = false,
     strings: usize = 0,
     string_limit: usize = query_v1.max_response_bytes,
     pub fn init(a: std.mem.Allocator, capacity: usize) !CaptureMemory {
@@ -97,16 +108,29 @@ pub const CaptureMemory = struct {
     }
     pub fn reset(self: *CaptureMemory) void {
         self.fixed.reset();
+        self.full = false;
         self.strings = 0;
+    }
+    pub fn allocator(self: *CaptureMemory) std.mem.Allocator {
+        const Fixed = std.heap.FixedBufferAllocator;
+        return .{ .ptr = &self.fixed, .vtable = &.{ .alloc = alloc, .resize = Fixed.resize, .remap = Fixed.remap, .free = Fixed.free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const fixed: *std.heap.FixedBufferAllocator = @ptrCast(@alignCast(ctx));
+        const self: *CaptureMemory = @alignCast(@fieldParentPtr("fixed", fixed));
+        return std.heap.FixedBufferAllocator.alloc(ctx, len, alignment, ret_addr) orelse {
+            self.full = true;
+            return null;
+        };
     }
     pub fn text(self: *CaptureMemory, value: []const u8) ![]const u8 {
         if (value.len > self.string_limit - self.strings) return error.ResponseTooLarge;
         self.strings += value.len;
-        return self.fixed.allocator().dupe(u8, value);
+        return self.allocator().dupe(u8, value);
     }
     pub fn texts(self: *CaptureMemory, values: []const []const u8) ![]const []const u8 {
         if (values.len > query_v1.max_response_bytes / 2) return error.ResponseTooLarge;
-        const result = try self.fixed.allocator().alloc([]const u8, values.len);
+        const result = try self.allocator().alloc([]const u8, values.len);
         for (values, result) |value, *slot| slot.* = try self.text(value);
         return result;
     }
