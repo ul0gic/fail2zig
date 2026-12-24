@@ -1031,6 +1031,7 @@ proofs:
     cases:
       - "accepted: readiness follows recovery of the accepted generation"
       - "refused: a rejected reload replaces the running generation"
+      - "accepted: socket health pairs each reloaded generation with its own readiness"
     also_proven_by: null
 
   - id: "CTL-020"

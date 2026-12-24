@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks readiness and the accepted generation after owner recovery.
+# Does:  Checks readiness and the accepted generation after owner recovery and across accepted reloads.
 # Holds: The restart reuses only the isolation fixture state and firewall.
 
 require_relative "../proof"
@@ -34,6 +34,39 @@ Proof.run "CTL-016" do
        active_generation == generation && firewall_owners(daemon) == [peer] && firewall_peers(daemon) == [peer],
      "exit=#{result.status.exitstatus}; outcome=#{document.fetch('outcome')}; generation unchanged=#{active_generation == generation}"]
   ensure
+    File.write config, prior
+  end
+
+  holds "accepted: socket health pairs each reloaded generation with its own readiness" do
+    config = daemon.fetch(:config)
+    prior = File.read(config)
+    replies = []
+    running = true
+    reader = Thread.new { replies << query_request(daemon, "health") while running }
+    accepted = [generation] + (2..7).map do |retries|
+      File.write config, prior.sub("maxretry = 1", "maxretry = #{retries}")
+      reload = proof_json(daemon.fetch(:client).call("reload"), "reload with maxretry #{retries}").fetch("generation")
+      # Why: A readiness withdrawn within a generation shows only in one that was watched until it was ready.
+      wait_until(9, "generation #{reload} to be ready") do
+        raise "the health reader stopped" unless reader.alive?
+
+        page = replies.last&.body
+        page.is_a?(Hash) && page.values_at("generation", "ready") == [reload, true]
+      end
+      reload
+    end
+    running = false
+    reader.join
+    refused = replies.reject { |reply| reply.code.zero? }.map(&:code).tally
+    answered = replies.select { |reply| reply.code.zero? }.map { |reply| reply.body.values_at("generation", "ready") }
+    spans = answered.chunk_while { |before, after| before.first == after.first }.to_a
+    recovering = spans.count { |span| !span.first.last }
+    withdrawn = spans.count { |span| span.each_cons(2).any? { |before, after| before.last && !after.last } }
+    [refused.empty? && spans.map { |span| span.first.first } == accepted && recovering.positive? && withdrawn.zero?,
+     "replies=#{replies.length}; refused=#{refused}; generations=#{spans.length}/#{accepted.length}; " \
+     "first seen recovering=#{recovering}; ready then withdrawn=#{withdrawn}"]
+  ensure
+    running = false
     File.write config, prior
   end
 end

@@ -1495,12 +1495,8 @@ pub const Coordinator = struct {
     const QueryStatusMethods = @import("query_status.zig").Methods(@This());
     pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
     pub const metrics = QueryStatusMethods.metrics;
-    pub const healthView = QueryStatusMethods.healthView;
-    pub const StatusQuery = QueryStatusMethods.StatusQuery;
-    pub const statusCallback = QueryStatusMethods.statusCallback;
-    pub const healthCallback = QueryStatusMethods.healthCallback;
+    pub const statusRender = QueryStatusMethods.statusRender;
     pub const statusPayload = QueryStatusMethods.statusPayload;
-    pub const statusPayloadLimit = QueryStatusMethods.statusPayloadLimit;
     const QueryIgnoreMethods = @import("query_ignore.zig").Methods(@This());
     pub const ignoreRender = QueryIgnoreMethods.ignoreRender;
     const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
@@ -1635,7 +1631,9 @@ pub const Coordinator = struct {
     pub const confirmedCount = CommandMethods.confirmedCount;
     pub const formatListSubject = CommandMethods.formatListSubject;
     pub const commandAuth = CommandMethods.commandAuth;
+    pub const readinessLocked = CommandMethods.readinessLocked;
     pub const readinessReport = CommandMethods.readinessReport;
+    pub const healthReport = CommandMethods.healthReport;
     pub const initializeObservationCache = CommandMethods.initializeObservationCache;
     pub const findConfigJail = CommandMethods.findConfigJail;
     pub const command = CommandMethods.command;
@@ -1704,12 +1702,11 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     var web: ?http.HttpServer = null;
     defer if (web) |*value| value.deinit();
     if (cfg.global.metrics_enabled) {
-        web = http.HttpServer.init(a, &loop, cfg.global.metrics_port, cfg.global.metrics_bind) catch |err| {
+        web = http.HttpServer.init(a, &loop, cfg.global.metrics_port, cfg.global.metrics_bind, .{ .ctx = coordinator, .report = Coordinator.healthReport }) catch |err| {
             std.log.err("native: HTTP listener {s}:{d}: {s}", .{ cfg.global.metrics_bind, cfg.global.metrics_port, @errorName(err) });
             return err;
         };
         web.?.setStatusSource(.{ .ctx = coordinator, .write = Coordinator.status });
-        web.?.setHealthSource(.{ .ctx = coordinator, .write = Coordinator.healthView });
         web.?.setMetricsSource(.{ .ctx = coordinator, .write = Coordinator.metrics });
         try web.?.start();
     } else {

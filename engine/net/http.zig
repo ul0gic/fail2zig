@@ -12,6 +12,7 @@ const linux = std.os.linux;
 
 const event_loop_mod = @import("../platform/event_loop.zig");
 const EventLoop = event_loop_mod.EventLoop;
+const readiness = @import("../platform/readiness.zig");
 
 pub const max_clients: usize = 16;
 pub const max_request_bytes: usize = 8 * 1024;
@@ -66,6 +67,11 @@ pub const StatusSource = struct {
     ) anyerror!void = defaultWriteStatus,
 };
 
+pub const HealthSource = struct {
+    ctx: ?*anyopaque,
+    report: *const fn (ctx: ?*anyopaque) readiness.Report,
+};
+
 fn defaultWriteMetrics(
     ctx: ?*anyopaque,
     out: *std.ArrayListUnmanaged(u8),
@@ -113,7 +119,7 @@ pub const HttpServer = struct {
     started: bool = false,
     metrics_source: MetricsSource = .{},
     status_source: StatusSource = .{},
-    health_source: StatusSource = .{},
+    health_source: HealthSource,
     clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     accept_bucket_epoch_s: i64 = 0,
     accept_bucket_count: u32 = 0,
@@ -124,6 +130,7 @@ pub const HttpServer = struct {
         loop: *EventLoop,
         port: u16,
         bind_addr: []const u8,
+        health_source: HealthSource,
     ) Error!HttpServer {
         if (builtin.os.tag != .linux) return error.NotLinux;
 
@@ -153,6 +160,7 @@ pub const HttpServer = struct {
             .loop = loop,
             .port = port,
             .listen_fd = fd,
+            .health_source = health_source,
         };
     }
 
@@ -184,9 +192,6 @@ pub const HttpServer = struct {
         self.metrics_source = s;
     }
 
-    pub fn setHealthSource(self: *HttpServer, s: StatusSource) void {
-        self.health_source = s;
-    }
     pub fn setStatusSource(self: *HttpServer, s: StatusSource) void {
         self.status_source = s;
     }
@@ -410,24 +415,17 @@ pub const HttpServer = struct {
     }
 
     fn respondHealth(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .empty;
-        defer body.deinit(self.allocator);
-        self.health_source.write(self.health_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
-            error.ResponseTooLarge, error.SnapshotLimit => {
-                try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "health body too large\n");
-                return;
-            },
-            else => return failure,
-        };
-        if (body.items.len > max_response_bytes) {
-            try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "health body too large\n");
-            return;
-        }
-        // Why: The status code is read off the body: only the exact text "ready":true answers 200, so that spelling is load-bearing.
-        if (std.mem.indexOf(u8, body.items, "\"ready\":true") != null) {
-            try writeResponse(fd, 200, "OK", "application/json", body.items);
+        const report = self.health_source.report(self.health_source.ctx);
+        // Why: A report is six component names and states and one fixed cause, under 300 bytes in all.
+        var buffer: [1024]u8 = undefined;
+        var body: std.Io.Writer = .fixed(&buffer);
+        var out = std.json.Stringify{ .writer = &body };
+        readiness.writeJson(report, null, &out) catch
+            return writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "health body too large\n");
+        if (report.ready) {
+            try writeResponse(fd, 200, "OK", "application/json", body.buffered());
         } else {
-            try writeResponse(fd, 503, "Service Unavailable", "application/json", body.items);
+            try writeResponse(fd, 503, "Service Unavailable", "application/json", body.buffered());
         }
     }
 

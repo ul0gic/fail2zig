@@ -18,6 +18,7 @@ const dns = @import("../detect/dns.zig");
 const native_banip = @import("../config/banip.zig");
 const query_v1 = @import("../net/query_v1.zig");
 const metrics_mod = @import("../diag/metrics.zig");
+const readiness = @import("../platform/readiness.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
 const daemon = @import("daemon.zig");
@@ -168,14 +169,12 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         const findConfigJail = Coordinator.findConfigJail;
         const continuityRender = Coordinator.continuityRender;
-        const healthCallback = Coordinator.healthCallback;
         const recordsRender = Coordinator.recordsRender;
         const listsRender = Coordinator.listsRender;
         const ignoreRender = Coordinator.ignoreRender;
         const monotonic = Coordinator.monotonic;
         const observationMs = Coordinator.observationMs;
-        const statusCallback = Coordinator.statusCallback;
-        const StatusQuery = Coordinator.StatusQuery;
+        const statusRender = Coordinator.statusRender;
         pub const redacted_text = "<redacted>";
         pub fn captureBan(self: *const Coordinator, memory: *CaptureMemory, name: []const u8) !BanCapture {
             const jail_cfg = findConfigJail(self.live_cfg, name) orelse return .{ .name = name, .entries = &.{} };
@@ -522,10 +521,12 @@ pub fn Methods(comptime Coordinator: type) type {
             var firewall_source: ?query_v1.FirewallSource = null;
             var standing_view: @TypeOf(self.published_standing) = null;
             var fence: ?CaptureFence = null;
+            var health_report: ?readiness.Report = null;
             {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
                 generation = self.published_generation;
+                if (requested_kind == .health) health_report = self.readinessLocked();
                 if (firewall_request or requested_kind == .scopes) fence = try captureFence(self);
                 if (firewall_request) {
                     firewall_source = if (self.firewall_observation_cache) |cache| .{ .cache = .{
@@ -538,15 +539,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 } else if (requested_kind == .config) config_view = try copyConfig(self, &memory.?, peer_class == .monitor);
             }
             if (requested_kind == .scopes) scopes_view = try copyScopesPage(self, &memory.?, query, &fence.?, &generation);
-            var status_query = StatusQuery{ .coordinator = self, .redact = peer_class == .monitor };
             const result = try query_v1.handle(
                 a,
                 query,
                 peer_class,
                 generation,
                 .{
-                    .status = .{ .ctx = &status_query, .stamped = true, .func = statusCallback },
-                    .health = .{ .ctx = self, .func = healthCallback },
+                    .status = .{ .ctx = self, .render = statusRender },
+                    .health = health_report,
                     .config = config_view,
                     .scopes = scopes_view,
                     .records = .{ .ctx = self, .render = recordsRender },
@@ -557,7 +557,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .continuity = .{ .ctx = self, .render = continuityRender },
                 },
             );
-            if ((requested_kind == .ignore or requested_kind == .health) and !self.unchanged(generation)) {
+            if (requested_kind == .ignore and !self.unchanged(generation)) {
                 result.deinit(a);
                 return error.InvalidatedCursor;
             }

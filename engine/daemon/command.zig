@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Answers IPC commands and the HTTP status source from published daemon state.
+// Does:  Answers IPC commands and the HTTP status and health sources from published daemon state.
 // Holds: A monitor peer gets redacted status and has its queries run with the monitor class.
 
 const std = @import("std");
@@ -23,6 +23,7 @@ const version = daemon.version;
 const max_jails = daemon.max_jails;
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
+const legacy_allowance = @import("query.zig").legacy_allowance;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
@@ -35,7 +36,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn status(ctx: ?*anyopaque, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            try self.statusPayloadLimit(out, a, true, http.max_response_bytes);
+            try self.statusPayload(out, a, true, http.max_response_bytes);
         }
 
         pub fn knowledge(self: *const Coordinator, now_ms: ?u64) ?Knowledge {
@@ -94,7 +95,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (cmd == .status) {
                 var output: std.ArrayListUnmanaged(u8) = .empty;
                 defer output.deinit(a);
-                try self.statusPayload(&output, a, peer.class == .monitor);
+                try self.statusPayload(&output, a, peer.class == .monitor, legacy_allowance);
                 return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
             }
             return command(self, cmd, a);
@@ -119,11 +120,19 @@ pub fn Methods(comptime Coordinator: type) type {
             };
         }
 
-        pub fn readinessReport(self: *Coordinator) readiness.Report {
+        // Holds: The caller holds the mutex, so the report is of the same instant as anything else it reads in that hold.
+        pub fn readinessLocked(self: *Coordinator) readiness.Report {
             var jails: [max_jails]readiness.Jail = undefined;
+            return readiness.derive(readinessInputs(self, &jails));
+        }
+        pub fn readinessReport(self: *Coordinator) readiness.Report {
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            return readiness.derive(readinessInputs(self, &jails));
+            return self.readinessLocked();
+        }
+        pub fn healthReport(ctx: ?*anyopaque) readiness.Report {
+            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
+            return self.readinessReport();
         }
 
         pub fn initializeObservationCache(self: *Coordinator, admitted: bool, installation: effect.Installation) void {
@@ -241,7 +250,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var output: std.ArrayListUnmanaged(u8) = .empty;
             defer output.deinit(a);
             switch (cmd) {
-                .status => try self.statusPayload(&output, a, true),
+                .status => try self.statusPayload(&output, a, true, legacy_allowance),
                 .version => {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(a, &output);
                     defer output = aw.toArrayList();

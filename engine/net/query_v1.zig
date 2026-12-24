@@ -13,6 +13,7 @@ const inspection = @import("../firewall/inspection.zig");
 const firewall_observation = @import("../runtime/firewall_observation.zig");
 const standing_check = @import("../runtime/standing_check.zig");
 const list_table = @import("../runtime/list_table.zig");
+const readiness = @import("../platform/readiness.zig");
 
 pub const schema_version: u32 = 1;
 pub const max_response_bytes: usize = shared.protocol.max_payload_size;
@@ -67,12 +68,6 @@ pub const Result = union(enum) {
             .failure => {},
         }
     }
-};
-
-pub const Callback = struct {
-    ctx: ?*anyopaque,
-    stamped: bool = false,
-    func: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, out: *std.array_list.Managed(u8)) anyerror!void,
 };
 
 pub const JailConfig = struct {
@@ -211,6 +206,12 @@ pub const Stats = struct {
 
 pub const JsonStream = std.json.Stringify;
 
+// Does:  Renders the whole status object, envelope keys included, so every read of status is the same page.
+pub const StatusView = struct {
+    ctx: ?*anyopaque,
+    render: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, redact: bool, out: *JsonStream) anyerror!void,
+};
+
 pub const IgnoreView = struct {
     ctx: ?*anyopaque,
     render: *const fn (ctx: ?*anyopaque, arena: std.mem.Allocator, jail: ?[]const u8, redact: bool, out: *JsonStream) anyerror!void,
@@ -223,9 +224,10 @@ pub const ContinuityView = struct {
 
 pub const Sources = struct {
     stats: ?Stats = null,
-    status: ?Callback = null,
+    status: ?StatusView = null,
     config: ?ConfigView = null,
-    health: ?Callback = null,
+    // Does:  The report of the same instant as the generation the reply carries.
+    health: ?readiness.Report = null,
     scopes: ?ScopesView = null,
     records: ?RecordsView = null,
     // Does:  Renders the list reads (blocklists, blocklist_plan, blocklist_entries) after the envelope, as records does.
@@ -382,8 +384,8 @@ pub fn handle(allocator: std.mem.Allocator, query: Query, peer_class: PeerClass,
 
     const outcome: RenderError!void = switch (query.kind) {
         .stats => renderStats(writer, sources.stats, &generation_hex),
-        .status => renderPassthrough(arena, allocator, writer, sources.status, &generation_hex),
-        .health => renderHealth(arena, allocator, writer, sources.health, &generation_hex),
+        .status => renderStatus(allocator, writer, sources.status, peer_class),
+        .health => renderHealth(writer, sources.health, &generation_hex),
         .config => renderConfig(writer, sources.config, peer_class, &generation_hex),
         .scopes => renderScopes(writer, sources.scopes, query.details, &generation_hex),
         .history, .records, .activity, .activity_offenders, .activity_candidates, .lookup, .standing => renderRecords(arena, writer, sources.records, query, &generation_hex),
@@ -498,57 +500,22 @@ fn fail(code: u16, message: []const u8) Result {
 
 const RenderError = error{ OutOfMemory, ResponseTooLarge, SourceUnavailable, UnknownJail, BadCursor, InvalidatedCursor, SourceFailed, NoList, ListReplaced };
 
-// Does:  Runs a source callback and parses its JSON; the result must be an object so the envelope can be stamped onto it.
-fn runCallback(arena: std.mem.Allocator, allocator: std.mem.Allocator, callback: Callback) RenderError!std.json.Value {
-    var raw = std.array_list.Managed(u8).init(allocator);
-    defer raw.deinit();
-    callback.func(callback.ctx, allocator, &raw) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.ResponseTooLarge, error.SnapshotLimit => error.ResponseTooLarge,
-        else => error.SourceFailed,
-    };
-    if (raw.items.len > max_response_bytes) return error.ResponseTooLarge;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw.items, .{ .allocate = .alloc_always }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.SourceFailed,
-    };
-    if (value != .object) return error.SourceFailed;
-    return value;
-}
-
 fn renderStats(writer: *std.Io.Writer, source: ?Stats, generation_hex: []const u8) RenderError!void {
     var snapshot = source orelse return error.SourceUnavailable;
     snapshot.generation = generation_hex;
     std.json.Stringify.value(snapshot, .{}, writer) catch |err| return mapWrite(err);
 }
 
-fn renderPassthrough(arena: std.mem.Allocator, allocator: std.mem.Allocator, writer: *std.Io.Writer, callback: ?Callback, generation_hex: []const u8) RenderError!void {
-    const source = callback orelse return error.SourceUnavailable;
-    // Why: A stamped source already carries schema_version and generation, so its bytes pass through without a parse.
-    if (source.stamped) {
-        var raw = std.array_list.Managed(u8).init(allocator);
-        defer raw.deinit();
-        source.func(source.ctx, allocator, &raw) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.ResponseTooLarge, error.SnapshotLimit => error.ResponseTooLarge,
-            else => error.SourceFailed,
-        };
-        writer.writeAll(raw.items) catch |err| return mapWrite(err);
-        return;
-    }
-    var value = try runCallback(arena, allocator, source);
-    try stampEnvelope(arena, &value.object, generation_hex);
-    std.json.Stringify.value(value, .{}, writer) catch |err| return mapWrite(err);
+fn renderStatus(allocator: std.mem.Allocator, writer: *std.Io.Writer, view: ?StatusView, peer_class: PeerClass) RenderError!void {
+    const source = view orelse return error.SourceUnavailable;
+    var out = std.json.Stringify{ .writer = writer };
+    source.render(source.ctx, allocator, peer_class == .monitor, &out) catch |err| return mapViewFailure(err);
 }
 
-fn renderHealth(arena: std.mem.Allocator, allocator: std.mem.Allocator, writer: *std.Io.Writer, callback: ?Callback, generation_hex: []const u8) RenderError!void {
-    const source = callback orelse {
-        std.json.Stringify.value(.{ .schema_version = schema_version, .generation = generation_hex, .ready = null, .components = null }, .{}, writer) catch |err| return mapWrite(err);
-        return;
-    };
-    var value = try runCallback(arena, allocator, source);
-    try stampEnvelope(arena, &value.object, generation_hex);
-    std.json.Stringify.value(value, .{}, writer) catch |err| return mapWrite(err);
+fn renderHealth(writer: *std.Io.Writer, source: ?readiness.Report, generation_hex: []const u8) RenderError!void {
+    const report = source orelse return error.SourceUnavailable;
+    var out = std.json.Stringify{ .writer = writer };
+    readiness.writeJson(report, generation_hex, &out) catch |err| return mapWrite(err);
 }
 
 fn renderIgnore(arena: std.mem.Allocator, writer: *std.Io.Writer, view: ?IgnoreView, jail_filter: ?[]const u8, peer_class: PeerClass, generation_hex: []const u8) RenderError!void {
@@ -588,12 +555,6 @@ fn mapViewFailure(err: anyerror) RenderError {
         error.ListReplaced => error.ListReplaced,
         else => error.SourceFailed,
     };
-}
-
-fn stampEnvelope(arena: std.mem.Allocator, object: *std.json.ObjectMap, generation_hex: []const u8) RenderError!void {
-    object.put(arena, "schema_version", .{ .integer = schema_version }) catch return error.OutOfMemory;
-    const owned = arena.dupe(u8, generation_hex) catch return error.OutOfMemory;
-    object.put(arena, "generation", .{ .string = owned }) catch return error.OutOfMemory;
 }
 
 fn mapWrite(err: anyerror) RenderError {
