@@ -352,7 +352,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-045"
-    control: "A socket peer is classified from kernel credentials; a peer in the socket group that is neither root nor the daemon's uid is a monitor and is refused every mutation, while its queries answer."
+    control: "A socket peer is classified from kernel credentials; a peer in the socket group that is neither root nor the daemon's uid is a monitor and is refused every mutation, while its queries answer. A retired command number is refused for every peer."
     script: "operator-surfaces/monitor-refused-mutation.rb"
     area: "operator-surfaces"
     boundaries: ["BND-002"]
@@ -373,6 +373,10 @@ proofs:
       - "refused: a monitor peer's a list load commit is answered 403 before its body is parsed"
       - "refused: a monitor peer's a list load abort is answered 403 before its body is parsed"
       - "refused: a monitor peer's a list removal is answered 403 before its body is parsed"
+      - "refused: the retired ban, number 1, is an unknown command to root and to a monitor"
+      - "refused: the retired unban, number 2, is an unknown command to root and to a monitor"
+      - "refused: the retired list, number 3, is an unknown command to root and to a monitor"
+      - "refused: the retired reload, number 5, is an unknown command to root and to a monitor"
       - "accepted: the lists, lookup and standing count are unchanged after the monitor's list mutations"
       - "refused: a monitor's JSON-mode reload emits empty stdout and a 403 JSON error on stderr"
       - "accepted: the daemon logged each refusal and its policy is unchanged"

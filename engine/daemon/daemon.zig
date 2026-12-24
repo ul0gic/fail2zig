@@ -1506,7 +1506,6 @@ pub const Coordinator = struct {
     pub const statusPayload = QueryStatusMethods.statusPayload;
     pub const statusPayloadLimit = QueryStatusMethods.statusPayloadLimit;
     const QueryBansMethods = @import("query_bans.zig").Methods(@This());
-    pub const writeBans = QueryBansMethods.writeBans;
     pub const ignoreRender = QueryBansMethods.ignoreRender;
     const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
     pub const continuityRender = QueryHistoryMethods.continuityRender;

@@ -43,21 +43,9 @@ pub const SourceJson = struct {
 };
 
 pub const legacy_allowance = shared.protocol.max_payload_size - 16;
-pub const legacy_item_bound = (legacy_allowance - 1) / 115;
-pub const LegacyBanItem = struct {
-    scope: ban_scope.Scope,
-    jail_slot: u8,
-    origin: shared.types.Origin,
-    expiry_us: ?i64,
-    permanent: bool,
-    ordinal: u64,
-    confirmed: ?bool,
-    expired: bool,
-};
 pub const BanCapture = struct { name: []const u8, entries: []const shared.types.TimedEntry };
 const capture_padding = (max_jails * 12 + 4) * (@alignOf(u128) - 1);
 pub const status_capture_bytes = query_v1.max_response_bytes + max_jails * daemon.max_source_status_per_jail * @sizeOf(SourceJson) + capture_padding;
-pub const legacy_capture_bytes = max_jails * 64 + (legacy_item_bound + 1) * @sizeOf(LegacyBanItem) + max_jails * native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
 // Why: Every JSON string costs at least two quote bytes, so a config view that fits the response bound has at most half as many strings.
 const config_capture_bytes = query_v1.max_response_bytes + (query_v1.max_response_bytes / 2) * @sizeOf([]const u8) + max_jails * @sizeOf(query_v1.JailConfig) + capture_padding;
 const match_capture_bytes = query_v1.max_items_per_page * retry.max_evidence_text_bytes;
@@ -74,7 +62,7 @@ const ignore_custom_workspace: usize = custom_ignore.max_entries * (@sizeOf(igno
 pub const ignore_capture_bytes = ignore_string_bytes + max_jails * @as(usize, @max(ignore_builtin_workspace, ignore_custom_workspace)) +
     shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + max_jails * @sizeOf(IgnoreProjection) + capture_padding;
 const lists_capture_bytes = @import("query_lists.zig").capture_bytes + capture_padding;
-const capture_bytes = @max(@max(status_capture_bytes, legacy_capture_bytes), @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
+const capture_bytes = @max(status_capture_bytes, @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
 
 pub fn queryCaptureCost() resource.Cost {
     // Why: A rendered response and its final owned copy are live at once, so two response bounds are charged.

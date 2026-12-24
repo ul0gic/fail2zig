@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Answers IPC commands and the HTTP status source from published daemon state.
-// Holds: A monitor peer is refused the ban list, gets redacted status, and has its queries run with the monitor class.
+// Holds: A monitor peer gets redacted status and has its queries run with the monitor class.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -87,7 +87,6 @@ pub fn Methods(comptime Coordinator: type) type {
         }
 
         fn commandNow(self: *Coordinator, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !shared.Response {
-            if (cmd == .list and peer.class == .monitor) return .{ .err = .{ .code = 403, .message = try a.dupe(u8, "administrator required for ban details") } };
             if (cmd == .query_v1) return self.queryResponse(a, cmd.query_v1.slice(), switch (peer.class) {
                 .admin => .admin,
                 .monitor => .monitor,
@@ -251,10 +250,7 @@ pub fn Methods(comptime Coordinator: type) type {
                         .admin_schemas = shared.protocol.admin_schemas,
                     }, .{}, &aw.writer) catch return error.OutOfMemory;
                 },
-                .list => |selected| try self.writeBans(&output, a, selected.jail),
                 .list_jails => try writeJails(self, &output, a),
-                .ban, .unban => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy ban/unban are retired; use admin_v1") } },
-                .reload => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy reload is retired; use reload_v1") } },
                 .reload_v1, .admin_v1, .load_v1 => return error.MutationHandlerNotInstalled,
                 .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
                 .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{

@@ -1,155 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds the legacy ban list and the ignore page from published daemon state and the read-only store.
-// Holds: A ban list or ignore page whose store read overlapped a newer published generation is refused, never mixed.
+// Does:  Builds the ignore page from published daemon state and the read-only store.
+// Holds: An ignore page whose store read overlapped a newer published generation is refused, never mixed.
 
 const std = @import("std");
 const shared = @import("shared");
 const config = @import("../config/config.zig");
 const detection = @import("../detect/detection_record.zig");
-const ban_scope = @import("../ban/scope.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const custom_ignore = @import("../detect/ignore.zig");
 const dns = @import("../detect/dns.zig");
 const Cidr = @import("../detect/cidr.zig").Cidr;
-const native_banip = @import("../config/banip.zig");
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
 const query_v1 = @import("../net/query_v1.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
 const Jail = daemon.Jail;
 const query_mod = @import("query.zig");
-const BanCapture = query_mod.BanCapture;
 const CaptureMemory = query_mod.CaptureMemory;
-const ExpiredBan = query_mod.ExpiredBan;
 const ignore_capture_bytes = query_mod.ignore_capture_bytes;
 const ignore_string_bytes = query_mod.ignore_string_bytes;
 const IgnoreJail = query_mod.IgnoreJail;
 const IgnoreProjection = query_mod.IgnoreProjection;
-const legacy_allowance = query_mod.legacy_allowance;
-const legacy_capture_bytes = query_mod.legacy_capture_bytes;
-const legacy_item_bound = query_mod.legacy_item_bound;
-const LegacyBanItem = query_mod.LegacyBanItem;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const beginConfigRead = Coordinator.beginConfigRead;
         const configuredIgnoreDeadlines = Coordinator.configuredIgnoreDeadlines;
         const findConfigJail = Coordinator.findConfigJail;
-        const formatListSubject = Coordinator.formatListSubject;
         const hostExclusion = @import("ignore.zig").Methods(Coordinator).hostExclusion;
         const ignoreCell = Coordinator.ignoreCell;
         const ignoreSourceText = Coordinator.ignoreSourceText;
-        const monotonic = Coordinator.monotonic;
-        const observationMs = Coordinator.observationMs;
-        const readExpired = Coordinator.readExpired;
         const redacted_text = Coordinator.redacted_text;
-        fn appendLegacy(items: []LegacyBanItem, count: *usize, value: LegacyBanItem) !void {
-            if (count.* == legacy_item_bound) return error.SnapshotLimit;
-            items[count.*] = value;
-            count.* += 1;
-        }
-        pub fn writeBans(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, selected: ?shared.JailId) !void {
-            var memory = try CaptureMemory.init(a, legacy_capture_bytes);
-            defer memory.deinit(a);
-            const items = try memory.fixed.allocator().alloc(LegacyBanItem, legacy_item_bound + 1);
-            var count: usize = 0;
-            var names: [max_jails][]const u8 = undefined;
-            var bans: [max_jails]BanCapture = undefined;
-            var jail_count: usize = 0;
-            var generation: [32]u8 = undefined;
-            var now: i64 = undefined;
-            {
-                self.mutex.lockUncancelable(shared.runtime.io());
-                defer self.mutex.unlock(shared.runtime.io());
-                generation = self.published_generation;
-                const sampled_wall = self.observationWall();
-                const observation = self.worker_observation.read(observationMs(), sampled_wall);
-                now = sampled_wall orelse self.start_us;
-                const known = self.confirmationKnown(monotonic(self));
-                for (self.jails, 0..) |jail, slot| {
-                    names[slot] = try memory.text(jail.name);
-                    bans[slot] = .{ .name = names[slot], .entries = &.{} };
-                    jail_count += 1;
-                    if (selected) |name| if (!std.mem.eql(u8, name.slice(), jail.name)) continue;
-                    if (self.jailEnforces(&jail) and self.owner_publication_pending) return error.SnapshotLimit;
-                    bans[slot] = try self.captureBan(&memory, names[slot]);
-                    if (self.jailEnforces(&jail)) {
-                        const range = jail.owner_range;
-                        for (self.owner_active[range.start..][0..range.len], self.owner_confirmed[range.start..][0..range.len]) |owner, confirmed| {
-                            if (!observation.clock_uncertain and sampled_wall != null and !owner.lease.live(now)) continue;
-                            try appendLegacy(
-                                items,
-                                &count,
-                                .{
-                                    .scope = owner.scope.canonical,
-                                    .jail_slot = @intCast(slot),
-                                    .origin = owner.origin,
-                                    .expiry_us = if (owner.lease == .finite) owner.lease.finite else null,
-                                    .permanent = owner.lease == .permanent,
-                                    .ordinal = owner.ordinal,
-                                    .confirmed = if (known) confirmed else null,
-                                    .expired = false,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            if (self.history_reader) |*reader| {
-                beginConfigRead(reader, generation) catch |failure| switch (failure) {
-                    error.InvalidatedCursor => return error.SnapshotLimit,
-                    else => return failure,
-                };
-                errdefer reader.rollback();
-                var expired: [native_banip.max_banip_entries]ExpiredBan = undefined;
-                for (bans[0..jail_count], 0..) |ban, slot| {
-                    const found = try readExpired(reader, ban, now, &expired);
-                    for (expired[0..found]) |entry| {
-                        try appendLegacy(
-                            items,
-                            &count,
-                            .{
-                                .scope = ban_scope.Scope.fromEntry(entry.entry),
-                                .jail_slot = @intCast(slot),
-                                .origin = .config,
-                                .expiry_us = entry.expires_us,
-                                .permanent = false,
-                                .ordinal = 0,
-                                .confirmed = false,
-                                .expired = true,
-                            },
-                        );
-                    }
-                }
-                try reader.commitTransaction();
-                // Why: The store read ran outside the mutex, so a generation published meanwhile refuses the page instead of mixing two.
-                if (!self.unchanged(generation)) return error.SnapshotLimit;
-            }
-            var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = legacy_allowance };
-            const writer = sink.writer();
-            writer.writeByte('[') catch |raw| switch (sink.failure orelse raw) {
-                error.ResponseTooLarge => return error.SnapshotLimit,
-                else => |failure| return failure,
-            };
-            for (items[0..count], 0..) |item, index| {
-                if (index != 0) writer.writeByte(',') catch |raw| switch (sink.failure orelse raw) {
-                    error.ResponseTooLarge => return error.SnapshotLimit,
-                    else => |failure| return failure,
-                };
-                var buffer: [64]u8 = undefined;
-                const formatted = try formatListSubject(item.scope, &buffer);
-                std.json.Stringify.value(.{ .ip = formatted, .jail = names[item.jail_slot], .origin = @tagName(item.origin), .expired = item.expired, .expiry_us = item.expiry_us, .ban_expiry = if (item.expiry_us) |value| @as(?i64, @divFloor(value, 1_000_000)) else null, .permanent = item.permanent, .ban_count = item.ordinal, .enforced = item.confirmed, .confirmed = item.confirmed }, .{}, writer) catch |raw| switch (sink.failure orelse raw) {
-                    error.ResponseTooLarge => return error.SnapshotLimit,
-                    else => |failure| return failure,
-                };
-            }
-            writer.writeByte(']') catch |raw| switch (sink.failure orelse raw) {
-                error.ResponseTooLarge => return error.SnapshotLimit,
-                else => |failure| return failure,
-            };
-        }
         pub fn writeIgnoreJail(out: *query_v1.JsonStream, name: []const u8, enabled: bool, ignore_file: ?[]const u8, items: []const ignore_set.Item, hostnames: []const []const u8, limit: ?u16, redact: bool, now_us: i64) !void {
             try out.beginObject();
             try out.objectField("jail");
