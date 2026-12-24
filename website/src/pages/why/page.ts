@@ -88,11 +88,12 @@ const fit = {
     'Linux servers and virtual machines banning from their own logs',
     'SSH, web, mail, DNS, FTP and database services',
     'Enforcement through nftables, ipset or iptables',
+    'Optional coverage for Docker, Swarm and Podman published ports with nftables',
     'Trying it in log-only mode beside fail2ban first',
     'Restoring bans that still apply after a reboot',
   ],
   notBuilt: [
-    'Traffic forwarded to containers or virtual machines',
+    'Direct connections to container addresses or ordinary routed traffic',
     'Floods that fill the link',
     'Inspecting request bodies',
     'Running scripts on a ban',

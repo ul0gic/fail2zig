@@ -21,9 +21,10 @@ runtime; journal and legacy firewall backends still use their documented host to
 
 ## Quick start
 
-For an existing installation, follow the [upgrade guide](docs/guides/upgrading.md).
-From v0.4.7 through v0.4.13, upgrade to v0.4.14 and start it before
-installing the latest release. Versions before v0.4.7 require a fresh state.
+You can upgrade directly from v0.5.0 or later. From v0.4.14, install and
+start v0.5.5 first. From v0.4.7 through v0.4.13, start v0.4.14 before
+v0.5.5. Earlier versions require a fresh state. Follow the
+[upgrade guide](docs/guides/upgrading.md) before installing.
 
 ```bash
 # Download the installer once and read it.
@@ -277,6 +278,7 @@ firewall. Expected results come from the docs, never from the code. The
 
 - [Documentation index](docs/README.md): guides, reference and architecture
 - [Installation and upgrades](docs/operations/installation.md) and the [upgrade guide](docs/guides/upgrading.md)
+- [Protect ports published by Docker, Swarm and Podman](docs/guides/container-hosts.md) with nftables
 - [Configuration reference](docs/reference/config.md) and [command reference](docs/reference/cli-fail2zig-client.md); the manuals are [fail2zig.toml(5)](docs/man/fail2zig.toml.5) and [fail2zig(1)](docs/man/fail2zig.1)
 - [Runtime architecture](docs/architecture.md), [threat model](docs/security/threat-model.md) and [operations guides](docs/operations/)
 - [Changelog](CHANGELOG.md) and [release notes](RELEASE_NOTES.md)
