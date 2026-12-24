@@ -210,7 +210,7 @@ come from the map. An `ignore add` outcome also carries its own
 
 ### Nullable firewall confirmations
 
-In 0.5.5 three commands use schema 2.
+Three commands have used schema 2 since 0.5.5.
 
 | Command | Map key | Fields that can be `null` when firewall confirmation is unavailable |
 | --- | --- | --- |
