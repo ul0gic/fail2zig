@@ -248,7 +248,15 @@ pub const OperatorOwner = struct {
         return std.mem.order(u8, owner.jail.slice(), name) != .gt;
     }
 };
-pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true, standing_entries: ?i64 = null };
+// Does:  How far back the ban records reach; each field is null when no record, or no shedding, exists.
+pub const RecordHistory = struct { since_us: ?i64, shed_through_us: ?i64 };
+// Holds: A null history was not read, which is never the same as an empty one; the rest of the sample stands without it.
+pub const PublishedRetryPool = struct {
+    sample: ?durable.Store.RetryPoolSample = null,
+    pending: bool = true,
+    standing_entries: ?i64 = null,
+    history: ?RecordHistory = null,
+};
 
 pub const SourceStatus = struct {
     jail: []const u8,
@@ -489,6 +497,8 @@ pub const Coordinator = struct {
     owner_scratch_confirmed: []bool = &.{},
     owner_confirmed: []bool = &.{},
     owner_count: usize = 0,
+    // Does:  How many published owners are fourth strikes held as active bans until standing has room.
+    owner_held: usize = 0,
     owner_read_epoch: ?u64 = null,
     // Holds: A missing inventory leaves the placements readable but their confirmation unknown.
     owner_confirmation_revision: ?u64 = null,

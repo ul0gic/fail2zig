@@ -183,7 +183,7 @@ pub fn Methods(comptime Coordinator: type) type {
             var stream = JsonStream{ .writer = sink.writer() };
             statusRender(self, a, redact, &stream) catch |raw| return sink.failure orelse raw;
         }
-        // Holds: Every published value is copied in one mutex hold; the store reads and all writing follow it.
+        // Holds: Every value is one the daemon published, copied in one mutex hold; no store read can delay or fail the page.
         pub fn statusRender(ctx: ?*anyopaque, a: std.mem.Allocator, redact: bool, out: *JsonStream) anyerror!void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             var memory = try CaptureMemory.init(a, status_capture_bytes);
@@ -280,16 +280,18 @@ pub fn Methods(comptime Coordinator: type) type {
                     .host_addresses_cause = if (self.self_address_retry) |retry| @as(?[]const u8, @errorName(retry.cause)) else null,
                     .footprint = self.published_footprint,
                     .pool = self.published_pool,
+                    .promotions_waiting = if (self.owner_publication_pending) @as(?usize, null) else self.owner_held,
+                    // Why: A sample taken before a storage failure does not establish what the state file holds now.
+                    .history = if (gate.phase == .healthy) self.published_pool.history else null,
                     .sources = try captureSources(self, &memory, redact),
                     .held = try captureHolds(self, &memory, redact, effect_ms, &held_buffer),
                 };
             };
-            const records_since_us: ?i64, const shed_through_us: ?i64, const waiting: ?i64 = if (self.history_reader) |*reader|
-                .{ try reader.recordsSince(), try reader.shedThroughUs(), try reader.promotionsWaiting() }
-            else
-                .{ null, null, null };
             const retention_s = captured.retention_s;
-            const held_s = if (shed_through_us) |through| @min(retention_s, @as(u64, @intCast(@divFloor(@max(0, captured.now_us -| through), std.time.us_per_s)))) else retention_s;
+            const held_s: ?u64 = if (captured.history) |history| held: {
+                const through = history.shed_through_us orelse break :held retention_s;
+                break :held @min(retention_s, @as(u64, @intCast(@divFloor(@max(0, captured.now_us -| through), std.time.us_per_s))));
+            } else null;
             const sample = captured.pool.sample;
             try out.beginObject();
             try members(out, captured.payload, .omit);
@@ -327,7 +329,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .entries = captured.pool.standing_entries,
                 .ceiling = captured.ceiling,
                 .ceiling_setting = "standing_ceiling",
-                .promotions_waiting = waiting,
+                .promotions_waiting = captured.promotions_waiting,
                 .pending = if (captured.standing_view) |view| @as(?u64, view.pending) else null,
             }, .write);
             try out.objectField("sets");
@@ -335,7 +337,11 @@ pub fn Methods(comptime Coordinator: type) type {
             try query_lists.writeStatusLoad(out, captured.list_load, redact);
             try out.endObject();
             try out.objectField("records");
-            try out.write(.{ .retention_asked_s = retention_s, .retention_held_s = held_s, .records_since_us = records_since_us });
+            try out.write(.{
+                .retention_asked_s = retention_s,
+                .retention_held_s = held_s,
+                .records_since_us = if (captured.history) |history| history.since_us else null,
+            });
             try out.objectField("sources");
             try writeSources(out, captured.sources, captured.held);
             try out.objectField("schema_version");

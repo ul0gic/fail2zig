@@ -694,7 +694,6 @@ pub const Store = struct {
     pub const repeatPage = RecordReadsMethods.repeatPage;
     pub const lookup = RecordReadsMethods.lookup;
     pub const standingPage = RecordReadsMethods.standingPage;
-    pub const promotionsWaiting = RecordReadsMethods.promotionsWaiting;
     pub const list_read = @import("list_read.zig");
     const ListReadMethods = list_read.Methods(@This());
     pub const listEditions = ListReadMethods.listEditions;

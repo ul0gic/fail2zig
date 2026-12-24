@@ -120,11 +120,12 @@ fn setDetail(buffer: []u8, set: StandingSet) []const u8 {
     return stream.buffered();
 }
 
-// Does:  How long closed records are kept, and when the state file is full, the shorter span actually held.
+// Does:  How long closed records are kept and the shorter span held when the state file is full, or that the span held is unknown.
 fn recordsValue(buffer: []u8, records: RecordsStatus) ?[]const u8 {
     const asked = records.retention_asked_s orelse return null;
-    const held = records.retention_held_s orelse return null;
     var asked_buffer: [32]u8 = undefined;
+    const held = records.retention_held_s orelse
+        return std.fmt.bufPrint(buffer, "{s} asked, held unknown (no current reading of the state file)", .{formatTerm(&asked_buffer, asked)}) catch null;
     var held_buffer: [32]u8 = undefined;
     if (held >= asked) return std.fmt.bufPrint(buffer, "kept {s}", .{formatTerm(&asked_buffer, asked)}) catch null;
     return std.fmt.bufPrint(

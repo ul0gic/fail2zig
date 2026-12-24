@@ -38,6 +38,23 @@ pub fn Methods(comptime Coordinator: type) type {
         const monotonic = Coordinator.monotonic;
         const StatusMethods = @import("query_status.zig").Methods(Coordinator);
 
+        // Does:  Reads how far back the ban records reach; null when that cannot be read, which status shows as unknown.
+        // Holds: A failure here never fails the worker's turn; the reads and writes protection needs raise a storage fault themselves.
+        fn readHistory(self: *Coordinator) ?daemon.RecordHistory {
+            const prior_code = self.store.last_error_code;
+            return recordHistory(&self.store) catch |failure| {
+                // Why: The next storage failure reports this code, so one left by a tolerated read would name the wrong cause.
+                self.store.last_error_code = prior_code;
+                if (self.published_pool.pending or self.published_pool.history != null)
+                    std.log.warn("native: ban record history cannot be read: {s}; status reports it as unknown", .{@errorName(failure)});
+                return null;
+            };
+        }
+
+        fn recordHistory(store: *durable.Store) !daemon.RecordHistory {
+            return .{ .since_us = try store.recordsSince(), .shed_through_us = try store.shedThroughUs() };
+        }
+
         pub fn publishPool(self: *Coordinator, now_ms: u64) !void {
             if (!self.published_pool.pending) if (self.last_pool_ms) |last| if (now_ms -| last < quiet_interval_ms) return;
             const diag_span = if (comptime build_options.diag) diag_mod.enter(.publish_state) else {};
@@ -72,8 +89,9 @@ pub fn Methods(comptime Coordinator: type) type {
                     diag_mod.limit(.state_pages, footprint.used_pages +| owed, footprint.capacity_pages);
                 } else diag_mod.limitUnavailable(.state_pages);
             }
+            const history = readHistory(self);
             self.mutex.lockUncancelable(shared.runtime.io());
-            self.published_pool = .{ .sample = sample, .pending = false, .standing_entries = counts.standing };
+            self.published_pool = .{ .sample = sample, .pending = false, .standing_entries = counts.standing, .history = history };
             if (comptime build_options.diag) diag_mod.gauge(.retry_projection_pending_state, 0);
             self.metrics_state.setPoolSample(true, false, sample.as_of_us);
             self.published_footprint = footprint;
@@ -231,7 +249,9 @@ pub fn Methods(comptime Coordinator: type) type {
                 };
                 self.owner_rebuild = null;
             }
+            var held: usize = 0;
             for (self.owner_scratch[0..count], 0..) |owner, i| {
+                held += @intFromBool(owner.held != null);
                 self.owner_scratch_confirmed[i] = revision != null and manager.confirmedScope(owner.scope.canonical, now);
             }
             if (expected_epoch != self.store.effect_publication_epoch or manager.cached_epoch == null or manager.cached_epoch.? != expected_epoch) return error.StaleEffect;
@@ -241,6 +261,7 @@ pub fn Methods(comptime Coordinator: type) type {
             @memcpy(self.owner_active[0..count], self.owner_scratch[0..count]);
             @memcpy(self.owner_confirmed[0..count], self.owner_scratch_confirmed[0..count]);
             self.owner_count = count;
+            self.owner_held = held;
             self.owner_read_epoch = expected_epoch;
             self.owner_confirmation_revision = revision;
             self.owner_publication_pending = false;

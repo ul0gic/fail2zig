@@ -1044,6 +1044,11 @@ proofs:
     cases:
       - "accepted: source status identifies the paused path while another jail progresses"
       - "accepted: allocated and used pages agree with independent SQLite reads"
+      - "accepted: an empty ban history is reported as empty and a closed ban as the oldest record"
+      - "refused: ban history that cannot be read stops protection or is reported as read"
+      - "accepted: status answers during a storage failure with its cause, the published bans and unknown ban history"
+      - "refused: an administrative change is applied while storage has failed"
+      - "accepted: bans, their history and administrative changes return after a restart with readable storage"
     also_proven_by: null
 
   - id: "CTL-047"

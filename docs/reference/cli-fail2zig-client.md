@@ -158,7 +158,9 @@ Table output gives active protection and standing entries separately.
 `Standing sets` summarizes confirmation and flags reloading sets.
 `--details` reports each set with its count and last confirmation.
 Pending standing changes and waiting promotions are reported when present.
-`Records` shows retained history against the configured target.
+`Records` shows retained history against the configured target. It says `held unknown`
+when the daemon has no current reading of its ban records, for example during a
+storage failure. The other rows still report the failure and its cause.
 The other capacity lines include:
 
 - `State file: <bytes> (<pages> pages of <max_pages>)`, where `<max_pages>` is SQLite's
