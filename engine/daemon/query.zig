@@ -56,16 +56,25 @@ const scopes_capture_bytes = query_v1.max_items_per_page * (64 + @sizeOf(query_v
 const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
 // Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
 const scopes_page_attempts: usize = 3;
-pub const ignore_string_bytes = max_jails * (custom_ignore.max_entries * 254 + 4096 + 64) + custom_ignore.max_hostnames * 254;
-// Does:  What one configured literal of a jail that is not running takes besides its text, while its list is built.
-pub const ignore_literal_bytes: usize = 3 * @sizeOf([]const u8) + 3 * @sizeOf(?i64) + @sizeOf(shared.types.TimedEntry);
-// Does:  What building one list takes at its largest, whatever its number of literals.
+// Does:  The text of one running jail's row: its name, its ignore_file path and, with rule files, its configured hostnames.
+const ignore_jail_text: usize = 64 + std.fs.max_path_bytes + custom_ignore.max_hostnames * 254;
+// Does:  What the row of one running jail takes at its largest.
+const ignore_jail_bytes: usize = ignore_jail_text + custom_ignore.max_hostnames * @sizeOf([]const u8) + @sizeOf(IgnoreProjection) +
+    (custom_ignore.max_entries + @as(usize, shared.self_addresses.max_self_addresses)) * @sizeOf(ignore_set.Item);
+// Why: A name's row holds at least its address field, so a page that fits the response bound has no more names than this.
+pub const max_ignore_names: usize = query_v1.max_response_bytes / "{\"address\":\"\"},".len;
+// Does:  What building the list of a built-in jail that is not running takes at its largest, without the text of its entries.
 pub const ignore_list_bytes: usize = 2 * (2 * ignore_set.max_entries_per_part + shared.self_addresses.max_self_addresses) * @sizeOf(ignore_set.Item) +
-    @sizeOf(ignore_set.EffectiveIgnore);
-const ignore_builtin_workspace: usize = custom_ignore.max_entries * ignore_literal_bytes + ignore_list_bytes;
-const ignore_custom_workspace: usize = custom_ignore.max_entries * (@sizeOf(ignore_set.Item) + @sizeOf([]const u8)) + custom_ignore.max_hostnames * @sizeOf([]const u8);
-pub const ignore_capture_bytes = ignore_string_bytes + max_jails * @as(usize, @max(ignore_builtin_workspace, ignore_custom_workspace)) +
-    shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + max_jails * @sizeOf(IgnoreProjection) + capture_padding;
+    @sizeOf(ignore_set.EffectiveIgnore) + ignore_set.max_entries_per_part * (@sizeOf([]const u8) + @sizeOf(shared.types.TimedEntry) + 2 * @sizeOf(?i64));
+const ignore_names_bytes: usize = query_v1.max_response_bytes + max_ignore_names * @sizeOf([]const u8) + ignore_list_bytes + @sizeOf(IgnoreProjection) +
+    ignore_set.max_entries_per_part * (shared.types.IgnoreEntry.max_text_bytes + 1 + shared.duration.max_text_bytes);
+// Why: A page shows every running jail or one that is not running, and one with rule files needs less than either.
+pub const ignore_capture_bytes = @max(max_jails * ignore_jail_bytes, ignore_names_bytes) +
+    shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + capture_padding;
+comptime {
+    // Why: The capture's text limit is the response bound, so the text of a page of running jails has to stay under it.
+    std.debug.assert(max_jails * ignore_jail_text <= query_v1.max_response_bytes);
+}
 const lists_capture_bytes = @import("query_lists.zig").capture_bytes + capture_padding;
 const capture_bytes = @max(status_capture_bytes, @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
 
@@ -88,7 +97,7 @@ pub const IgnoreJail = struct {
     items: ?[]ignore_set.Item,
     hostnames: [][]const u8 = &.{},
     custom: bool = false,
-    literals: []const []const u8,
+    literals: []const []const u8 = &.{},
     ignoretime_s: ?u64,
     host: []const shared.IpAddress,
 };
@@ -99,7 +108,6 @@ pub const CaptureMemory = struct {
     // Why: The store reports SQLITE_NOMEM as the same error.OutOfMemory, so only this field tells that the block was too small.
     full: bool = false,
     strings: usize = 0,
-    string_limit: usize = query_v1.max_response_bytes,
     pub fn init(a: std.mem.Allocator, capacity: usize) !CaptureMemory {
         const backing = try a.alloc(u8, capacity);
         return .{ .backing = backing, .fixed = std.heap.FixedBufferAllocator.init(backing) };
@@ -125,7 +133,7 @@ pub const CaptureMemory = struct {
         };
     }
     pub fn text(self: *CaptureMemory, value: []const u8) ![]const u8 {
-        if (value.len > self.string_limit - self.strings) return error.ResponseTooLarge;
+        if (value.len > query_v1.max_response_bytes - self.strings) return error.ResponseTooLarge;
         self.strings += value.len;
         return self.allocator().dupe(u8, value);
     }
