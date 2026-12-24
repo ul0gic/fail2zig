@@ -93,16 +93,18 @@ are fixed:
 | Frame not finished | 5 s from the first byte of a frame | The connection closes; the request never runs. | `client fd=<n> uid=<u> did not complete frame within 5000 ms; closing` |
 | No request | 30 s after connecting, or after the last reply was written | The connection closes. | `client fd=<n> uid=<u> stayed idle for 30000 ms; closing` |
 | Reply not taken | 5 s after the reply is queued while the client does not read | The connection closes and the rest of the reply is dropped. | `client fd=<n> uid=<u> did not drain response within 5000 ms; closing` |
-| Reply that never comes | 30 s after a mutation or `reload` is accepted | The connection closes; `fail2zig` exits 3, and the daemon log's `audit` line keeps the outcome. | `client fd=<n> uid=<u> got no reply within 30000 ms; closing` |
+| Reply that never comes | 30 s after a mutation, a `reload` or a query that reads storage is accepted, its wait for earlier queries included | The connection closes; `fail2zig` exits 3, and for a mutation or `reload` the daemon log's `audit` line keeps the outcome. | `client fd=<n> uid=<u> got no reply within 30000 ms; closing` |
 | A second request too early | Data sent before the first reply is written | The connection closes. | `client fd=<n> uid=<u> sent a request before draining the previous response; closing` |
 
 A mutation or `reload` is normally answered well before 30 s: the daemon replies
 `pending` when its own wait ends. Deadlines are checked once a second and on
 every new connection, so a stalled connection can outlive its deadline by up to a
-second, or longer while the daemon's event loop is busy. Group members can keep 7
-connections busy, which refuses other group members until one closes; root and
-the daemon's uid can still connect through the eighth. Keep the service group to
-people trusted with the whole configuration.
+second, or longer while the daemon's event loop is busy. Queries that read storage
+are answered [one at a time](../architecture.md#how-a-request-is-handled).
+
+Group members can keep 7 connections busy, which refuses other group members until
+one closes; root and the daemon's uid can still connect through the eighth. Keep the
+service group to people trusted with the whole configuration.
 
 `fail2zig` accepts a reply frame of at most 1 MiB. It reads each declared length
 first and refuses one over 1 MiB before reading or allocating the body:

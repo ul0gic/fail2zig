@@ -20,6 +20,8 @@ const http = @import("../net/http.zig");
 const shared = @import("shared");
 pub const mib = 1024 * 1024;
 pub const worker_stack_bytes = 16 * mib;
+// Why: The queries use about 0.2 MiB of stack, and only the pages a thread touches become resident.
+pub const reader_stack_bytes = 2 * mib;
 pub const allocation_allowance = 64;
 pub const max_reservations = 512;
 pub const firewall_observation_object_bytes = 50 * 1024;

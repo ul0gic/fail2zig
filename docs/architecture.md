@@ -399,12 +399,34 @@ policy decisions, installed protection, uncertainty and degraded dependencies.
 
 ### How a request is handled
 
-One event loop thread serves the socket, the HTTP endpoints, timers and signals; one
-storage worker owns the SQLite connection and every transaction. An administrative
-command or a reload, from the socket or from `SIGHUP`, is checked and parsed on the
-loop, handed to the worker, and the loop goes back to serving. It never waits for the
-worker. When the worker finishes, it wakes the loop through an eventfd. The loop
-records the outcome and replies if the caller is still waiting.
+The daemon runs three threads:
+
+| Thread       | Work                                                                                      |
+| ------------ | ----------------------------------------------------------------------------------------- |
+| `fail2zig`   | The event loop: the socket, the HTTP endpoints, timers and signals. It serves from memory. |
+| `f2z-worker` | The storage worker: detection, enforcement, and every write to SQLite.                    |
+| `f2z-reader` | The query reader: the queries that need stored facts, on a read-only connection.          |
+
+An administrative command or a reload, from the socket or from `SIGHUP`, is checked and
+parsed on the loop, handed to the worker, and the loop goes back to serving. It never
+waits for the worker. When the worker finishes, it wakes the loop through an eventfd.
+The loop records the outcome and replies if the caller is still waiting.
+
+Queries work the same way. The loop answers `status`, `health`, `config`, `firewall`
+and `stats` itself, because they need only memory. Every other query goes to the reader,
+which takes one at a time. Others wait on their connection, and the one that has waited
+longest goes next. A query that is blocked in SQLite therefore holds up only the
+queries behind it. The loop keeps answering `health` and `status` and taking commands,
+and a healthy worker keeps detecting and banning.
+
+The worker itself still depends on SQLite. While the database is locked, detection and
+new bans stop, and most commands are rejected or stay `pending`. `firewall withdraw`
+still works. `health` and `status` report the failure once the worker has given up
+waiting.
+
+When the daemon stops, it does not wait for a query that is still inside SQLite. It
+finishes the shutdown work first, logs `stop ended a storage query that had not
+finished` and exits. The reader cannot write, so nothing stored is lost.
 
 The daemon has one slot for an administrative command and one for a reload.
 A `pending` reply leaves the slot occupied until the request finishes. A second

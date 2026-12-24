@@ -229,10 +229,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .admin_v1 => |request| return self.adminSubmit(a, request, peer),
                 .reload_v1 => return self.reloadSubmit(a, peer),
                 .load_v1 => |body| return self.loadSubmit(a, body, peer),
-                .query_v1 => |body| return .{ .now = try self.queryResponse(a, body.slice(), switch (peer.class) {
-                    .admin => .admin,
-                    .monitor => .monitor,
-                }) },
+                .query_v1 => |body| return self.querySubmit(a, body, peer),
                 .status => try self.statusPayload(&output, a, peer.class == .monitor, legacy_allowance),
                 .version => {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(a, &output);

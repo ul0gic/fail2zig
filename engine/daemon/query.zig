@@ -76,7 +76,8 @@ comptime {
     std.debug.assert(max_jails * ignore_jail_text <= query_v1.max_response_bytes);
 }
 const lists_capture_bytes = @import("query_lists.zig").capture_bytes + capture_padding;
-const capture_bytes = @max(status_capture_bytes, @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
+const loop_capture_bytes = @max(status_capture_bytes, config_capture_bytes);
+const reader_capture_bytes = @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes));
 
 // Does:  The most that alignment can add to the copies of this many jails.
 pub fn capturePadding(jails: usize) usize {
@@ -84,10 +85,10 @@ pub fn capturePadding(jails: usize) usize {
 }
 
 pub fn queryCaptureCost() resource.Cost {
-    // Why: A rendered response and its final owned copy are live at once, so two response bounds are charged.
+    // Why: The event loop and the reader can each hold one capture, one rendered response and its final owned copy at the same time.
     const expiry_scratch = native_banip.max_banip_entries * (@sizeOf(ExpiredBan) + @sizeOf(?i64));
     const capture_stack = @sizeOf(custom_ignore.Entry) + @sizeOf(dns.Name) + expiry_scratch + config.max_configured_jails * @sizeOf(detection.Name) + max_jails * @sizeOf(BanCapture) + (max_jails + 1) * @sizeOf(IgnoreJail) + @sizeOf(metrics_mod.Snapshot);
-    return .{ .bytes = capture_bytes + 2 * query_v1.max_response_bytes + capture_stack, .allocations = 6, .fds = 0 };
+    return .{ .bytes = loop_capture_bytes + reader_capture_bytes + 2 * 2 * query_v1.max_response_bytes + capture_stack, .allocations = 2 * 6, .fds = 0 };
 }
 pub const ExpiredBan = struct { entry: shared.types.IgnoreEntry, decision_id: [32]u8, expires_us: i64, config_index: u16 };
 pub const IgnoreJail = struct {
@@ -474,6 +475,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 .query => |admitted| admitted,
                 .failure => |failure| return .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
             };
+            return self.queryAnswer(a, query, peer_class);
+        }
+        // Does:  Answers an admitted query, on the reader's thread when it reads SQLite and on the event loop when it does not.
+        pub fn queryAnswer(self: *Coordinator, a: std.mem.Allocator, query: query_v1.Query, peer_class: query_v1.PeerClass) !shared.Response {
             return queryResponseInner(self, a, query, peer_class) catch |failure| switch (failure) {
                 error.ResponseTooLarge => .{ .err = .{ .code = 413, .message = try a.dupe(u8, "response exceeds 1 MiB") } },
                 error.BadCursor => .{ .err = .{ .code = 400, .message = try a.dupe(u8, "cursor is malformed") } },

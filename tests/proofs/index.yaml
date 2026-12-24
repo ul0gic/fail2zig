@@ -670,13 +670,28 @@ proofs:
     threats: ["THR-107", "THR-321", "THR-322"]
     needs: ["root", "ruby", "strace", "iproute2", "nft", "systemd", "fail2zig service account"]
     cases:
-      - "setup: the daemon runs one event loop and one worker thread"
+      - "setup: the daemon runs one event loop, one worker and one query reader thread"
       - "accepted: a ban held by a slow worker gets a pending reply at its 3 s deadline, with a request id"
       - "refused: status waiting on the worker while the ban is outstanding"
       - "accepted: the ban's late outcome is audited under the same request id"
       - "accepted: a reload held by a slow worker replies pending at its 2 s deadline and never claims the old generation"
       - "accepted: the reload's late outcome is audited under the same request id"
       - "refused: SIGTERM waiting for a slow worker's request past a prompt stop"
+    also_proven_by: null
+
+  - id: "CTL-114"
+    control: "The event loop never waits for a query that reads storage. One reader thread answers these queries one at a time, so a blocked one keeps neither health, status and commands from being served nor the daemon from stopping, and its reply reaches only the connection that asked. The storage worker still depends on SQLite."
+    script: "operator-surfaces/storage-query-isolation.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-003"]
+    threats: ["THR-107", "THR-110"]
+    needs: ["root", "ruby", "strace", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: health answers and a firewall withdrawal is applied while two group members' queries wait for a locked database"
+      - "refused: a stop outlives a query inside SQLite's lock wait, or leaves the socket or the state damaged"
+      - "accepted: health, status, a command and a detected ban are served while a storage query is held and the worker is healthy"
+      - "refused: the reply of a client that left reaches the next client of its connection slot"
+      - "refused: a stop that waits for a held storage query"
     also_proven_by: null
 
   - id: "CTL-115"

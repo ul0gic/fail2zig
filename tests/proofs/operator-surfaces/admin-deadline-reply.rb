@@ -48,8 +48,8 @@ Proof.run "CTL-114" do
     [result, now.call - began, (JSON.parse(result.output) rescue {})]
   end
   main_pid = require_success(command("systemctl", "show", unit, "--property=MainPID", "--value"), "read main pid").strip
-  # Why: The daemon runs one event-loop thread (the main thread) and one storage worker, so the worker is the other task id.
-  worker = (Dir.children("/proc/#{main_pid}/task") - [main_pid]).first
+  threads = Dir.children("/proc/#{main_pid}/task").to_h { |id| [File.read("/proc/#{main_pid}/task/#{id}/comm").strip, id] }
+  worker = threads["f2z-worker"]
   # Why: strace delays only the traced thread's next state-file write (strace(1) inject delay_enter), leaving the event loop untouched.
   trace = nil
   slow_worker = lambda do
@@ -73,9 +73,8 @@ Proof.run "CTL-114" do
     lines.grep(/audit:.*request=#{id}\b/).map { |line| line[/outcome=(\w+)/, 1] }
   end
 
-  holds "setup: the daemon runs one event loop and one worker thread" do
-    tasks = Dir.children("/proc/#{main_pid}/task")
-    [tasks.size == 2 && !worker.nil?, "tasks #{tasks.sort.join(", ")}; worker #{worker}"]
+  holds "setup: the daemon runs one event loop, one worker and one query reader thread" do
+    [threads.keys.sort == %w[f2z-reader f2z-worker fail2zig] && threads["fail2zig"] == main_pid, "threads #{threads.inspect}"]
   end
 
   ban = nil

@@ -39,6 +39,7 @@ pub fn Methods(comptime Coordinator: type) type {
             const self: *Coordinator = @ptrCast(@alignCast(userdata.?));
             finishRequests(self);
             self.deliverChunk();
+            self.deliverQuery();
         }
 
         pub fn finishRequests(self: *Coordinator) void {

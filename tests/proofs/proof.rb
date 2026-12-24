@@ -5,6 +5,7 @@
 
 require "digest"
 require "etc"
+require "fcntl"
 require "ipaddr"
 require "json"
 require "fileutils"
@@ -847,6 +848,21 @@ class Proof
   def fixture_sql(state, statement, readonly: true, context: "run fixture SQL")
     flags = readonly ? ["-readonly"] : []
     require_success(command("sqlite3", "-batch", "-bail", "-cmd", ".timeout 5000", *flags, state, statement), context)
+  end
+
+  # Does:  Holds SQLite's shared-memory locks, bytes 120 to 127 of the -shm file, so neither connection of the daemon can read or write.
+  def with_storage_locked(state)
+    File.open("#{state}-shm", "r+b") do |file|
+      (120..127).each do |byte|
+        wait_until(8, "the daemon to release a storage lock") do
+          file.fcntl(Fcntl::F_SETLK, [Fcntl::F_WRLCK, IO::SEEK_SET, byte, 1, 0].pack("s!s!x4q!q!i!x4"))
+          true
+        rescue Errno::EACCES, Errno::EAGAIN
+          false
+        end
+      end
+      yield
+    end
   end
 
   # Holds: Fresh and upgraded state have the page size and rooted tables and indexes priced by the intake budget.

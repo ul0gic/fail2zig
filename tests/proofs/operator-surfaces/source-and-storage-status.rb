@@ -3,7 +3,6 @@
 # Does:  Checks that status names a paused source, matches SQLite's page counts and ban history, and still answers when storage fails.
 # Holds: Only a fixture path and scratch database are inspected, locked or altered.
 
-require "fcntl"
 require_relative "../proof"
 
 Proof.run "CTL-020" do
@@ -83,20 +82,6 @@ Proof.run "CTL-020" do
     fixture_sql(state, "SELECT id,hex(scope),state FROM placement ORDER BY id; SELECT count(*) FROM record; " \
                        "SELECT mutation_revision FROM admin_revision; SELECT count(*) FROM admin_requests;")
   end
-  # Does:  Holds SQLite's shared-memory locks, bytes 120 to 127 of the -shm file, so neither connection of the daemon can read or write.
-  blocked = lambda do |&body|
-    File.open("#{state}-shm", "r+b") do |file|
-      (120..127).each do |byte|
-        wait_until(8, "the daemon to release a storage lock") do
-          file.fcntl(Fcntl::F_SETLK, [Fcntl::F_WRLCK, IO::SEEK_SET, byte, 1, 0].pack("s!s!x4q!q!i!x4"))
-          true
-        rescue Errno::EACCES, Errno::EAGAIN
-          false
-        end
-      end
-      body.call
-    end
-  end
   timed = lambda do |*args|
     began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     result = client.call(*args)
@@ -107,7 +92,7 @@ Proof.run "CTL-020" do
   bans = firewall_status(daemon).fetch("active_bans")
   known = history.call
   failed = slowest = changes = nil
-  blocked.call do
+  with_storage_locked(state) do
     slowest = 0
     wait_until(20, "the reported storage failure") do
       result, seconds = timed.call("status")

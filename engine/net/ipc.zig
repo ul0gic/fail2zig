@@ -56,8 +56,8 @@ pub const Peer = struct {
     ticket: Ticket,
 };
 
-// Does:  A handler's answer: a response to write now, or deferred, when the handler later calls completeDeferred with the peer's ticket.
-pub const Reply = union(enum) { now: shared.Response, deferred };
+// Does:  A handler's answer: a response now, deferred until completeDeferred, or held until dispatchHeld offers the request again.
+pub const Reply = union(enum) { now: shared.Response, deferred, held };
 
 pub const CommandHandler = struct {
     ctx: ?*anyopaque,
@@ -84,7 +84,8 @@ const ClientReg = struct {
     idle_deadline_ms: u64 = 0,
     slot: u8 = 0,
     serial: u64 = 0,
-    deferred: bool = false,
+    // Does:  What the connection's request waits for: its turn at the handler, with its frame still in buf, or its reply.
+    waiting: enum { none, turn, reply } = .none,
 
     fn reset(self: *ClientReg) void {
         self.len = 0;
@@ -275,7 +276,7 @@ pub const IpcServer = struct {
     pub fn checkDeadlines(self: *IpcServer, now_ms: u64) void {
         for (self.clients) |slot| {
             const cli = slot orelse continue;
-            if (cli.deferred) {
+            if (cli.waiting != .none) {
                 if (now_ms >= cli.idle_deadline_ms) {
                     std.log.warn("ipc: client fd={d} uid={d} got no reply within {d} ms; closing", .{ cli.fd, cli.cred.uid, self.idle_deadline_ms });
                     self.closeClient(cli);
@@ -410,8 +411,8 @@ pub const IpcServer = struct {
     }
 
     fn handleClientEvent(self: *IpcServer, cli: *ClientReg, events: u32) void {
-        // Why: A deferred request owns the connection until its reply, so further input or a hangup closes it like input during a drain.
-        if (cli.deferred) {
+        // Why: A waiting request owns the connection until its reply, so further input or a hangup closes it like input during a drain.
+        if (cli.waiting != .none) {
             if (events & (linux.EPOLL.IN | linux.EPOLL.HUP | linux.EPOLL.ERR) != 0) self.rejectInputDuringDrain(cli);
             return;
         }
@@ -478,16 +479,8 @@ pub const IpcServer = struct {
                     }
                     continue;
                 } else {
-                    self.processFrame(cli) catch |err| {
-                        std.log.warn(
-                            "ipc: client fd={d} frame dispatch failed: {s}",
-                            .{ cli.fd, @errorName(err) },
-                        );
-                        self.closeClient(cli);
-                        return;
-                    };
-                    cli.reset();
-                    if (cli.pending != null or cli.deferred) return;
+                    if (!self.dispatchFrame(cli)) return;
+                    if (cli.pending != null or cli.waiting != .none) return;
                     continue;
                 }
             }
@@ -515,6 +508,31 @@ pub const IpcServer = struct {
             if (cli.len == 0) cli.frame_started_ms = self.clock();
             cli.len += n;
         }
+    }
+
+    // Does:  Runs the buffered frame and drops it, except while it waits for its turn; false when the client was closed.
+    fn dispatchFrame(self: *IpcServer, cli: *ClientReg) bool {
+        self.processFrame(cli) catch |err| {
+            std.log.warn("ipc: client fd={d} frame dispatch failed: {s}", .{ cli.fd, @errorName(err) });
+            self.closeClient(cli);
+            return false;
+        };
+        if (cli.waiting != .turn) cli.reset();
+        return true;
+    }
+
+    // Does:  Offers the handler the request that has waited longest for its turn; false when none waits.
+    pub fn dispatchHeld(self: *IpcServer) bool {
+        var longest: ?*ClientReg = null;
+        for (self.clients) |slot| {
+            const cli = slot orelse continue;
+            if (cli.waiting != .turn) continue;
+            if (longest) |found| if (found.idle_deadline_ms <= cli.idle_deadline_ms) continue;
+            longest = cli;
+        }
+        const cli = longest orelse return false;
+        _ = self.dispatchFrame(cli);
+        return true;
     }
 
     fn processFrame(self: *IpcServer, cli: *ClientReg) !void {
@@ -563,9 +581,10 @@ pub const IpcServer = struct {
         };
         const resp = switch (reply) {
             .now => |value| value,
-            .deferred => {
-                cli.deferred = true;
-                cli.idle_deadline_ms = self.clock() +| self.idle_deadline_ms;
+            .deferred, .held => {
+                // Why: The wait for a turn and the wait for the reply share one deadline, so a client gets an answer or a close within it.
+                if (cli.waiting == .none) cli.idle_deadline_ms = self.clock() +| self.idle_deadline_ms;
+                cli.waiting = if (reply == .held) .turn else .reply;
                 return;
             },
         };
@@ -577,8 +596,7 @@ pub const IpcServer = struct {
     // Does:  Writes a deferred reply to the connection the ticket names; false when that connection has closed, so nothing is written.
     pub fn completeDeferred(self: *IpcServer, ticket: Ticket, resp: shared.Response) bool {
         const cli = self.clients[ticket.slot] orelse return false;
-        if (cli.serial != ticket.serial or !cli.deferred) return false;
-        cli.deferred = false;
+        if (cli.serial != ticket.serial or cli.waiting != .reply) return false;
         self.queueResponse(cli, resp) catch |err| {
             std.log.info("ipc: client fd={d} deferred reply failed ({s}); closing", .{ cli.fd, @errorName(err) });
             self.closeClient(cli);
@@ -599,6 +617,7 @@ pub const IpcServer = struct {
 
     fn queueResponse(self: *IpcServer, cli: *ClientReg, resp: shared.Response) QueueError!void {
         std.debug.assert(cli.pending == null);
+        cli.waiting = .none;
         const size = responseSize(resp);
         if (size > max_response_bytes) {
             std.log.warn("ipc: response of {d} bytes exceeds bound {d}; replacing with error", .{ size, max_response_bytes });
