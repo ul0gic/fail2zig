@@ -255,13 +255,13 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         var digits: [6][32]u8 = undefined;
         const grouped = cli_format.formatGrouped;
         try w.print(
-            "\nWhat the upgrade changes\n" ++
+            "\nInstall and start 0.5.5 before installing this release.\nWhat the upgrade to 0.5.5 changes\n" ++
                 "  Permanent bans that become standing entries: {s:>7}\n" ++
                 "  Bans with more than 7 days left, cut to 7 days: {s:>6}   they end 7 days after the upgrade starts\n" ++
                 "  Bans that keep their deadline: {s:>21}\n" ++
                 "  Strikes: each live detection ban counts as strike 1; earlier escalation counts are not carried over.\n" ++
                 "  Ban length now comes from the strike system: 1 hour, 1 day, 7 days, then permanent.\n\n" ++
-                "Active\n  Temporary bans in this state: {s:>22}   0.5.0 holds at most {s}\n",
+                "Active\n  Temporary bans in this state: {s:>22}   0.5.5 holds at most {s}\n",
             .{ grouped(&digits[0], result.counts.standing), grouped(&digits[1], result.counts.cut), grouped(&digits[2], result.counts.kept), grouped(&digits[3], result.counts.temporary()), grouped(&digits[4], limits.active_cap) },
         );
         if (result.counts.owed != 0) try w.print("  of them ended, removal still owed: {s}\n", .{grouped(&digits[5], result.counts.owed)});
@@ -302,14 +302,14 @@ fn writeTable(w: *std.Io.Writer, result: Result, ignored: []const config.Ignored
         try w.writeAll("\nResult: the upgrade can proceed. Nothing was changed.\n");
         return;
     }) {
-        .unsupported_source => try w.writeAll("\nResult: do not upgrade yet. Upgrade to 0.4.14 first.\n"),
+        .unsupported_source => try w.writeAll("\nResult: do not upgrade yet. Upgrade to 0.4.14 first, then to 0.5.5 before installing this release.\n"),
         .unsupported_page_layout => try w.writeAll("\nResult: refused (UnsupportedPageLayout). The state file needs 4 KiB pages with no reserved bytes. Keep the original file and use a compatible backup.\n"),
         .storage_limit => try w.writeAll("\nResult: refused (StorageLimit). The state file exceeds the page limit. Keep the original file and use a compatible backup.\n"),
         .incompatible_development_schema => try w.writeAll("\nResult: refused. This development database has an incompatible layout. Use its original build or restore the 0.4.14 backup.\n"),
         .ipset => try w.writeAll("\nResult: do not upgrade yet. Install ipset, then run this check again.\n"),
         .active_cap => {
             var digits: [32]u8 = undefined;
-            try w.print("\nResult: do not upgrade yet. With 0.4.14 running, unban {s} temporary bans or let them expire, then run this check again.\n", .{cli_format.formatGrouped(&digits, result.counts.temporary() - limits.active_cap)});
+            try w.print("\nResult: do not upgrade yet. With 0.4.14 running, unban {s} temporary bans or let them expire, then run the 0.5.5 upgrade check again.\n", .{cli_format.formatGrouped(&digits, result.counts.temporary() - limits.active_cap)});
         },
         .state_unreadable => |failure| try w.print("\nerror: cannot read the state file {f}: {s}\nResult: unknown. Do not upgrade until this check passes.\n", .{ path, @errorName(failure) }),
     }

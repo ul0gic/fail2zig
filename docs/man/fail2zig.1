@@ -1,4 +1,4 @@
-.TH FAIL2ZIG 1 "2026-12-06" "fail2zig 0.5.0" "User Commands"
+.TH FAIL2ZIG 1 "2026-12-24" "fail2zig 0.5.6" "User Commands"
 .
 .SH NAME
 fail2zig \- intrusion prevention daemon and its administration commands
@@ -1846,14 +1846,15 @@ Native destination migration must run as the service UID with the required
 capabilities and caller-owned private staging, with the destination daemon
 stopped. See docs/operations/command-migration.md and migration-continuity.md.
 .PP
-The 0.5.0 daemon converts schema 29 on its first start. For older state,
-first install and start 0.4.14. Run the new
+Direct upgrades require 0.5.0 or later. From 0.4.7 through 0.4.13, first
+install and start 0.4.14. From 0.4.14, install and start 0.5.5 to convert
+schema 29 before installing this release. Run the 0.5.5
 .B upgrade-check
 before installation. More than 16,384 temporary bans, including removals
 still owed, prevent the upgrade. With 0.4.14 running, unban the number the
 check reports or let that many expire and finish removal.
 .PP
-The first start writes a verified schema backup and converts state before
+The first start of 0.5.5 on schema 29 writes a verified schema backup and converts state before
 admitting sources. It needs twice the database size plus 32 MiB free. The
 upgrade resumes from the last committed page. Permanent bans become standing
 entries. Finite bans with more than seven days remaining end seven days from

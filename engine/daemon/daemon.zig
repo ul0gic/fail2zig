@@ -1126,12 +1126,12 @@ pub const Coordinator = struct {
         else
             .{ .schema_version = 0, .installation = null };
         if (snapshot.schema_version != 0 and snapshot.schema_version < upgrade_count.source_schema) {
-            std.log.err("refusing to start: this state is older than 0.4.14 (schema {d}); upgrade to 0.4.14 first, then to 0.5.0", .{snapshot.schema_version});
+            std.log.err("refusing to start: this state is older than 0.4.14 (schema {d}); upgrade to 0.4.14 first, then to 0.5.5 before installing this release", .{snapshot.schema_version});
             return error.UnsupportedSchema;
         }
         const temporary = snapshot.counts.temporary();
         if (temporary > ban_limits.active_cap) {
-            std.log.err("refusing to start: this 0.4.14 state holds {d} temporary bans and 0.5.0 holds at most {d}; start 0.4.14 again, unban {d} of them or let them expire, then upgrade", .{ temporary, ban_limits.active_cap, temporary - ban_limits.active_cap });
+            std.log.err("refusing to start: this 0.4.14 state holds {d} temporary bans and 0.5.5 holds at most {d}; start 0.4.14 again, unban {d} of them or let them expire, then start 0.5.5 before installing this release", .{ temporary, ban_limits.active_cap, temporary - ban_limits.active_cap });
             return error.EffectCapacity;
         }
         const inspection_limits = if (snapshot.schema_version == upgrade_count.source_schema or snapshot.upgrade_pending) inspection.upgrade_limits else inspection.Limits{};

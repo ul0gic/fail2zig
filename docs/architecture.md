@@ -88,10 +88,11 @@ position in the file. Repair leaves the receipt time and source generation uncha
 
 ### Schema upgrades
 
-A new state starts at schema 30. Existing schema 29 state converts behind
+Direct upgrades from 0.5.0 and later keep schema 30. For 0.4.14, install
+and start 0.5.5 first. It converts schema 29 behind
 a verified backup before source admission. The daemon commits pages of the
 conversion with their resume cursor and records the deadline adjustment
-instant once. Older state must first be started once with 0.4.14.
+instant once. From 0.4.7 through 0.4.13, start 0.4.14 before 0.5.5.
 See the [upgrade guide](guides/upgrading.md) for the preflight check, refusal
 conditions and rollback.
 
