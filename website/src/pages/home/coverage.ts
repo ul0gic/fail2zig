@@ -36,7 +36,7 @@ export function coverage() {
             <h2 id="coverage-title">The jail model you know, with ${count} filters built in.</h2>
             <p class="lede">
               A jail pairs a filter with a log file or the journal, then bans an address after maxretry failures within
-              findtime.
+              findtime. With nftables, you can extend bans to ports published by Docker, Swarm and Podman.
             </p>
           </div>
         </div>
@@ -52,6 +52,7 @@ export function coverage() {
           </ul>
           <p class="section-links">
             <a class="text-link" href="/docs/reference/filters/">Filter reference <span aria-hidden="true">→</span></a>
+            <a class="text-link" href="/docs/guides/container-hosts/">Protect published ports <span aria-hidden="true">→</span></a>
             <a class="text-link" href="/docs/reference/custom-rules/">Custom rule files <span aria-hidden="true">→</span></a>
           </p>
       </div>

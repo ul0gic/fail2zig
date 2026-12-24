@@ -11,7 +11,6 @@ const access = @import("access.zig");
 pub const PatternDef = types.PatternDef;
 
 pub const http_auth_patterns = [_]PatternDef{
-    .{ .name = "no-user-password", .match = errorMatcher(.no_credentials) },
     .{ .name = "user-not-found", .match = errorMatcher(.unknown_user) },
     .{ .name = "password-mismatch", .match = errorMatcher(.password_mismatch) },
 };
@@ -44,7 +43,7 @@ pub const botsearch_patterns = [_]PatternDef{
     },
 };
 
-const Event = enum { no_credentials, unknown_user, password_mismatch, requests, connections };
+const Event = enum { unknown_user, password_mismatch, requests, connections };
 const Level = enum { emerg, alert, crit, @"error", warn, notice, info, debug };
 const Envelope = struct { message: []const u8, missing_bytes: usize };
 
@@ -119,7 +118,6 @@ fn authFilename(user: []const u8) ?[]const u8 {
 
 fn eventText(comptime event: Event, msg: []const u8) bool {
     switch (event) {
-        .no_credentials => return std.mem.eql(u8, msg, "no user/password was provided for basic authentication"),
         .unknown_user, .password_mismatch => {
             if (!std.mem.startsWith(u8, msg, "user \"")) return false;
             const user = msg["user \"".len..];

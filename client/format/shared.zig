@@ -51,6 +51,18 @@ pub fn writeStatusNarrowRow(writer: *std.Io.Writer, label: []const u8, value: []
     try writer.writeAll("\n");
 }
 
+const covered_text = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "host", "this host only" },
+    .{ "host_published_unconfirmed", "this host only (published ports unconfirmed)" },
+    .{ "host_and_published", "this host and its published ports" },
+});
+
+// Does:  The label and text status and lookup print for a coverage value; one this client does not know reads as unconfirmed.
+pub fn coverageLine(value: []const u8) struct { label: []const u8, text: []const u8 } {
+    const text = covered_text.get(value) orelse return .{ .label = "Coverage: ", .text = "unconfirmed" };
+    return .{ .label = "Covers: ", .text = text };
+}
+
 pub fn rowUsed(value: []const u8) usize {
     return 2 + label_col + value.len;
 }

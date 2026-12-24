@@ -13,6 +13,7 @@ const groups = [
       ['README', 'Overview'],
       ['operations/installation', 'Installation and upgrades'],
       ['guides/example-jail-config', 'Example jail configuration'],
+      ['guides/container-hosts', 'Docker and Podman ports'],
       ['guides/migration-from-fail2ban', 'Migrating from fail2ban'],
       ['operations/command-migration', 'Command equivalents'],
       ['operations/migration-continuity', 'Migration continuity'],

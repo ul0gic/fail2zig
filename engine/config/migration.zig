@@ -210,7 +210,9 @@ fn translateJail(
 
     const filter = std.mem.trim(u8, sec.get("filter") orelse sec.name, " \t");
     jail.filter = filter;
-    const builtin = registry.get(filter) != null;
+    const name = selectorName(filter);
+    const blocker = registry.migrationBlocker(name);
+    const builtin = blocker == null and registry.get(filter) != null;
     if (builtin) {
         ctx.report.filters_builtin += 1;
     } else {
@@ -218,8 +220,10 @@ fn translateJail(
         ctx.report.filters_skipped += 1;
         if (filter.len == 0) {
             try ctx.warn("jail '{s}': empty filter name", .{sec.name});
-        } else if (registry.isRetired(selectorName(filter))) {
+        } else if (registry.isRetired(name)) {
             try ctx.warn("jail '{s}': " ++ registry.retired_reason ++ ", jail disabled", .{sec.name});
+        } else if (blocker) |reason| {
+            try ctx.warn("jail '{s}': {s}, jail disabled", .{ sec.name, reason });
         } else {
             try ctx.warn("filter '{s}': custom runtime filters are not supported; jail disabled (no patterns were installed)", .{filter});
             try ctx.warn("jail '{s}': filter '{s}' not found (neither built-in nor filter.d); jail disabled", .{ sec.name, filter });
@@ -666,11 +670,13 @@ fn prepareManifest(ctx: *Context, document: *const fail2ban.ConfigDocument, glob
                     retained.* = combined;
                     source_defaults = .{ .values = retained, .asset_index = assets.items.len, .config_root = ctx.source_dir };
                 }
-                const admission = if (prepared.config.sources.items.len > 0) "prepared" else if (std.mem.eql(
-                    u8,
-                    kind,
-                    "filter",
-                ) and registry.get(prepared.selector.name) != null) "native-projection" else "missing";
+                const name = prepared.selector.name;
+                const admission = if (prepared.config.sources.items.len > 0)
+                    "prepared"
+                else if (std.mem.eql(u8, kind, "filter") and registry.migrationBlocker(name) == null and registry.get(name) != null)
+                    "native-projection"
+                else
+                    "missing";
                 try assets.append(
                     a,
                     .{

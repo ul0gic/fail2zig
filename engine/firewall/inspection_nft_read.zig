@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Reads this installation's nftables table, chain, sets, rules and elements over netlink and checks them against what was built.
-// Holds: The table reads as owned only with the installation marker, one input chain, both timeout sets and both set drop rules as built.
+// Does:  Reads this installation's nftables table, chains, sets, rules and elements over netlink and names the layout they form.
+// Holds: The table reads as owned only with the installation marker, both timeout sets and every chain and fixed rule of one layout.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -21,6 +21,8 @@ const ScopedGroup = @import("inspection_builder.zig").ScopedGroup;
 const collectScopedGroup = @import("inspection_builder.zig").collectScopedGroup;
 const finishScopedGroups = @import("inspection_builder.zig").finishScopedGroups;
 const standing = @import("standing.zig");
+const layouts = @import("layout.zig");
+const Layout = layouts.Layout;
 
 // Why: Bare attribute kinds in this file are enum values from include/uapi/linux/netfilter/nf_tables.h.
 pub const AttrMap = struct {
@@ -184,7 +186,7 @@ fn equalAttributes(a: []const u8, b: []const u8, depth: usize, optional_zero_att
 }
 pub fn validateScopedDropRule(table: []const u8, attributes: AttrMap, metadata: ScopedRuleMetadata) Error!void {
     var expected_buf: [2048]u8 align(4) = undefined;
-    const expected = nft.buildScopedDropRulePayload(&expected_buf, table, "input", metadata.scope, try attributes.get(7)) catch |err| return scopeBuildError(err);
+    const expected = nft.buildScopedDropRulePayload(&expected_buf, table, try attributes.text(2), metadata.scope, try attributes.get(7)) catch |err| return scopeBuildError(err);
     const expected_attrs = try payloadAttrs(expected, &.{ 1, 2, 4, 7 });
     if (!try equalExpressions(try attributes.get(4), try expected_attrs.get(4))) return error.ForeignState;
 }
@@ -250,12 +252,53 @@ fn standingRuleMatches(table: []const u8, a: AttrMap, index: usize) Error!bool {
     return equalExpressions(try a.get(4), try expected_attrs.get(4));
 }
 
-fn jumpRuleMatches(table: []const u8, a: AttrMap) Error!bool {
-    var expected_buf: [256]u8 align(4) = undefined;
-    const expected = nft.buildJumpRulePayload(&expected_buf, table, "input", standing.nft_chain) catch |err| return netlinkError(err);
+fn fixedRuleMatches(table: []const u8, a: AttrMap, chain: []const u8, rule: layouts.Rule) Error!bool {
+    var expected_buf: [512]u8 align(4) = undefined;
+    const expected = layouts.buildRule(&expected_buf, table, chain, rule) catch |err| return netlinkError(err);
     const expected_attrs = try payloadAttrs(expected, &.{ 1, 2, 4 });
     return equalExpressions(try a.get(4), try expected_attrs.get(4));
 }
+
+// Holds: A hooked chain is a filter chain that accepts by default (policy 1, NF_ACCEPT); any other has no hook, policy or type.
+fn validateChain(a: AttrMap, wanted: ?layouts.Hook) Error!void {
+    const flags: ?u32 = if (a.values[10] != null) try a.number(u32, 10) else null;
+    const hook = wanted orelse {
+        if (a.values[4] != null or a.values[5] != null or a.values[7] != null or (flags orelse 0) != 0) return error.ForeignState;
+        return;
+    };
+    if (!mem.eql(u8, try a.text(7), "filter") or try a.number(u32, 5) != 1) return error.ForeignState;
+    const held = try AttrMap.parse(try a.get(4), &.{ 1, 2 });
+    if (try held.number(u32, 1) != hook.number or try held.number(i32, 2) != hook.priority) return error.ForeignState;
+    // Why: Chain flag 1 is NFT_CHAIN_BASE (include/uapi/linux/netfilter/nf_tables.h).
+    if ((flags orelse 1) != 1) return error.ForeignState;
+}
+
+// Does:  Tracks which rows of each layout a readback found, and names the layout whose rows are exactly the chains found.
+const FoundChains = struct {
+    rows: std.EnumArray(Layout, std.StaticBitSet(8)) = .initFill(.empty),
+    count: usize = 0,
+
+    fn add(self: *FoundChains, name: []const u8, a: AttrMap) Error!void {
+        self.count += 1;
+        var known = false;
+        for (std.enums.values(Layout)) |layout| {
+            const index = layouts.find(layouts.chains(layout), name) orelse continue;
+            const rows = self.rows.getPtr(layout);
+            if (rows.isSet(index)) return error.ForeignState;
+            try validateChain(a, layouts.chains(layout)[index].hook);
+            rows.set(index);
+            known = true;
+        }
+        if (!known) return error.ForeignState;
+    }
+    fn complete(self: *FoundChains) Error!Layout {
+        for (std.enums.values(Layout)) |candidate| {
+            const wanted = layouts.chains(candidate).len;
+            if (self.count == wanted and self.rows.get(candidate).count() == wanted) return candidate;
+        }
+        return error.ForeignState;
+    }
+};
 
 pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) Error!void {
     var sock = nl.NetlinkSocket.init(linux.NETLINK.NETFILTER) catch |err| return netlinkError(err);
@@ -286,26 +329,19 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
     {
         var chains = try dump(self, &sock, nft.NFT_MSG.GETCHAIN, nft.NFT_MSG.NEWCHAIN, request, timer, 0);
         defer chains.deinit();
-        var chain_count: usize = 0;
+        var found_chains = FoundChains{};
         for (chains.values.items) |payload| {
             const a = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
             if (!mem.eql(u8, try a.text(1), name)) continue;
-            if (mem.eql(u8, try a.text(3), standing.nft_chain)) {
-                if (a.values[4] != null or a.values[5] != null or a.values[7] != null or standing_seen & standing.chainBit(false) != 0) return error.ForeignState;
-                if (a.values[10] != null and try a.number(u32, 10) != 0) return error.ForeignState;
+            const chain = try a.text(3);
+            if (mem.eql(u8, chain, standing.nft_chain)) {
+                if (standing_seen & standing.chainBit(false) != 0) return error.ForeignState;
+                try validateChain(a, null);
                 standing_seen |= standing.chainBit(false);
-                builder.topology.update(try a.get(2));
-                continue;
-            }
-            chain_count += 1;
-            if (chain_count != 1 or !mem.eql(u8, try a.text(3), "input") or
-                !mem.eql(u8, try a.text(7), "filter") or try a.number(u32, 5) != 1) return error.ForeignState;
-            const hook = try AttrMap.parse(try a.get(4), &.{ 1, 2 });
-            if (try hook.number(u32, 1) != 1 or try hook.number(i32, 2) != -1) return error.ForeignState;
-            if (a.values[10] != null and try a.number(u32, 10) != 1) return error.ForeignState;
+            } else try found_chains.add(chain, a);
             builder.topology.update(try a.get(2));
         }
-        if (chain_count != 1) return error.ForeignState;
+        builder.layout = try found_chains.complete();
     }
     {
         var sets = try dump(self, &sock, nft.NFT_MSG.GETSET, nft.NFT_MSG.NEWSET, request, timer, 0);
@@ -337,13 +373,15 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
     {
         var rules = try dump(self, &sock, nft.NFT_MSG.GETRULE, nft.NFT_MSG.NEWRULE, request, timer, 0);
         defer rules.deinit();
-        var seen = [_]bool{ false, false };
+        const rows = layouts.chains(builder.layout);
+        var seen: std.EnumSet(layouts.Rule) = .empty;
         var scoped = std.array_list.Managed(ScopedGroup).init(self.allocator);
         defer scoped.deinit();
         for (rules.values.items) |payload| {
             const a = try payloadAttrs(payload, &.{ 1, 2, 3, 4, 6, 7, 8 });
             if (!mem.eql(u8, try a.text(1), name)) continue;
-            if (mem.eql(u8, try a.text(2), standing.nft_chain)) {
+            const chain = try a.text(2);
+            if (mem.eql(u8, chain, standing.nft_chain)) {
                 if (next_rule == standing.rules.len or a.values[7] != null) return error.ForeignState;
                 if (!try standingRuleMatches(name, a, next_rule)) return error.ForeignState;
                 standing_seen |= standing.ruleBit(next_rule);
@@ -351,47 +389,27 @@ pub fn readNft(self: *Inspector, builder: *Builder, timer: *shared.clock.Timer) 
                 builder.topology.update(try a.get(3));
                 continue;
             }
-            if (!mem.eql(u8, try a.text(2), "input")) return error.ForeignState;
-            if (try jumpRuleMatches(name, a)) {
+            const row = rows[layouts.find(rows, chain) orelse return error.ForeignState];
+            const fixed: ?layouts.Rule = for (row.rules) |rule| {
+                if (try fixedRuleMatches(name, a, chain, rule)) break rule;
+            } else null;
+            if (fixed) |rule| {
+                if (seen.contains(rule) or a.values[7] != null) return error.ForeignState;
                 // Why: The jump follows both active drop rules, so a standing return can never skip an active drop.
-                if (!seen[0] or !seen[1] or standing_seen & standing.jumpBit(false) != 0 or a.values[7] != null) return error.ForeignState;
-                standing_seen |= standing.jumpBit(false);
+                if (rule == .standing and !(seen.contains(.drop_ipv4) and seen.contains(.drop_ipv6))) return error.ForeignState;
+                seen.insert(rule);
                 builder.topology.update(try a.get(3));
                 continue;
             }
-            var matched = false;
-            for (0..2) |index| {
-                var expected_buf: [512]u8 align(4) = undefined;
-                const expected = nft.buildDropRulePayload(
-                    &expected_buf,
-                    nl.NFPROTO.INET,
-                    name,
-                    "input",
-                    if (index == 0) "banned_ipv4" else "banned_ipv6",
-                    if (index == 0) nl.NFPROTO.IPV4 else nl.NFPROTO.IPV6,
-                    if (index == 0) 12 else 8,
-                    if (index == 0) 4 else 16,
-                ) catch |err| return netlinkError(err);
-                const expected_attrs = try payloadAttrs(expected, &.{ 1, 2, 4 });
-                if (try equalExpressions(try a.get(4), try expected_attrs.get(4))) {
-                    if (seen[index]) return error.UnknownState;
-                    seen[index] = true;
-                    matched = true;
-                    builder.topology.update(try a.get(3));
-                    break;
-                }
-            }
-            if (matched) {
-                if (a.values[7] != null) return error.ForeignState;
-                continue;
-            }
+            if (!row.ranges) return error.ForeignState;
             const metadata = try ScopedRuleMetadata.decode(try a.get(7));
             try validateScopedDropRule(name, a, metadata);
             _ = try a.number(u64, 3);
             try collectScopedGroup(&scoped, metadata, builder.limits);
             builder.topology.update(try a.get(3));
         }
-        if (!seen[0] or !seen[1]) return error.ForeignState;
+        for (rows) |row| for (row.rules) |rule| if (rule != .standing and !seen.contains(rule)) return error.ForeignState;
+        if (seen.contains(.standing)) standing_seen |= standing.jumpBit(false);
         try finishScopedGroups(builder, scoped.items);
     }
     const standing_jump = standing.jumpBit(false);

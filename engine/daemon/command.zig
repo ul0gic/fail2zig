@@ -24,6 +24,7 @@ const max_jails = daemon.max_jails;
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
 const legacy_allowance = @import("query.zig").legacy_allowance;
+const Coverage = daemon.Coverage;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
@@ -48,6 +49,18 @@ pub fn Methods(comptime Coordinator: type) type {
             const now = now_ms orelse return .stale;
             const age_ns = (now *| std.time.ns_per_ms) -| readback;
             return if (age_ns <= view.verify_interval_ns +| view.wake_interval_ns) .fresh else .stale;
+        }
+
+        // Does:  Tells which connections a ban is confirmed to stop now; null when the daemon does not enforce.
+        // Holds: Nothing is claimed without fresh evidence, and what is claimed is the layout installed, never the one configured.
+        pub fn coverage(self: *const Coordinator, known: ?Knowledge) ?Coverage {
+            const state = known orelse return null;
+            const withdrawn = if (self.published_effects) |effects| effects.withdrawn else false;
+            if (state != .fresh or withdrawn) return .unconfirmed;
+            return switch (self.published_view.layout orelse return .unconfirmed) {
+                .published => .host_and_published,
+                .host => if (self.cfg.global.protect_published_ports) .host_published_unconfirmed else .host,
+            };
         }
 
         fn enforcementActive(self: *const Coordinator, observation: health.WorkerStatus, now_ms: ?u64) bool {

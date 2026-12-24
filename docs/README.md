@@ -23,6 +23,7 @@ matches what you are doing.
 | See what a built-in filter matches | [Filters](reference/filters.md) |
 | Detect failures in a log no built-in filter covers | [Custom rule files](reference/custom-rules.md) |
 | Handle log rotation, truncation or a missing log | [Log file lifecycle](guides/log-lifecycle.md) |
+| Make bans reach the ports that Docker, Podman or a port forward publishes | [Hosts with containers](guides/container-hosts.md) |
 | Detect port scans | [PortSentry scan detection](guides/portsentry.md) |
 | Find out why the daemon will not start, a jail is paused or protection is degraded | [Troubleshooting](guides/troubleshooting.md) |
 | Rotate the daemon's own log file | [Daemon log file and rotation](operations/installation.md#daemon-log-file-and-rotation) |

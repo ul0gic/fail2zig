@@ -1,4 +1,4 @@
-.TH FAIL2ZIG.TOML 5 "2026-12-06" "fail2zig 0.5.0" "File Formats"
+.TH FAIL2ZIG.TOML 5 "2026-12-24" "fail2zig 0.5.6" "File Formats"
 .
 .SH NAME
 fail2zig.toml \- fail2zig daemon configuration file
@@ -323,6 +323,44 @@ unsupported.
 An existing installation also records the selector spelling. A changed selector
 is rejected even if it currently names the same namespace; restore the previous
 setting with the existing state database.
+.TP
+.B protect_published_ports
+Boolean. When
+.IR true ,
+a ban also stops the client at ports that this host publishes by rewriting the
+destination of a connection: the ports that Docker, Swarm and Podman publish,
+port forwards written by hand to a container, a virtual machine or another
+machine, and routed or VPN traffic whose destination this host rewrites.
+When
+.IR false ,
+a ban stops the client's traffic to this host, and a published port stays open to
+the client. Default:
+.IR false .
+.IP
+A container reached at its own address is not covered, nor is traffic that this
+host only routes, a neighbour on a bridge or a macvlan container.
+.IP
+The setting needs the nftables backend. If the selected or recorded backend is
+ipset or iptables, the daemon refuses to start, or follows
+.BR on_no_backend .
+A change needs a restart:
+.B fail2zig reload
+reports
+.BR restart_required .
+.IP
+Turn it on only where this host publishes ports. The rule uses connection
+tracking, which such a host already runs. On any other host the rule starts it,
+at 256 bytes for each connection, and a client that holds enough connections open
+can fill the tracking table and lock others out.
+.IP
+An open connection can survive a ban if the kernel loses its tracking entry and
+the container sends first; new connections are refused. If the kernel refuses the
+rule, bans keep working for this host,
+.B status
+shows DEGRADED with the cause
+.B FirewallLayoutNotApplied
+and the daemon tries again at its next start. Releases up to 0.5.5 refuse a file
+that contains this key.
 .TP
 .B on_no_backend
 String. What happens when an enforcing jail exists but no usable backend was
@@ -890,7 +928,6 @@ ignoreip  = ["127.0.0.1/8", "::1"]
 enabled = true
 filter  = "sshd"
 source  = "journald"
-journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 .fi
 .PP
 .SS Configuration bans and timed exclusions

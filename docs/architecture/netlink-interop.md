@@ -44,6 +44,13 @@ recreates it and restores its bans. If the table remains but a chain, rule
 or set is missing, the daemon refuses it until an operator deletes the
 table and restarts the daemon. The ipset and iptables backends use polling.
 
+By default the bans apply to traffic addressed to this host. With
+[`protect_published_ports`](../reference/config.md#published-ports) on, a second
+chain on the forward hook applies the same bans to connections whose destination this
+host rewrote. The daemon changes from one
+[table layout](../architecture.md#table-layouts) to the other in one kernel
+transaction at start. This setting works only with nftables.
+
 A healthy stop leaves installed rules in the kernel, where every element carries
 its timeout; the next start reinstalls live bans in batches and reconciles them
 with durable state. `fail2zig firewall withdraw` removes every realized rule and

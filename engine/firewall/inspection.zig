@@ -35,6 +35,8 @@ pub const setName = @import("inspection_tool_read.zig").setName;
 
 pub const Transport = enum { nftables, iptables, ipset };
 pub const standing = @import("standing.zig");
+pub const layouts = @import("layout.zig");
+pub const Layout = layouts.Layout;
 pub const standingEventHosts = @import("inspection_nft_change.zig").standingEventHosts;
 const Token = @import("../ban/marker.zig").Token;
 const Scope = @import("../ban/scope.zig").Scope;
@@ -122,11 +124,11 @@ pub const Limits = struct {
     max_entries: usize = max_inventory_entries,
     max_bytes: usize = max_inventory_bytes,
     max_messages: usize = max_inventory_entries,
-    timeout_ms: u64 = 5000,
+    timeout_ms: u64 = nl.max_wait_ms,
     pub fn validate(self: Limits) Error!void {
         if (self.max_entries == 0 or self.max_entries > upgrade_limits.max_entries or self.max_bytes == 0 or
             self.max_bytes > max_inventory_bytes or self.max_messages == 0 or self.max_messages > upgrade_limits.max_messages or
-            self.timeout_ms == 0 or self.timeout_ms > 5000) return error.LimitExceeded;
+            self.timeout_ms == 0 or self.timeout_ms > nl.max_wait_ms) return error.LimitExceeded;
     }
 };
 pub const Entry = struct {
@@ -218,6 +220,7 @@ pub const Snapshot = struct {
     inspector: *Inspector,
     installation: Installation,
     state: enum { absent, owned },
+    layout: Layout,
     standing: standing.Structure = .absent,
     // Does:  The standing objects the readback saw, as bits of standing.set_bits, ruleBit and chainBit; completion skips them.
     standing_seen: u32 = 0,
@@ -389,6 +392,8 @@ pub const Inspector = struct {
     install: ?nl.NetlinkSocket = null,
     // Does:  Whether this start holds the standing chain and sets, decided once per start; with false none may exist.
     standing_available: bool = false,
+    // Does:  The layout admission changes the nftables table to; the tool backends know only the host layout.
+    layout_wanted: Layout = .host,
     // Does:  Counts admissions, so standing work starts over from the presence and marker check after each one.
     standing_admissions: u32 = 0,
     // Does:  The standing sets the last admission created, as bits of standing.set_bits: they were absent before it.
@@ -441,16 +446,17 @@ pub const Inspector = struct {
             };
             if (admitted) {
                 self.standingAdmitted(0);
-                return .{ .installed = .{ .snapshot = before, .created = false } };
+                return self.admitLayout(before, false);
             }
         }
         const seen = before.standing_seen;
+        const layout = before.layout;
         before.deinit();
         var timer = shared.clock.Timer.start() catch return error.SystemError;
         self.work_messages = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
-        const change = if (created) self.createInstallation(seen, &timer, &progress) else self.createStanding(seen, &timer, &progress);
+        const change = if (created) self.createInstallation(seen, &timer, &progress) else self.createStanding(seen, layout, &timer, &progress);
         change catch |err| return .{ .uncertain = self.failure(.admission_dispatch, err, progress) };
         var after = self.inspect() catch |err| return .{ .uncertain = self.failure(.admission_verify, err, progress) };
         const admitted = after.state == .owned and (self.standingAdmissible(after.standing) catch false);
@@ -459,7 +465,33 @@ pub const Inspector = struct {
             return .{ .uncertain = self.failure(.admission_verify, error.Incomplete, progress) };
         }
         self.standingAdmitted(if (created) standing.set_bits else standing.set_bits & ~seen);
+        return self.admitLayout(after, created);
+    }
+    // Does:  Admits a complete owned table, changing its layout first when it is not the wanted one.
+    // Holds: A change that fails is logged and the layout a second read finds is admitted, so the installed bans stay in force.
+    fn admitLayout(self: *Inspector, read: Snapshot, created: bool) Error!AdmissionResult {
+        var held = read;
+        if (held.layout == self.layout_wanted) return .{ .installed = .{ .snapshot = held, .created = created } };
+        var progress = MutationProgress{};
+        const refused: ?Error = if (self.changeLayout(&held, &progress)) null else |err| err;
+        held.deinit();
+        var after = self.inspect() catch |err| return .{ .uncertain = self.failure(.admission_verify, err, progress) };
+        if (after.state != .owned or !(self.standingAdmissible(after.standing) catch false)) {
+            after.deinit();
+            return .{ .uncertain = self.failure(.admission_verify, error.Incomplete, progress) };
+        }
+        if (after.layout != self.layout_wanted) std.log.warn("firewall nftables: FirewallLayoutNotApplied: the rules for published ports could not be {s} ({s}); bans still cover {s}", .{
+            if (self.layout_wanted == .published) "added" else "removed",
+            @errorName(refused orelse error.Changed),
+            if (after.layout == .published) "this host and its published ports" else "this host only",
+        });
         return .{ .installed = .{ .snapshot = after, .created = created } };
+    }
+    fn changeLayout(self: *Inspector, found: *const Snapshot, progress: *MutationProgress) Error!void {
+        var timer = shared.clock.Timer.start() catch return error.SystemError;
+        self.work_messages = 0;
+        self.live_bytes = 0;
+        return self.changeLayoutNft(found, &timer, progress);
     }
     fn standingAdmitted(self: *Inspector, created: u32) void {
         if (!self.standing_available) return;
@@ -635,7 +667,7 @@ pub const Inspector = struct {
         self.work_messages = 0;
         self.live_bytes = 0;
         var progress = MutationProgress{};
-        self.mutateExact(token, existing, units, &phase, &progress) catch |err| return .{ .uncertain = self.failure(.effect_dispatch, err, progress) };
+        self.mutateExact(token, existing, baseline.layout, units, &phase, &progress) catch |err| return .{ .uncertain = self.failure(.effect_dispatch, err, progress) };
         const observation_start = self.clockAt(clock, &elapsed) catch |err| return .{ .uncertain = self.failure(.effect_verify, err, progress) };
         var after = self.inspect() catch |err| return .{ .uncertain = self.failure(.effect_verify, err, progress) };
         const observation_end = self.clockAt(clock, &elapsed) catch |err| {
@@ -692,10 +724,10 @@ pub const Inspector = struct {
         }
         if (present_count == 0) return;
         if (self.installation.transport != .nftables) {
-            for (present[0..present_count], installed[0..present_count]) |token, entry| try self.mutateExact(token, entry, 0, timer, progress);
+            for (present[0..present_count], installed[0..present_count]) |token, entry| try self.mutateExact(token, entry, baseline.layout, 0, timer, progress);
             return;
         }
-        return self.withdrawNft(present[0..present_count], timer, progress);
+        return self.withdrawNft(present[0..present_count], baseline.layout, timer, progress);
     }
     pub fn installBatch(self: *Inspector, tokens: []const DispatchToken, clock: ClockSample, baseline: *const Snapshot) Error!InstallOutcome {
         const transport = self.installation.transport;
@@ -901,6 +933,7 @@ pub const Inspector = struct {
     pub const mutateScopedNft = InspectionNftChangeMethods.mutateScopedNft;
     pub const createNft = InspectionNftChangeMethods.createNft;
     pub const createStandingNft = InspectionNftChangeMethods.createStandingNft;
+    pub const changeLayoutNft = InspectionNftChangeMethods.changeLayoutNft;
     pub const standingBatchNft = InspectionNftChangeMethods.standingBatchNft;
     pub const standingHoldsNft = InspectionNftChangeMethods.standingHoldsNft;
     pub const standingMarkerNft = InspectionNftChangeMethods.standingMarkerNft;

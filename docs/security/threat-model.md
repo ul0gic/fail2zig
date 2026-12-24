@@ -20,9 +20,9 @@ The model is one chain. fail2zig makes a promise (a guarantee). The promise can 
 |---|---|---|
 | Threat model (this page) | Scope, assets, adversaries and trust boundaries, with a summary of the other pages. | `ADV-NNN`, `BND-NNN` |
 | [Guarantees](guarantees.md) | 67 guarantees, 15 non-guarantees and 20 assumptions about the deployment. | `GUAR-NNN`, `ASM-NNN` |
-| [Threats](threats.md) | 209 threats, by trust boundary and STRIDE category, each with its treatment. | `THR-NNN` |
-| [Controls](control-register.md) | 128 controls: what each does, what you see when it acts, its proof and its limits. | `CTL-NNN` |
-| [Accepted risks](risks.md) | 33 accepted risks, the controls that were considered and declined, and open limits. | `RSK-NNN`, `DEC-NNN` |
+| [Threats](threats.md) | 210 threats, by trust boundary and STRIDE category, each with its treatment. | `THR-NNN` |
+| [Controls](control-register.md) | 129 controls: what each does, what you see when it acts, its proof and its limits. | `CTL-NNN` |
+| [Accepted risks](risks.md) | 34 accepted risks, the controls that were considered and declined, and open limits. | `RSK-NNN`, `DEC-NNN` |
 
 Every entry has an id that an issue or a report can cite. An id is never reused or renumbered.
 
@@ -132,7 +132,7 @@ The host’s own addresses come from the kernel, which the model trusts. The rul
 
 ## Threats and controls
 
-STRIDE was applied to every boundary: spoofing, tampering, repudiation, information disclosure, denial of service and elevation of privilege. That gave 209 threats. 165 are met by a control, 33 are accepted as risks, and 11 are outside what fail2zig promises.
+STRIDE was applied to every boundary: spoofing, tampering, repudiation, information disclosure, denial of service and elevation of privilege. That gave 210 threats. 166 are met by a control, 33 are accepted as risks, and 11 are outside what fail2zig promises.
 
 | Boundary | Crossing | Threats | Controlled | Accepted | Outside the promise | Detail |
 |---|---|---|---|---|---|---|
@@ -145,7 +145,7 @@ STRIDE was applied to every boundary: spoofing, tampering, repudiation, informat
 | BND-007 | The journal | 5 | 5 | 0 | 0 | [Threats](threats.md#bnd-007-the-journal) |
 | BND-008 | Watched log paths | 9 | 7 | 2 | 0 | [Threats](threats.md#bnd-008-watched-log-paths) |
 | BND-009 | DNS answers | 7 | 4 | 2 | 1 | [Threats](threats.md#bnd-009-dns-answers) |
-| BND-010 | The client and the operator's terminal | 9 | 8 | 0 | 1 | [Threats](threats.md#bnd-010-the-client-and-the-operators-terminal) |
+| BND-010 | The client and the operator's terminal | 10 | 9 | 0 | 1 | [Threats](threats.md#bnd-010-the-client-and-the-operators-terminal) |
 | BND-011 | A fail2ban installation read by the migration tools | 14 | 12 | 2 | 0 | [Threats](threats.md#bnd-011-a-fail2ban-installation-read-by-the-migration-tools) |
 | BND-012 | The release channel and the installer | 15 | 14 | 1 | 0 | [Threats](threats.md#bnd-012-the-release-channel-and-the-installer) |
 | BND-013 | The service manager and host environment | 14 | 10 | 3 | 1 | [Threats](threats.md#bnd-013-the-service-manager-and-host-environment) |
@@ -162,7 +162,7 @@ The scripts are public so that you can run them. The [README](../../tests/proofs
 
 | Evidence | Controls |
 |---|---|
-| A proof script with a recorded run | 123 |
+| A proof script with a recorded run | 124 |
 | A recorded release workflow run | 1 |
 | Shown once, with no repeatable script | 4 |
 | No recorded run | 0 |
@@ -171,7 +171,7 @@ Where part of a control cannot be observed from outside the product, its entry s
 
 ## Accepted risks
 
-33 risks are accepted. Each entry in [Accepted risks](risks.md) says what can happen, why it is accepted, what you can do about it and what would reopen the decision.
+34 risks are accepted. Each entry in [Accepted risks](risks.md) says what can happen, why it is accepted, what you can do about it and what would reopen the decision.
 
 ## What the deployment must provide
 

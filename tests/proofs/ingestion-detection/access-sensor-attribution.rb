@@ -24,11 +24,25 @@ Proof.run "CTL-033" do
     expect.call("nginx-botsearch", '192.0.2.50 - - [02/Dec/2026:10:00:00 +0000] "GET /198.51.100.9/.env HTTP/1.1" 404 153 ' \
                                     '"http://198.51.100.9/" "198.51.100.9 scanner"', "match", "192.0.2.50")
   end
-  holds "accepted: apache-badbots attributes a listed agent to the first field, IPv6 included" do
-    a = expect.call("apache-badbots", '192.0.2.54 - - [02/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 153 "http://198.51.100.9/" ' \
+  holds "accepted: apache-badbots attributes failed path probes to the first field in combined and common logs" do
+    a = expect.call("apache-badbots", '192.0.2.54 - - [02/Dec/2026:10:00:00 +0000] "GET /wp-login.php?next=home HTTP/1.1" 404 153 "http://198.51.100.9/" ' \
                                       '"AhrefsBot/7.0 198.51.100.9"', "match", "192.0.2.54")
-    b = expect.call("apache-badbots", '2001:db8::55 - - [02/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 153 "-" "SemrushBot"', "match", "2001:db8::55")
+    b = expect.call("apache-badbots", '2001:db8::55 - - [02/Dec/2026:10:00:00 +0000] "GET /blog/xmlrpc.php HTTP/1.1" 404 153', "match", "2001:db8::55")
     [a[0] && b[0], "#{a[1]}; #{b[1]}"]
+  end
+  holds "refused: crawler names alone never count as failed path probes" do
+    results = %w[AhrefsBot SemrushBot MJ12bot DotBot].map do |agent|
+      expect.call("apache-badbots", '2001:db8::55 - - [02/Dec/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 153 "-" ' + %("#{agent}"), "miss")
+    end
+    [results.all?(&:first), results.map(&:last).join("; ")]
+  end
+  %w[nginx-botsearch apache-badbots].each do |service|
+    holds "refused: #{service} ignores a probe name found only in the query" do
+      expect.call(service, '192.0.2.54 - - [02/Dec/2026:10:00:00 +0000] "GET /help?next=/wp-login.php HTTP/1.1" 404 153 "-" "browser"', "miss")
+    end
+    holds "accepted: #{service} finds a complete probe after a partial path match" do
+      expect.call(service, '2001:db8::55 - - [02/Dec/2026:10:00:00 +0000] "GET /wp-login-help/wp-login.php HTTP/1.1" 404 153', "match", "2001:db8::55")
+    end
   end
   holds "refused: a line whose first field is not an address" do
     expect.call("nginx-botsearch", 'site.example:80 192.0.2.52 - - [02/Dec/2026:10:00:00 +0000] "GET /.env HTTP/1.1" 404 153 "-" "x"', "miss")

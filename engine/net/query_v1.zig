@@ -874,7 +874,7 @@ fn hasFirewallStructure(metadata: firewall_observation.Metadata) bool {
     return metadata.state == .owned and metadata.structure_proof == .exact_v1;
 }
 
-// Does:  Describes the tables, chains, sets and rules this installation owns, derived from its name and backend, not read back.
+// Does:  Describes the tables, chains, sets and rules this installation owns, from its name, its backend and the layout read back.
 // Holds: Emitted only under the exact_v1 structure proof; every literal here must match what the backend installs.
 fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata) !void {
     try out.objectField("structure");
@@ -901,7 +901,10 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
     try out.objectField("chains");
     try out.beginArray();
     if (metadata.backend == .nftables) {
-        try out.write(StructureChain{ .family = "inet", .table = name, .name = "input", .type = "filter", .hook = "input", .priority = -1, .policy = "accept" });
+        for (inspection.layouts.chains(metadata.layout)) |chain| try out.write(if (chain.hook) |hook|
+            StructureChain{ .family = "inet", .table = name, .name = chain.name, .type = "filter", .hook = hook.name, .priority = hook.priority, .policy = "accept" }
+        else
+            StructureChain{ .family = "inet", .table = name, .name = chain.name, .type = "regular" });
         if (standing) try out.write(StructureChain{ .family = "inet", .table = name, .name = standing_chain, .type = "regular" });
     } else for ([_][]const u8{ "v4", "v6" }) |family| {
         try out.write(StructureChain{ .family = family, .table = "filter", .name = name, .type = "regular" });
@@ -931,8 +934,10 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
     try out.objectField("rules");
     try out.beginArray();
     if (metadata.backend == .nftables) {
-        try out.write(StructureRule{ .family = "inet", .table = name, .chain = "input", .match = "ip saddr @banned_ipv4", .verdict = "drop" });
-        try out.write(StructureRule{ .family = "inet", .table = name, .chain = "input", .match = "ip6 saddr @banned_ipv6", .verdict = "drop" });
+        for (inspection.layouts.chains(metadata.layout)) |chain| for (chain.rules) |rule| if (rule != .standing or standing) {
+            const match, const verdict = describeRule(rule);
+            try out.write(StructureRule{ .family = "inet", .table = name, .chain = chain.name, .match = match, .verdict = verdict });
+        };
     } else {
         for ([_][]const u8{ "v4", "v6" }, 0..) |family, index| {
             try out.write(StructureRule{ .family = family, .table = "filter", .chain = "INPUT", .match = "all", .verdict = name, .position = 1 });
@@ -944,9 +949,6 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
             if (standing) try out.write(StructureRule{ .family = family, .table = "filter", .chain = name, .match = "all", .verdict = standing_chain });
             try out.write(StructureRule{ .family = family, .table = "filter", .chain = name, .match = "all (ownership marker)", .verdict = "return" });
         }
-    }
-    if (metadata.backend == .nftables and standing) {
-        try out.write(StructureRule{ .family = "inet", .table = name, .chain = "input", .match = "all", .verdict = "jump standing" });
     }
     if (standing) for (inspection.standing.rules) |rule| {
         const set = inspection.standing.sets[rule.set];
@@ -969,6 +971,17 @@ fn writeFirewallStructure(out: anytype, metadata: firewall_observation.Metadata)
     try out.endObject();
 }
 
+// Does:  The match and verdict of a fixed nftables rule, in the words nft prints.
+fn describeRule(rule: inspection.layouts.Rule) [2][]const u8 {
+    return switch (rule) {
+        .drop_ipv4 => .{ "ip saddr @banned_ipv4", "drop" },
+        .drop_ipv6 => .{ "ip6 saddr @banned_ipv6", "drop" },
+        .standing => .{ "all", "jump " ++ inspection.standing.nft_chain },
+        .banned => .{ "all", "jump " ++ comptime inspection.layouts.banChain(.published) },
+        .redirected => .{ "ct status dnat ct direction original", "jump " ++ comptime inspection.layouts.banChain(.published) },
+    };
+}
+
 fn writeFirewallPlacement(out: anytype, entry: inspection.Entry, metadata: firewall_observation.Metadata) !void {
     try out.objectField("placement");
     if (!hasFirewallStructure(metadata)) return out.write(null);
@@ -986,7 +999,7 @@ fn writeFirewallPlacement(out: anytype, entry: inspection.Entry, metadata: firew
         .kind = @as([]const u8, if (entry.scope != null) "scoped_rule" else if (in_set) "set_element" else "address_rule"),
         .family = @as([]const u8, if (metadata.backend == .nftables) "inet" else if (v6) "v6" else "v4"),
         .table = if (metadata.backend == .nftables) name else "filter",
-        .chain = if (metadata.backend == .nftables) "input" else name,
+        .chain = if (metadata.backend == .nftables) inspection.layouts.banChain(metadata.layout) else name,
         .set = set,
         .verdict = @as([]const u8, "drop"),
     });

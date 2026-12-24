@@ -1,4 +1,4 @@
-.TH FAIL2ZIG 1 "2026-12-06" "fail2zig 0.5.0" "User Commands"
+.TH FAIL2ZIG 1 "2026-12-24" "fail2zig 0.5.6" "User Commands"
 .
 .SH NAME
 fail2zig \- intrusion prevention daemon and its administration commands
@@ -266,6 +266,31 @@ Plain output adds named diagnostic keys; JSON fields are additive and optional.
 Table output uses a compact protection summary. Add
 .B --details
 to include identifiers and additional counters; failures remain visible without it.
+.RS
+.PP
+What a ban covers. Table output adds one of these lines, and JSON and plain output
+carry the value in
+.BR coverage :
+.PP
+.nf
+Covers: this host only                                  host
+Covers: this host and its published ports               host_and_published
+Covers: this host only (published ports unconfirmed)    host_published_unconfirmed
+Coverage: unconfirmed                                   unconfirmed
+.fi
+.PP
+Published ports are ports that this host publishes by rewriting the destination,
+port forwards written by hand included; see
+.B protect_published_ports
+in
+.BR fail2zig.toml (5).
+The third line means that the setting is on and the kernel does not hold its rules.
+The fourth means that the kernel state is not confirmed now, so nothing is claimed.
+The line and the value are left out when the daemon only logs. When the installed
+rules differ from the setting, protection is DEGRADED with the cause
+.BR FirewallLayoutNotApplied .
+.RE
+.IP
 The machine-readable
 .B total_bans
 counts first kernel confirmations of active placements since the daemon started.
@@ -817,7 +842,9 @@ pending.
 .TP
 .BI lookup " address"
 Report STANDING, ACTIVE or NOT BANNED, the address's strikes and up to 64
-covering placements. Use a host address. The Assurance row for standing
+covering placements. The Covers line says what a ban reaches, as in
+.BR status .
+Use a host address. The Assurance row for standing
 reports confirmation of the set as a whole.
 .TP
 .BI standing " [--origin detection|manual|config|import|list] [--limit n] [--cursor token]"
@@ -1819,14 +1846,15 @@ Native destination migration must run as the service UID with the required
 capabilities and caller-owned private staging, with the destination daemon
 stopped. See docs/operations/command-migration.md and migration-continuity.md.
 .PP
-The 0.5.0 daemon converts schema 29 on its first start. For older state,
-first install and start 0.4.14. Run the new
+Direct upgrades require 0.5.0 or later. From 0.4.7 through 0.4.13, first
+install and start 0.4.14. From 0.4.14, install and start 0.5.5 to convert
+schema 29 before installing this release. Run the 0.5.5
 .B upgrade-check
 before installation. More than 16,384 temporary bans, including removals
 still owed, prevent the upgrade. With 0.4.14 running, unban the number the
 check reports or let that many expire and finish removal.
 .PP
-The first start writes a verified schema backup and converts state before
+The first start of 0.5.5 on schema 29 writes a verified schema backup and converts state before
 admitting sources. It needs twice the database size plus 32 MiB free. The
 upgrade resumes from the last committed page. Permanent bans become standing
 entries. Finite bans with more than seven days remaining end seven days from

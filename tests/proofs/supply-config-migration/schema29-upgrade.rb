@@ -330,7 +330,7 @@ Proof.run "CTL-129" do
     launched = start_daemon unit, fixture.fetch(:config), capabilities: ["CAP_NET_ADMIN"]
     refused, code = fixture_refused_exit(unit, launched)
     log = command("journalctl", "-u", unit, "--no-pager", "-o", "cat").output
-    guidance = log.lines.find { |line| line.include?("upgrade to 0.4.14 first, then to 0.5.0") }
+    guidance = log.lines.find { |line| line.include?("upgrade to 0.4.14 first, then to 0.5.5 before installing this release") }
     [refused && code != 0 && guidance && before == Digest::SHA256.file(fixture.fetch(:state)).hexdigest &&
        !upgrade_backup?(fixture) && !File.exist?(fixture.fetch(:socket)),
      "start exit=#{code}; state unchanged; backup absent=#{!upgrade_backup?(fixture)}; refusal=#{guidance.to_s.strip}"]

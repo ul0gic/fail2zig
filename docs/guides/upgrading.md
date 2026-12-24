@@ -4,27 +4,34 @@ description: 'Check the state database before an upgrade, and recover or roll ba
 sidebar_position: 3
 category: Getting Started
 audience: operator
-last_verified: 2026-11-16
+last_verified: 2026-12-24
 ---
 
 ## Which releases can upgrade
 
-This version uses database schema 30. Upgrading from 0.5.2 through 0.5.4
-requires no database or configuration changes. For 0.5.0 and 0.5.1, check
-the space requirements below.
+You can upgrade directly to 0.5.6 from **0.5.0 or later**. The database
+stays at schema 30. Upgrading from 0.5.2 through 0.5.5 requires no
+configuration or database changes. For 0.5.0 and 0.5.1, check the space
+requirements below.
 
-Before upgrading to 0.5.5, update scripts that read `jails`, `list` or
+If you run a version before 0.5.5, update scripts that read `jails`, `list` or
 `ignore add` to handle [schema 2](../reference/api.md#nullable-firewall-confirmations).
 When fail2zig cannot verify enforcement, the affected counts and
 confirmations can be `null` in JSON. Prometheus omits the
 `fail2zig_jail_bans_active` sample for an enforcing jail until its count
 is known.
 
-On first start the daemon converts a 0.4.14 database from schema 29.
-For an older database, install and start
-0.4.14, check that it has restored protection, then check and install the new
-release. Follow 0.4.14's own upgrade procedure to reach it from an earlier
-release.
+### Starting from 0.4.x
+
+From 0.4.7 through 0.4.13, install and start
+[0.4.14](https://github.com/ul0gic/fail2zig/releases/tag/v0.4.14) first.
+Versions before 0.4.7 require a fresh state.
+
+From 0.4.14, follow the
+[0.5.5 upgrade guide](https://github.com/ul0gic/fail2zig/blob/v0.5.5/docs/guides/upgrading.md).
+Install and start [0.5.5](https://github.com/ul0gic/fail2zig/releases/tag/v0.5.5)
+to convert the database from schema 29 to 30. Check that protection has
+resumed before installing 0.5.6. Finish any interrupted conversion with 0.5.5.
 
 ### Starting from 0.5.0 or 0.5.1
 
@@ -52,7 +59,7 @@ See [the tracking pool](../architecture.md#the-tracking-pool).
 
 Download the new executable according to the
 [installation guide](../operations/installation.md). Run the check while
-0.4.14 is still available. It can read the state while the service runs.
+your current executable is still available. It can read the state while the service runs.
 Use the same configuration path as the service.
 
 Keep a copy of the old configuration before editing it. Set `enabled = false`
@@ -84,7 +91,7 @@ cannot verify your scripts.
 | Upgrade can proceed (exit 0) | Preserve the old binary, configuration and state as described below. |
 | More than 16,384 temporary bans (exit 1) | With 0.4.14 running, unban the number reported or let that many bans expire and complete removal. Re-run the check. |
 | Permanent bans need ipset (exit 1) | Install ipset and run the check again. |
-| State older than schema 29 (exit 1) | Upgrade to and start 0.4.14. |
+| State older than schema 29 (exit 1) | Follow the [0.4.x steps](#starting-from-04x) through 0.4.14 and 0.5.5. |
 | `UnsupportedPageLayout` (exit 1) | The state needs 4,096-byte pages with no reserved bytes. Preserve the original database and its WAL together. Check that you selected the correct state file. |
 | `StorageLimit` (exit 1) | The database exceeds 278,528 allocated pages, including free pages. Check the state path and preserve the original files. |
 | Cannot read state (exit 1) | Check the state path and permissions and re-run the check. |
@@ -133,7 +140,8 @@ standing entries resumes when there is room.
    sudo fail2zig list
    ```
 
-The first start from schema 29 writes a verified `<state_file>.pre30-backup`, requiring
+During the intermediate upgrade to 0.5.5, the first start from schema 29
+writes a verified `<state_file>.pre30-backup`, requiring
 free disk space of twice the database size plus 32 MiB. It converts the state
 in pages before admitting sources. Review the journal for the upgrade summary.
 Permanent bans move to standing. Finite deadlines up to seven days away stay
@@ -170,6 +178,37 @@ The database can still be at schema 29 with a complete `.pre30-backup`
 beside it. If the next start reports that the backup already exists, stop
 the service, preserve the backup under a different name and start again.
 Keep the backup until you have checked the upgraded service.
+
+## Return to a release without `protect_published_ports`
+
+Skip this section if `protect_published_ports` was never on and is not in the
+configuration. Follow the steps **before** you install the older release. Releases up
+to 0.5.5 refuse a configuration that contains the key, so setting it to `false` is not
+enough. They also refuse a firewall table that has the rules for published ports.
+
+1. Delete the `protect_published_ports` line from the configuration. The default is
+   off.
+2. Restart the current release once. It changes the firewall table back to the layout
+   that the older release knows.
+
+   ```bash
+   sudo systemctl restart fail2zig
+   ```
+
+3. Check that `status` shows `Covers: this host only`.
+
+   ```bash
+   sudo fail2zig status
+   ```
+
+4. Stop the daemon. Then install and start the older release.
+
+For 0.5.5 the state file stays valid, because the database schema does not change. For
+a release with another schema, also [roll back](#roll-back) the state.
+
+If you installed the older release first, it refuses to start and adds no new bans. The
+rules that are already in the kernel stay. Install the newer release again and follow
+the four steps.
 
 ## Roll back
 

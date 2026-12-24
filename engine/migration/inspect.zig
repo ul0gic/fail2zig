@@ -371,7 +371,7 @@ const Builder = struct {
             if (sel.parameters.count() > 0 and !try self.parametersAreDefaults(filter_raw, &sel)) try self.addReason(&reasons, &kind, .operator_change, "filter-parameters-unverified");
             break :blk sel.name;
         };
-        const builtin: ?[]const u8 = if (registry.get(filter_name) != null) filter_name else null;
+        const builtin: ?[]const u8 = if (registry.migrationBlocker(filter_name) == null and registry.get(filter_name) != null) filter_name else null;
         // Why: A fail2ban filter named portsentry does not show the log holds the PortSentry 2.0.7 history the built-in filter parses.
         if (std.mem.eql(u8, filter_name, "portsentry"))
             try self.addReason(&reasons, &kind, .blocker, "portsentry-history-format-unverified");
@@ -538,9 +538,9 @@ const Builder = struct {
     }
 
     fn inspectAsset(self: *Builder, asset_kind: AssetKind, name: []const u8, recognized: bool, reasons: *std.ArrayListUnmanaged([]const u8), kind: *DispositionKind) Error!bool {
-        const retired = asset_kind == .filter and registry.isRetired(name);
+        const blocker = if (asset_kind == .filter) registry.migrationBlocker(name) else null;
         if (asset_kind == .filter and !recognized)
-            try self.addReason(reasons, kind, .blocker, if (retired) registry.retired_blocker else try std.fmt.allocPrint(self.a, "custom-filter:{s}", .{name}));
+            try self.addReason(reasons, kind, .blocker, blocker orelse try std.fmt.allocPrint(self.a, "custom-filter:{s}", .{name}));
         const loaded = loadAsset(self.a, self.options.source_dir, asset_kind, name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -568,8 +568,8 @@ const Builder = struct {
         const label = @tagName(asset_kind);
         var asset_reasons = std.ArrayListUnmanaged([]const u8).empty;
         var asset_kind_disposition: DispositionKind = .supported;
-        if (retired) {
-            try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, registry.retired_blocker);
+        if (blocker) |reason| {
+            try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, reason);
         } else if (!recognized) {
             const prefix: []const u8 = if (present) "custom" else "unknown";
             try self.addReason(&asset_reasons, &asset_kind_disposition, .blocker, try std.fmt.allocPrint(self.a, "{s}-{s}", .{ prefix, label }));

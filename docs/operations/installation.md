@@ -1,8 +1,8 @@
 # Installation and upgrades
 
 The [latest release](https://github.com/ul0gic/fail2zig/releases/latest) is the
-recommended installation. It converts a 0.4.14 state at its first start. For an
-older database, reach 0.4.14 first. The installer leaves starting the service
+recommended installation. Direct upgrades start at 0.5.0. From 0.4.14,
+install and start 0.5.5 first. The installer leaves starting the service
 to you. See the [upgrade guide](../guides/upgrading.md).
 
 ## Installer
@@ -442,8 +442,8 @@ validation and stops if either check fails. A refused check leaves the installed
 service in place. Stop the daemon and all other state writers before going ahead
 with installation.
 
-See the [upgrade guide](../guides/upgrading.md) for the two-step route through
-0.4.14, the 16,384-active-ban limit, the backup and rollback.
+See the [upgrade guide](../guides/upgrading.md) for the steps from 0.4.x
+through 0.5.5, the 16,384-active-ban limit, the backup and rollback.
 
 A file source that cannot resume does not stop the daemon. This covers a file
 truncated in place below its saved position, a rotated-out file removed while it

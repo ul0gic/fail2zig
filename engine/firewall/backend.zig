@@ -36,6 +36,7 @@ pub fn causeName(cause: anyerror) []const u8 {
         error.Transient => "netlink probe failed transiently (retry may succeed)",
         error.IpsetUnavailable => tools.ipset ++ " not found",
         error.IptablesUnavailable => "required iptables tool missing under /usr/sbin",
+        error.PublishedPortsNeedNftables => "protect_published_ports needs the nftables backend",
         error.ToolPermissionDenied => "permission denied running a firewall tool under /usr/sbin",
         else => @errorName(cause),
     };

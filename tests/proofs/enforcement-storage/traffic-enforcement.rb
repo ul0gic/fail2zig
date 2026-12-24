@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a confirmed ban and a standing entry on each backend drop the address's new TCP connections and their end lets them through.
-# Holds: Reachability is judged only by a real connect from the banned source address, never by reading daemon or kernel state.
+# Does:  Proves a ban drops an address's connections to this host on each backend and, when asked, to the ports this host publishes.
+# Holds: Reachability is judged only by real traffic from the banned source address, never by reading daemon or kernel state.
 
 require_relative "../proof"
 
@@ -10,6 +10,23 @@ FAMILIES = {
   "IPv6" => { host: "2001:db8::1", banned: "2001:db8::142", other: "2001:db8::143", ranged: "2001:db8::150", range: "2001:db8::150/124",
               prefix: 64 }
 }.freeze
+
+PUBLISHED_PORT = 8080
+FORWARDED_PORT = 2222
+# Why: A published port rewrites to the inner server; the second rewrite is a forward written by hand to another machine.
+SITES = {
+  "IPv4" => { host: Proof::ROUTED_HOST.fetch("IPv4"), inner: "203.0.113.2", machine: "203.0.113.3", other: "198.51.100.100",
+              bans: { "a timed ban of an address" => %w[198.51.100.10 198.51.100.10],
+                      "a timed ban of a range" => %w[198.51.100.32/28 198.51.100.33],
+                      "a permanent ban of an address" => %w[198.51.100.20 198.51.100.20],
+                      "a permanent ban of a range" => %w[198.51.100.48/28 198.51.100.49] } },
+  "IPv6" => { host: Proof::ROUTED_HOST.fetch("IPv6"), inner: "2001:db8:5::2", machine: "2001:db8:5::3", other: "2001:db8:c::100",
+              bans: { "a timed ban of an address" => %w[2001:db8:c::10 2001:db8:c::10],
+                      "a timed ban of a range" => %w[2001:db8:c::30/124 2001:db8:c::31],
+                      "a permanent ban of an address" => %w[2001:db8:c::20 2001:db8:c::20],
+                      "a permanent ban of a range" => %w[2001:db8:c::40/124 2001:db8:c::41] } }
+}.freeze
+TRANSPORTS = %w[tcp udp].freeze
 
 Proof.run "CTL-120" do
   %w[nftables ipset iptables].each do |backend|
@@ -81,6 +98,204 @@ Proof.run "CTL-120" do
         wait_until(15, "the released #{label} range to stop dropping") { reach.call(ranged, target) == "open" }
         [true, "source inside the released range connects"]
       end
+    end
+  end
+
+  published = firewall_fixture("nftables", name: "published")
+  config = published.fetch(:config)
+  setting_off = File.read(config)
+  setting_on = setting_off.sub("[global]\n", "[global]\nprotect_published_ports = true\n")
+  client = published.fetch(:client)
+  sources = SITES.to_h { |family, site| [family, site.fetch(:bans).values.map(&:last) + [site.fetch(:other)]] }
+  network = routed_network(published, clients: sources.values.flatten, servers: SITES.values.flat_map { |site| site.values_at(:inner, :machine) })
+  publish_ports(published, SITES.values.flat_map do |site|
+    [[site.fetch(:host), PUBLISHED_PORT, site.fetch(:inner), 80], [site.fetch(:host), FORWARDED_PORT, site.fetch(:machine), 22]]
+  end)
+  outside = agent(network.fetch(:client))
+  inside = agent(network.fetch(:server))
+  here = agent(published.fetch(:unit_prefix))
+  each_transport = ->(listeners) { listeners.flat_map { |address, port| TRANSPORTS.map { |proto| [proto, address, port] } } }
+  here.call("serve", each_transport.call(SITES.values.map { |site| [site.fetch(:host), Proof::PROBE_PORT] }))
+  inside.call("serve", each_transport.call(SITES.values.flat_map { |site| [[site.fetch(:inner), 80], [site.fetch(:machine), 22]] }))
+  outside.call("serve", each_transport.call(sources.values.flatten.map { |source| [source, 9000] }))
+
+  # Does:  Names one target for each family, transport and listed source, from the client's side to the port given by the block.
+  toward = lambda do |pick, &target|
+    SITES.each_with_object({}) do |(family, site), specs|
+      pick.call(family, site).each do |source|
+        TRANSPORTS.each { |proto| specs["#{proto} #{source}"] = [proto, source, *target.call(site)] }
+      end
+    end
+  end
+  through_published = ->(pick) { toward.call(pick) { |site| [site.fetch(:host), PUBLISHED_PORT] } }
+  through_forward = ->(pick) { toward.call(pick) { |site| [site.fetch(:host), FORWARDED_PORT] } }
+  to_host = ->(pick) { toward.call(pick) { |site| [site.fetch(:host), Proof::PROBE_PORT] } }
+  routed = ->(pick) { toward.call(pick) { |site| [site.fetch(:inner), 80] } }
+  others = ->(_, site) { [site.fetch(:other)] }
+  everyone = ->(family, _) { sources.fetch(family) }
+  all = ->(specs, outcome) { specs.to_h { |name, _| [name, outcome] } }
+  probes = ->(specs, outcome, seconds = 8) { observe(all.call(specs, outcome), seconds) { outside.call("probe", specs) } }
+
+  permanent = ->(kind) { kind.include?("permanent") }
+  place = lambda do |kind, target|
+    next place_standing(published, target) if permanent.call(kind)
+
+    require_success(client.call("ban", target, "--jail", "live", "--duration", "1h", "--force"), "ban #{target}")
+  end
+  lift = lambda do |kind, target|
+    next release_standing(published, target) if permanent.call(kind)
+
+    require_success(client.call("unban", target, "--jail", "live"), "unban #{target}")
+  end
+  banned = ->(kind) { ->(_, site) { [site.fetch(:bans).fetch(kind).last] } }
+  with_bans = lambda do |kinds, &body|
+    placed = []
+    kinds.each do |kind|
+      SITES.each_value do |site|
+        target = site.fetch(:bans).fetch(kind).first
+        place.call(kind, target)
+        placed << [kind, target]
+      end
+    end
+    body.call
+  ensure
+    placed.each { |kind, target| lift.call(kind, target) }
+  end
+
+  start = lambda do |text, suffix|
+    File.write config, text
+    require_success(published.fetch(:launch).call("#{published.fetch(:unit_prefix)}-#{suffix}.service"), "start with the setting #{suffix}")
+    wait_until(15, "active protection with the setting #{suffix}") { firewall_status(published).values_at("protection", "knowledge") == %w[active fresh] }
+  end
+
+  holds "accepted: with the setting on and before any ban, every source uses the published port and reaches this host" do
+    start.call(setting_on, "on")
+    specs = through_published.call(everyone).merge(to_host.call(everyone).transform_keys { |name| "host #{name}" })
+    passed, detail = tally(probes.call(specs, "open", 15), all.call(specs, "open"))
+    coverage = firewall_status(published).fetch("coverage", "absent")
+    [passed && coverage == "host_and_published", "#{detail}; status coverage #{coverage}"]
+  end
+
+  SITES.fetch("IPv4").fetch(:bans).each_key do |kind|
+    holds "refused: with the setting on, #{kind} lets its source use the published port on a new or an open connection" do
+      held = through_published.call(banned.call(kind))
+      bystanders = through_published.call(others)
+      opened = outside.call("open", held.merge(bystanders))
+      before = opened.values.all?("open")
+      begin
+        SITES.each_value { |site| place.call(kind, site.fetch(:bans).fetch(kind).first) }
+        fresh = probes.call(held, "blocked", 15)
+        open_already = outside.call("ping", held.keys)
+        unbanned = outside.call("ping", bystanders.keys)
+        beside = outside.call("probe", bystanders)
+      ensure
+        outside.call("close", opened.keys)
+      end
+      new_passed, new_detail = tally(fresh, all.call(held, "blocked"))
+      held_passed, held_detail = tally(open_already, all.call(held, "blocked"))
+      other_passed = tally(unbanned, all.call(bystanders, "open")).first && tally(beside, all.call(bystanders, "open")).first
+      [before && new_passed && held_passed && other_passed,
+       "open before=#{before}; new connections refused: #{new_detail}; open connections refused: #{held_detail}; " \
+       "other sources still served=#{other_passed}"]
+    end
+
+    holds "accepted: with the setting on, ending #{kind} opens the published port again" do
+      SITES.each_value { |site| lift.call(kind, site.fetch(:bans).fetch(kind).first) }
+      specs = through_published.call(banned.call(kind))
+      # Why: A released permanent range leaves the kernel when the next build of its family switches slots.
+      tally(probes.call(specs, "open", 15), all.call(specs, "open"))
+    end
+  end
+
+  holds "refused: with the setting on, a port forward written by hand to another machine lets a banned source through" do
+    kind = "a timed ban of an address"
+    specs = through_forward.call(banned.call(kind))
+    bystanders = through_forward.call(others)
+    before = tally(probes.call(specs, "open"), all.call(specs, "open")).first
+    passed = detail = beside = nil
+    with_bans.call([kind]) do
+      passed, detail = tally(probes.call(specs, "blocked"), all.call(specs, "blocked"))
+      beside = tally(outside.call("probe", bystanders), all.call(bystanders, "open")).first
+    end
+    [before && passed && beside, "open before=#{before}; banned: #{detail}; other sources still served=#{beside}"]
+  end
+
+  compared = ["a timed ban of an address", "a timed ban of a range", "a permanent ban of an address"]
+  banned_sources = ->(family, site) { compared.map { |kind| site.fetch(:bans).fetch(kind).last } }
+  outbound = SITES.each_with_object({}) do |(family, site), specs|
+    (banned_sources.call(family, site) + [site.fetch(:other)]).each do |source|
+      TRANSPORTS.each { |proto| specs["#{proto} #{source}"] = [proto, site.fetch(:inner), source, 9000] }
+    end
+  end
+  # Does:  Records plain routed and server-opened traffic, new and opened before the bans, with bans on the compared sources.
+  measure = lambda do
+    plain = routed.call(->(family, site) { banned_sources.call(family, site) + [site.fetch(:other)] })
+    held_out = outside.call("open", plain)
+    held_in = inside.call("open", outbound)
+    seen = { "held routed before the ban" => held_out, "held server-opened before the ban" => held_in }
+    with_bans.call(compared) do
+      refused = to_host.call(banned_sources)
+      seen["host"] = tally(probes.call(refused, "blocked", 15), all.call(refused, "blocked"))
+      seen["published"] = outside.call("probe", through_published.call(banned_sources))
+      seen["routed"] = outside.call("probe", plain).transform_keys { |name| "new #{name}" }
+                              .merge(outside.call("ping", plain.keys).transform_keys { |name| "open #{name}" })
+      seen["server"] = inside.call("probe", outbound).transform_keys { |name| "new #{name}" }
+                             .merge(inside.call("ping", outbound.keys).transform_keys { |name| "open #{name}" })
+    end
+    outside.call("close", plain.keys)
+    inside.call("close", outbound.keys)
+    seen
+  end
+
+  measured = {}
+  holds "accepted: with the setting on, the bans for the comparison refuse this host and the published port" do
+    measured[:on] = measure.call
+    passed, detail = measured[:on].fetch("host")
+    reached = measured[:on].fetch("published").reject { |_, outcome| outcome == "blocked" }
+    [passed && reached.empty?, "host: #{detail}; published port reached by #{reached.keys.inspect}"]
+  end
+
+  holds "refused: with the setting off, a banned source reaches a service on this host" do
+    stopped_fixture published, "#{published.fetch(:unit_prefix)}-on.service"
+    start.call(setting_off, "off")
+    measured[:off] = measure.call
+    measured[:off].fetch("host")
+  end
+
+  holds "accepted: with the setting off, a banned source still uses the published port, on a new or an open connection" do
+    kind = "a timed ban of an address"
+    held = through_published.call(banned.call(kind))
+    opened = outside.call("open", held)
+    refused = to_host.call(banned.call(kind))
+    host_passed = new_seen = open_seen = nil
+    begin
+      with_bans.call([kind]) do
+        host_passed = tally(probes.call(refused, "blocked"), all.call(refused, "blocked")).first
+        new_seen = outside.call("probe", held)
+        open_seen = outside.call("ping", held.keys)
+      end
+    ensure
+      outside.call("close", opened.keys)
+    end
+    new_passed, new_detail = tally(new_seen, all.call(held, "open"))
+    held_passed, held_detail = tally(open_seen, all.call(held, "open"))
+    [opened.values.all?("open") && host_passed && new_passed && held_passed,
+     "same ban refuses this host=#{host_passed}; new: #{new_detail}; open before the ban: #{held_detail}"]
+  end
+
+  { "plain routed traffic from a banned client is the same with the setting on and off" => ["routed", "held routed before the ban"],
+    "connections the inner server opens itself are the same with the setting on and off" => ["server", "held server-opened before the ban"] }
+    .each do |name, (part, opened)|
+    holds "accepted: #{name}" do
+      on, off = %i[on off].map { |word| measured.fetch(word) { raise "no measurement with the setting #{word}" } }
+      bystanders = SITES.values.map { |site| site.fetch(:other) }
+      alive = [on, off].all? do |run|
+        run.fetch(opened).values.all?("open") &&
+          run.fetch(part).select { |key, _| bystanders.any? { |source| key.end_with?(" #{source}") } }.values.all?("open")
+      end
+      passed, detail = tally(off.fetch(part), on.fetch(part))
+      [alive && passed, "off compared with on: #{detail}; open before the bans and other sources served=#{alive}; " \
+                        "with the setting on #{on.fetch(part).values.tally}"]
     end
   end
 

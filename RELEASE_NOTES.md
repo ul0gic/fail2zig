@@ -1,3 +1,48 @@
+# fail2zig v0.5.6
+
+**You can now extend bans to ports published by Docker, Swarm and Podman.**
+On an nftables host, set `protect_published_ports = true` under `[global]`,
+restart fail2zig and check `fail2zig status`. Look for
+`Covers: this host and its published ports`.
+
+The setting is off by default. It also covers manual destination NAT
+port forwards. A connection to a container's own address can still get
+through. Your jail still needs a readable log that identifies the client.
+Check proxy trust settings before enabling bans. The
+[container guide](https://github.com/ul0gic/fail2zig/blob/v0.5.6/docs/guides/container-hosts.md)
+includes checks for Nginx Proxy Manager.
+
+## Before you upgrade
+
+You can upgrade directly from 0.5.0 or later. From 0.4.14, install and
+start 0.5.5 first. Before returning to 0.5.5 or earlier, remove the new
+setting, restart 0.5.6 and verify host-only coverage. See the
+[upgrade guide](https://github.com/ul0gic/fail2zig/blob/v0.5.6/docs/guides/upgrading.md)
+for earlier releases and rollback steps.
+
+## Filters and commands
+
+- Web access filters match the request path and ignore the query string.
+  Mail and ProFTPD filters skip more temporary errors. MariaDB failed
+  logins with single-digit hours now count.
+- `list --sort` handles all 16,384 active bans. `list` refuses incomplete
+  pages, including those from daemons older than 0.5.0.
+- Slow storage queries no longer hold up status and health checks.
+  Detection and new bans still depend on storage. Queries that read
+  storage run one at a time. A pending storage query's socket closes
+  after 30 seconds without a reply.
+
+## Changes for scripts
+
+- `status` reports unknown history as `null` in `retention_held_s` and
+  `records_since_us`. In log-only mode, `promotions_waiting` is `null`.
+- An oversized `ignore list` can return 413 instead of 500.
+- Raw socket commands 1, 2, 3 and 5 now return 400 `bad command`.
+  The CLI stopped using those messages in 0.4.8. Its `ban`, `unban`,
+  `list` and `reload` commands still work.
+
+Use `fail2zig --output json` in scripts that need structured replies.
+
 # fail2zig v0.5.5
 
 **Before upgrading, check scripts that read `jails`, `list` or `ignore add`.**

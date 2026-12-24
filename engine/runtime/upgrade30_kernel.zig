@@ -53,10 +53,10 @@ pub fn withdraw(manager: *Manager, scopes: []const Scope) !void {
                 tokens[count] = token;
                 count += 1;
                 if (count != tokens.len) continue;
-                try withdrawTokens(manager, &tokens);
+                try withdrawTokens(manager, before.layout, &tokens);
                 count = 0;
             }
-            if (count != 0) try withdrawTokens(manager, tokens[0..count]);
+            if (count != 0) try withdrawTokens(manager, before.layout, tokens[0..count]);
         }
     }
 
@@ -84,13 +84,13 @@ fn withdrawIpset(manager: *Manager, scopes: []const Scope) !void {
     try Tools.restore(inspector, &.{ tools.ipset, "restore" }, writer.buffered(), &timer, &progress);
 }
 
-fn withdrawTokens(manager: *Manager, tokens: []const Token) !void {
+fn withdrawTokens(manager: *Manager, layout: firewall.Layout, tokens: []const Token) !void {
     const inspector = &manager.inspector;
     var timer = try shared.clock.Timer.start();
     var progress = firewall.MutationProgress{};
     inspector.work_messages = 0;
     if (inspector.installation.transport == .nftables) {
-        try Nft.withdrawNft(inspector, tokens, &timer, &progress);
+        try Nft.withdrawNft(inspector, tokens, layout, &timer, &progress);
         return;
     }
     var name_buf: [28]u8 = undefined;
@@ -163,10 +163,10 @@ pub fn retireLegacyPage(manager: *Manager) !bool {
             };
             removal_count += 1;
             if (removal_count != removals.len) continue;
-            try withdrawTokens(manager, &removals);
+            try withdrawTokens(manager, baseline.layout, &removals);
             removal_count = 0;
         }
-        if (removal_count != 0) try withdrawTokens(manager, removals[0..removal_count]);
+        if (removal_count != 0) try withdrawTokens(manager, baseline.layout, removals[0..removal_count]);
     }
     var after = try inspect(manager);
     defer after.deinit();

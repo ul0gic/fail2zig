@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Checks backend refusal, observe-only fallback, binding to recorded backends, and the refusal of standing on iptables without ipset.
-# Holds: Backend tools are masked only inside transient unit mount namespaces.
+# Does:  Checks backend refusal, fallback and recorded binding, standing without ipset, and published ports without nftables.
+# Holds: Backend tools are masked, and netlink calls failed, only inside transient units.
 
 require "digest"
 require_relative "../proof"
@@ -218,5 +218,91 @@ Proof.run "CTL-116" do
     stated = log.match?(/refusing to start: [1-9]\d* permanent bans need ipset on the iptables backend; install ipset and start again/)
     [refused && code == 1 && stated && unchanged && backup_absent,
      "exit=#{code}; permanent-ban ipset refusal=#{stated}; source and kernel unchanged=#{unchanged}; backup absent=#{backup_absent}"]
+  end
+
+  # Does:  Turns the published-port setting on or off in a fixture, with on_no_backend left at its default.
+  setting = lambda do |fixture, on, firewall|
+    text = File.read(fixture.fetch(:config)).sub(/^protect_published_ports = .+\n/, "").sub(/^on_no_backend = .+\n/, "")
+                                            .sub(/^firewall = .+$/, %Q(firewall = "#{firewall}"))
+    text = text.sub("[global]\n", "[global]\nprotect_published_ports = true\n") if on
+    File.write fixture.fetch(:config), text
+  end
+  # Does:  Lists every rule and set the namespace holds through all three tools, without counters or time left.
+  listing = lambda do |fixture|
+    [%w[nft -s list ruleset], %w[ipset save], %w[iptables-save], %w[ip6tables-save]].map do |tool|
+      firewall_kernel(fixture, *tool).lines.reject { |line| line.start_with?("#") }
+                                     .map { |line| line.gsub(/ (?:timeout|expires) \w+| ?\[\d+:\d+\]/, "") }
+    end
+  end
+  refused_start = lambda do |fixture, suffix, backend, **options|
+    before = listing.call(fixture)
+    unit = "#{fixture.fetch(:unit_prefix)}-#{suffix}.service"
+    refused, code = fixture_refused_exit(unit, fixture.fetch(:launch).call(unit, **options))
+    message = journal(unit).lines.grep(/\Aerror/).join(" ").gsub(%r{/var/tmp/\S+}, "")
+    named = ["protect_published_ports", backend, "nftables"].all? { |word| message.match?(/\b#{word}\b/) }
+    unchanged = listing.call(fixture) == before
+    [refused && named && unchanged,
+     "exit=#{code}; names the setting, #{backend} and nftables=#{named}; rules unchanged=#{unchanged}; #{message[0, 200]}"]
+  end
+  # Why: The refusal means something only when the same configuration without the setting starts on that backend.
+  starts_without = lambda do |fixture, suffix, firewall, backend, **options|
+    setting.call(fixture, false, firewall)
+    unit = "#{fixture.fetch(:unit_prefix)}-#{suffix}.service"
+    require_success(fixture.fetch(:launch).call(unit, **options), "start the same configuration without the setting")
+    seen = firewall_status(fixture).fetch("backend")
+    stopped_fixture fixture, unit
+    seen == backend
+  end
+
+  holds "accepted: with the setting on, nftables starts and reports coverage of published ports" do
+    fixture = firewall_fixture("nftables", name: "published-ok")
+    setting.call(fixture, true, "nftables")
+    require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start nftables with the setting on")
+    seen = firewall_status(fixture).values_at("backend", "coverage")
+    stopped_fixture fixture
+    [seen == %w[nftables host_and_published], "backend and coverage #{seen.inspect}"]
+  end
+
+  %w[ipset iptables].each_with_index do |backend, index|
+    holds "refused: with the setting on, firewall = \"#{backend}\" starts or changes a rule" do
+      fixture = firewall_fixture(backend, name: "published-forced-#{index}")
+      setting.call(fixture, true, backend)
+      passed, detail = refused_start.call(fixture, "refused", backend)
+      control = starts_without.call(fixture, "without", backend, backend)
+      [passed && control, "#{detail}; starts without the setting=#{control}"]
+    end
+
+    holds "refused: with the setting on, an installation recorded on #{backend} starts or changes a rule" do
+      fixture = firewall_fixture(backend, name: "published-recorded-#{index}")
+      marker = "192.0.2.118"
+      require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "create the #{backend} installation")
+      require_success(fixture.fetch(:client).call("ban", marker, "--jail", "live", "--force"), "ban on the recorded backend")
+      stopped_fixture fixture
+      setting.call(fixture, true, "auto")
+      passed, detail = refused_start.call(fixture, "refused", backend)
+      kept = firewall_peers(fixture) == [marker]
+      control = starts_without.call(fixture, "without", "auto", backend)
+      [passed && kept && control, "#{detail}; ban kept=#{kept}; starts without the setting=#{control}"]
+    end
+  end
+
+  holds "refused: with the setting on, a host where nftables cannot be used starts or changes a rule" do
+    traces = scratch_dir "published-traces", owner: "fail2zig", mode: 0o750
+    # Why: The daemon asks the kernel whether nftables answers with a generation request (type 16 of subsystem 10).
+    probe = ->(path) { sendto_calls(path).find { |call| netlink_type(call) == 0x0a10 } }
+    calibration = firewall_fixture("nftables", name: "published-probe")
+    setting.call(calibration, false, "auto")
+    unit = "#{calibration.fetch(:unit_prefix)}-traced.service"
+    require_success(calibration.fetch(:launch).call(unit, wrapper: sendto_trace("#{traces}/clean", follow: false)), "trace a clean start")
+    stopped_fixture calibration, unit
+    number = (probe.call("#{traces}/clean") || raise("no nftables generation request in the traced start")).fetch(:number)
+    fail_probe = ->(name) { { wrapper: sendto_trace("#{traces}/#{name}", follow: false, inject: "error=EPERM:when=#{number}") } }
+
+    fixture = firewall_fixture("ipset", name: "published-unusable")
+    setting.call(fixture, true, "auto")
+    passed, detail = refused_start.call(fixture, "refused", "ipset", **fail_probe.call("refused"))
+    hit = sendto_calls("#{traces}/refused").select { |call| call.fetch(:injected) }.map { |call| netlink_type(call) } == [0x0a10]
+    control = starts_without.call(fixture, "without", "auto", "ipset", **fail_probe.call("without"))
+    [passed && hit && control, "#{detail}; the failed call was the nftables probe=#{hit}; falls back without the setting=#{control}"]
   end
 end

@@ -151,6 +151,21 @@ fn vsftpdLogin(line: []const u8) ?parser.ParseResult {
 
 const ProftpdEvent = enum { no_user, login_failed, root };
 
+// Why: ProFTPD writes `(Login failed)` for unlisted SSH keys and login service faults too, so only these reasons count.
+const failed_logins = [_][]const u8{
+    "Incorrect password",
+    "No such user found",
+    "Password expired",
+    "Account disabled",
+    "Max authentication service attempts reached",
+    "maximum USER length exceeded",
+    "Limit access denies login",
+    "Limit configuration denies login",
+    "User in ",
+    "User not authorized for login",
+    "Not a UserAlias",
+};
+
 fn proftpdPattern(comptime event: ProftpdEvent) parser.MatchFn {
     return &struct {
         fn match(line: []const u8) ?parser.ParseResult {
@@ -186,7 +201,10 @@ fn proftpdPattern(comptime event: ProftpdEvent) parser.MatchFn {
                 .login_failed => {
                     if (!take(&body, "USER ")) return null;
                     const colon = std.mem.lastIndexOf(u8, body, ": ") orelse return null;
-                    if (!std.mem.endsWith(u8, body[0..colon], " (Login failed)") or body.len == colon + 2) return null;
+                    if (!std.mem.endsWith(u8, body[0..colon], " (Login failed)")) return null;
+                    for (failed_logins) |reason| {
+                        if (std.mem.startsWith(u8, body[colon + 2 ..], reason)) break;
+                    } else return null;
                 },
                 .root => if (!std.mem.eql(u8, body, "SECURITY VIOLATION: Root login attempted") and
                     !std.mem.eql(u8, body, "SECURITY VIOLATION: Root login attempted.")) return null,
@@ -223,10 +241,20 @@ fn mysqlBlocked(text: []const u8) bool {
         (parser.decimal(remaining) or std.mem.eql(u8, remaining, "unlimited"));
 }
 
+fn mysqlBody(line: []const u8) []const u8 {
+    if (line.len > 19 and line[11] == ' ' and line[19] == ' ') {
+        // Why: MariaDB pads a single-digit hour with a space, and extractTimestamp accepts only two digits.
+        var stamp = line[0..19].*;
+        stamp[11] = '0';
+        if (parser.extractTimestamp(&stamp) != null) return line[20..];
+    }
+    return parser.serviceBody(line);
+}
+
 fn mysqlDenied(comptime coded: bool) parser.MatchFn {
     return &struct {
         fn match(line: []const u8) ?parser.ParseResult {
-            var body = parser.serviceBody(line);
+            var body = mysqlBody(line);
             if (body.len != 0 and std.ascii.isDigit(body[0])) {
                 const thread = through(&body, " ") orelse return null;
                 if (!parser.decimal(thread)) return null;

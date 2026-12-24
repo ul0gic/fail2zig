@@ -14,13 +14,22 @@ prove equivalent detection, and unsupported enabled protection blocks activation
 ## Before you start
 
 Use the current release's executable and retain the fail2ban source installation
-for its migration rollback. Rollback to any pre-v0.4.7 fail2zig release is unsupported.
+for its migration rollback. The oldest supported fail2zig release is 0.5.0.
+For an existing 0.4.x installation, follow the [upgrade guide](upgrading.md)
+before migrating.
 
 An enabled jail using the retired `recidive` filter blocks migration.
 `migrate inspect` reports `retired-filter:recidive`. The strike system handles
 repeat offenders across jails. Review which services the remaining jails cover
 before changing the source configuration and rebuilding the plan.
 `--import-config` keeps the jail disabled and warns about the replacement.
+
+An enabled `apache-badbots` jail that selects clients by user agent has no
+equivalent native policy. Inspection reports
+`unsupported-user-agent-filter:apache-badbots` and configuration import
+disables the jail. The native [`apache-badbots` filter](../reference/filters.md#apache-badbots)
+counts 404 responses for specific paths. Review the original policy before
+switching.
 
 The legacy same-named Fail2ban `portsentry` filter does not map to the new
 PortSentry v2.0.7 history integration. Set it up separately using the

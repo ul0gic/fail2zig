@@ -68,6 +68,7 @@ A configuration owned by a user other than root logs
 | Log line | Cause | Fix |
 | --- | --- | --- |
 | `firewall: no usable backend (<cause>); refusing to run unprotected` | A jail enforces, but no firewall backend can be used: missing tools, missing capability or no kernel support. The cause is in the brackets. | Fix the named cause. To run detection without enforcement on purpose, set `on_no_backend = "log-only"`; the daemon then runs DEGRADED. |
+| `firewall: protect_published_ports works only with nftables, but this <host or installation> uses <backend>; <what to change>` | `protect_published_ports` is on, and the selected or recorded backend is ipset or iptables. The line `firewall: no usable backend ... (protect_published_ports needs the nftables backend)` follows it. | For a host, make nftables usable, or remove the setting. For an installation, remove the setting, because a recorded backend cannot change. See [Published ports](../reference/config.md#published-ports). |
 | `firewall: saved backend 'X' conflicts with requested backend 'Y' (InstallationMismatch)` | `firewall` was changed while the state file still belongs to the earlier backend. | Restore `firewall = "X"` or `"auto"`. Do not delete the state file to switch backends. |
 | `firewall: saved namespace selector ... conflicts with requested selector ... (InstallationMismatch)` | `firewall_namespace` was changed against existing state. | Restore the previous `firewall_namespace`. |
 | `jail retirement still awaits firewall settlement` | A removed or disabled jail left unfinished firewall work. This can happen on a log-only start after enforcement. | Restore access to the saved namespace and backend, including `CAP_NET_ADMIN` and any required tools, and restart with the same state file. The daemon resumes [retirement](../architecture.md#reload-and-jail-retirement). |
@@ -91,7 +92,7 @@ file**. Deleting it discards every ban, every read position and the history.
 | --- | --- | --- |
 | `RetryGenerationMismatch` | A jail's source, filter profile or policy differs from what the state was saved with. The daemon also logs `source/profile or policy differs from saved state`. | Restore the previous source configuration and SSH executable layout, then restart. |
 | `SourceGenerationMismatch` | A saved source belongs to a different jail or source definition than the configured one. | Restore the source configuration the state was written with. |
-| `UnsupportedSchema` | This executable cannot open the database schema. | For schema below 29, reach 0.4.14 first. For newer state, run a compatible release or [roll back](upgrading.md#roll-back) with the matching backup. |
+| `UnsupportedSchema` | This executable cannot open the database schema. | For state older than schema 29, start 0.4.14 and then 0.5.5. For schema 29, start 0.5.5. See the [upgrade guide](upgrading.md). For newer state, run a compatible release or [roll back](upgrading.md#roll-back) with the matching backup. |
 | `NativeStateMigrationRequired` | The state file is in a retired binary format that no supported release writes. | There is no converter; start from a fresh state. See [which releases can upgrade](upgrading.md#which-releases-can-upgrade). |
 | `CorruptDatabase` | The file is not empty and is not an SQLite database. | Check `state_file` points at the right file. Restore from a backup. |
 | `ForeignDatabase` | The file is an SQLite database that fail2zig did not create. | Check `state_file` points at the right file. |
@@ -148,6 +149,8 @@ kernel.
 | Cause | Meaning | What to do |
 | --- | --- | --- |
 | a backend name such as `IptablesUnavailable` | No usable firewall backend and `on_no_backend = "log-only"`. | Fix the backend. Bans are logged, not applied. |
+| `PublishedPortsNeedNftables` | `protect_published_ports` is on, the backend is not nftables and `on_no_backend = "log-only"`. | Make nftables usable or remove the setting. Bans are logged, not applied. |
+| `FirewallLayoutNotApplied` | The installed rules differ from `protect_published_ports`: the kernel refused to add or remove the rules for published ports. New bans still work for what `Covers` names. | See [the rules for published ports](#the-rules-for-published-ports-were-not-changed). |
 | `FirewallWithdrawn` | An administrator ran `fail2zig firewall withdraw`. | Restart the daemon to enforce again. `reload` does not lift it. |
 | `ReadbackPending` | The daemon has not yet read the kernel state since start. | Wait; it clears after the first successful readback. |
 | `ReadbackStale` | The last attempt to read the kernel state failed or found foreign changes. | Check `fail2zig firewall show` and the journal. The daemon logs `readback recovered` when it clears. |
@@ -159,9 +162,35 @@ kernel.
 `Protection: unknown` with cause `InstallationLost` means another process deleted the
 daemon's nftables table, usually a host firewall reload that runs `flush ruleset`. The
 daemon installs the table again and replays every live ban without a restart; the cause
-clears at the first audit of the new table. If the table is present but its chain, rules
-or a set are missing, the daemon refuses it as `ForeignState`; see
+clears at the first audit of the new table. If the table is present but a chain, a rule
+or a set is missing, the daemon refuses it as `ForeignState`; see
 [Host firewall reloads](../operations/installation.md#host-firewall-reloads).
+
+### The rules for published ports were not changed
+
+`Protection: DEGRADED (FirewallLayoutNotApplied)` means that
+[`protect_published_ports`](../reference/config.md#published-ports) and the kernel
+disagree. The start that failed logged one warning:
+
+```text
+firewall nftables: FirewallLayoutNotApplied: the rules for published ports could not be added (UnknownState); bans still cover this host only
+```
+
+The name in brackets is the daemon's own error. `UnknownState` is what it logs when
+the kernel refuses a rule, for example because it cannot load connection tracking.
+
+`status` shows what a ban covers now. The daemon does not repeat the change while it
+runs; it tries again at its next start.
+
+1. If the rules could not be added, check that the kernel can load the module that the
+   rule needs: `sudo modprobe nft_ct`. After an upgrade of the kernel package, modules
+   for the running kernel can be missing until you reboot.
+2. Restart the daemon: `sudo systemctl restart fail2zig`.
+3. Check that `sudo fail2zig status` shows the coverage you expect.
+
+If a banned client still reaches a published port while `status` shows
+`Covers: this host and its published ports`, check the address in the log first. See
+[Hosts with containers](container-hosts.md#make-the-log-name-the-client).
 
 ## A jail's source is paused, waiting or missing
 

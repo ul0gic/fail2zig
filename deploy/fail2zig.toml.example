@@ -28,11 +28,12 @@ enforce = true
 ignoreip = ["127.0.0.1/8", "::1"]
 
 
+# fail2zig finds the standard SSH programs itself. If your existing sshd jail
+# sets journal_executables, keep that line: the next start fails without it.
 [jails.sshd]
 enabled = true
 filter  = "sshd"
 source = "journald"
-journal_executables = ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"]
 maxretry = 3
 
 

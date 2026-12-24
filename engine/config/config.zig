@@ -118,6 +118,8 @@ pub const GlobalConfig = struct {
     standing_ceiling: u32 = ban_limits.standing_ceiling_default,
     on_no_backend: OnNoBackend = .@"fail-closed",
     firewall: FirewallSelection = .auto,
+    // Does:  Extends every ban to connections whose destination this host rewrites and then forwards; needs nftables.
+    protect_published_ports: bool = false,
     timezone_root: []const u8 = "/usr/share/zoneinfo",
     firewall_namespace: []const u8 = "/proc/self/ns/net",
     dns_server: ?[]const u8 = null,

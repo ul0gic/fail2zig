@@ -88,10 +88,11 @@ position in the file. Repair leaves the receipt time and source generation uncha
 
 ### Schema upgrades
 
-A new state starts at schema 30. Existing schema 29 state converts behind
+Direct upgrades from 0.5.0 and later keep schema 30. For 0.4.14, install
+and start 0.5.5 first. It converts schema 29 behind
 a verified backup before source admission. The daemon commits pages of the
 conversion with their resume cursor and records the deadline adjustment
-instant once. Older state must first be started once with 0.4.14.
+instant once. From 0.4.7 through 0.4.13, start 0.4.14 before 0.5.5.
 See the [upgrade guide](guides/upgrading.md) for the preflight check, refusal
 conditions and rollback.
 
@@ -211,6 +212,35 @@ standing sets and a marker that identifies the expected edition. It reloads
 sets judged absent, emptied or stale. The check reports assurance for the set
 as a whole. Each element is outside periodic active readback.
 
+### Table layouts
+
+On nftables the daemon's table has one of two layouts. The setting
+[`protect_published_ports`](reference/config.md#published-ports) selects one:
+
+| Setting | Chain | Runs on | Rules |
+| --- | --- | --- | --- |
+| Off | `input` | Traffic to this host (hook `input`, priority -1) | The ban rules |
+| On | `banned` | Only when another chain jumps to it | The ban rules |
+| On | `input` | Traffic to this host (hook `input`, priority -1) | Jump to `banned` |
+| On | `published` | Forwarded traffic (hook `forward`, priority -1) | Jump to `banned` when this host rewrote the connection's destination and the packet comes from the side that opened it |
+
+The ban rules are the same in both layouts: a drop for each active set, the jump to
+the standing chain, and one drop rule for each timed ban of a network. With the
+setting on, both hooks use one list, so a ban cannot apply to one and miss the other.
+The sets and the standing chain do not change.
+
+The table itself is the record of which layout is installed; the state file does not
+store it. A readback accepts either layout, but only when every chain and rule of it is
+present and exact. Any other table is refused as `ForeignState`.
+
+The daemon creates a table with the first layout. When admission finds a layout other
+than the configured one, the daemon moves the rules in one kernel transaction and
+reads the table again. The kernel applies the transaction whole or not at all, so the
+bans stay in force during the change. If the change fails, the daemon logs one warning,
+admits the layout that the second read found and keeps placing bans in it. Status then
+shows DEGRADED with the cause `FirewallLayoutNotApplied` until a later admission makes
+the change.
+
 ### Keeping the view of the kernel current
 
 The enforcement view follows storage incrementally: a commit that changes up to 64 scopes
@@ -222,7 +252,7 @@ On nftables the kernel inventory is a shadow: the last complete readback, kept c
 - the acknowledgements of the daemon's own batches;
 - the kernel's own change events: the daemon subscribes to the nf_tables notification
   group and reads every element added or removed in its table and every change to the
-  table, its chain, rules and sets;
+  table, its chains, rules and sets;
 - the daemon's own expiry schedule, since the kernel removes expired elements silently.
 
 The daemon recognises its own objects by address family, table name and set name, in both
@@ -238,7 +268,7 @@ The whole table is read back as one audit every 60 s, and at once:
 - after the event socket overflows;
 - after a gap in the kernel's generation ids;
 - after an event the daemon cannot decode;
-- after another process changes the table, its chain, rules or sets (`nft delete table`,
+- after another process changes the table, its chains, rules or sets (`nft delete table`,
   `nft flush ruleset`, `nft flush table`);
 - at admission, reload, jail retirement and withdrawal.
 
@@ -263,7 +293,8 @@ daemon then:
 1. forgets its view of the kernel and reports protection `unknown` with cause
    `InstallationLost`;
 2. runs admission again, which creates the table, sets, chain and drop rules only when no
-   table of that name exists and then verifies its marker;
+   table of that name exists, verifies its marker and changes the
+   [layout](#table-layouts) if the configuration asks for the other one;
 3. clears the cause at the first clean audit of the new table, and dispatches every live
    ban in the state database again in batches.
 
@@ -272,7 +303,7 @@ because the table disappeared while it was being read reads the table once more 
 it is gone, takes the same path. The storage health gate stays healthy throughout, and a
 tool that deletes the table repeatedly costs one full replay each time.
 
-A table that is still present but damaged, with its chain, rules or a set removed (for
+A table that is still present but damaged, with a chain, a rule or a set removed (for
 example by `nft flush table`), is not replaced: the audit refuses it as `ForeignState`
 and enforcement stops until an operator deletes the table and restarts the daemon.
 

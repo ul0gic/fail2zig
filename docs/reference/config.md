@@ -219,6 +219,63 @@ cannot be written out. Effects remain in the daemon's current network namespace.
 selectors and unit overrides that move the daemon between namespaces are
 unsupported; leave this setting at its built-in default.
 
+<span id="protect_published_ports"></span>
+
+### Published ports
+
+`protect_published_ports` is a global Boolean, default `false`. It decides whether a
+ban also stops the client at ports that this host publishes by rewriting the
+destination of a connection. The kernel forwards those connections, so a ban that
+checks only traffic addressed to this host does not see them.
+
+| Value | What a ban stops |
+| --- | --- |
+| `false` | The client's traffic to this host. A published port stays open to the client. |
+| `true` | The client's traffic to this host and to every port it publishes. |
+
+Published ports are the ports that Docker, Swarm and Podman publish. **Port forwards
+that you wrote by hand are included**, whether they lead to a container, a virtual
+machine or another machine. So is routed or VPN traffic whose destination this host
+rewrites. The setting covers all of them or none; you cannot choose single ports.
+
+These paths stay open to a banned client with either value:
+
+- a container reached at its own address instead of a published port. Docker closes
+  this path by default since version 28. It is open in Podman and in Docker's routed
+  mode;
+- traffic that this host only routes, VPN transit included;
+- neighbours on a bridge, and macvlan containers, which have their own address on the
+  network.
+
+Before you turn it on:
+
+- **It needs the nftables backend.** With ipset or iptables the daemon
+  [refuses to start](../guides/troubleshooting.md#firewall), or runs without enforcing
+  if `on_no_backend` is `"log-only"`. An installation recorded on ipset or iptables
+  cannot change its backend, so it cannot use this setting.
+- **It needs a restart.** `reload` answers `restart_required`.
+- **Turn it on only where this host publishes ports.** The rule uses the kernel's
+  connection tracking. A host that publishes ports already runs it. On any other host
+  the rule starts it, which costs 256 bytes for each connection and some time for each
+  packet, and a client that holds enough connections open can fill the tracking table
+  and lock others out.
+- **A wrong ban reaches further.** Put the addresses that you depend on in
+  [`ignoreip`](#ignoreip).
+
+A ban also cuts connections that are already open. There is one exception: if the
+kernel loses its tracking entry for an open connection and the container sends first,
+that connection can continue. New connections are refused.
+
+If the kernel refuses the rule, bans keep working for this host. `status` then shows
+DEGRADED with the cause `FirewallLayoutNotApplied`, and the daemon tries again at its
+next start. [`Covers`](cli-fail2zig-client.md#what-a-ban-covers) in `status` and
+`lookup` shows what a ban reaches now. For the steps on a host that runs containers,
+see [Hosts with containers](../guides/container-hosts.md).
+
+Releases up to 0.5.5 do not know this key and refuse a file that contains it. Before
+a downgrade, follow
+[Return to a release without this setting](../guides/upgrading.md#return-to-a-release-without-protect_published_ports).
+
 ### DNS and timezone data
 
 `dns_server` is an optional resolver IP literal; `dns_port` defaults to `53`,

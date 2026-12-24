@@ -15,12 +15,14 @@ const rule_scope = @import("scope.zig");
 const entryLess = @import("inspection_entries.zig").entryLess;
 const entryScope = @import("inspection_entries.zig").entryScope;
 const standing_mod = @import("standing.zig");
+const Layout = @import("layout.zig").Layout;
 
 pub const Builder = struct {
     inspector: *Inspector,
     limits: Limits,
     entries: std.array_list.Managed(Entry),
     present: bool = false,
+    layout: Layout = .host,
     standing: standing_mod.Structure = .absent,
     standing_seen: u32 = 0,
     transient_bytes: usize = 0,
@@ -73,6 +75,7 @@ pub const Builder = struct {
             .inspector = self.inspector,
             .installation = self.inspector.installation,
             .state = if (self.present) .owned else .absent,
+            .layout = self.layout,
             .standing = self.standing,
             .standing_seen = self.standing_seen,
             .entries = entries,

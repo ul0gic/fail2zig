@@ -84,7 +84,8 @@ for presence before reading a value.
 | Group              | Fields                                                                                                                                         |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | Identity           | `version`, `runtime` (`"native"`), `generation` (64 hex digits), `mutation_revision`, `schema_version` (`1`).                                   |
-| Protection         | `state` and `protection` share a value of `active`, `degraded`, `log-only` or `unknown`. `cause` reports the overall cause, including a storage error or, when nothing else explains it, an unhealthy unpaused source's error. It is `"none"` when clear. `protection_cause` identifies a firewall backend failure. |
+| Protection         | `state` and `protection` share a value of `active`, `degraded`, `log-only` or `unknown`. `cause` reports the overall cause, including a storage error or, when nothing else explains it, an unhealthy unpaused source's error. It is `"none"` when clear. `protection_cause` identifies a firewall backend failure, or `FirewallLayoutNotApplied` when the installed rules differ from `protect_published_ports`. |
+| Coverage           | `coverage` says what a ban covers: `host`, `host_and_published`, `host_published_unconfirmed` or `unconfirmed`. Omitted when the daemon only logs. See [what a ban covers](cli-fail2zig-client.md#what-a-ban-covers). |
 | Bans               | `active_bans` (kernel entries, last known count when `stale`, omitted when `none`), `total_bans` (first kernel confirmations of active placements since daemon start), `decisions_total`. |
 | Firewall knowledge | `knowledge` (`fresh`, `stale` or `none`), `confirmed_at_us`, `knowledge_age_ms`, `pending_bans`, `oldest_pending_ms`, `overdue_removals`, `oldest_overdue_ms`, `overdue_bookkeeping`, `dump_interrupted`. |
 | Storage            | `storage` (the phase, `healthy` in normal operation), `sqlite_code`, `next_retry_ms`, `committed_records`.                                      |
@@ -209,7 +210,7 @@ come from the map. An `ignore add` outcome also carries its own
 
 ### Nullable firewall confirmations
 
-In 0.5.5 three commands use schema 2.
+Three commands have used schema 2 since 0.5.5.
 
 | Command | Map key | Fields that can be `null` when firewall confirmation is unavailable |
 | --- | --- | --- |
@@ -290,6 +291,8 @@ set is from the state file; standing entries are excluded from the active kernel
 sample.
 
 ### Ban records
+
+A `lookup` reply carries `coverage` beside `state`, with the values that `status` uses.
 
 One record describes one placement. Find it in `lookup.placements`,
 `standing.items`, `history.items`, or an `export` record line. Timestamps are

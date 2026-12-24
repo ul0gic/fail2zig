@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Maps runnable service names to built-in matchers and recognizes the retired repeat-offender filter for diagnostics.
+// Does:  Maps service names to built-in matchers and identifies source filters with no equivalent policy.
 // Holds: Every name is unique, lowercase and free of `_`, so a lookup that reads `_` as `-` resolves to at most one entry.
 
 const types = @import("types.zig");
@@ -12,11 +12,18 @@ const misc = @import("misc.zig");
 const portsentry = @import("portsentry.zig");
 
 const retired_name = "recidive";
+const apache_probes = "apache-badbots";
 pub const retired_reason = retired_name ++ " was replaced by the strike system";
-pub const retired_blocker = "retired-filter:" ++ retired_name;
 
 pub fn isRetired(name: []const u8) bool {
     return namesEqual(retired_name, name);
+}
+
+pub fn migrationBlocker(name: []const u8) ?[]const u8 {
+    if (isRetired(name)) return "retired-filter:" ++ retired_name;
+    // Why: The source selects user agents while the native filter only counts failed path probes.
+    if (namesEqual(apache_probes, name)) return "unsupported-user-agent-filter:" ++ apache_probes;
+    return null;
 }
 
 pub const Entry = struct {
@@ -28,7 +35,7 @@ pub const Entry = struct {
 
 const entries = [_]Entry{
     .{ .name = "apache-auth", .patterns = &apache.auth_patterns },
-    .{ .name = "apache-badbots", .patterns = &apache.badbots_patterns },
+    .{ .name = apache_probes, .patterns = &apache.badbots_patterns },
     .{ .name = "apache-overflows", .patterns = &apache.overflows_patterns },
     .{ .name = "courier", .patterns = &mail.courier_patterns },
     .{ .name = "dovecot", .patterns = &mail.dovecot_patterns },

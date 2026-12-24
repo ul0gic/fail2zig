@@ -184,6 +184,15 @@ pub fn Methods(comptime Coordinator: type) type {
                     try out.write(try entryText(host, &entry));
                     try out.objectField("state");
                     try out.write(@tagName(found.state));
+                    const covered = covered: {
+                        self.mutex.lockUncancelable(shared.runtime.io());
+                        defer self.mutex.unlock(shared.runtime.io());
+                        break :covered self.coverage(self.knowledge(Coordinator.monotonic(self)));
+                    };
+                    if (covered) |value| {
+                        try out.objectField("coverage");
+                        try out.write(@tagName(value));
+                    }
                     try out.objectField("strike");
                     try out.beginObject();
                     try out.objectField("count");
