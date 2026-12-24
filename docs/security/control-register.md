@@ -23,7 +23,7 @@ Each count describes the cases observed for that control. A control can address 
 
 | Evidence | Controls | Which |
 |---|---|---|
-| A proof script with a recorded run | 123 | All others |
+| A proof script with a recorded run | 124 | All others |
 | A recorded release workflow run | 1 | [CTL-031](#ctl-031) |
 | Shown once, with no repeatable script | 4 | [CTL-004](#ctl-004), [CTL-008](#ctl-008), [CTL-012](#ctl-012), [CTL-029](#ctl-029) |
 | No recorded run | 0 | None |
@@ -49,7 +49,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | A record refused during a storage wait keeps its identity when its file grows, so it is retried and not stranded. A source that cannot retry while storage is healthy requests recovery. |
 | Stops | [THR-012](threats.md#thr-012) |
 | Trade | Protects availability. Costs integrity. |
-| Where | [`engine/source/record_pipeline.zig`](../../engine/source/record_pipeline.zig), [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig) |
+| Where | [`engine/source/record_pipeline.zig`](../../engine/source/record_pipeline.zig), [`engine/store/receipts.zig`](../../engine/store/receipts.zig), [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig) |
 | What you see | The source resumes after the storage wait, or reports a recovery cause. |
 | Proven by | [`tests/proofs/ingestion-detection/receipt-identity-on-growth.rb`](../../tests/proofs/ingestion-detection/receipt-identity-on-growth.rb): 3 of 3 cases passed on 0.5.2. |
 | Not shown | The case where storage is healthy and a source still cannot retry cannot be triggered from outside. |
@@ -102,7 +102,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/filters/access.zig`](../../engine/filters/access.zig), [`engine/filters/portsentry.zig`](../../engine/filters/portsentry.zig) |
 | What you see | A supported record supplies its designated address; an unrecognized form does not count. |
-| Proven by | [`tests/proofs/ingestion-detection/access-sensor-attribution.rb`](../../tests/proofs/ingestion-detection/access-sensor-attribution.rb): 8 of 8 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/ingestion-detection/access-sensor-attribution.rb`](../../tests/proofs/ingestion-detection/access-sensor-attribution.rb): 13 of 13 cases passed on a development build after 0.5.5. |
 | Limits | A filter cannot check that the service wrote the true peer. |
 
 ### CTL-034
@@ -188,8 +188,8 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity and availability, at some cost to availability. |
 | Where | [`engine/detect/parser.zig`](../../engine/detect/parser.zig), [`engine/filters/apache.zig`](../../engine/filters/apache.zig), [`engine/filters/nginx.zig`](../../engine/filters/nginx.zig), [`engine/filters/mail.zig`](../../engine/filters/mail.zig), [`engine/filters/misc.zig`](../../engine/filters/misc.zig) |
 | What you see | `fail2zig rule-test` reports a match with the service's peer, or a miss. |
-| Proven by | [`tests/proofs/ingestion-detection/filter-attribution.rb`](../../tests/proofs/ingestion-detection/filter-attribution.rb): 11 of 11 cases passed on 0.5.2. 97 records were judged as expected: 73 attributed to the service's peer and 24 refused. |
-| Limits | A record whose peer is genuinely ambiguous does not count, so a client that keeps producing such Dovecot, Courier or MySQL records stays below the threshold. An nginx password file whose name itself contains a quoted client marker misplaces the peer; that needs the operator to have named a file that way. |
+| Proven by | [`tests/proofs/ingestion-detection/filter-attribution.rb`](../../tests/proofs/ingestion-detection/filter-attribution.rb): 11 of 11 cases passed on a development build after 0.5.5. Of 128 service records, the filters attributed 85 to the recorded peer and refused 43. |
+| Limits | Ambiguous Dovecot, Courier or MySQL records do not count towards a ban. An nginx password filename containing a quoted client marker can still misplace the peer. The filter depends on the address the service recorded. A proxy that trusts a client-supplied address can record the wrong person's address. See [Hosts with containers](../guides/container-hosts.md#make-the-log-name-the-client). |
 
 ### CTL-115
 
@@ -238,7 +238,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects availability. |
 | Where | [`engine/store/ban_records.zig`](../../engine/store/ban_records.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/daemon/query.zig`](../../engine/daemon/query.zig), [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig) |
 | What you see | After a restart the list includes all 16,384 active bans and excludes standing bans. Two bans on the same address in one jail appear once each across pages. |
-| Proven by | [`tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb`](../../tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb): 2 of 2 cases passed on 0.5.5. |
+| Proven by | [`tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb`](../../tests/proofs/operator-surfaces/reconstructed-owner-ceiling.rb): 3 of 3 cases passed on a development build after 0.5.5. |
 | Not shown | These checks do not cover changes to the ban list between requests. |
 
 ### CTL-016
@@ -250,7 +250,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig) |
 | What you see | Status never pairs a new configuration with the old readiness state; `READY` follows a passing check. |
-| Proven by | [`tests/proofs/operator-surfaces/recovered-owner-readiness.rb`](../../tests/proofs/operator-surfaces/recovered-owner-readiness.rb): 2 of 2 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/recovered-owner-readiness.rb`](../../tests/proofs/operator-surfaces/recovered-owner-readiness.rb): 3 of 3 cases passed on a development build after 0.5.5. |
 | Not shown | That the two become visible in a single step. The visible outcomes (readiness, restored bans, a rejected reload) are proven. |
 | Limits | A later event can change readiness after a valid reply. |
 
@@ -263,7 +263,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/net/ipc_auth.zig`](../../engine/net/ipc_auth.zig), [`engine/net/load_v1.zig`](../../engine/net/load_v1.zig) |
 | What you see | A monitoring user can read status. A protected change returns 403. |
-| Proven by | [`tests/proofs/operator-surfaces/monitor-refused-mutation.rb`](../../tests/proofs/operator-surfaces/monitor-refused-mutation.rb): 17 of 17 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/monitor-refused-mutation.rb`](../../tests/proofs/operator-surfaces/monitor-refused-mutation.rb): 21 of 21 cases passed on a development build after 0.5.5. |
 
 ### CTL-046
 
@@ -325,6 +325,7 @@ Each count describes the cases observed for that control. A control can address 
 | Where | [`engine/net/query_v1.zig`](../../engine/net/query_v1.zig), [`engine/daemon/query_history.zig`](../../engine/daemon/query_history.zig), [`engine/daemon/query_lists.zig`](../../engine/daemon/query_lists.zig), [`engine/ban/limits.zig`](../../engine/ban/limits.zig) |
 | What you see | The caller gets a limited page or a limit response. |
 | Proven by | [`tests/proofs/operator-surfaces/history-response-bound.rb`](../../tests/proofs/operator-surfaces/history-response-bound.rb): 2 of 2 cases passed on 0.5.2. |
+| Limits | Storage queries take turns on one reader and share a lock with the worker when they copy live state. The page limit bounds reply size. Total response time depends on the other requests and on storage ([CTL-114](#ctl-114)). |
 
 ### CTL-106
 
@@ -341,14 +342,14 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | An admin or reload request never blocks other requests. It is answered when its work finishes or, at its deadline, with a pending reply carrying a request id; the late result is audited under that id. A reload reports the old configuration as kept only if it rolled back before commit. |
-| Stops | [THR-107](threats.md#thr-107), [THR-321](threats.md#thr-321), [THR-322](threats.md#thr-322) |
+| What fail2zig does | The event loop serves health, status and shutdown signals while the worker handles a command or a separate reader waits on SQLite. The reader takes one storage query at a time. Each reply belongs to the connection that sent the request, even if its slot is reused. An unfinished command or reload gets a pending reply at its deadline and the daemon audits the outcome under the same request id. A reload reports the old configuration as kept only if it rolled back before commit. |
+| Stops | [THR-107](threats.md#thr-107), [THR-110](threats.md#thr-110), [THR-321](threats.md#thr-321), [THR-322](threats.md#thr-322) |
 | Trade | Protects availability and integrity. |
-| Where | [`engine/daemon/reply.zig`](../../engine/daemon/reply.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`engine/net/ipc.zig`](../../engine/net/ipc.zig), [`engine/platform/event_loop.zig`](../../engine/platform/event_loop.zig) |
+| Where | [`engine/daemon/reply.zig`](../../engine/daemon/reply.zig), [`engine/daemon/admin.zig`](../../engine/daemon/admin.zig), [`engine/daemon/worker.zig`](../../engine/daemon/worker.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/daemon/reload.zig`](../../engine/daemon/reload.zig), [`engine/daemon/query_reader.zig`](../../engine/daemon/query_reader.zig), [`engine/net/ipc.zig`](../../engine/net/ipc.zig), [`engine/platform/event_loop.zig`](../../engine/platform/event_loop.zig) |
 | What you see | A reply with outcome `pending` and a request id; audit lines with `outcome=pending` and then the final outcome under the same id. |
-| Proven by | [`tests/proofs/operator-surfaces/admin-deadline-reply.rb`](../../tests/proofs/operator-surfaces/admin-deadline-reply.rb): 7 of 7 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/admin-deadline-reply.rb`](../../tests/proofs/operator-surfaces/admin-deadline-reply.rb) and [`tests/proofs/operator-surfaces/storage-query-isolation.rb`](../../tests/proofs/operator-surfaces/storage-query-isolation.rb): 12 of 12 cases passed on a development build after 0.5.5. |
 | Not shown | The reload replies for an uncertain or partly applied commit; the proof cannot trigger them. |
-| Limits | The daemon still reads and parses the configuration file on its main loop during a reload. |
+| Limits | Storage queries can wait behind one another. If a storage query has no reply 30 seconds after acceptance, its connection closes. If SQLite is locked, detection and new bans stop, and most commands are refused or stay pending. Firewall withdrawal remains available. The event loop still reads and parses the configuration file during a reload. |
 
 ### CTL-117
 
@@ -407,9 +408,9 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | Status names each failing source with its cause, uses the daemon's clock for jail times, and reports used and allocated state-file pages separately. |
 | Stops | [THR-121](threats.md#thr-121) |
 | Trade | Protects integrity. |
-| Where | [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/store/footprint.zig`](../../engine/store/footprint.zig) |
+| Where | [`engine/daemon/query_status.zig`](../../engine/daemon/query_status.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig), [`engine/store/footprint.zig`](../../engine/store/footprint.zig) |
 | What you see | Status gives a cause for a failing source and shows used pages beside allocated pages. |
-| Proven by | [`tests/proofs/operator-surfaces/source-and-storage-status.rb`](../../tests/proofs/operator-surfaces/source-and-storage-status.rb): 2 of 2 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/operator-surfaces/source-and-storage-status.rb`](../../tests/proofs/operator-surfaces/source-and-storage-status.rb): 7 of 7 cases passed on a development build after 0.5.5. |
 | Not shown | The daemon clock was not changed independently in the proof. |
 | Limits | A truncated source listing or an unknown cause can still limit diagnosis. |
 
@@ -595,7 +596,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | The daemon removes consumed source records in the transaction that finishes them. It keeps the current source position. Placements and closed ban records carry their own evidence. |
 | Stops | [THR-208](threats.md#thr-208) |
 | Trade | Protects availability, at some cost to availability. |
-| Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig), [`engine/store/group_commit.zig`](../../engine/store/group_commit.zig) |
+| Where | [`engine/store/record_cleanup.zig`](../../engine/store/record_cleanup.zig), [`engine/store/source_positions.zig`](../../engine/store/source_positions.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig), [`engine/store/group_commit.zig`](../../engine/store/group_commit.zig) |
 | What you see | The current source position survives removal of older groups. |
 | Proven by | [`tests/proofs/enforcement-storage/retained-record-anchors.rb`](../../tests/proofs/enforcement-storage/retained-record-anchors.rb): 2 of 2 cases passed on 0.5.2. |
 
@@ -666,7 +667,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | A detection's bans, claims, failure counts and source position are committed in one transaction. |
 | Stops | [THR-202](threats.md#thr-202) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig) |
+| Where | [`engine/source/record_pipeline.zig`](../../engine/source/record_pipeline.zig), [`engine/store/ban_decision.zig`](../../engine/store/ban_decision.zig), [`engine/store/record_commit.zig`](../../engine/store/record_commit.zig), [`engine/store/group_commit.zig`](../../engine/store/group_commit.zig) |
 | What you see | Restart resumes from the committed record without duplicating its outcome. |
 | Proven by | [`tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb`](../../tests/proofs/enforcement-storage/receipt-checkpoint-restart.rb): 5 of 5 cases passed on 0.5.2. |
 
@@ -728,7 +729,7 @@ Each count describes the cases observed for that control. A control can address 
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/store/upgrade30_backup.zig`](../../engine/store/upgrade30_backup.zig), [`engine/store/upgrade30.zig`](../../engine/store/upgrade30.zig), [`engine/store/upgrade30_count.zig`](../../engine/store/upgrade30_count.zig), [`engine/store/upgrade30_history.zig`](../../engine/store/upgrade30_history.zig), [`engine/runtime/upgrade30.zig`](../../engine/runtime/upgrade30.zig), [`engine/runtime/upgrade30_kernel.zig`](../../engine/runtime/upgrade30_kernel.zig) |
 | What you see | The startup log reports upgrade progress. A later start resumes where it stopped, using the original recorded moment. |
-| Proven by | [`tests/proofs/supply-config-migration/schema29-upgrade.rb`](../../tests/proofs/supply-config-migration/schema29-upgrade.rb): 18 of 18 cases passed on 0.5.2. Nine interrupted upgrades resumed with the same bans and the same recorded moment. A kill after the first page of 4,096 stored request outcomes kept all of them and the backup. |
+| Proven by | [`tests/proofs/supply-config-migration/schema29-upgrade.rb`](../../tests/proofs/supply-config-migration/schema29-upgrade.rb): 18 of 18 cases passed on 0.5.6. Nine interrupted upgrades resumed with the same bans and the same recorded moment. A kill after the first page of 4,096 stored request outcomes kept all of them and the backup. |
 | Not shown | The cases do not measure how long the iptables chain takes to refill. |
 | Limits | The first start needs disk space for the backup and waits for the conversion. On iptables, active bans are absent while their chain is refilled. |
 
@@ -793,8 +794,8 @@ Each count describes the cases observed for that control. A control can address 
 | Stops | [THR-233](threats.md#thr-233), [THR-241](threats.md#thr-241), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig), [`engine/daemon/command.zig`](../../engine/daemon/command.zig), [`engine/daemon/publish.zig`](../../engine/daemon/publish.zig) |
-| What you see | After a failed read, status marks the last kernel count as stale. Individual confirmations and enforcing jail counts stay unknown until a fresh read succeeds. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb): 9 of 9 cases passed on 0.5.5. |
+| What you see | After a failed read, status marks the last kernel count as stale. Individual confirmations and enforcing jail counts stay unknown until a fresh read succeeds. Status and lookup report which ports a ban covers from fresh evidence of the installed rules. If that evidence is stale or the rules were withdrawn, coverage is unconfirmed. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-readback-cadence.rb`](../../tests/proofs/enforcement-storage/firewall-readback-cadence.rb) and [`tests/proofs/enforcement-storage/firewall-coverage.rb`](../../tests/proofs/enforcement-storage/firewall-coverage.rb): 18 of 18 cases passed on 0.5.6. |
 | Not shown | The script checks stale counts on ipset and iptables only. [CTL-131](#ctl-131) checks a restore of standing state. |
 | Limits | The standing check confirms a set as a whole, not each entry. |
 
@@ -849,12 +850,12 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Before using its firewall installation, the daemon checks that the structure is its own, including the standing ban chain, its sets and the jump to it. |
+| What fail2zig does | Before using its firewall installation, the daemon checks that the chains, sets and jumps match its own layout. On nftables it accepts either complete layout. At startup it switches between host-only and published-port rules in one transaction and reads the result back. |
 | Stops | [THR-230](threats.md#thr-230) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/inspection.zig`](../../engine/firewall/inspection.zig) |
+| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/inspection.zig`](../../engine/firewall/inspection.zig), [`engine/firewall/layout.zig`](../../engine/firewall/layout.zig), [`engine/firewall/inspection_nft_change.zig`](../../engine/firewall/inspection_nft_change.zig) |
 | What you see | The daemon refuses to start enforcing over a foreign nftables table, or over a standing installation missing its jump. The kernel objects are left in place. |
-| Proven by | [`tests/proofs/enforcement-storage/nft-installation-admission.rb`](../../tests/proofs/enforcement-storage/nft-installation-admission.rb): 12 of 12 cases passed on 0.5.2. |
+| Proven by | [`tests/proofs/enforcement-storage/nft-installation-admission.rb`](../../tests/proofs/enforcement-storage/nft-installation-admission.rb) and [`tests/proofs/enforcement-storage/firewall-layout-change.rb`](../../tests/proofs/enforcement-storage/firewall-layout-change.rb): 26 of 26 cases passed on a development build after 0.5.5. |
 
 ### CTL-063
 
@@ -873,10 +874,10 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Firewall operations touch only objects the installation owns, including the standing ban chain and sets. |
+| What fail2zig does | Firewall operations touch only objects the installation owns, including its standing ban chain and sets. With published ports enabled, these objects also include the forward chain and the ban rules it shares with the input chain. |
 | Stops | [THR-231](threats.md#thr-231) |
 | Trade | Protects integrity. |
-| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig) |
+| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/nftables.zig`](../../engine/firewall/nftables.zig), [`engine/firewall/layout.zig`](../../engine/firewall/layout.zig) |
 | What you see | Events from another address family leave status, the ban count and the ban list unchanged. |
 | Proven by | [`tests/proofs/enforcement-storage/nftables-family-ownership.rb`](../../tests/proofs/enforcement-storage/nftables-family-ownership.rb): 8 of 8 cases passed on 0.5.2. |
 
@@ -884,12 +885,12 @@ Each count describes the cases observed for that control. A control can address 
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Status reports how fresh the kernel readings are. Standing bans are confirmed per set, and a missing or out-of-date set is queued for repair. |
+| What fail2zig does | Status reports how fresh the kernel readings are. Standing bans are confirmed per set, and a missing or out-of-date set is queued for repair. If the owned nftables table is deleted, the daemon rebuilds it in the configured layout and checks the result before confirming coverage. |
 | Stops | [THR-234](threats.md#thr-234), [THR-376](threats.md#thr-376) |
 | Trade | Protects integrity and availability. |
 | Where | [`engine/runtime/effect_events.zig`](../../engine/runtime/effect_events.zig), [`engine/runtime/effect_inventory.zig`](../../engine/runtime/effect_inventory.zig), [`engine/runtime/standing_check.zig`](../../engine/runtime/standing_check.zig) |
 | What you see | Status stops showing fresh, shows protection unknown with `InstallationLost`, then active with confirmed counts rising; the journal logs the loss and the reinstall. |
-| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 8 of 8 cases passed on 0.5.2. The proof observes recovery after loss of the table or standing marker. [CTL-062](#ctl-062) checks rule order and a missing jump at startup. |
+| Proven by | [`tests/proofs/enforcement-storage/firewall-table-recovery.rb`](../../tests/proofs/enforcement-storage/firewall-table-recovery.rb): 10 of 10 cases passed on 0.5.6. The proof observes recovery after loss of the table or standing marker. [CTL-062](#ctl-062) checks rule order and a missing jump at startup. |
 | Not shown | The cases do not reorder the standing chain while the daemon is running. |
 | Limits | A set is confirmed as a whole, and the kernel can change afterwards. |
 
@@ -913,20 +914,21 @@ Each count describes the cases observed for that control. A control can address 
 | Stops | [THR-356](threats.md#thr-356), [THR-357](threats.md#thr-357) |
 | Trade | Protects integrity. Costs availability. |
 | Where | [`engine/firewall/backend.zig`](../../engine/firewall/backend.zig), [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/cli/upgrade_check.zig`](../../engine/cli/upgrade_check.zig) |
-| What you see | Exit 1 names the unusable backend. With log-only configured, status reports degraded protection. |
-| Proven by | [`tests/proofs/supply-config-migration/backend-admission-policy.rb`](../../tests/proofs/supply-config-migration/backend-admission-policy.rb): 10 of 10 cases passed on 0.5.2. |
-| Limits | Standing bans on iptables require ipset. An upgrade that needs standing bans cannot proceed without it. |
+| What you see | Published-port protection is off by default and requires nftables. If the kernel refuses the change and the daemon confirms its host-only rules, bans still cover the host. Status reports DEGRADED with FirewallLayoutNotApplied and identifies published ports as unconfirmed. The daemon retries the change at its next start. |
+| Proven by | [`tests/proofs/supply-config-migration/backend-admission-policy.rb`](../../tests/proofs/supply-config-migration/backend-admission-policy.rb): 16 of 16 cases passed on a development build after 0.5.5. |
+| Limits | Enabling published-port protection on an unsupported backend refuses an enforcing start. Standing bans on iptables require ipset. An upgrade that needs standing bans cannot proceed without it. |
 
 ### CTL-120
 
 | Field | Detail |
 |---|---|
-| What fail2zig does | Traffic from a banned address passes through the active ban rules and the standing ban chain for its address family. Addresses that every jail ignores are let through before the standing drops. |
+| What fail2zig does | The host checks incoming traffic against active and standing bans for its address family. Addresses that every jail ignores pass before the standing drops. With protect_published_ports on nftables, connections the host redirects and forwards pass through the same ban rules. This includes ports published by a container tool and forwards the operator installed. |
 | Stops | [THR-362](threats.md#thr-362) |
 | Trade | Protects integrity. |
-| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig) |
-| What you see | From a banned source address, a TCP connect to a listener in the daemon's namespace gets no answer; after unban it connects. |
-| Proven by | [`tests/proofs/enforcement-storage/traffic-enforcement.rb`](../../tests/proofs/enforcement-storage/traffic-enforcement.rb): 49 of 49 cases passed on 0.5.2. |
+| Where | [`engine/firewall/standing.zig`](../../engine/firewall/standing.zig), [`engine/firewall/layout.zig`](../../engine/firewall/layout.zig), [`engine/runtime/standing_ignore.zig`](../../engine/runtime/standing_ignore.zig) |
+| What you see | From a banned source address, a TCP connect to a listener in the daemon's namespace gets no answer; after unban it connects. With the setting on, the same source also gets no answer from a published port, on a new or an open connection. |
+| Proven by | [`tests/proofs/enforcement-storage/traffic-enforcement.rb`](../../tests/proofs/enforcement-storage/traffic-enforcement.rb): 64 of 64 cases passed on 0.5.6. |
+| Limits | Ordinary routed traffic, direct connections to a container's own address ([RSK-034](risks.md#rsk-034)), and replies to connections a container opens fall outside the rule. If the kernel loses track of an open connection and the container sends first, that connection can survive a ban. New connections to the published port are still blocked. |
 
 ### CTL-128
 
@@ -1167,6 +1169,17 @@ Each count describes the cases observed for that control. A control can address 
 | What you see | The client exits 3 with `Daemon did not respond within <timeout>ms`. |
 | Proven by | [`tests/proofs/operator-surfaces/client-deadline.rb`](../../tests/proofs/operator-surfaces/client-deadline.rb): 1 of 1 case passed on 0.5.2. |
 | Limits | Each page of a list or status command gets the full timeout. |
+
+### CTL-134
+
+| Field | Detail |
+|---|---|
+| What fail2zig does | The client refuses a page of active bans that lacks a part the daemon always sends, and prints no ban from it. |
+| Stops | [THR-398](threats.md#thr-398) |
+| Trade | Protects integrity. Costs availability. |
+| Where | [`client/main.zig`](../../client/main.zig), [`client/format/list.zig`](../../client/format/list.zig) |
+| What you see | error: malformed scopes response from daemon at page N, exit 1, and nothing on standard output. |
+| Proven by | [`tests/proofs/operator-surfaces/incomplete-ban-page.rb`](../../tests/proofs/operator-surfaces/incomplete-ban-page.rb): 3 of 3 cases passed on a development build after 0.5.5. |
 
 ## Controls at BND-011 A fail2ban installation read by the migration tools
 
@@ -1412,7 +1425,7 @@ Each count describes the cases observed for that control. A control can address 
 | What fail2zig does | The daemon refuses to start when the clock is earlier than the latest time recorded in its state, and holds time-dependent work when a clock sample is uncertain. |
 | Stops | [THR-261](threats.md#thr-261) |
 | Trade | Protects integrity. Costs availability. |
-| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig) |
+| Where | [`engine/daemon/daemon.zig`](../../engine/daemon/daemon.zig), [`engine/platform/storage_health.zig`](../../engine/platform/storage_health.zig), [`engine/runtime/effect_runtime.zig`](../../engine/runtime/effect_runtime.zig), [`engine/store/receipts.zig`](../../engine/store/receipts.zig) |
 | What you see | Start-up or enforcement reports clock uncertainty. |
 | Proven by | [`tests/proofs/supply-config-migration/receipt-clock-startup-floor.rb`](../../tests/proofs/supply-config-migration/receipt-clock-startup-floor.rb): 2 of 2 cases passed on 0.5.2. |
 | Not shown | A clock step while the daemon runs. |

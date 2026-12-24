@@ -357,6 +357,16 @@ An active ban has a deadline, at most seven days away. A standing ban has none a
 | Reopens when | An operator needs to restore standing state from an ipset save. |
 | Threats | [THR-394](threats.md#thr-394) |
 
+### RSK-034
+
+| Field | Detail |
+|---|---|
+| In short | A banned client can still reach a container directly if its own address is routable |
+| Why it is accepted | Blocking all bridge traffic would also block the client from guest machines behind the host. |
+| What you can do | Close direct access in the container tool or the host firewall. Podman and Docker routed mode permit this path. Docker 28 and later close it by default. See [Hosts with containers](../guides/container-hosts.md#what-a-ban-reaches). |
+| Reopens when | An operator reports direct access, Docker changes its default, or users ask for bridge coverage. |
+| Threats | [THR-362](threats.md#thr-362) |
+
 ## Declined controls
 
 These controls were considered and not built.
