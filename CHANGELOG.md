@@ -5,13 +5,45 @@ change means for someone running the daemon. The full notes for supported
 releases, with upgrade steps, known limitations and verification scope, are in
 [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
-v0.4.7 is the minimum supported release. Entries marked retired are kept as
-history: their downloads and Git tags have been removed, and installing or
-rolling back to them is unsupported. To move between releases, follow the
-[upgrade guide](docs/guides/upgrading.md).
+Direct upgrades to 0.5.6 require v0.5.0 or later. From v0.4.14, install
+and start v0.5.5 first. The [upgrade guide](docs/guides/upgrading.md) covers
+earlier installations. Entries marked retired have no supported downloads
+or rollback path.
 
 Each group heading ends with its type in braces: `{feat}`, `{perf}`, `{fix}` or
 `{sec}`. The website uses it to colour the group.
+
+## 0.5.6 — 2026-12-24
+
+**Extend bans to published ports and keep status available during slow queries**
+
+Upgrading from 0.5.5 requires no configuration or database changes.
+Check the [release notes](RELEASE_NOTES.md) if you read JSON status fields
+or send commands directly to the control socket.
+
+### Added {feat}
+
+- `protect_published_ports` On nftables hosts, you can extend bans to
+  ports published by Docker, Swarm and Podman and to manual port forwards.
+  The setting defaults to off. See the [container guide](docs/guides/container-hosts.md)
+  for log requirements, limits and verification.
+
+### Fixed {fix}
+
+- `filters` Web access filters ignore query strings. Mail and ProFTPD
+  filters skip more temporary errors. MariaDB failed logins count even
+  when the hour has one digit.
+- `list --sort` Sorting works with 16,384 bans. An incomplete page now
+  produces an error instead of a potentially empty list.
+- `status` Slow storage queries no longer block health and status
+  replies. Unavailable history shows as unknown.
+
+### Performance {perf}
+
+- `ignore list` The daemon sizes the copy for the entries it reads.
+- `files` The daemon saves its position across ordinary log lines without
+  writing an event row for each one.
+- `firewall` Recounting active bans reuses the result of the first lookup.
 
 ## 0.5.5 — 2026-12-17
 
