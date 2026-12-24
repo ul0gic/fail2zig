@@ -672,7 +672,6 @@ pub const Coordinator = struct {
         address: ?shared.IpAddress = null,
         prefix: ?u8 = null,
         duration_s: ?u64 = null,
-        all: bool = false,
         expected_generation: [32]u8,
         expected_revision: u64,
         phase: union(enum) { staged, held, done: AdminOutcomeView } = .staged,
@@ -680,9 +679,7 @@ pub const Coordinator = struct {
         deadline_ms: u64 = 0,
         scope_key: [32]u8 = @as([32]u8, @splat(0)),
         expect_absent: bool = false,
-        pending_state: ?durable.Store.JailAdminState = null,
         mutation_committed: bool = false,
-        committed_count: u64 = 0,
         disable_revision: u64 = 0,
         deadline_replied: bool = false,
         ticket: ?ipc.Ticket = null,
@@ -724,7 +721,6 @@ pub const Coordinator = struct {
     pub const freeAdminRequest = AdminMethods.freeAdminRequest;
     pub const completeAdmin = AdminMethods.completeAdmin;
     pub const adminDetail = AdminMethods.adminDetail;
-    pub const adminScope = AdminMethods.adminScope;
     pub const executeAdmin = AdminMethods.executeAdmin;
     pub const executeRepairSource = AdminMethods.executeRepairSource;
     pub const withdrawFirewall = AdminMethods.withdrawFirewall;

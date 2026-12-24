@@ -89,7 +89,6 @@ pub fn Methods(comptime Coordinator: type) type {
                 return self.adminDetail(request, refused, null);
             }
             request.mutation_committed = true;
-            request.committed_count = activation.activated;
             if (activation.standing != 0) manager.standing_publish = 0;
             if (comptime build_options.diag) diag_mod.limit(.standing_entries, std.math.cast(u64, self.store.currentBanCounts().standing) orelse 0, ceiling);
             if (activation.excluded != 0) std.log.warn(

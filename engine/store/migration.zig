@@ -256,8 +256,8 @@ pub fn Methods(comptime Store: type) type {
             unavailable: u64,
             ceiling: struct { held: i64, ceiling: u64, needed: u64 },
         };
-        // Does:  What an activation did: placements made, of them standing ones, owners excluded, or the refusal that wrote nothing.
-        pub const Activation = struct { activated: u64, excluded: u64, standing: u64 = 0, refusal: ?StandingRefusal = null };
+        // Does:  Reports exclusions for the operator and new standing placements for publication, or why activation was refused.
+        pub const Activation = struct { excluded: u64, standing: u64 = 0, refusal: ?StandingRefusal = null };
         // Does:  Makes each eligible staged owner a placement of origin import placed by the run: standing when permanent, else active.
         // Holds: One transaction; exclusions apply first, then standing and the active cap are counted, and a refusal rolls it all back.
         pub fn activateStagedOwners(self: *Store, run_id: [32]u8, jails: []const []const u8, exclusion: MigrationExclusion, room: StandingRoom, now: i64) Error!Activation {
@@ -306,7 +306,6 @@ pub fn Methods(comptime Store: type) type {
             }
             try self.admitIntake(budget.activationPages(held.items.len));
             const placer = try self.placerId(.import_run, &runName(run_id));
-            var activated: u64 = 0;
             var excluded: u64 = 0;
             var skips = ExclusionRecord{};
             const ledger = self.schema_version >= @import("store.zig").load_repair_schema;
@@ -318,11 +317,7 @@ pub fn Methods(comptime Store: type) type {
             for (held.items) |item| {
                 const ban = try stagedScope(&item.scope);
                 // Why: With the activation ledger a rerun skips rows already activated, so it cannot reinstate a ban since retired.
-                if (ledger and !try recordMigrationActivationTx(self, run_id, item.seq, now)) {
-                    const live = if (item.lease_kind == 2) try runStandingState(self, placer, ban) != null else try runPlacementLive(self, placer, ban, now);
-                    if (live) activated += 1;
-                    continue;
-                }
+                if (ledger and !try recordMigrationActivationTx(self, run_id, item.seq, now)) continue;
                 if (item.lease_kind != 2 and (item.deadline_us orelse return error.InvalidMigrationRow) <= now) continue;
                 const jail = item.jail[0..item.jail_len];
                 for (jails) |candidate| {
@@ -362,7 +357,7 @@ pub fn Methods(comptime Store: type) type {
                     null;
                 if (refusal) |value| {
                     self.rollback();
-                    return .{ .activated = 0, .excluded = excluded, .refusal = value };
+                    return .{ .excluded = excluded, .refusal = value };
                 }
             }
             // Why: Two staged bans of one scope from different jails are the same placement of the run, kept at the later deadline.
@@ -390,14 +385,12 @@ pub fn Methods(comptime Store: type) type {
                     .deadline_us = if (cut) now + longest_us else item.deadline_us,
                     .cut_from_us = if (cut) item.deadline_us else null,
                 }, now);
-                activated += 1;
             }
             for (standing.items[0..permanent]) |scope| _ = try self.placeStanding(.{ .origin = .import, .placer = placer, .scope = scope }, now);
-            activated += permanent;
             if (excluded != 0) try recordExclusionsTx(self, run_id, skips.text());
             try self.fault(.before_migration_activation_commit);
             try self.commitEffectTransaction(distinct != 0);
-            return .{ .activated = activated, .excluded = excluded, .standing = permanent };
+            return .{ .excluded = excluded, .standing = permanent };
         }
 
         // Does:  The placer name of an import run: its 32-byte id in lowercase hex.

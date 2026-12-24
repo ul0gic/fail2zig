@@ -138,7 +138,7 @@ pub fn Methods(comptime Coordinator: type) type {
             if (!self.store.reopen_required and self.store.rollback_error_code == null and self.store.api.get_autocommit(self.store.db) != 0) return;
             self.gate.failed(failure, .{ .sqlite_code = self.store.last_error_code, .rollback_code = self.store.rollback_error_code, .reopen_required = true });
         }
-        pub fn adminScope(self: *Coordinator, request: *AdminRequest) !ban_scope.Scope {
+        fn banScope(self: *Coordinator, request: *const AdminRequest) !ban_scope.Scope {
             const host = hostScope(request.address orelse return error.AdminAddressRequired);
             const prefix = request.prefix orelse return host;
             const manager = self.effects orelse return error.AdminEnforcementRequired;
@@ -164,14 +164,7 @@ pub fn Methods(comptime Coordinator: type) type {
                             .generation = self.published_generation,
                         }).withReason("mutation committed before {s}; inspect state before retrying", .{@errorName(err)}),
                     };
-                    if (request.pending_state) |state| if (self.findJail(state.jail)) |jail| {
-                        setJailPaused(jail, !state.enabled or state.paused);
-                        self.mutex.lockUncancelable(shared.runtime.io());
-                        jail.admin_paused = state.paused;
-                        jail.admin_enabled = state.enabled;
-                        self.mutex.unlock(shared.runtime.io());
-                    };
-                    break :blk self.adminDetail(request, failed, request.pending_state);
+                    break :blk self.adminDetail(request, failed, null);
                 }
                 // Why: A failed commit or rollback leaves the store flagged for reopen, so whether the change landed is unknown.
                 if (was_clean and !self.storeClean()) {
@@ -533,12 +526,6 @@ pub fn Methods(comptime Coordinator: type) type {
             const host = hostScope(request.address orelse return error.AdminAddressRequired);
             return if (request.prefix) |prefix| host.containing(prefix) else host;
         }
-        // Does:  Returns the scope a ban request names, the address alone or its prefix's range, after today's scope refusals.
-        fn banScope(self: *Coordinator, request: *AdminRequest) !ban_scope.Scope {
-            _ = try self.adminScope(request);
-            const host = hostScope(request.address.?);
-            return if (request.prefix) |prefix| host.containing(prefix) else host;
-        }
         fn hostScope(address: shared.IpAddress) ban_scope.Scope {
             return switch (address) {
                 .ipv4 => |value| blk: {
@@ -766,7 +753,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .destination = "uncertain",
                 }).withReason("no enforcement backend to verify activation", .{}) else AdminOutcomeView{ .outcome = .applied, .kind = request.kind };
                 if (request.run_id != null) self.finishMigrationVerify(request, view);
-                self.completeAdmin(request, self.adminDetail(request, view, request.pending_state));
+                self.completeAdmin(request, self.adminDetail(request, view, null));
                 return;
             };
             if (request.run_id != null) {
@@ -815,7 +802,7 @@ pub fn Methods(comptime Coordinator: type) type {
                 .wait => return,
                 .missing => |cause| view = ownerViewMissing(view, cause),
             };
-            self.completeAdmin(request, self.adminDetail(request, view, request.pending_state));
+            self.completeAdmin(request, self.adminDetail(request, view, null));
         }
         // Does:  Settles a standing request once its placement is published or its scope's released singles are closed, or at the deadline.
         fn settleStanding(self: *Coordinator, request: *AdminRequest, wait: Coordinator.StandingWait) void {
@@ -935,7 +922,6 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             request.prefix = body.prefix;
             request.duration_s = body.duration_s;
-            request.all = body.all;
             request.unban = body.unban orelse false;
             if (Coordinator.parseListAdmin(kind, body, &request.list)) |message| return refuse(a, message);
             if (body.run_id) |text| {
