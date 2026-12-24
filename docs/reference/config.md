@@ -280,14 +280,13 @@ An unusable cause comes from the content of the answer, so asking the same
 resolver again gives the same result. A transient cause comes from the network or
 the resolver's state and can clear on the next ask.
 
-A failed lookup for a host-name subject ends at once, whatever its cause. The name
-yields no address, as a name that does not exist does: the line produces no ban
-from it, and its receipt and the source's position advance in the same
-transaction as any other line without a match. The daemon remembers the failure
+A failed lookup for a host-name subject ends at once, whatever its cause. The
+name yields no address, so the line produces no ban. The reader advances
+past it as it would for any other line without a match. The daemon remembers the failure
 for 300 s and does not ask about that name again until then. A lookup of the same
 name for an exclusion that gets a definite answer replaces the failure earlier.
-The skip shows only in the daemon log: the line's record is stored as a line with
-no match, with no separate disposition. The warning names the jail, the host name
+Only the daemon log distinguishes a failed lookup from other lines without
+a match. The warning names the jail, the host name
 and the cause, at most once a minute per source, with the number of failed
 lookups since the last warning:
 

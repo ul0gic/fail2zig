@@ -4,6 +4,7 @@
 // Holds: Input over 4096 bytes or 32 levels deep is refused, and every intermediate result is checked, so none is NaN or infinite.
 
 const std = @import("std");
+pub const max_text_bytes: usize = 4096;
 pub const Error = error{ InvalidDuration, NonFiniteDuration, TooComplex, NegativeDuration, PrecisionLoss, Overflow };
 pub const Duration = union(enum) {
     finite: f64,
@@ -31,7 +32,7 @@ pub fn parse(text: []const u8, allow_history_unknown: bool) Error!Duration {
     return .{ .finite = value };
 }
 pub fn expression(text: []const u8) Error!f64 {
-    if (text.len > 4096) return error.TooComplex;
+    if (text.len > max_text_bytes) return error.TooComplex;
     // Why: A unit word becomes at most "*31557600 " and needs a digit or space before it, so 4096 input bytes stay under 32768.
     var normalized: [32768]u8 = undefined;
     var stream: std.Io.Writer = .fixed(&normalized);

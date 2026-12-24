@@ -352,7 +352,7 @@ proofs:
     also_proven_by: null
 
   - id: "CTL-045"
-    control: "A socket peer is classified from kernel credentials; a peer in the socket group that is neither root nor the daemon's uid is a monitor and is refused every mutation, while its queries answer."
+    control: "A socket peer is classified from kernel credentials; a peer in the socket group that is neither root nor the daemon's uid is a monitor and is refused every mutation, while its queries answer. A retired command number is refused for every peer."
     script: "operator-surfaces/monitor-refused-mutation.rb"
     area: "operator-surfaces"
     boundaries: ["BND-002"]
@@ -373,6 +373,10 @@ proofs:
       - "refused: a monitor peer's a list load commit is answered 403 before its body is parsed"
       - "refused: a monitor peer's a list load abort is answered 403 before its body is parsed"
       - "refused: a monitor peer's a list removal is answered 403 before its body is parsed"
+      - "refused: the retired ban, number 1, is an unknown command to root and to a monitor"
+      - "refused: the retired unban, number 2, is an unknown command to root and to a monitor"
+      - "refused: the retired list, number 3, is an unknown command to root and to a monitor"
+      - "refused: the retired reload, number 5, is an unknown command to root and to a monitor"
       - "accepted: the lists, lookup and standing count are unchanged after the monitor's list mutations"
       - "refused: a monitor's JSON-mode reload emits empty stdout and a 403 JSON error on stderr"
       - "accepted: the daemon logged each refusal and its policy is unchanged"
@@ -666,13 +670,28 @@ proofs:
     threats: ["THR-107", "THR-321", "THR-322"]
     needs: ["root", "ruby", "strace", "iproute2", "nft", "systemd", "fail2zig service account"]
     cases:
-      - "setup: the daemon runs one event loop and one worker thread"
+      - "setup: the daemon runs one event loop, one worker and one query reader thread"
       - "accepted: a ban held by a slow worker gets a pending reply at its 3 s deadline, with a request id"
       - "refused: status waiting on the worker while the ban is outstanding"
       - "accepted: the ban's late outcome is audited under the same request id"
       - "accepted: a reload held by a slow worker replies pending at its 2 s deadline and never claims the old generation"
       - "accepted: the reload's late outcome is audited under the same request id"
       - "refused: SIGTERM waiting for a slow worker's request past a prompt stop"
+    also_proven_by: null
+
+  - id: "CTL-114"
+    control: "The event loop never waits for a query that reads storage. One reader thread answers these queries one at a time, so a blocked one keeps neither health, status and commands from being served nor the daemon from stopping, and its reply reaches only the connection that asked. The storage worker still depends on SQLite."
+    script: "operator-surfaces/storage-query-isolation.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-002", "BND-003"]
+    threats: ["THR-107", "THR-110"]
+    needs: ["root", "ruby", "strace", "fail2zig executable", "systemd", "fail2zig service account", "ip", "nft", "sqlite3"]
+    cases:
+      - "accepted: health answers and a firewall withdrawal is applied while two group members' queries wait for a locked database"
+      - "refused: a stop outlives a query inside SQLite's lock wait, or leaves the socket or the state damaged"
+      - "accepted: health, status, a command and a detected ban are served while a storage query is held and the worker is healthy"
+      - "refused: the reply of a client that left reaches the next client of its connection slot"
+      - "refused: a stop that waits for a held storage query"
     also_proven_by: null
 
   - id: "CTL-115"
@@ -878,6 +897,19 @@ proofs:
       - "refused: a declaration over one MiB waits for its reply body"
     also_proven_by: null
 
+  - id: "CTL-134"
+    control: "The client refuses a page of active bans that lacks a part the daemon always sends, and prints no ban from it."
+    script: "operator-surfaces/incomplete-ban-page.rb"
+    area: "operator-surfaces"
+    boundaries: ["BND-010"]
+    threats: ["THR-398"]
+    needs: ["root", "ruby", "systemd", "iproute2", "nft", "fail2zig service account"]
+    cases:
+      - "accepted: complete pages from the running daemon list both bans, and a complete empty page reports none"
+      - "refused: a page without its generation, items or next cursor"
+      - "refused: a ban without any part the daemon always sends"
+    also_proven_by: null
+
   - id: "CTL-001"
     control: "Require a successful batch-end acknowledgement with no earlier operation error before settling an atomic nftables batch."
     script: "enforcement-storage/nft-install-acknowledgement.rb"
@@ -1014,6 +1046,7 @@ proofs:
     cases:
       - "accepted: readiness follows recovery of the accepted generation"
       - "refused: a rejected reload replaces the running generation"
+      - "accepted: socket health pairs each reloaded generation with its own readiness"
     also_proven_by: null
 
   - id: "CTL-020"
@@ -1026,6 +1059,11 @@ proofs:
     cases:
       - "accepted: source status identifies the paused path while another jail progresses"
       - "accepted: allocated and used pages agree with independent SQLite reads"
+      - "accepted: an empty ban history is reported as empty and a closed ban as the oldest record"
+      - "refused: ban history that cannot be read stops protection or is reported as read"
+      - "accepted: status answers during a storage failure with its cause, the published bans and unknown ban history"
+      - "refused: an administrative change is applied while storage has failed"
+      - "accepted: bans, their history and administrative changes return after a restart with readable storage"
     also_proven_by: null
 
   - id: "CTL-047"
@@ -1353,6 +1391,7 @@ proofs:
     needs: ["root", "ruby", "systemd", "iproute2", "nft", "fail2zig service account", "f2z-load-fixture"]
     cases:
       - "accepted: reconstruction lists every active owner and excludes a distinct standing entry"
+      - "accepted: the sorted list holds every active owner in numeric address order"
       - "accepted: one-item pages include both placements of the same address in one jail exactly once"
     also_proven_by: null
 

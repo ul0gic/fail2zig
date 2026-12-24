@@ -15,10 +15,11 @@ operator makes per jail. The [fail2zig(1)](../man/fail2zig.1) and
 
 ## Reading position
 
-The daemon records a checkpoint per log file: the inode and the committed
-offset. A restart resumes at that checkpoint. A record is acknowledged only after
-its receipt is committed, so nothing is counted twice and nothing acknowledged is
-lost. Records written after the committed offset and then removed from the file
+The daemon saves a checkpoint for each log file, including its inode and
+the byte offset through the last completed line. A restart resumes there.
+If a line is waiting for capacity, the checkpoint stays before that line
+and the daemon retries it with its original receipt time.
+Records written after the committed offset and then removed from the file
 before they were read were never read; the policies below record that loss, they
 do not recover those records.
 

@@ -48,6 +48,13 @@ Proof.run "CTL-015" do
        "distinct standing owner published after restart=#{published}; protection=#{status.fetch('protection')}" ]
   end
 
+  holds "accepted: the sorted list holds every active owner in numeric address order" do
+    rows = proof_json(daemon.fetch(:client).call("list", "--sort"), "sort active owners")
+    listed = rows.map { |row| row.fetch("ip") }
+    numeric = expected.sort_by { |address| IPAddr.new(address).to_i }
+    [listed == numeric, "sorted=#{listed.size}; every active owner in numeric order=#{listed == numeric}"]
+  end
+
   holds "accepted: one-item pages include both placements of the same address in one jail exactly once" do
     fixture = firewall_fixture("nftables", name: "owner-pages")
     require_success(fixture.fetch(:launch).call(fixture.fetch(:unit)), "start owner pagination fixture")

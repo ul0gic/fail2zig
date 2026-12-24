@@ -139,20 +139,25 @@ fn deriveAdmin(generation_admitted: bool, serving: bool) Verdict {
 
 pub const schema_version: u32 = 1;
 
-pub fn writeJson(report: Report, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    // Why: The health endpoint answers 200 only on the exact text "ready":true, so this spelling is load-bearing.
-    try writer.print("{{\"schema_version\":{d},\"ready\":{s},\"components\":{{", .{ schema_version, if (report.ready) "true" else "false" });
+// Does:  Writes the report as one object; generation is the key a socket reply adds, and is left out when null.
+pub fn writeJson(report: Report, generation: ?[]const u8, out: *std.json.Stringify) std.Io.Writer.Error!void {
+    try out.beginObject();
+    try out.objectField("schema_version");
+    try out.write(schema_version);
+    try out.objectField("ready");
+    try out.write(report.ready);
+    try out.objectField("components");
+    try out.beginObject();
     inline for (@typeInfo(Component).@"enum".field_names, 0..) |field_name, i| {
-        if (i != 0) try writer.writeByte(',');
-        try writer.print("\"{s}\":\"{s}\"", .{ field_name, report.components[i].name() });
+        try out.objectField(field_name);
+        try out.write(report.components[i].name());
     }
-    try writer.writeAll("},\"cause\":");
-    if (report.cause) |cause| {
-        try writer.writeByte('"');
-        try std.json.Stringify.encodeJsonStringChars(cause, .{}, writer);
-        try writer.writeByte('"');
-    } else {
-        try writer.writeAll("null");
+    try out.endObject();
+    try out.objectField("cause");
+    try out.write(report.cause);
+    if (generation) |hex| {
+        try out.objectField("generation");
+        try out.write(hex);
     }
-    try writer.writeByte('}');
+    try out.endObject();
 }

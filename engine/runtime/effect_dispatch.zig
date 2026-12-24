@@ -113,7 +113,7 @@ pub fn Methods(comptime Manager: type) type {
                         self.dropInventory();
                         return .progress;
                     }
-                    self.rows[index].matched = try self.compareRow(row);
+                    self.rows[index].matched = (try self.compareRow(row)).matches_desired;
                 },
                 .verified => |verified| if (!try keepVerified(self, verified.snapshot, verified.observed_start_wall_us, verified.observed_wall_us)) return self.deferReadback(),
             } else switch (self.inspector.applyExact(target, clock_sample) catch |failure| return notSent(self, failure, prior, "range change")) {

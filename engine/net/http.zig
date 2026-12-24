@@ -12,6 +12,7 @@ const linux = std.os.linux;
 
 const event_loop_mod = @import("../platform/event_loop.zig");
 const EventLoop = event_loop_mod.EventLoop;
+const readiness = @import("../platform/readiness.zig");
 
 pub const max_clients: usize = 16;
 pub const max_request_bytes: usize = 8 * 1024;
@@ -48,43 +49,14 @@ pub const Error = error{
     NotLinux,
 } || sys.BindError;
 
-pub const MetricsSource = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (
-        ctx: ?*anyopaque,
-        out: *std.ArrayListUnmanaged(u8),
-        a: std.mem.Allocator,
-    ) anyerror!void = defaultWriteMetrics,
-};
+const WriteFn = *const fn (ctx: ?*anyopaque, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) anyerror!void;
 
-pub const StatusSource = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (
-        ctx: ?*anyopaque,
-        out: *std.ArrayListUnmanaged(u8),
-        a: std.mem.Allocator,
-    ) anyerror!void = defaultWriteStatus,
-};
-
-fn defaultWriteMetrics(
+pub const Sources = struct {
     ctx: ?*anyopaque,
-    out: *std.ArrayListUnmanaged(u8),
-    a: std.mem.Allocator,
-) anyerror!void {
-    _ = ctx;
-    try out.appendSlice(a, "# HELP fail2zig_up 1 when the daemon is running\n");
-    try out.appendSlice(a, "# TYPE fail2zig_up gauge\n");
-    try out.appendSlice(a, "fail2zig_up 1\n");
-}
-
-fn defaultWriteStatus(
-    ctx: ?*anyopaque,
-    out: *std.ArrayListUnmanaged(u8),
-    a: std.mem.Allocator,
-) anyerror!void {
-    _ = ctx;
-    try out.appendSlice(a, "{\"status\":\"ok\"}");
-}
+    metrics: WriteFn,
+    status: WriteFn,
+    health: *const fn (ctx: ?*anyopaque) readiness.Report,
+};
 
 const ClientReg = struct {
     server: *HttpServer,
@@ -111,9 +83,7 @@ pub const HttpServer = struct {
     port: u16,
     listen_fd: posix.fd_t = -1,
     started: bool = false,
-    metrics_source: MetricsSource = .{},
-    status_source: StatusSource = .{},
-    health_source: StatusSource = .{},
+    sources: Sources,
     clients: [max_clients]?*ClientReg = @as([max_clients]?*ClientReg, @splat(null)),
     accept_bucket_epoch_s: i64 = 0,
     accept_bucket_count: u32 = 0,
@@ -124,6 +94,7 @@ pub const HttpServer = struct {
         loop: *EventLoop,
         port: u16,
         bind_addr: []const u8,
+        sources: Sources,
     ) Error!HttpServer {
         if (builtin.os.tag != .linux) return error.NotLinux;
 
@@ -153,6 +124,7 @@ pub const HttpServer = struct {
             .loop = loop,
             .port = port,
             .listen_fd = fd,
+            .sources = sources,
         };
     }
 
@@ -178,17 +150,6 @@ pub const HttpServer = struct {
             self.listen_fd = -1;
         }
         self.* = undefined;
-    }
-
-    pub fn setMetricsSource(self: *HttpServer, s: MetricsSource) void {
-        self.metrics_source = s;
-    }
-
-    pub fn setHealthSource(self: *HttpServer, s: StatusSource) void {
-        self.health_source = s;
-    }
-    pub fn setStatusSource(self: *HttpServer, s: StatusSource) void {
-        self.status_source = s;
     }
 
     pub fn start(self: *HttpServer) Error!void {
@@ -377,7 +338,7 @@ pub const HttpServer = struct {
     fn respondMetrics(self: *HttpServer, fd: posix.fd_t) !void {
         var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
-        self.metrics_source.write(self.metrics_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
+        self.sources.metrics(self.sources.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
                 try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "metrics body too large\n");
                 return;
@@ -395,7 +356,7 @@ pub const HttpServer = struct {
     fn respondStatus(self: *HttpServer, fd: posix.fd_t) !void {
         var body: std.ArrayListUnmanaged(u8) = .empty;
         defer body.deinit(self.allocator);
-        self.status_source.write(self.status_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
+        self.sources.status(self.sources.ctx, &body, self.allocator) catch |failure| switch (failure) {
             error.ResponseTooLarge, error.SnapshotLimit => {
                 try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "status body too large\n");
                 return;
@@ -410,24 +371,17 @@ pub const HttpServer = struct {
     }
 
     fn respondHealth(self: *HttpServer, fd: posix.fd_t) !void {
-        var body: std.ArrayListUnmanaged(u8) = .empty;
-        defer body.deinit(self.allocator);
-        self.health_source.write(self.health_source.ctx, &body, self.allocator) catch |failure| switch (failure) {
-            error.ResponseTooLarge, error.SnapshotLimit => {
-                try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "health body too large\n");
-                return;
-            },
-            else => return failure,
-        };
-        if (body.items.len > max_response_bytes) {
-            try writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "health body too large\n");
-            return;
-        }
-        // Why: The status code is read off the body: only the exact text "ready":true answers 200, so that spelling is load-bearing.
-        if (std.mem.indexOf(u8, body.items, "\"ready\":true") != null) {
-            try writeResponse(fd, 200, "OK", "application/json", body.items);
+        const report = self.sources.health(self.sources.ctx);
+        // Why: A report is six component names and states and one fixed cause, under 300 bytes in all.
+        var buffer: [1024]u8 = undefined;
+        var body: std.Io.Writer = .fixed(&buffer);
+        var out = std.json.Stringify{ .writer = &body };
+        readiness.writeJson(report, null, &out) catch
+            return writeSimpleResponse(fd, 500, "Internal Server Error", "text/plain", "health body too large\n");
+        if (report.ready) {
+            try writeResponse(fd, 200, "OK", "application/json", body.buffered());
         } else {
-            try writeResponse(fd, 503, "Service Unavailable", "application/json", body.items);
+            try writeResponse(fd, 503, "Service Unavailable", "application/json", body.buffered());
         }
     }
 

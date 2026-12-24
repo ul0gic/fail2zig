@@ -273,6 +273,18 @@ The socket `status` reply includes these objects:
 | `standing` | `available`, `unavailable_cause`, `entries`, `ceiling`, `ceiling_setting`, `promotions_waiting`, `pending`, `sets`, and `load`. Each set reports `name`, `family`, `entries`, `confirmed`, `confirmed_us`, `loaded_us` and nullable `reload` with `percent`. A running list change reports `state` and `percent`, with its `name` redacted for monitoring peers. |
 | `records` | `retention_asked_s`, `retention_held_s`, and `records_since_us`. |
 
+`retention_held_s` and `records_since_us` come from the sample dated by
+`pool_sample_as_of_us`. Read them together:
+
+| `retention_held_s` | `records_since_us` | Meaning |
+| --- | --- | --- |
+| number | time | Closed bans are kept back to that time. |
+| number | null | No closed ban is kept. |
+| null | null | Unknown. The daemon has not read its ban records yet, cannot read them, or its storage is not healthy. |
+
+`promotions_waiting` counts the bans in `list` whose `held` value is set. It is null
+until the daemon has published its active bans, and in log-only mode.
+
 `firewall show` carries the same set view as `standing_sets`. The count in each
 set is from the state file; standing entries are excluded from the active kernel
 sample.

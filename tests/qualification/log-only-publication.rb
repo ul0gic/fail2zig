@@ -51,7 +51,9 @@ Proof.run "log-only publication" do
   holds "history lists the later decision first and status.records names the oldest record held" do
     rows = history.call
     order = rows.map { |row| row.fetch("entry") }
-    records = firewall_status(daemon).fetch("records")
+    records = nil
+    # Why: Status takes the ban history from the daemon's once-a-second sample, so a new record appears there a moment later.
+    wait_until(5, "the record history in status") { (records = firewall_status(daemon).fetch("records")).fetch("records_since_us") }
     oldest = rows.map { |row| row.fetch("ended_us") }.min
     since = records.fetch("records_since_us")
     [order == [peer, seed] && rows.map { |row| row.fetch("seq") }.each_cons(2).all? { |a, b| a > b } &&

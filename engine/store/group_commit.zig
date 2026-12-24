@@ -41,10 +41,27 @@ pub const RecordSavepoint = struct {
     }
 };
 
+pub const Position = struct {
+    unwritten: u16 = 0,
+    previous: ?store.Store.SourceRange = null,
+};
+
+pub const Reservation = struct {
+    identity: store.ReceiptIdentity,
+    first: @import("../time/time.zig").Timestamp,
+};
+
+pub const FileCheckpoint = struct {
+    marker: store.Record,
+    generation: [32]u8,
+};
+
 pub const Frame = struct {
+    original: store.ClockFloors,
+    clocks: store.ClockFloors,
     cause: ?Error = null,
     open: ?RecordSavepoint = null,
-    previous: ?store.Store.SourceRange = null,
+    position: Position = .{},
     pending_receipt: bool = false,
 
     // Holds: The savepoint stays open after undoing the record so a late refusal can keep just its receipt.
@@ -71,7 +88,12 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         pub fn beginBatch(self: *Store) Error!Frame {
             try self.beginIntakeWrite(budget.record_pages);
-            return .{};
+            errdefer self.rollback();
+            const schema = try self.integer("PRAGMA user_version;");
+            if (schema < 2 or schema > store.latest_schema) return error.UnsupportedSchema;
+            self.schema_version = schema;
+            const floors = try self.readClockFloors(schema);
+            return .{ .original = floors, .clocks = floors };
         }
 
         pub fn openBatchRecord(self: *Store, frame: *Frame) Error!void {
@@ -79,13 +101,24 @@ pub fn Methods(comptime Store: type) type {
             frame.open = try RecordSavepoint.begin(self);
         }
 
-        pub fn closeBatchRecord(self: *Store, frame: *Frame, record: store.Record) Error!store.CommitResult {
+        pub fn closeBatchRecord(
+            self: *Store,
+            frame: *Frame,
+            clocks: *store.ClockFloors,
+            record: store.Record,
+            fresh: ?Reservation,
+            progress_only: bool,
+        ) Error!store.CommitResult {
             if (frame.open == null) return error.InvalidRecord;
             const detections = try Store.validateRecord(&record);
-            const result = try self.commitRecordStep(&record, detections);
+            if (progress_only and fresh == null) return error.ReceiptRequired;
+            if (!progress_only) if (fresh) |reservation| try self.writePendingReceipt(reservation.identity, reservation.first);
+            var position = frame.position;
+            const result = try self.commitRecordStep(&record, detections, &position, clocks, if (progress_only) fresh else null);
             if (result == .already_committed) return .already_committed;
-            if (frame.previous == null) frame.previous = try self.previousRange(&record);
             try frame.release(self, .record);
+            frame.position = position;
+            frame.clocks = clocks.*;
             return .committed;
         }
 
@@ -98,10 +131,13 @@ pub fn Methods(comptime Store: type) type {
             };
         }
 
-        pub fn commitBatch(self: *Store, frame: *Frame, pending: *?store.RecordDelta) Error!void {
+        pub fn commitBatch(self: *Store, frame: *Frame, tail: ?FileCheckpoint, pending: *?store.RecordDelta) Error!void {
             errdefer self.rollback();
             if (frame.cause != null or frame.open != null) return error.DatabaseFailure;
-            if (frame.previous) |range| try self.releasePreviousRecords(range);
+            if (tail) |*progress| try self.writeFileCheckpoint(progress, &frame.position);
+            if (frame.position.unwritten != 0) return error.InvalidRecord;
+            if (frame.position.previous) |range| try self.releasePreviousRecords(range);
+            try frame.clocks.flush(self, &frame.original);
             if (frame.pending_receipt and self.ban_delta.intake.records == 0) return self.commitTransaction();
             try self.commitRecordTransaction(pending);
         }

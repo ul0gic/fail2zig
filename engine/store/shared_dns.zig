@@ -37,7 +37,7 @@ pub fn Methods(comptime Store: type) type {
             defer if (!committed) self.rollback();
             try self.requireManifestSchema();
             if (try self.consumerRevision() != proof.expected_consumer_revision) return .stale;
-            const now = try self.checkConsumerTime(clock);
+            const now = try self.checkConsumerTime(clock, null);
             if (now < proof.expected_expiry_us) return .stale;
             var source_buffer: [260]u8 = undefined;
             const source = std.fmt.bufPrint(&source_buffer, "{s}:{s}", .{ proof.key.rule, proof.key.source }) catch return error.InvalidConsumer;

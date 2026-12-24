@@ -18,6 +18,7 @@ const dns = @import("../detect/dns.zig");
 const native_banip = @import("../config/banip.zig");
 const query_v1 = @import("../net/query_v1.zig");
 const metrics_mod = @import("../diag/metrics.zig");
+const readiness = @import("../platform/readiness.zig");
 const resource = @import("../runtime/resource_budget.zig");
 const ban_origin = @import("../effect/ban_origin.zig");
 const daemon = @import("daemon.zig");
@@ -43,21 +44,9 @@ pub const SourceJson = struct {
 };
 
 pub const legacy_allowance = shared.protocol.max_payload_size - 16;
-pub const legacy_item_bound = (legacy_allowance - 1) / 115;
-pub const LegacyBanItem = struct {
-    scope: ban_scope.Scope,
-    jail_slot: u8,
-    origin: shared.types.Origin,
-    expiry_us: ?i64,
-    permanent: bool,
-    ordinal: u64,
-    confirmed: ?bool,
-    expired: bool,
-};
 pub const BanCapture = struct { name: []const u8, entries: []const shared.types.TimedEntry };
-const capture_padding = (max_jails * 12 + 4) * (@alignOf(u128) - 1);
+const capture_padding = capturePadding(max_jails);
 pub const status_capture_bytes = query_v1.max_response_bytes + max_jails * daemon.max_source_status_per_jail * @sizeOf(SourceJson) + capture_padding;
-pub const legacy_capture_bytes = max_jails * 64 + (legacy_item_bound + 1) * @sizeOf(LegacyBanItem) + max_jails * native_banip.max_banip_entries * @sizeOf(shared.types.TimedEntry) + capture_padding;
 // Why: Every JSON string costs at least two quote bytes, so a config view that fits the response bound has at most half as many strings.
 const config_capture_bytes = query_v1.max_response_bytes + (query_v1.max_response_bytes / 2) * @sizeOf([]const u8) + max_jails * @sizeOf(query_v1.JailConfig) + capture_padding;
 const match_capture_bytes = query_v1.max_items_per_page * retry.max_evidence_text_bytes;
@@ -67,20 +56,39 @@ const scopes_capture_bytes = query_v1.max_items_per_page * (64 + @sizeOf(query_v
 const scopes_detail_capture_bytes = scopes_capture_bytes + match_capture_bytes;
 // Why: One retry absorbs a publication that lands mid-copy, and a third attempt covers a settlement followed by its readback publication.
 const scopes_page_attempts: usize = 3;
-pub const ignore_string_bytes = max_jails * (custom_ignore.max_entries * 254 + 4096 + 64) + custom_ignore.max_hostnames * 254;
-const ignore_builtin_workspace: usize = custom_ignore.max_entries * (3 * @sizeOf([]const u8) + 3 * @sizeOf(?i64) + @sizeOf(shared.types.TimedEntry)) +
-    2 * (2 * ignore_set.max_entries_per_part + shared.self_addresses.max_self_addresses) * @sizeOf(ignore_set.Item) + @sizeOf(ignore_set.EffectiveIgnore);
-const ignore_custom_workspace: usize = custom_ignore.max_entries * (@sizeOf(ignore_set.Item) + @sizeOf([]const u8)) + custom_ignore.max_hostnames * @sizeOf([]const u8);
-pub const ignore_capture_bytes = ignore_string_bytes + max_jails * @as(usize, @max(ignore_builtin_workspace, ignore_custom_workspace)) +
-    shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + max_jails * @sizeOf(IgnoreProjection) + capture_padding;
+// Does:  The text of one running jail's row: its name, its ignore_file path and, with rule files, its configured hostnames.
+const ignore_jail_text: usize = 64 + std.fs.max_path_bytes + custom_ignore.max_hostnames * 254;
+// Does:  What the row of one running jail takes at its largest.
+const ignore_jail_bytes: usize = ignore_jail_text + custom_ignore.max_hostnames * @sizeOf([]const u8) + @sizeOf(IgnoreProjection) +
+    (custom_ignore.max_entries + @as(usize, shared.self_addresses.max_self_addresses)) * @sizeOf(ignore_set.Item);
+// Why: A name's row holds at least its address field, so a page that fits the response bound has no more names than this.
+pub const max_ignore_names: usize = query_v1.max_response_bytes / "{\"address\":\"\"},".len;
+// Does:  What building the list of a built-in jail that is not running takes at its largest, without the text of its entries.
+pub const ignore_list_bytes: usize = 2 * (2 * ignore_set.max_entries_per_part + shared.self_addresses.max_self_addresses) * @sizeOf(ignore_set.Item) +
+    @sizeOf(ignore_set.EffectiveIgnore) + ignore_set.max_entries_per_part * (@sizeOf([]const u8) + @sizeOf(shared.types.TimedEntry) + 2 * @sizeOf(?i64));
+const ignore_names_bytes: usize = query_v1.max_response_bytes + max_ignore_names * @sizeOf([]const u8) + ignore_list_bytes + @sizeOf(IgnoreProjection) +
+    ignore_set.max_entries_per_part * (shared.types.IgnoreEntry.max_text_bytes + 1 + shared.duration.max_text_bytes);
+// Why: A page shows every running jail or one that is not running, and one with rule files needs less than either.
+pub const ignore_capture_bytes = @max(max_jails * ignore_jail_bytes, ignore_names_bytes) +
+    shared.self_addresses.max_self_addresses * @sizeOf(shared.IpAddress) + capture_padding;
+comptime {
+    // Why: The capture's text limit is the response bound, so the text of a page of running jails has to stay under it.
+    std.debug.assert(max_jails * ignore_jail_text <= query_v1.max_response_bytes);
+}
 const lists_capture_bytes = @import("query_lists.zig").capture_bytes + capture_padding;
-const capture_bytes = @max(@max(status_capture_bytes, legacy_capture_bytes), @max(config_capture_bytes, @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes))));
+const loop_capture_bytes = @max(status_capture_bytes, config_capture_bytes);
+const reader_capture_bytes = @max(@max(records_capture_bytes, lists_capture_bytes), @max(scopes_detail_capture_bytes, ignore_capture_bytes));
+
+// Does:  The most that alignment can add to the copies of this many jails.
+pub fn capturePadding(jails: usize) usize {
+    return (jails * 12 + 4) * (@alignOf(u128) - 1);
+}
 
 pub fn queryCaptureCost() resource.Cost {
-    // Why: A rendered response and its final owned copy are live at once, so two response bounds are charged.
+    // Why: The event loop and the reader can each hold one capture, one rendered response and its final owned copy at the same time.
     const expiry_scratch = native_banip.max_banip_entries * (@sizeOf(ExpiredBan) + @sizeOf(?i64));
     const capture_stack = @sizeOf(custom_ignore.Entry) + @sizeOf(dns.Name) + expiry_scratch + config.max_configured_jails * @sizeOf(detection.Name) + max_jails * @sizeOf(BanCapture) + (max_jails + 1) * @sizeOf(IgnoreJail) + @sizeOf(metrics_mod.Snapshot);
-    return .{ .bytes = capture_bytes + 2 * query_v1.max_response_bytes + capture_stack, .allocations = 6, .fds = 0 };
+    return .{ .bytes = loop_capture_bytes + reader_capture_bytes + 2 * 2 * query_v1.max_response_bytes + capture_stack, .allocations = 2 * 6, .fds = 0 };
 }
 pub const ExpiredBan = struct { entry: shared.types.IgnoreEntry, decision_id: [32]u8, expires_us: i64, config_index: u16 };
 pub const IgnoreJail = struct {
@@ -90,7 +98,7 @@ pub const IgnoreJail = struct {
     items: ?[]ignore_set.Item,
     hostnames: [][]const u8 = &.{},
     custom: bool = false,
-    literals: []const []const u8,
+    literals: []const []const u8 = &.{},
     ignoretime_s: ?u64,
     host: []const shared.IpAddress,
 };
@@ -98,8 +106,9 @@ pub const IgnoreProjection = struct { items: []ignore_set.Item, hostnames: [][]c
 pub const CaptureMemory = struct {
     backing: []u8,
     fixed: std.heap.FixedBufferAllocator,
+    // Why: The store reports SQLITE_NOMEM as the same error.OutOfMemory, so only this field tells that the block was too small.
+    full: bool = false,
     strings: usize = 0,
-    string_limit: usize = query_v1.max_response_bytes,
     pub fn init(a: std.mem.Allocator, capacity: usize) !CaptureMemory {
         const backing = try a.alloc(u8, capacity);
         return .{ .backing = backing, .fixed = std.heap.FixedBufferAllocator.init(backing) };
@@ -109,16 +118,29 @@ pub const CaptureMemory = struct {
     }
     pub fn reset(self: *CaptureMemory) void {
         self.fixed.reset();
+        self.full = false;
         self.strings = 0;
     }
+    pub fn allocator(self: *CaptureMemory) std.mem.Allocator {
+        const Fixed = std.heap.FixedBufferAllocator;
+        return .{ .ptr = &self.fixed, .vtable = &.{ .alloc = alloc, .resize = Fixed.resize, .remap = Fixed.remap, .free = Fixed.free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const fixed: *std.heap.FixedBufferAllocator = @ptrCast(@alignCast(ctx));
+        const self: *CaptureMemory = @alignCast(@fieldParentPtr("fixed", fixed));
+        return std.heap.FixedBufferAllocator.alloc(ctx, len, alignment, ret_addr) orelse {
+            self.full = true;
+            return null;
+        };
+    }
     pub fn text(self: *CaptureMemory, value: []const u8) ![]const u8 {
-        if (value.len > self.string_limit - self.strings) return error.ResponseTooLarge;
+        if (value.len > query_v1.max_response_bytes - self.strings) return error.ResponseTooLarge;
         self.strings += value.len;
-        return self.fixed.allocator().dupe(u8, value);
+        return self.allocator().dupe(u8, value);
     }
     pub fn texts(self: *CaptureMemory, values: []const []const u8) ![]const []const u8 {
         if (values.len > query_v1.max_response_bytes / 2) return error.ResponseTooLarge;
-        const result = try self.fixed.allocator().alloc([]const u8, values.len);
+        const result = try self.allocator().alloc([]const u8, values.len);
         for (values, result) |value, *slot| slot.* = try self.text(value);
         return result;
     }
@@ -156,14 +178,12 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         const findConfigJail = Coordinator.findConfigJail;
         const continuityRender = Coordinator.continuityRender;
-        const healthCallback = Coordinator.healthCallback;
         const recordsRender = Coordinator.recordsRender;
         const listsRender = Coordinator.listsRender;
         const ignoreRender = Coordinator.ignoreRender;
         const monotonic = Coordinator.monotonic;
         const observationMs = Coordinator.observationMs;
-        const statusCallback = Coordinator.statusCallback;
-        const StatusQuery = Coordinator.StatusQuery;
+        const statusRender = Coordinator.statusRender;
         pub const redacted_text = "<redacted>";
         pub fn captureBan(self: *const Coordinator, memory: *CaptureMemory, name: []const u8) !BanCapture {
             const jail_cfg = findConfigJail(self.live_cfg, name) orelse return .{ .name = name, .entries = &.{} };
@@ -455,6 +475,10 @@ pub fn Methods(comptime Coordinator: type) type {
                 .query => |admitted| admitted,
                 .failure => |failure| return .{ .err = .{ .code = failure.code, .message = try a.dupe(u8, failure.message) } },
             };
+            return self.queryAnswer(a, query, peer_class);
+        }
+        // Does:  Answers an admitted query, on the reader's thread when it reads SQLite and on the event loop when it does not.
+        pub fn queryAnswer(self: *Coordinator, a: std.mem.Allocator, query: query_v1.Query, peer_class: query_v1.PeerClass) !shared.Response {
             return queryResponseInner(self, a, query, peer_class) catch |failure| switch (failure) {
                 error.ResponseTooLarge => .{ .err = .{ .code = 413, .message = try a.dupe(u8, "response exceeds 1 MiB") } },
                 error.BadCursor => .{ .err = .{ .code = 400, .message = try a.dupe(u8, "cursor is malformed") } },
@@ -510,10 +534,12 @@ pub fn Methods(comptime Coordinator: type) type {
             var firewall_source: ?query_v1.FirewallSource = null;
             var standing_view: @TypeOf(self.published_standing) = null;
             var fence: ?CaptureFence = null;
+            var health_report: ?readiness.Report = null;
             {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
                 generation = self.published_generation;
+                if (requested_kind == .health) health_report = self.readinessLocked();
                 if (firewall_request or requested_kind == .scopes) fence = try captureFence(self);
                 if (firewall_request) {
                     firewall_source = if (self.firewall_observation_cache) |cache| .{ .cache = .{
@@ -526,15 +552,14 @@ pub fn Methods(comptime Coordinator: type) type {
                 } else if (requested_kind == .config) config_view = try copyConfig(self, &memory.?, peer_class == .monitor);
             }
             if (requested_kind == .scopes) scopes_view = try copyScopesPage(self, &memory.?, query, &fence.?, &generation);
-            var status_query = StatusQuery{ .coordinator = self, .redact = peer_class == .monitor };
             const result = try query_v1.handle(
                 a,
                 query,
                 peer_class,
                 generation,
                 .{
-                    .status = .{ .ctx = &status_query, .stamped = true, .func = statusCallback },
-                    .health = .{ .ctx = self, .func = healthCallback },
+                    .status = .{ .ctx = self, .render = statusRender },
+                    .health = health_report,
                     .config = config_view,
                     .scopes = scopes_view,
                     .records = .{ .ctx = self, .render = recordsRender },
@@ -545,7 +570,7 @@ pub fn Methods(comptime Coordinator: type) type {
                     .continuity = .{ .ctx = self, .render = continuityRender },
                 },
             );
-            if ((requested_kind == .ignore or requested_kind == .health) and !self.unchanged(generation)) {
+            if (requested_kind == .ignore and !self.unchanged(generation)) {
                 result.deinit(a);
                 return error.InvalidatedCursor;
             }

@@ -211,6 +211,8 @@ pub const ScopedRuleMetadata = struct {
 };
 pub const StructureProof = enum(u8) { unverified, exact_v1 };
 
+pub const Comparison = struct { present: bool, matches_desired: bool };
+
 pub const Snapshot = struct {
     // Holds: The inspector outlives every snapshot it issues, including the first of two tool reads.
     inspector: *Inspector,
@@ -568,7 +570,7 @@ pub const Inspector = struct {
         try self.checkTime(&timer);
     }
 
-    pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!struct { present: bool, matches_desired: bool } {
+    pub fn compareSnapshot(self: *const Inspector, snapshot: *const Snapshot, token: DispatchToken, wall_start_us: i64, wall_end_us: i64) Error!Comparison {
         try (DurableInstallationIntent{ .installation = token.installation, .intent_id = token.effect_id, .revision = token.aggregate_revision }).validate(self.installation);
         try validateRealizedScope(token.scope);
         if (!mem.eql(

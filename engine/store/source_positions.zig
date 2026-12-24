@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
 // Does:  Advances per-source record sequences and reads source maintenance, cursors, jail checkpoints and pending positions.
-// Holds: A sequence advances by one from the newest retained record's head; checkpoint fields are read only in their written storage class.
+// Holds: The source sequence counts every completed entry, including those covered by a single file checkpoint.
 
 const std = @import("std");
 const store = @import("store.zig");
@@ -70,13 +70,7 @@ pub fn Methods(comptime Store: type) type {
             };
             return result;
         }
-        pub fn previousRange(self: *Store, record: *const Record) Error!?SourceRange {
-            if (self.schema_version < 15) return null;
-            const generation = try recordGeneration(record) orelse return null;
-            const state = try self.sourceMaintenance(record.jail, record.source, generation) orelse return error.InvalidMaintenanceState;
-            return .{ .jail = record.jail, .source = record.source, .generation = generation, .cutoff = state.head_sequence - 1 };
-        }
-        pub fn advanceSourceSequence(self: *Store, record: *const Record, generation: [32]u8) Error!u64 {
+        pub fn advanceSourceSequence(self: *Store, record: *const Record, generation: [32]u8, count: u16) Error!?SourceRange {
             if (self.schema_version >= 15) _ = try self.maintenanceRevision();
             const old = try self.sourceMaintenance(record.jail, record.source, generation);
             if (old == null) {
@@ -96,8 +90,8 @@ pub fn Methods(comptime Store: type) type {
                 try retained.blob(3, &generation);
                 if (try retained.row() and try retained.signed(0) != prior) return error.InvalidMaintenanceState;
             }
-            if (prior >= std.math.maxInt(i64) - 1) return error.StorageLimit;
-            const next = prior + 1;
+            if (prior >= @as(u64, std.math.maxInt(i64)) - count) return error.StorageLimit;
+            const next = prior + count;
             var row = try self.statement("INSERT INTO source_maintenance VALUES(?1,?2,?3,?4,1,0,0) ON CONFLICT(jail,source,generation) DO UPDATE SET head_sequence=excluded.head_sequence WHERE source_maintenance.head_sequence=?5;");
             defer row.deinit();
             try row.text(1, record.jail);
@@ -117,7 +111,8 @@ pub fn Methods(comptime Store: type) type {
             try detail.done();
             if (self.api.changes(self.db) != 1) return error.InvalidMaintenanceState;
             try self.fault(.after_source_sequence);
-            return next;
+            if (self.schema_version < 15) return null;
+            return .{ .jail = record.jail, .source = record.source, .generation = generation, .cutoff = prior };
         }
         // Why: Affinity lets a value keep another class (SQLite Datatypes, section 3) and sqlite3_column_int64 or _blob converts it.
         fn requireClass(row: *Stmt, column: c_int, class: c_int) Error!void {

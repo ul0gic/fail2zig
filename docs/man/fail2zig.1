@@ -649,8 +649,12 @@ includes the matched log line where retained.
 sorts returned rows client-side in every output format: IPv4 before IPv6, numeric
 address ascending, prefix length ascending, host before an explicit equal-width
 network, jail name bytewise, then original row position. IPv4-mapped IPv6 remains
-IPv6. It preserves duplicate rows and additive JSON fields. Imports without a jail
+IPv6. It preserves duplicate rows and every JSON field. Imports without a jail
 sort before named jails at the same address. Invalid sort keys fail before output.
+.IP
+The list is printed only after every page has arrived. If a page lacks a part the
+daemon always sends, the command prints no bans, reports a malformed response and
+exits 1.
 .TP
 .BI "firewall show" " [--limit 1..256] [--cursor token] [--details]"
 Read the last sampled fail2zig-owned

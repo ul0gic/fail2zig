@@ -20,72 +20,89 @@ const formatOptU32Local = @import("shared.zig").formatOptU32Local;
 const colWidth = @import("shared.zig").colWidth;
 const writeCell = @import("shared.zig").writeCell;
 
-pub const BanEntry = struct {
-    ip: ?[]const u8 = null,
-    jail: ?[]const u8 = null,
-    attempt_count: ?u32 = null,
-    last_attempt: ?i64 = null,
+// Does:  One active ban as a scopes page carries it; the daemon leaves out an unknown ban_count, and matches unless details were requested.
+pub const Ban = struct {
+    jail: ?[]const u8,
+    scope: struct { address: []const u8, prefix: u8, subject_kind: []const u8 },
+    lease: []const u8,
+    deadline_us: ?i64,
+    confirmed: ?bool,
+    origin: ?[]const u8,
+    expired: bool,
+    id: ?[]const u8,
+    strike: ?u8,
+    held: ?[]const u8,
     ban_count: ?u32 = null,
-    ban_expiry: ?i64 = null,
-    permanent: ?bool = null,
-    enforced: ?bool = null,
-    confirmed: ?bool = null,
-    origin: ?[]const u8 = null,
-    matches: ?[]const []const u8 = null,
-    expired: ?bool = null,
-    strike: ?u8 = null,
+    matches: []const []const u8 = &.{},
+
+    pub fn network(self: Ban) bool {
+        return std.mem.eql(u8, self.scope.subject_kind, "network");
+    }
+
+    fn permanent(self: Ban) bool {
+        return std.mem.eql(u8, self.lease, "permanent");
+    }
+
+    pub fn expiryUs(self: Ban) ?i64 {
+        return if (self.permanent()) null else self.deadline_us;
+    }
+
+    fn expiryS(self: Ban) ?i64 {
+        return if (self.expiryUs()) |us| @divFloor(us, std.time.us_per_s) else null;
+    }
+
+    fn subject(self: Ban, buffer: *[64]u8) []const u8 {
+        if (!self.network()) return self.scope.address;
+        return std.fmt.bufPrint(buffer, "{s}/{d}", .{ self.scope.address, self.scope.prefix }) catch self.scope.address;
+    }
 };
 
-pub fn formatList(
-    allocator: std.mem.Allocator,
-    writer: *std.Io.Writer,
-    payload_json: []const u8,
-    fmt: OutputFormat,
-    color: Color,
-) !void {
-    try formatListWithDetails(allocator, writer, payload_json, fmt, color, false);
-}
-
-pub fn formatListDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color) !void {
-    try formatListWithDetails(allocator, writer, payload_json, fmt, color, true);
-}
-
-fn formatListWithDetails(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, details: bool) !void {
-    try formatListForWidthDetailed(allocator, writer, payload_json, fmt, color, terminalColumns(), details);
-}
-
-fn formatListForWidthDetailed(allocator: std.mem.Allocator, writer: *std.Io.Writer, payload_json: []const u8, fmt: OutputFormat, color: Color, columns: usize, details: bool) !void {
+pub fn formatList(writer: *std.Io.Writer, bans: []const Ban, fmt: OutputFormat, color: Color, details: bool) !void {
+    const now = shared.clock.timestamp();
+    var buffer: [4096]u8 = undefined;
+    var forwarding = Forwarding.init(writer, &buffer);
+    const out = &forwarding.interface;
     switch (fmt) {
-        .json => {
-            try writer.writeAll(payload_json);
-            if (payload_json.len == 0 or payload_json[payload_json.len - 1] != '\n') {
-                try writer.writeAll("\n");
-            }
-        },
-        .plain, .table => {
-            const parsed = std.json.parseFromSlice(
-                []BanEntry,
-                allocator,
-                payload_json,
-                .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-            ) catch |e| {
-                try writer.print("error: could not parse list payload ({s})\n", .{@errorName(e)});
-                return;
-            };
-            defer parsed.deinit();
-
-            const now = shared.clock.timestamp();
-            var buffer: [4096]u8 = undefined;
-            var forwarding = Forwarding.init(writer, &buffer);
-            const out = &forwarding.interface;
-            if (fmt == .plain) {
-                try writeListPlain(out, parsed.value, now, details);
-            } else {
-                try writeListTable(out, parsed.value, color, now, columns, details);
-            }
-            try out.flush();
-        },
+        .json => try writeListJson(out, bans, details),
+        .plain => try writeListPlain(out, bans, now, details),
+        .table => try writeListTable(out, bans, color, now, terminalColumns(), details),
     }
+    try out.flush();
+}
+
+fn writeListJson(writer: *std.Io.Writer, bans: []const Ban, details: bool) !void {
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginArray();
+    for (bans) |ban| {
+        var buffer: [64]u8 = undefined;
+        const row = .{
+            .ip = ban.subject(&buffer),
+            .jail = ban.jail,
+            .origin = ban.origin,
+            .expired = ban.expired,
+            .expiry_us = ban.expiryUs(),
+            .ban_expiry = ban.expiryS(),
+            .permanent = ban.permanent(),
+            .ban_count = ban.ban_count,
+            .enforced = ban.confirmed,
+            .confirmed = ban.confirmed,
+            .id = ban.id,
+            .strike = ban.strike,
+            .held = ban.held,
+        };
+        try json.beginObject();
+        inline for (@typeInfo(@TypeOf(row)).@"struct".field_names) |name| {
+            try json.objectField(name);
+            try json.write(@field(row, name));
+        }
+        if (details) {
+            try json.objectField("matches");
+            try json.write(ban.matches);
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try writer.writeAll("\n");
 }
 
 fn remainingFromExpiry(ban_expiry: ?i64, now: i64) ?i64 {
@@ -93,14 +110,15 @@ fn remainingFromExpiry(ban_expiry: ?i64, now: i64) ?i64 {
     return std.math.sub(i64, exp, now) catch if (exp < now) std.math.minInt(i64) else std.math.maxInt(i64);
 }
 
-fn writeListPlain(writer: *std.Io.Writer, entries: []const BanEntry, now: i64, details: bool) !void {
+fn writeListPlain(writer: *std.Io.Writer, entries: []const Ban, now: i64, details: bool) !void {
     for (entries) |e| {
         var ip_buffer: [diagnostic_max_bytes]u8 = undefined;
+        var subject_buffer: [64]u8 = undefined;
         var jail_buffer: [diagnostic_max_bytes]u8 = undefined;
         try writer.print("{s}\t{s}\t{d}\t{d}", .{
-            if (e.ip) |ip| renderDiagnostic(&ip_buffer, ip) else "-",
+            renderDiagnostic(&ip_buffer, e.subject(&subject_buffer)),
             if (e.jail) |jail| renderDiagnostic(&jail_buffer, jail) else "-",
-            remainingFromExpiry(e.ban_expiry, now) orelse 0,
+            remainingFromExpiry(e.expiryS(), now) orelse 0,
             e.ban_count orelse 0,
         });
         if (details) {
@@ -111,24 +129,32 @@ fn writeListPlain(writer: *std.Io.Writer, entries: []const BanEntry, now: i64, d
     }
 }
 
-fn writeListTable(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
+fn writeListTable(writer: *std.Io.Writer, entries: []const Ban, color: Color, now: i64, columns: usize, details: bool) !void {
     if (entries.len == 0) {
         try writer.writeAll("No active bans.\n");
         return;
     }
 
-    const ip_col = colWidth("IP ADDRESS", longestBanText(entries, "ip"));
-    const jail_col = colWidth("JAIL", longestBanText(entries, "jail"));
-    const origin_col = colWidth("ORIGIN", longestBanText(entries, "origin"));
+    var ip_w: usize = 0;
+    var jail_w: usize = 0;
+    var origin_w: usize = 0;
     const strike_col = colWidth("STRIKE", 1);
     var time_w: usize = 0;
     var count_w: usize = 0;
     var confirmation_w: usize = 0;
     for (entries) |e| {
+        var buffer: [diagnostic_max_bytes]u8 = undefined;
+        var subject_buffer: [64]u8 = undefined;
+        ip_w = @max(ip_w, renderDiagnostic(&buffer, e.subject(&subject_buffer)).len);
+        jail_w = @max(jail_w, renderDiagnostic(&buffer, e.jail orelse "-").len);
+        origin_w = @max(origin_w, renderDiagnostic(&buffer, e.origin orelse "-").len);
         time_w = @max(time_w, banExpiryText(e, now).len);
         count_w = @max(count_w, formatOptU32Local(e.ban_count).len);
         confirmation_w = @max(confirmation_w, confirmationText(e).len);
     }
+    const ip_col = colWidth("IP ADDRESS", ip_w);
+    const jail_col = colWidth("JAIL", jail_w);
+    const origin_col = colWidth("ORIGIN", origin_w);
     const time_col = colWidth("TIME LEFT", time_w);
     const count_col = colWidth("BAN COUNT", count_w);
     const confirmation_col = colWidth("CONFIRMATION", confirmation_w);
@@ -139,7 +165,7 @@ fn writeListTable(writer: *std.Io.Writer, entries: []const BanEntry, color: Colo
     try writeListStacked(writer, entries, color, now, columns, details);
 }
 
-fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, widths: [6]usize, count_col: usize, include_count: bool, columns: usize, details: bool) !void {
+fn writeListColumns(writer: *std.Io.Writer, entries: []const Ban, color: Color, now: i64, widths: [6]usize, count_col: usize, include_count: bool, columns: usize, details: bool) !void {
     const ip_col, const jail_col, const origin_col, const strike_col, const time_col, const confirmation_col = widths;
     try color.on(writer, Color.bold);
     try padRightPrint(writer, "IP ADDRESS", ip_col);
@@ -158,9 +184,10 @@ fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
 
     for (entries) |e| {
         var ip_buffer: [diagnostic_max_bytes]u8 = undefined;
+        var subject_buffer: [64]u8 = undefined;
         var jail_buffer: [diagnostic_max_bytes]u8 = undefined;
         try color.on(writer, Color.cyan);
-        try writeCell(writer, if (e.ip) |ip| renderDiagnostic(&ip_buffer, ip) else "-", ip_col);
+        try writeCell(writer, renderDiagnostic(&ip_buffer, e.subject(&subject_buffer)), ip_col);
         try color.off(writer);
         try writeCell(writer, if (e.jail) |jail| renderDiagnostic(&jail_buffer, jail) else "-", jail_col);
         var origin_buffer: [diagnostic_max_bytes]u8 = undefined;
@@ -181,15 +208,16 @@ fn writeListColumns(writer: *std.Io.Writer, entries: []const BanEntry, color: Co
     try writeListTotal(writer, entries.len);
 }
 
-fn writeListStacked(writer: *std.Io.Writer, entries: []const BanEntry, color: Color, now: i64, columns: usize, details: bool) !void {
+fn writeListStacked(writer: *std.Io.Writer, entries: []const Ban, color: Color, now: i64, columns: usize, details: bool) !void {
     const value_width = @max(@as(usize, 4), columns -| "CONFIRMATION: ".len);
     for (entries, 0..) |e, index| {
         var ip_buffer: [diagnostic_max_bytes]u8 = undefined;
+        var subject_buffer: [64]u8 = undefined;
         var jail_buffer: [diagnostic_max_bytes]u8 = undefined;
         if (index > 0) try writer.writeAll("\n");
         try writer.writeAll("IP ADDRESS: ");
         try color.on(writer, Color.cyan);
-        try writeCell(writer, if (e.ip) |ip| renderDiagnostic(&ip_buffer, ip) else "-", value_width);
+        try writeCell(writer, renderDiagnostic(&ip_buffer, e.subject(&subject_buffer)), value_width);
         try color.off(writer);
         try writer.writeAll("\nJAIL:       ");
         try writeCell(writer, if (e.jail) |jail| renderDiagnostic(&jail_buffer, jail) else "-", value_width);
@@ -213,29 +241,19 @@ fn writeListTotal(writer: *std.Io.Writer, count: usize) !void {
     try writer.print("Total: {d} active {s}\n", .{ count, if (count == 1) "ban" else "bans" });
 }
 
-fn banExpiryText(entry: BanEntry, now: i64) []const u8 {
-    if (entry.expired == true) return "expired";
-    if (entry.permanent == true) return "permanent";
-    if (entry.ban_expiry != null) return formatRemaining(remainingFromExpiry(entry.ban_expiry, now));
+fn banExpiryText(entry: Ban, now: i64) []const u8 {
+    if (entry.expired) return "expired";
+    if (entry.permanent()) return "permanent";
+    if (entry.expiryS()) |expiry| return formatRemaining(remainingFromExpiry(expiry, now));
     return "unknown";
 }
 
-fn strikeText(buffer: *[4]u8, entry: BanEntry) []const u8 {
+fn strikeText(buffer: *[4]u8, entry: Ban) []const u8 {
     const strike = entry.strike orelse return "-";
     return std.fmt.bufPrint(buffer, "{d}", .{strike}) catch "-";
 }
 
-fn confirmationText(entry: BanEntry) []const u8 {
-    const confirmed = entry.confirmed orelse entry.enforced orelse return "unknown";
-    if (entry.confirmed) |value| if (entry.enforced) |enforced| if (value != enforced) return "unknown";
+fn confirmationText(entry: Ban) []const u8 {
+    const confirmed = entry.confirmed orelse return "unknown";
     return if (confirmed) "confirmed" else "pending";
-}
-
-fn longestBanText(entries: []const BanEntry, comptime field: []const u8) usize {
-    var widest: usize = 0;
-    for (entries) |entry| {
-        var buffer: [diagnostic_max_bytes]u8 = undefined;
-        widest = @max(widest, if (@field(entry, field)) |value| renderDiagnostic(&buffer, value).len else 1);
-    }
-    return widest;
 }

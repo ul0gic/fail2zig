@@ -4,11 +4,6 @@
 // Holds: Every length read from the wire is checked against its limit before the bytes it counts are read or allocated.
 
 const std = @import("std");
-const types = @import("types.zig");
-
-pub const IpAddress = types.IpAddress;
-pub const JailId = types.JailId;
-pub const Duration = types.Duration;
 
 // Holds: Commands absent from the map still use reply schema 1. Request versions are independent.
 pub const admin_schemas = .{
@@ -25,14 +20,10 @@ pub const request_id_bytes = 32;
 pub const busy_code: u16 = 429;
 pub const busy_message = "daemon busy: all control connections in use; retry";
 
-// Why: Each value is the tag byte on the wire and ipc_auth.classifyTag authorizes by that number, so a value is never renumbered.
+// Why: Each value is the wire tag that ipc_auth.classifyTag authorizes by, so none is renumbered; retired 1, 2, 3 and 5 are never reused.
 pub const CommandId = enum(u8) {
     status = 0,
-    ban = 1,
-    unban = 2,
-    list = 3,
     list_jails = 4,
-    reload = 5,
     version = 6,
     query_v1 = 7,
     admin_v1 = 8,
@@ -43,11 +34,7 @@ pub const CommandId = enum(u8) {
 
 pub const Command = union(CommandId) {
     status: void,
-    ban: Ban,
-    unban: Unban,
-    list: List,
     list_jails: void,
-    reload: void,
     version: void,
     query_v1: Body,
     admin_v1: Request,
@@ -71,21 +58,6 @@ pub const Command = union(CommandId) {
     pub const Request = struct {
         request_id: [request_id_bytes]u8,
         body: Body,
-    };
-
-    pub const Ban = struct {
-        ip: IpAddress,
-        jail: JailId,
-        duration: ?Duration,
-    };
-
-    pub const Unban = struct {
-        ip: IpAddress,
-        jail: ?JailId,
-    };
-
-    pub const List = struct {
-        jail: ?JailId,
     };
 };
 
@@ -121,11 +93,7 @@ pub const DeserializeError = error{
     EndOfStream,
     InvalidCommandId,
     InvalidResponseTag,
-    InvalidOptionalMarker,
-    InvalidIpTag,
     PayloadTooLarge,
-    JailIdEmpty,
-    JailIdTooLong,
     OutOfMemory,
     WouldBlock,
     ReadFailed,
@@ -147,12 +115,9 @@ pub fn deserializeCommand(reader: *std.Io.Reader) DeserializeError!Command {
 
 fn commandBodySize(cmd: Command) u32 {
     const body: u32 = switch (cmd) {
-        .status, .list_jails, .reload, .version => 0,
+        .status, .list_jails, .version => 0,
         .query_v1, .diag_v1, .load_v1 => |q| 4 + q.len,
         .admin_v1, .reload_v1 => |r| request_id_bytes + 4 + r.body.len,
-        .ban => |b| ipSize(b.ip) + jailIdSize(b.jail) + optDurationSize(b.duration),
-        .unban => |u| ipSize(u.ip) + optJailIdSize(u.jail),
-        .list => |l| optJailIdSize(l.jail),
     };
     return 1 + body;
 }
@@ -160,7 +125,7 @@ fn commandBodySize(cmd: Command) u32 {
 fn writeCommandBody(cmd: Command, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeByte(@backingInt(std.meta.activeTag(cmd)));
     switch (cmd) {
-        .status, .list_jails, .reload, .version => {},
+        .status, .list_jails, .version => {},
         .query_v1, .diag_v1, .load_v1 => |q| {
             try writer.writeInt(u32, q.len, .little);
             try writer.writeAll(q.slice());
@@ -170,16 +135,6 @@ fn writeCommandBody(cmd: Command, writer: *std.Io.Writer) std.Io.Writer.Error!vo
             try writer.writeInt(u32, r.body.len, .little);
             try writer.writeAll(r.body.slice());
         },
-        .ban => |b| {
-            try writeIp(b.ip, writer);
-            try writeJailId(b.jail, writer);
-            try writeOptionalDuration(b.duration, writer);
-        },
-        .unban => |u| {
-            try writeIp(u.ip, writer);
-            try writeOptionalJailId(u.jail, writer);
-        },
-        .list => |l| try writeOptionalJailId(l.jail, writer),
     }
 }
 
@@ -189,28 +144,12 @@ fn readCommandBody(reader: *std.Io.Reader) DeserializeError!Command {
     return switch (id) {
         .status => .{ .status = {} },
         .list_jails => .{ .list_jails = {} },
-        .reload => .{ .reload = {} },
         .version => .{ .version = {} },
         .query_v1 => .{ .query_v1 = try readBody(reader) },
         .admin_v1 => .{ .admin_v1 = try readRequest(reader) },
         .reload_v1 => .{ .reload_v1 = try readRequest(reader) },
         .diag_v1 => .{ .diag_v1 = try readBody(reader) },
         .load_v1 => .{ .load_v1 = try readBody(reader) },
-        .ban => blk: {
-            const ip = try readIp(reader);
-            const jail = try readJailId(reader);
-            const dur = try readOptionalDuration(reader);
-            break :blk .{ .ban = .{ .ip = ip, .jail = jail, .duration = dur } };
-        },
-        .unban => blk: {
-            const ip = try readIp(reader);
-            const jail = try readOptionalJailId(reader);
-            break :blk .{ .unban = .{ .ip = ip, .jail = jail } };
-        },
-        .list => blk: {
-            const jail = try readOptionalJailId(reader);
-            break :blk .{ .list = .{ .jail = jail } };
-        },
     };
 }
 
@@ -270,99 +209,6 @@ fn writeResponseBody(resp: Response, writer: *std.Io.Writer) std.Io.Writer.Error
     }
 }
 
-fn ipSize(ip: IpAddress) u32 {
-    return switch (ip) {
-        .ipv4 => 1 + 4,
-        .ipv6 => 1 + 16,
-    };
-}
-
-fn jailIdSize(j: JailId) u32 {
-    return 1 + @as(u32, j.len);
-}
-
-fn optJailIdSize(j: ?JailId) u32 {
-    return if (j) |jj| 1 + jailIdSize(jj) else 1;
-}
-
-fn optDurationSize(d: ?Duration) u32 {
-    return if (d != null) 1 + 8 else 1;
-}
-
-// Why: Addresses travel big-endian (network byte order) while every length and integer field is little-endian.
-fn writeIp(ip: IpAddress, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    switch (ip) {
-        .ipv4 => |v| {
-            try writer.writeByte(4);
-            try writer.writeInt(u32, v, .big);
-        },
-        .ipv6 => |v| {
-            try writer.writeByte(6);
-            try writer.writeInt(u128, v, .big);
-        },
-    }
-}
-
-fn readIp(reader: *std.Io.Reader) DeserializeError!IpAddress {
-    const tag = readByte(reader) catch |e| return mapReadErr(e);
-    return switch (tag) {
-        4 => .{ .ipv4 = readU32Big(reader) catch |e| return mapReadErr(e) },
-        6 => .{ .ipv6 = readU128Big(reader) catch |e| return mapReadErr(e) },
-        else => error.InvalidIpTag,
-    };
-}
-
-fn writeJailId(jail: JailId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    try writer.writeByte(jail.len);
-    try writer.writeAll(jail.slice());
-}
-
-fn readJailId(reader: *std.Io.Reader) DeserializeError!JailId {
-    const len = readByte(reader) catch |e| return mapReadErr(e);
-    if (len == 0) return error.JailIdEmpty;
-    if (len > JailId.max_len) return error.JailIdTooLong;
-    var jail: JailId = .{};
-    readNoEof(reader, jail.bytes[0..len]) catch |e| return mapReadErr(e);
-    jail.len = len;
-    return jail;
-}
-
-fn writeOptionalJailId(opt: ?JailId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (opt) |jail| {
-        try writer.writeByte(1);
-        try writeJailId(jail, writer);
-    } else {
-        try writer.writeByte(0);
-    }
-}
-
-fn readOptionalJailId(reader: *std.Io.Reader) DeserializeError!?JailId {
-    const marker = readByte(reader) catch |e| return mapReadErr(e);
-    return switch (marker) {
-        0 => null,
-        1 => try readJailId(reader),
-        else => error.InvalidOptionalMarker,
-    };
-}
-
-fn writeOptionalDuration(opt: ?Duration, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (opt) |d| {
-        try writer.writeByte(1);
-        try writer.writeInt(u64, d, .little);
-    } else {
-        try writer.writeByte(0);
-    }
-}
-
-fn readOptionalDuration(reader: *std.Io.Reader) DeserializeError!?Duration {
-    const marker = readByte(reader) catch |e| return mapReadErr(e);
-    return switch (marker) {
-        0 => null,
-        1 => readU64(reader) catch |e| return mapReadErr(e),
-        else => error.InvalidOptionalMarker,
-    };
-}
-
 fn readBody(reader: *std.Io.Reader) DeserializeError!Command.Body {
     const len = readU32(reader) catch |e| return mapReadErr(e);
     if (len > max_request_body) return error.RequestBodyTooLarge;
@@ -389,18 +235,6 @@ fn readU32(reader: *std.Io.Reader) !u32 {
     return try reader.takeInt(u32, .little);
 }
 
-fn readU64(reader: *std.Io.Reader) !u64 {
-    return try reader.takeInt(u64, .little);
-}
-
-fn readU32Big(reader: *std.Io.Reader) !u32 {
-    return try reader.takeInt(u32, .big);
-}
-
-fn readU128Big(reader: *std.Io.Reader) !u128 {
-    return try reader.takeInt(u128, .big);
-}
-
 fn readNoEof(reader: *std.Io.Reader, buf: []u8) !void {
     try reader.readSliceAll(buf);
 }
@@ -410,10 +244,6 @@ fn mapReadErr(err: anyerror) DeserializeError {
         error.EndOfStream => error.EndOfStream,
         error.OutOfMemory => error.OutOfMemory,
         error.WouldBlock => error.WouldBlock,
-        error.JailIdEmpty => error.JailIdEmpty,
-        error.JailIdTooLong => error.JailIdTooLong,
-        error.InvalidOptionalMarker => error.InvalidOptionalMarker,
-        error.InvalidIpTag => error.InvalidIpTag,
         else => error.ReadFailed,
     };
 }

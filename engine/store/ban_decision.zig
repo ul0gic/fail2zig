@@ -21,8 +21,17 @@ pub fn Methods(comptime Store: type) type {
     return struct {
         // Does:  Advances the retry clock once for a record, then counts each of its candidate outcomes against the jail's evidence.
         // Holds: The advance precedes every evidence read of the record, so the clock's floor is the record's processing time throughout.
-        pub fn commitDetections(self: *Store, record: *const Record, detections: []const detection.Outcome, admission: retry.Admission) Error!void {
-            if (admission.processing_us) |now| try advanceRetryClock(self, now);
+        pub fn commitDetections(
+            self: *Store,
+            record: *const Record,
+            detections: []const detection.Outcome,
+            admission: retry.Admission,
+            clocks: *store.ClockFloors,
+        ) Error!void {
+            if (admission.processing_us) |now| {
+                if (clocks.retry) |floor| if (now < floor) return error.ReceiptClockReversed;
+                clocks.retry = now;
+            }
             var occurrence: ?[32]u8 = null;
             for (detections) |detected| try commitCandidate(self, record, detected, admission, &occurrence);
         }
@@ -102,15 +111,6 @@ pub fn Methods(comptime Store: type) type {
                 self.ban_delta.held = .{ .address = host.address(), .cause = room, .at_us = now, .others = others };
             }
             try self.fault(.after_retry_decision);
-        }
-
-        fn advanceRetryClock(self: *Store, now_us: i64) Error!void {
-            if (try self.readRetryClock()) |floor| if (now_us < floor) return error.ReceiptClockReversed;
-            var clock = try self.statement("UPDATE retry_clock SET floor_us=CASE WHEN floor_us IS NULL OR floor_us<?1 THEN ?1 ELSE floor_us END WHERE id=1;");
-            defer clock.deinit();
-            try clock.int(1, now_us);
-            try clock.done();
-            if (self.api.changes(self.db) != 1) return error.InvalidRetryState;
         }
 
         fn readEvidence(self: *Store, jail: []const u8, subject: detection.Subject, policy: retry.Policy, now_us: i64) Error!?retry.State {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Reads the receipt, retry and admission clock floors and reserves, reads and validates pending source receipts.
+// Does:  Loads and saves intake clock floors and reserves, reads and validates pending source receipts.
 // Holds: A receipt is reserved only at the jail's expected checkpoint revision, under the pending limit, for an uncommitted occurrence.
 
 const std = @import("std");
@@ -14,9 +14,52 @@ const ReceiptIdentity = store.ReceiptIdentity;
 const latest_schema = store.latest_schema;
 const hashColumn = store.hashColumn;
 
+// Holds: Only advances that survive the record savepoint contribute to the transaction's final floors.
+pub const ClockFloors = struct {
+    receipt: ?i64 = null,
+    retry: ?i64 = null,
+    consumer: ?i64 = null,
+    effect: ?i64 = null,
+    maintenance: ?i64 = null,
+
+    pub fn maximum(self: ClockFloors) ?native_time.Timestamp {
+        var highest = self.receipt;
+        inline for (.{ self.retry, self.consumer, self.effect, self.maintenance }) |value| {
+            if (value) |us| highest = if (highest) |prior| @max(prior, us) else us;
+        }
+        return if (highest) |us| .{ .us = us } else null;
+    }
+
+    fn noteReceipt(self: *ClockFloors, first: native_time.Timestamp) void {
+        self.receipt = if (self.receipt) |prior| @max(prior, first.us) else first.us;
+    }
+
+    // Why: Maintenance owns its own transaction and both revision counters can change without a time advance.
+    pub fn flush(self: *const ClockFloors, db: *store.Store, original: *const ClockFloors) Error!void {
+        if (self.receipt) |us| if (us != original.receipt) try writeReceipt(db, us);
+        if (self.retry) |us| if (us != original.retry) {
+            var row = try db.statement("UPDATE retry_clock SET floor_us=?1 WHERE id=1;");
+            defer row.deinit();
+            try row.int(1, us);
+            try row.done();
+            if (db.api.changes(db.db) != 1) return error.InvalidRetryState;
+        };
+        if (self.consumer) |us| if (us != original.consumer) try db.writeConsumerClock(us);
+        if (self.effect) |us| if (us != original.effect) try db.writeEffectClock(us);
+    }
+
+    fn writeReceipt(db: *store.Store, us: i64) Error!void {
+        var row = try db.statement("UPDATE receipt_clock SET floor_us=?1 WHERE id=1;");
+        defer row.deinit();
+        try row.int(1, us);
+        try row.done();
+        if (db.api.changes(db.db) != 1) return error.DatabaseFailure;
+    }
+};
+
 pub fn Methods(comptime Store: type) type {
     return struct {
-        pub fn readRetryClock(self: *Store) Error!?i64 {
+        fn readRetryClock(self: *Store) Error!?i64 {
             var row = try self.statement("SELECT id,floor_us FROM retry_clock ORDER BY id;");
             defer row.deinit();
             if (!try row.row() or try row.signed(0) != 1) return error.InvalidRetryState;
@@ -34,31 +77,35 @@ pub fn Methods(comptime Store: type) type {
             return value;
         }
         pub fn readAdmissionClock(self: *Store, schema: i64) Error!?native_time.Timestamp {
-            var value = try self.readReceiptClock();
-            if (schema >= 9) if (try self.readRetryClock()) |floor| {
-                value = .{ .us = if (value) |receipt| @max(receipt.us, floor) else floor };
+            return (try self.readClockFloors(schema)).maximum();
+        }
+        pub fn readClockFloors(self: *Store, schema: i64) Error!ClockFloors {
+            var floors: ClockFloors = .{};
+            if (schema >= 7) if (try self.readReceiptClock()) |first| {
+                floors.receipt = first.us;
             };
+            if (schema >= 9) floors.retry = try readRetryClock(self);
             if (schema >= 10) {
                 var row = try self.statement("SELECT id,floor_us FROM consumer_clock ORDER BY id;");
                 defer row.deinit();
                 if (!try row.row() or try row.signed(0) != 1) return error.InvalidConsumer;
-                if (try row.optionalSigned(1)) |floor| value = .{ .us = if (value) |prior| @max(prior.us, floor) else floor };
+                floors.consumer = try row.optionalSigned(1);
                 if (try row.row()) return error.InvalidConsumer;
             }
             if (schema >= 11) {
                 var row = try self.statement("SELECT singleton,floor_us,revision FROM effect_clock ORDER BY singleton;");
                 defer row.deinit();
                 if (!try row.row() or try row.signed(0) != 1 or try row.signed(2) < 0) return error.InvalidEffect;
-                if (try row.optionalSigned(1)) |floor| value = .{ .us = if (value) |prior| @max(prior.us, floor) else floor };
+                floors.effect = try row.optionalSigned(1);
                 if (try row.row()) return error.InvalidEffect;
             }
             if (schema >= 15) {
                 var row = try self.statement("SELECT revision,floor_us FROM maintenance_clock WHERE id=1;");
                 defer row.deinit();
                 if (!try row.row() or try row.signed(0) < 0) return error.InvalidMaintenanceState;
-                if (try row.optionalSigned(1)) |floor| value = .{ .us = if (value) |prior| @max(prior.us, floor) else floor };
+                floors.maintenance = try row.optionalSigned(1);
             }
-            return value;
+            return floors;
         }
         pub fn readReceiptClock(self: *Store) Error!?native_time.Timestamp {
             var row = try self.statement("SELECT id,floor_us FROM receipt_clock ORDER BY id;");
@@ -157,54 +204,63 @@ pub fn Methods(comptime Store: type) type {
         pub fn beginReceipt(self: *Store, identity: ReceiptIdentity, proposed: native_time.Timestamp, expected_revision: u64) Error!native_time.Timestamp {
             try self.beginWrite();
             errdefer self.rollback();
-            const step = try self.reserveReceiptStep(identity, proposed, expected_revision);
-            if (step.reserved) try self.fault(.before_receipt_commit);
+            const schema = try self.integer("PRAGMA user_version;");
+            if (schema < 3 or schema > latest_schema) return error.UnsupportedSchema;
+            self.schema_version = schema;
+            var original: ClockFloors = .{};
+            if (schema >= 7) if (try self.readReceiptClock()) |first| {
+                original.receipt = first.us;
+            };
+            var clocks = original;
+            const step = try self.reserveReceiptStep(identity, proposed, expected_revision, &clocks);
+            if (step.reserved) {
+                try clocks.flush(self, &original);
+                try writePendingReceipt(self, identity, step.time);
+                try self.fault(.before_receipt_commit);
+            }
             try self.commitTransaction();
             if (step.reserved) try self.fault(.after_receipt_commit);
             return step.time;
         }
-        pub fn reserveReceiptStep(self: *Store, identity: ReceiptIdentity, proposed: native_time.Timestamp, expected_revision: u64) Error!ReceiptStep {
+        // Holds: The writer keeps its lock through completion or storing the first receipt for a wait.
+        pub fn reserveReceiptStep(
+            self: *Store,
+            identity: ReceiptIdentity,
+            proposed: native_time.Timestamp,
+            expected_revision: u64,
+            clocks: *ClockFloors,
+        ) Error!ReceiptStep {
             try Store.validateReceiptIdentity(identity);
             const maximum = self.receipt_limit orelse return error.ReceiptStorageRequired;
-            const schema = try self.integer("PRAGMA user_version;");
-            if (schema < 3 or schema > latest_schema) return error.UnsupportedSchema;
-            self.schema_version = schema;
-            if (schema >= 7) _ = try self.readReceiptClock();
+            if (self.schema_version < 3) return error.UnsupportedSchema;
             if (expected_revision >= std.math.maxInt(i64) or try self.revision(identity.jail) != expected_revision) return error.StaleCheckpoint;
             try self.validateReceiptGeneration(identity.jail, identity.generation);
             if (try self.hasRecord(identity.jail, identity.source, identity.occurrence, identity.raw_hash)) return error.ReceiptAlreadyCommitted;
             if (try self.pendingReceipt(identity)) |saved| return .{ .time = saved, .reserved = false };
             if (try self.pendingReceiptCount() >= maximum) return error.ReceiptLimit;
-            try writeReservation(self, identity, proposed);
+            if (self.schema_version >= 7) clocks.noteReceipt(proposed);
             return .{ .time = proposed, .reserved = true };
         }
 
         pub fn restoreReceipt(self: *Store, frame: *Frame, identity: ReceiptIdentity, first: native_time.Timestamp) Error!void {
             // Why: Rewinding restores the exact state in which this writer admitted the receipt, including the limit and revision.
             try frame.rewind(self);
-            try writeReservation(self, identity, first);
+            try writePendingReceipt(self, identity, first);
             try frame.release(self, .receipt);
+            if (self.schema_version >= 7) frame.clocks.noteReceipt(first);
         }
 
-        fn writeReservation(self: *Store, identity: ReceiptIdentity, proposed: native_time.Timestamp) Error!void {
-            {
-                var row = try self.statement("INSERT INTO pending_receipts VALUES(?1,?2,?3,?4,?5,?6,?7);");
-                defer row.deinit();
-                try row.text(1, identity.jail);
-                try row.text(2, identity.source);
-                try row.blob(3, &identity.generation);
-                try row.text(4, identity.occurrence);
-                try row.blob(5, &identity.raw_hash);
-                try row.blob(6, identity.cursor);
-                try row.int(7, proposed.us);
-                try row.done();
-            }
-            if (self.schema_version >= 7) {
-                var clock = try self.statement("UPDATE receipt_clock SET floor_us=CASE WHEN floor_us IS NULL OR floor_us<?1 THEN ?1 ELSE floor_us END WHERE id=1;");
-                defer clock.deinit();
-                try clock.int(1, proposed.us);
-                try clock.done();
-            }
+        pub fn writePendingReceipt(self: *Store, identity: ReceiptIdentity, first: native_time.Timestamp) Error!void {
+            var row = try self.statement("INSERT INTO pending_receipts VALUES(?1,?2,?3,?4,?5,?6,?7);");
+            defer row.deinit();
+            try row.text(1, identity.jail);
+            try row.text(2, identity.source);
+            try row.blob(3, &identity.generation);
+            try row.text(4, identity.occurrence);
+            try row.blob(5, &identity.raw_hash);
+            try row.blob(6, identity.cursor);
+            try row.int(7, first.us);
+            try row.done();
         }
     };
 }

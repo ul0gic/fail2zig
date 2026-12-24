@@ -7,19 +7,20 @@ audience: engineer
 last_verified: 2026-11-15
 ---
 
-## Sources feed durable records
+## How the reader resumes
 
-Files and the journal supply records. Each complete record gets a durable receipt.
-Detection, retries, source progress and effect intent commit together.
-Source acknowledgement follows commit. A restart must not
-turn a retry into a new event with a new deadline.
+The reader resumes at the last committed checkpoint. One file checkpoint
+can cover many lines that match nothing. The worker saves failure counts
+and any resulting ban with the progress that produced them. A line waiting
+for capacity keeps its first receipt time across restart.
 
 ```mermaid
 flowchart LR
-  F[Files and rotation] --> R[Durable receipts]
+  F[Files and rotation] --> R[Receipt time]
   J[Validated journal origins] --> R
   R --> D[Detection and policy]
-  D --> P[Owned protection]
+  D --> P[Commit progress and decisions]
+  P --> A[Acknowledge completed records]
 ```
 
 ## File input

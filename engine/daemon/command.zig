@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Answers IPC commands and the HTTP status source from published daemon state.
-// Holds: A monitor peer is refused the ban list, gets redacted status, and has its queries run with the monitor class.
+// Does:  Answers IPC commands and the HTTP status and health sources from published daemon state.
+// Holds: A monitor peer gets redacted status and has its queries run with the monitor class.
 
 const std = @import("std");
 const shared = @import("shared");
@@ -23,6 +23,7 @@ const version = daemon.version;
 const max_jails = daemon.max_jails;
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
+const legacy_allowance = @import("query.zig").legacy_allowance;
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
@@ -35,7 +36,7 @@ pub fn Methods(comptime Coordinator: type) type {
 
         pub fn status(ctx: ?*anyopaque, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            try self.statusPayloadLimit(out, a, true, http.max_response_bytes);
+            try self.statusPayload(out, a, true, http.max_response_bytes);
         }
 
         pub fn knowledge(self: *const Coordinator, now_ms: ?u64) ?Knowledge {
@@ -76,31 +77,6 @@ pub fn Methods(comptime Coordinator: type) type {
             return std.fmt.bufPrint(buffer, "{f}/{d}", .{ scope.address(), scope.prefix });
         }
 
-        pub fn commandAuth(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {
-            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            return switch (cmd) {
-                .admin_v1 => |request| self.adminSubmit(a, request, peer),
-                .reload_v1 => self.reloadSubmit(a, peer),
-                .load_v1 => |body| self.loadSubmit(a, body, peer),
-                else => .{ .now = try commandNow(self, cmd, peer, a) },
-            };
-        }
-
-        fn commandNow(self: *Coordinator, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !shared.Response {
-            if (cmd == .list and peer.class == .monitor) return .{ .err = .{ .code = 403, .message = try a.dupe(u8, "administrator required for ban details") } };
-            if (cmd == .query_v1) return self.queryResponse(a, cmd.query_v1.slice(), switch (peer.class) {
-                .admin => .admin,
-                .monitor => .monitor,
-            });
-            if (cmd == .status) {
-                var output: std.ArrayListUnmanaged(u8) = .empty;
-                defer output.deinit(a);
-                try self.statusPayload(&output, a, peer.class == .monitor);
-                return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
-            }
-            return command(self, cmd, a);
-        }
-
         fn readinessInputs(self: *Coordinator, jails: *[max_jails]readiness.Jail) readiness.Inputs {
             const observation = self.observedWorker();
             for (self.jails, 0..) |jail, i| jails[i] = .{
@@ -120,11 +96,19 @@ pub fn Methods(comptime Coordinator: type) type {
             };
         }
 
-        pub fn readinessReport(self: *Coordinator) readiness.Report {
+        // Holds: The caller holds the mutex, so the report is of the same instant as anything else it reads in that hold.
+        pub fn readinessLocked(self: *Coordinator) readiness.Report {
             var jails: [max_jails]readiness.Jail = undefined;
+            return readiness.derive(readinessInputs(self, &jails));
+        }
+        pub fn readinessReport(self: *Coordinator) readiness.Report {
             self.mutex.lockUncancelable(shared.runtime.io());
             defer self.mutex.unlock(shared.runtime.io());
-            return readiness.derive(readinessInputs(self, &jails));
+            return self.readinessLocked();
+        }
+        pub fn healthReport(ctx: ?*anyopaque) readiness.Report {
+            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
+            return self.readinessReport();
         }
 
         pub fn initializeObservationCache(self: *Coordinator, admitted: bool, installation: effect.Installation) void {
@@ -237,12 +221,16 @@ pub fn Methods(comptime Coordinator: type) type {
             w.writeByte(']') catch |raw| return sink.failure orelse raw;
         }
 
-        pub fn command(ctx: ?*anyopaque, cmd: shared.Command, a: std.mem.Allocator) !shared.Response {
+        pub fn command(ctx: ?*anyopaque, cmd: shared.Command, peer: ipc.Peer, a: std.mem.Allocator) !ipc.Reply {
             const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             var output: std.ArrayListUnmanaged(u8) = .empty;
             defer output.deinit(a);
             switch (cmd) {
-                .status => try self.statusPayload(&output, a, true),
+                .admin_v1 => |request| return self.adminSubmit(a, request, peer),
+                .reload_v1 => return self.reloadSubmit(a, peer),
+                .load_v1 => |body| return self.loadSubmit(a, body, peer),
+                .query_v1 => |body| return self.querySubmit(a, body, peer),
+                .status => try self.statusPayload(&output, a, peer.class == .monitor, legacy_allowance),
                 .version => {
                     var aw: std.Io.Writer.Allocating = .fromArrayList(a, &output);
                     defer output = aw.toArrayList();
@@ -251,18 +239,13 @@ pub fn Methods(comptime Coordinator: type) type {
                         .admin_schemas = shared.protocol.admin_schemas,
                     }, .{}, &aw.writer) catch return error.OutOfMemory;
                 },
-                .list => |selected| try self.writeBans(&output, a, selected.jail),
                 .list_jails => try writeJails(self, &output, a),
-                .ban, .unban => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy ban/unban are retired; use admin_v1") } },
-                .reload => return .{ .err = .{ .code = 400, .message = try a.dupe(u8, "legacy reload is retired; use reload_v1") } },
-                .reload_v1, .admin_v1, .load_v1 => return error.MutationHandlerNotInstalled,
-                .query_v1 => |body| return self.queryResponse(a, body.slice(), .monitor),
-                .diag_v1 => |body| if (comptime build_options.diag) return diagResponse(self, a, body.slice()) else return .{ .err = .{
+                .diag_v1 => |body| return .{ .now = if (comptime build_options.diag) try diagResponse(self, a, body.slice()) else .{ .err = .{
                     .code = 400,
                     .message = try a.dupe(u8, "diag commands need a diag build"),
-                } },
+                } } },
             }
-            return .{ .ok = .{ .payload = try output.toOwnedSlice(a) } };
+            return .{ .now = .{ .ok = .{ .payload = try output.toOwnedSlice(a) } } };
         }
 
         fn diagResponse(self: *Coordinator, a: std.mem.Allocator, body: []const u8) !shared.Response {

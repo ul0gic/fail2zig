@@ -248,7 +248,15 @@ pub const OperatorOwner = struct {
         return std.mem.order(u8, owner.jail.slice(), name) != .gt;
     }
 };
-pub const PublishedRetryPool = struct { sample: ?durable.Store.RetryPoolSample = null, pending: bool = true, standing_entries: ?i64 = null };
+// Does:  How far back the ban records reach; each field is null when no record, or no shedding, exists.
+pub const RecordHistory = struct { since_us: ?i64, shed_through_us: ?i64 };
+// Holds: A null history was not read, which is never the same as an empty one; the rest of the sample stands without it.
+pub const PublishedRetryPool = struct {
+    sample: ?durable.Store.RetryPoolSample = null,
+    pending: bool = true,
+    standing_entries: ?i64 = null,
+    history: ?RecordHistory = null,
+};
 
 pub const SourceStatus = struct {
     jail: []const u8,
@@ -353,6 +361,11 @@ fn logInstallationConflict(cfg: *const config.Config, saved: effect.Installation
         const args = .{ @tagName(saved.backend), @tagName(cfg.global.firewall), @tagName(saved.backend), disposition };
         if (fail_closed) std.log.err(message, args) else std.log.warn(message, args);
     }
+}
+
+// Does:  Names a thread for ps(1) and debuggers; an unnamed thread works the same.
+pub fn nameThread(thread: std.Thread, name: []const u8) void {
+    thread.setName(shared.runtime.io(), name) catch |failure| std.log.debug("native: thread {s} not named: {s}", .{ name, @errorName(failure) });
 }
 
 pub fn logStateOpenFailure(operation: []const u8, path: []const u8, failure: anyerror, detail: durable.OpenDiagnostic) void {
@@ -489,6 +502,8 @@ pub const Coordinator = struct {
     owner_scratch_confirmed: []bool = &.{},
     owner_confirmed: []bool = &.{},
     owner_count: usize = 0,
+    // Does:  How many published owners are fourth strikes held as active bans until standing has room.
+    owner_held: usize = 0,
     owner_read_epoch: ?u64 = null,
     // Holds: A missing inventory leaves the placements readable but their confirmation unknown.
     owner_confirmation_revision: ?u64 = null,
@@ -575,7 +590,9 @@ pub const Coordinator = struct {
     startup_progress: ?*sd_notify.Progress = null,
     readiness_progress_started_ns: ?i128 = null,
     readiness_progress_done: u64 = 0,
+    // Does:  The read-only connection; only the query reader's thread uses it, from its open to its close.
     history_reader: ?durable.Store = null,
+    query_reader: @import("query_reader.zig").Reader = .{},
     admin_serving: ?*const std.atomic.Value(bool) = null,
     published_generation: [32]u8 = @as([32]u8, @splat(0)),
     generation_admitted: bool = false,
@@ -672,7 +689,6 @@ pub const Coordinator = struct {
         address: ?shared.IpAddress = null,
         prefix: ?u8 = null,
         duration_s: ?u64 = null,
-        all: bool = false,
         expected_generation: [32]u8,
         expected_revision: u64,
         phase: union(enum) { staged, held, done: AdminOutcomeView } = .staged,
@@ -680,9 +696,7 @@ pub const Coordinator = struct {
         deadline_ms: u64 = 0,
         scope_key: [32]u8 = @as([32]u8, @splat(0)),
         expect_absent: bool = false,
-        pending_state: ?durable.Store.JailAdminState = null,
         mutation_committed: bool = false,
-        committed_count: u64 = 0,
         disable_revision: u64 = 0,
         deadline_replied: bool = false,
         ticket: ?ipc.Ticket = null,
@@ -724,7 +738,6 @@ pub const Coordinator = struct {
     pub const freeAdminRequest = AdminMethods.freeAdminRequest;
     pub const completeAdmin = AdminMethods.completeAdmin;
     pub const adminDetail = AdminMethods.adminDetail;
-    pub const adminScope = AdminMethods.adminScope;
     pub const executeAdmin = AdminMethods.executeAdmin;
     pub const executeRepairSource = AdminMethods.executeRepairSource;
     pub const withdrawFirewall = AdminMethods.withdrawFirewall;
@@ -936,7 +949,7 @@ pub const Coordinator = struct {
         try plan.include(resource.storeWorkspace());
         try plan.include(try resource.controlCost(cfg.global.metrics_enabled, 2 * shared.protocol.max_payload_size));
         try plan.include(.{ .live = try @import("query.zig").queryCaptureCost().plus(.{ .bytes = max_jails * @sizeOf(JailListRow) }) });
-        try plan.include(.{ .live = .{ .bytes = try std.math.add(usize, cfg.retained_capacity, resource.worker_stack_bytes), .allocations = 2, .fds = 2 } });
+        try plan.include(.{ .live = .{ .bytes = try std.math.add(usize, cfg.retained_capacity, resource.worker_stack_bytes + resource.reader_stack_bytes), .allocations = 3, .fds = 2 } });
         // Why: The coordinator owns the embedded ledger, all jail slots and capacity for one outstanding reload.
         try plan.include(.{ .live = resource.publicationCost(@sizeOf(Coordinator) + max_jails * @sizeOf(Jail) + @sizeOf(ReloadRequest)) });
         if (enforcing) {
@@ -1496,18 +1509,19 @@ pub const Coordinator = struct {
     pub const beginConfigRead = QueryMethods.beginConfigRead;
     pub const unchanged = QueryMethods.unchanged;
     pub const queryResponse = QueryMethods.queryResponse;
+    pub const queryAnswer = QueryMethods.queryAnswer;
+    const QueryReaderMethods = @import("query_reader.zig").Methods(@This());
+    pub const startReader = QueryReaderMethods.startReader;
+    pub const stopReader = QueryReaderMethods.stopReader;
+    pub const querySubmit = QueryReaderMethods.querySubmit;
+    pub const deliverQuery = QueryReaderMethods.deliverQuery;
     const QueryStatusMethods = @import("query_status.zig").Methods(@This());
     pub const knowledgeAgeMs = QueryStatusMethods.knowledgeAgeMs;
     pub const metrics = QueryStatusMethods.metrics;
-    pub const healthView = QueryStatusMethods.healthView;
-    pub const StatusQuery = QueryStatusMethods.StatusQuery;
-    pub const statusCallback = QueryStatusMethods.statusCallback;
-    pub const healthCallback = QueryStatusMethods.healthCallback;
+    pub const statusRender = QueryStatusMethods.statusRender;
     pub const statusPayload = QueryStatusMethods.statusPayload;
-    pub const statusPayloadLimit = QueryStatusMethods.statusPayloadLimit;
-    const QueryBansMethods = @import("query_bans.zig").Methods(@This());
-    pub const writeBans = QueryBansMethods.writeBans;
-    pub const ignoreRender = QueryBansMethods.ignoreRender;
+    const QueryIgnoreMethods = @import("query_ignore.zig").Methods(@This());
+    pub const ignoreRender = QueryIgnoreMethods.ignoreRender;
     const QueryHistoryMethods = @import("query_history.zig").Methods(@This());
     pub const continuityRender = QueryHistoryMethods.continuityRender;
     pub const recordsRender = QueryHistoryMethods.recordsRender;
@@ -1519,8 +1533,8 @@ pub const Coordinator = struct {
     pub const audit_interval_ns: u64 = 60 * std.time.ns_per_s;
     pub const records_notice_interval_ms: u64 = 3_600 * quiet_interval_ms;
     pub const retention_interval_ms: u64 = 60 * quiet_interval_ms;
-    pub fn destroy(self: *Coordinator) void {
-        self.stop();
+    // Does:  Logs and frees the requests that the stopped worker left unfinished.
+    fn dropRequests(self: *Coordinator) void {
         // Why: reload_request is only ever a request that reload_active also holds, so freeing the active one frees both.
         if (self.reload_active) |request| {
             std.log.warn("native reload: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
@@ -1530,7 +1544,23 @@ pub const Coordinator = struct {
             std.log.warn("native admin: request={s} stopped before completion", .{&std.fmt.bytesToHex(request.request_id, .lower)});
             self.freeAdminRequest(request);
         }
-        if (self.history_reader) |*reader| reader.close();
+    }
+    // Does:  Ends the process while the query reader is inside SQLite, whose lock wait cannot be interrupted.
+    // Holds: The worker has stopped and the socket is gone; only what the reader never touches is freed, and child processes are ended.
+    fn exitBesideReader(self: *Coordinator) noreturn {
+        self.dropRequests();
+        for (self.jails) |*jail| if (jail.session) |session| {
+            session.destroy();
+            jail.session = null;
+        };
+        std.log.info("native: stop ended a storage query that had not finished", .{});
+        // Why: process.exit skips the last drain in the caller, so a file log target would lose the final lines.
+        if (log_sink) |sink| sink.drain();
+        std.process.exit(0);
+    }
+    pub fn destroy(self: *Coordinator) void {
+        self.stop();
+        self.dropRequests();
         self.destroyEffects();
         if (self.firewall_observation_cache) |cache| self.allocator.destroy(cache);
         self.destroyRuntime();
@@ -1639,8 +1669,9 @@ pub const Coordinator = struct {
     pub const confirmationKnown = CommandMethods.confirmationKnown;
     pub const confirmedCount = CommandMethods.confirmedCount;
     pub const formatListSubject = CommandMethods.formatListSubject;
-    pub const commandAuth = CommandMethods.commandAuth;
+    pub const readinessLocked = CommandMethods.readinessLocked;
     pub const readinessReport = CommandMethods.readinessReport;
+    pub const healthReport = CommandMethods.healthReport;
     pub const initializeObservationCache = CommandMethods.initializeObservationCache;
     pub const findConfigJail = CommandMethods.findConfigJail;
     pub const command = CommandMethods.command;
@@ -1689,6 +1720,8 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     defer coordinator.destroy();
     var loop = try loop_mod.EventLoop.init(a);
     defer loop.deinit();
+    // Why: Declared before the listeners, so it runs after the socket is removed and before the loop and the coordinator are freed.
+    defer if (!coordinator.stopReader()) coordinator.exitBesideReader();
     coordinator.notifier = if (notifier) |*value| value else null;
     var shutdown = Shutdown{ .loop = &loop, .coordinator = coordinator };
     try loop.addSignalHandler(std.os.linux.SIG.TERM, terminate, &shutdown);
@@ -1698,9 +1731,8 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     _ = try loop.addTimer(250, drainLogs, null, false);
     try path_guard.validate(a, cfg);
     try coordinator.verifyStateIdentity();
-    var server = try ipc.IpcServer.init(a, &loop, cfg.global.socket_path);
+    var server = try ipc.IpcServer.init(a, &loop, cfg.global.socket_path, .{ .ctx = coordinator, .dispatch = Coordinator.command });
     defer server.deinit();
-    server.setCommandHandler(.{ .ctx = coordinator, .dispatch = Coordinator.command, .dispatch_auth = Coordinator.commandAuth });
     coordinator.admin_serving = &server.serving;
     coordinator.reply_loop = &loop;
     coordinator.reply_server = &server;
@@ -1709,22 +1741,19 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
     var web: ?http.HttpServer = null;
     defer if (web) |*value| value.deinit();
     if (cfg.global.metrics_enabled) {
-        web = http.HttpServer.init(a, &loop, cfg.global.metrics_port, cfg.global.metrics_bind) catch |err| {
+        web = http.HttpServer.init(a, &loop, cfg.global.metrics_port, cfg.global.metrics_bind, .{
+            .ctx = coordinator,
+            .metrics = Coordinator.metrics,
+            .status = Coordinator.status,
+            .health = Coordinator.healthReport,
+        }) catch |err| {
             std.log.err("native: HTTP listener {s}:{d}: {s}", .{ cfg.global.metrics_bind, cfg.global.metrics_port, @errorName(err) });
             return err;
         };
-        web.?.setStatusSource(.{ .ctx = coordinator, .write = Coordinator.status });
-        web.?.setHealthSource(.{ .ctx = coordinator, .write = Coordinator.healthView });
-        web.?.setMetricsSource(.{ .ctx = coordinator, .write = Coordinator.metrics });
         try web.?.start();
     } else {
         std.log.info("http: disabled by config", .{});
     }
-    var history_open_diag: durable.OpenDiagnostic = .{};
-    coordinator.history_reader = durable.Store.openReadOnlyDetailed(a, cfg.global.state_file, &history_open_diag) catch |err| blk: {
-        logStateOpenFailure("history reader open", cfg.global.state_file, err, history_open_diag);
-        break :blk null;
-    };
     if (comptime build_options.diag) {
         std.log.warn("{s}", .{diag_mod.banner});
         diag_mod.handOff();
@@ -1736,6 +1765,7 @@ pub fn run(a: std.mem.Allocator, cfg: *const config.Config, config_path: []const
         coordinator.reply_server = null;
         Coordinator.ReplyMethods.finishRequests(coordinator);
     }
+    coordinator.startReader();
     const backend_name = if (coordinator.startup_backend) |selected| @tagName(selected) else "none";
     std.log.info(
         "fail2zig {s} running; backend={s}; native SQLite ingestion; protection admission pending; ipc={s}; http={s}",

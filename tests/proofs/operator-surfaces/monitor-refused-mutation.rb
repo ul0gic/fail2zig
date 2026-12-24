@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (c) 2026 fail2zig maintainers
-# Does:  Proves a monitor peer (socket group, neither root nor the daemon's uid) is refused every mutation while its queries still answer.
+# Does:  Proves a monitor peer is refused every mutation while its queries answer, and any peer is refused a retired command number.
 # Holds: Every mutation sent here must be refused, so the installed service's policy and bans are left exactly as they were.
 
 require "json"
@@ -94,6 +94,28 @@ Proof.run "CTL-045" do
     end
   end
 
+  # Why: Each frame is one an old client sent, whole and valid, so only the retired number can be the reason for its refusal.
+  retired_reply = <<~'RUBY'
+    frame = [ARGV.fetch(1)].pack("H*")
+    UNIXSocket.open(ARGV.fetch(0)) do |connection|
+      connection.write([frame.bytesize].pack("V") + frame)
+      reply = connection.read(connection.read(4).unpack1("V"))
+      puts reply.getbyte(0).zero? ? "answered" : "#{reply.byteslice(1, 2).unpack1("v")} #{reply.byteslice(7..)}"
+    end
+  RUBY
+  peers = { "root" => [], "monitor" => ["setpriv", "--reuid=#{uid("nobody")}", "--regid=#{Etc.getgrnam("fail2zig").gid}", "--clear-groups"] }
+  {
+    "ban, number 1," => "0104c00002fa046c69766500",
+    "unban, number 2," => "0204c00002fa00",
+    "list, number 3," => "0300",
+    "reload, number 5," => "05"
+  }.each do |name, frame|
+    holds "refused: the retired #{name} is an unknown command to root and to a monitor" do
+      replies = peers.transform_values { |prefix| daemon.fetch(:kernel).call(*prefix, "ruby", "-rsocket", "-e", retired_reply, socket, frame).output.strip }
+      [replies.values.uniq == ["400 bad command"], replies.map { |peer, reply| "#{peer}: #{reply}" }.join("; ")]
+    end
+  end
+
   holds "accepted: the lists, lookup and standing count are unchanged after the monitor's list mutations" do
     lists_after = proof_json(daemon.fetch(:client).call("blocklist", "list"), "read blocklists after monitor frames")
     lookup_after = proof_json(daemon.fetch(:client).call("lookup", probe), "look up probe after monitor frames")
@@ -120,13 +142,14 @@ Proof.run "CTL-045" do
     after = firewall_status(daemon)
     lookup_final = proof_json(daemon.fetch(:client).call("lookup", probe), "look up probe for final policy check")
     owners_final = proof_json(daemon.fetch(:client).call("list"), "read active owners for final policy check")
-    logged = journal(daemon.fetch(:unit))
-                 .scan(/attempted mutation tag \d+; refused/).size
+    entries = journal(daemon.fetch(:unit))
+    logged = entries.scan(/attempted mutation tag \d+; refused/).size
+    unknown = entries.scan(/unknown command tag [1235] from/).size
     same = after["active_bans"] == before["active_bans"] && after["generation"] == before["generation"] &&
            after.dig("standing", "entries") == before.dig("standing", "entries") && lookup_final.fetch("state") == "not_banned" &&
            owners_final.none? { |row| row.fetch("ip") == probe }
-    [logged == 14 && same,
-     "#{logged} refusals logged (expected 14); initial list and lookup succeeded; final lookup=#{lookup_final.fetch('state')}; " \
+    [logged == 14 && unknown == 8 && same,
+     "#{logged} refusals logged (expected 14); #{unknown} retired numbers logged as unknown (expected 8); initial list and lookup succeeded; final lookup=#{lookup_final.fetch('state')}; " \
        "active_bans #{before["active_bans"]} -> #{after["active_bans"]}; " \
      "standing entries #{before.dig("standing", "entries")} -> #{after.dig("standing", "entries")}"]
   end

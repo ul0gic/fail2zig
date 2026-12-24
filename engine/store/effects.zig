@@ -59,12 +59,15 @@ pub fn Methods(comptime Store: type) type {
         }
         pub fn commitEffectClock(self: *Store, clock: effects.Clock) Error!i64 {
             const now = try self.effectClock(clock);
+            try self.writeEffectClock(now);
+            return now;
+        }
+        pub fn writeEffectClock(self: *Store, now: i64) Error!void {
             var row = try self.statement("UPDATE effect_clock SET floor_us=?1 WHERE singleton=1;");
             defer row.deinit();
             try row.int(1, now);
             try row.done();
             if (self.api.changes(self.db) != 1) return error.InvalidEffect;
-            return now;
         }
     };
 }

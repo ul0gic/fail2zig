@@ -283,12 +283,14 @@ pub fn statusRow(table: *const list_table.Table) ?*const list_table.Row {
 }
 
 // Does:  Writes the load key of the status standing object from the row statusRow chose, its name redacted for a monitor peer.
-pub fn writeStatusLoad(writer: *std.Io.Writer, row: ?list_table.Row, redact: bool) std.Io.Writer.Error!void {
-    try writer.writeAll(",\"load\":");
-    const shown = row orelse return writer.writeAll("null");
-    try writer.writeAll("{\"name\":");
-    try std.json.Stringify.encodeJsonString(if (redact) query_v1.redacted else shown.name.slice(), .{}, writer);
-    try writer.print(",\"state\":\"{s}\",\"percent\":{d}}}", .{ @tagName(shown.load.state), shown.load.percent() });
+pub fn writeStatusLoad(out: *JsonStream, row: ?list_table.Row, redact: bool) std.Io.Writer.Error!void {
+    try out.objectField("load");
+    const shown = row orelse return out.write(null);
+    try out.write(.{
+        .name = if (redact) @as([]const u8, query_v1.redacted) else shown.name.slice(),
+        .state = @tagName(shown.load.state),
+        .percent = shown.load.percent(),
+    });
 }
 
 // Does:  Encodes an entries cursor: the edition read and the membership key last read, its scope as set, four address words and prefix.

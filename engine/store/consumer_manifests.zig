@@ -299,7 +299,13 @@ pub fn Methods(comptime Store: type) type {
             }
             try self.commitTransaction();
         }
-        pub fn checkManifestBatch(self: *Store, manifest: consumers.Manifest, batch: consumers.Batch, allow_first_use: bool) Error!void {
+        pub fn checkManifestBatch(
+            self: *Store,
+            manifest: consumers.Manifest,
+            batch: consumers.Batch,
+            allow_first_use: bool,
+            clocks: ?*const store.ClockFloors,
+        ) Error!void {
             const status = try self.checkManifest(manifest);
             if (!allow_first_use and status == .first_use) return error.MissingRequiredConsumer;
             for (manifest.required) |requirement| {
@@ -325,7 +331,7 @@ pub fn Methods(comptime Store: type) type {
                     if (consumers.Key.eql(requirement.key, dependency.key)) break;
                 } else try checkSharedDnsDependency(self, manifest, batch, dependency);
             }
-            try self.checkConsumerBatch(batch);
+            try self.checkConsumerBatch(batch, clocks);
         }
         fn dnsAuthority(key: consumers.Key) bool {
             return key.kind == .dns and std.mem.eql(u8, key.jail, "@shared") and std.mem.eql(u8, key.source, "@resolver") and std.mem.eql(u8, key.rule, "authority");
@@ -379,7 +385,7 @@ pub fn Methods(comptime Store: type) type {
             _ = try manifest.digest();
             try self.requireManifestSchema();
             if (initialize) try self.admitManifestTx(manifest);
-            try self.checkManifestBatch(manifest, batch, initialize);
+            try self.checkManifestBatch(manifest, batch, initialize, null);
             try self.writeConsumerBatch(batch);
             try self.readyManifest(manifest);
             try self.fault(.before_consumer_input_commit);
@@ -434,7 +440,7 @@ pub fn Methods(comptime Store: type) type {
             if (current != expected) return error.StaleConsumerCheckpoint;
             if (deadline) |required| if (required.value != expiry) return error.StaleConsumerCheckpoint;
         }
-        pub fn checkConsumerBatch(self: *Store, batch: consumers.Batch) Error!void {
+        pub fn checkConsumerBatch(self: *Store, batch: consumers.Batch, clocks: ?*const store.ClockFloors) Error!void {
             for (batch.dependencies) |dependency|
                 try checkConsumerRevision(self, dependency.key, dependency.expected_revision, .{ .value = dependency.valid_until_us });
             for (batch.deltas) |delta| {
@@ -446,15 +452,17 @@ pub fn Methods(comptime Store: type) type {
                 ))) return error.InvalidConsumer;
                 try checkConsumerRevision(self, delta.key, delta.expected_revision, null);
             }
-            _ = try self.checkConsumerTime(batch);
+            _ = try self.checkConsumerTime(batch, clocks);
         }
-        pub fn checkConsumerTime(self: *Store, batch: consumers.Batch) Error!i64 {
-            const durable_floor = try self.readAdmissionClock(self.schema_version);
-            self.consumer_clock_floor_us = if (durable_floor) |floor| @max(batch.prepared_us, floor.us) else batch.prepared_us;
+        pub fn checkConsumerTime(self: *Store, batch: consumers.Batch, clocks: ?*const store.ClockFloors) Error!i64 {
+            const highest = if (clocks) |staged| staged.maximum() else try self.readAdmissionClock(self.schema_version);
+            self.consumer_clock_floor_us = if (highest) |floor| @max(batch.prepared_us, floor.us) else batch.prepared_us;
             return batch.checkedTime(self.consumer_clock_floor_us);
         }
         pub fn commitConsumerClock(self: *Store, batch: consumers.Batch) Error!void {
-            const now = try self.checkConsumerTime(batch);
+            try self.writeConsumerClock(try self.checkConsumerTime(batch, null));
+        }
+        pub fn writeConsumerClock(self: *Store, now: i64) Error!void {
             var row = try self.statement("UPDATE consumer_clock SET floor_us=?1 WHERE id=1 AND (floor_us IS NULL OR floor_us<=?1);");
             defer row.deinit();
             try row.int(1, now);

@@ -1,155 +1,50 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds the legacy ban list and the ignore page from published daemon state and the read-only store.
-// Holds: A ban list or ignore page whose store read overlapped a newer published generation is refused, never mixed.
+// Does:  Builds the ignore page from published daemon state and the read-only store.
+// Holds: An ignore page whose store read overlapped a newer published generation is refused, never mixed.
 
 const std = @import("std");
 const shared = @import("shared");
 const config = @import("../config/config.zig");
 const detection = @import("../detect/detection_record.zig");
-const ban_scope = @import("../ban/scope.zig");
 const durable = @import("../store/store.zig");
 const ignore_set = @import("../detect/ignore_set.zig");
 const custom_ignore = @import("../detect/ignore.zig");
 const dns = @import("../detect/dns.zig");
 const Cidr = @import("../detect/cidr.zig").Cidr;
-const native_banip = @import("../config/banip.zig");
 const RuntimeIgnoreEntry = @import("../store/ignore_entries.zig").RuntimeIgnoreEntry;
 const query_v1 = @import("../net/query_v1.zig");
 const daemon = @import("daemon.zig");
 const max_jails = daemon.max_jails;
 const Jail = daemon.Jail;
 const query_mod = @import("query.zig");
-const BanCapture = query_mod.BanCapture;
 const CaptureMemory = query_mod.CaptureMemory;
-const ExpiredBan = query_mod.ExpiredBan;
 const ignore_capture_bytes = query_mod.ignore_capture_bytes;
-const ignore_string_bytes = query_mod.ignore_string_bytes;
+const ignore_list_bytes = query_mod.ignore_list_bytes;
+const max_ignore_names = query_mod.max_ignore_names;
+const capturePadding = query_mod.capturePadding;
 const IgnoreJail = query_mod.IgnoreJail;
 const IgnoreProjection = query_mod.IgnoreProjection;
-const legacy_allowance = query_mod.legacy_allowance;
-const legacy_capture_bytes = query_mod.legacy_capture_bytes;
-const legacy_item_bound = query_mod.legacy_item_bound;
-const LegacyBanItem = query_mod.LegacyBanItem;
+const IgnoreView = struct { items: []const ignore_set.Item, hostnames: []const []const u8 };
+const IgnorePage = struct {
+    captures: [max_jails + 1]IgnoreJail = undefined,
+    views: []const IgnoreView = &.{},
+    configured: [config.max_configured_jails]detection.Name = undefined,
+    configured_count: usize = 0,
+    stored: [128]durable.Store.IgnoreJailCount = undefined,
+    stored_count: usize = 0,
+    now: i64 = undefined,
+};
 
 pub fn Methods(comptime Coordinator: type) type {
     return struct {
         const beginConfigRead = Coordinator.beginConfigRead;
         const configuredIgnoreDeadlines = Coordinator.configuredIgnoreDeadlines;
         const findConfigJail = Coordinator.findConfigJail;
-        const formatListSubject = Coordinator.formatListSubject;
         const hostExclusion = @import("ignore.zig").Methods(Coordinator).hostExclusion;
         const ignoreCell = Coordinator.ignoreCell;
         const ignoreSourceText = Coordinator.ignoreSourceText;
-        const monotonic = Coordinator.monotonic;
-        const observationMs = Coordinator.observationMs;
-        const readExpired = Coordinator.readExpired;
         const redacted_text = Coordinator.redacted_text;
-        fn appendLegacy(items: []LegacyBanItem, count: *usize, value: LegacyBanItem) !void {
-            if (count.* == legacy_item_bound) return error.SnapshotLimit;
-            items[count.*] = value;
-            count.* += 1;
-        }
-        pub fn writeBans(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, selected: ?shared.JailId) !void {
-            var memory = try CaptureMemory.init(a, legacy_capture_bytes);
-            defer memory.deinit(a);
-            const items = try memory.fixed.allocator().alloc(LegacyBanItem, legacy_item_bound + 1);
-            var count: usize = 0;
-            var names: [max_jails][]const u8 = undefined;
-            var bans: [max_jails]BanCapture = undefined;
-            var jail_count: usize = 0;
-            var generation: [32]u8 = undefined;
-            var now: i64 = undefined;
-            {
-                self.mutex.lockUncancelable(shared.runtime.io());
-                defer self.mutex.unlock(shared.runtime.io());
-                generation = self.published_generation;
-                const sampled_wall = self.observationWall();
-                const observation = self.worker_observation.read(observationMs(), sampled_wall);
-                now = sampled_wall orelse self.start_us;
-                const known = self.confirmationKnown(monotonic(self));
-                for (self.jails, 0..) |jail, slot| {
-                    names[slot] = try memory.text(jail.name);
-                    bans[slot] = .{ .name = names[slot], .entries = &.{} };
-                    jail_count += 1;
-                    if (selected) |name| if (!std.mem.eql(u8, name.slice(), jail.name)) continue;
-                    if (self.jailEnforces(&jail) and self.owner_publication_pending) return error.SnapshotLimit;
-                    bans[slot] = try self.captureBan(&memory, names[slot]);
-                    if (self.jailEnforces(&jail)) {
-                        const range = jail.owner_range;
-                        for (self.owner_active[range.start..][0..range.len], self.owner_confirmed[range.start..][0..range.len]) |owner, confirmed| {
-                            if (!observation.clock_uncertain and sampled_wall != null and !owner.lease.live(now)) continue;
-                            try appendLegacy(
-                                items,
-                                &count,
-                                .{
-                                    .scope = owner.scope.canonical,
-                                    .jail_slot = @intCast(slot),
-                                    .origin = owner.origin,
-                                    .expiry_us = if (owner.lease == .finite) owner.lease.finite else null,
-                                    .permanent = owner.lease == .permanent,
-                                    .ordinal = owner.ordinal,
-                                    .confirmed = if (known) confirmed else null,
-                                    .expired = false,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            if (self.history_reader) |*reader| {
-                beginConfigRead(reader, generation) catch |failure| switch (failure) {
-                    error.InvalidatedCursor => return error.SnapshotLimit,
-                    else => return failure,
-                };
-                errdefer reader.rollback();
-                var expired: [native_banip.max_banip_entries]ExpiredBan = undefined;
-                for (bans[0..jail_count], 0..) |ban, slot| {
-                    const found = try readExpired(reader, ban, now, &expired);
-                    for (expired[0..found]) |entry| {
-                        try appendLegacy(
-                            items,
-                            &count,
-                            .{
-                                .scope = ban_scope.Scope.fromEntry(entry.entry),
-                                .jail_slot = @intCast(slot),
-                                .origin = .config,
-                                .expiry_us = entry.expires_us,
-                                .permanent = false,
-                                .ordinal = 0,
-                                .confirmed = false,
-                                .expired = true,
-                            },
-                        );
-                    }
-                }
-                try reader.commitTransaction();
-                // Why: The store read ran outside the mutex, so a generation published meanwhile refuses the page instead of mixing two.
-                if (!self.unchanged(generation)) return error.SnapshotLimit;
-            }
-            var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = legacy_allowance };
-            const writer = sink.writer();
-            writer.writeByte('[') catch |raw| switch (sink.failure orelse raw) {
-                error.ResponseTooLarge => return error.SnapshotLimit,
-                else => |failure| return failure,
-            };
-            for (items[0..count], 0..) |item, index| {
-                if (index != 0) writer.writeByte(',') catch |raw| switch (sink.failure orelse raw) {
-                    error.ResponseTooLarge => return error.SnapshotLimit,
-                    else => |failure| return failure,
-                };
-                var buffer: [64]u8 = undefined;
-                const formatted = try formatListSubject(item.scope, &buffer);
-                std.json.Stringify.value(.{ .ip = formatted, .jail = names[item.jail_slot], .origin = @tagName(item.origin), .expired = item.expired, .expiry_us = item.expiry_us, .ban_expiry = if (item.expiry_us) |value| @as(?i64, @divFloor(value, 1_000_000)) else null, .permanent = item.permanent, .ban_count = item.ordinal, .enforced = item.confirmed, .confirmed = item.confirmed }, .{}, writer) catch |raw| switch (sink.failure orelse raw) {
-                    error.ResponseTooLarge => return error.SnapshotLimit,
-                    else => |failure| return failure,
-                };
-            }
-            writer.writeByte(']') catch |raw| switch (sink.failure orelse raw) {
-                error.ResponseTooLarge => return error.SnapshotLimit,
-                else => |failure| return failure,
-            };
-        }
         pub fn writeIgnoreJail(out: *query_v1.JsonStream, name: []const u8, enabled: bool, ignore_file: ?[]const u8, items: []const ignore_set.Item, hostnames: []const []const u8, limit: ?u16, redact: bool, now_us: i64) !void {
             try out.beginObject();
             try out.objectField("jail");
@@ -199,26 +94,10 @@ pub fn Methods(comptime Coordinator: type) type {
             try out.endArray();
             try out.endObject();
         }
-        fn configuredIgnoreItems(arena: std.mem.Allocator, reader: *durable.Store, name: []const u8, literals: []const []const u8, runtime: []const RuntimeIgnoreEntry, host: []const shared.IpAddress, ignoretime_s: ?u64, now_us: i64, hostnames: *[]const []const u8) ![]const ignore_set.Item {
-            const deadlines = try configuredIgnoreDeadlines(arena, reader, name, literals, ignoretime_s, .read, now_us);
-            const parseable = try arena.alloc([]const u8, literals.len);
-            const parseable_deadlines = try arena.alloc(?i64, literals.len);
-            const names = try arena.alloc([]const u8, literals.len);
-            var parseable_count: usize = 0;
-            var name_count: usize = 0;
-            for (literals, deadlines) |literal, deadline| {
-                if (shared.types.TimedEntry.parse(literal, null)) |_| {
-                    parseable[parseable_count] = literal;
-                    parseable_deadlines[parseable_count] = deadline;
-                    parseable_count += 1;
-                } else |_| {
-                    names[name_count] = literal;
-                    name_count += 1;
-                }
-            }
-            std.sort.pdq([]const u8, names[0..name_count], {}, hostnameLess);
-            hostnames.* = names[0..name_count];
-            const list = try ignore_set.EffectiveIgnore.build(arena, parseable[0..parseable_count], parseable_deadlines[0..parseable_count], runtime, host, now_us);
+        fn configuredIgnoreItems(arena: std.mem.Allocator, reader: *durable.Store, jail: IgnoreJail, runtime: []const RuntimeIgnoreEntry, now_us: i64) ![]const ignore_set.Item {
+            const deadlines = try configuredIgnoreDeadlines(arena, reader, jail.name, jail.literals, jail.ignoretime_s, .read, now_us);
+            std.sort.pdq([]const u8, jail.hostnames, {}, hostnameLess);
+            const list = try ignore_set.EffectiveIgnore.build(arena, jail.literals, deadlines, runtime, jail.host, now_us);
             return list.entries;
         }
         pub fn hostnameLess(_: void, a: []const u8, b: []const u8) bool {
@@ -227,7 +106,7 @@ pub fn Methods(comptime Coordinator: type) type {
         // Why: buildIgnore puts configured entries before ignore_file values, so the first configured_count entries are configuration.
         fn copyCustomIgnore(memory: *CaptureMemory, snapshot: *const custom_ignore.Snapshot, configured_count: usize, host: []const shared.IpAddress) !IgnoreProjection {
             if (snapshot.entries.len > custom_ignore.max_entries or configured_count > snapshot.entries.len) return error.IgnoreLimit;
-            const allocator = memory.fixed.allocator();
+            const allocator = memory.allocator();
             const items = try allocator.alloc(ignore_set.Item, snapshot.entries.len + host.len);
             const hostnames = try allocator.alloc([]const u8, custom_ignore.max_hostnames);
             var count: usize = 0;
@@ -259,7 +138,7 @@ pub fn Methods(comptime Coordinator: type) type {
         }
         fn configuredCustomIgnore(memory: *CaptureMemory, literals: []const []const u8) !IgnoreProjection {
             if (literals.len > custom_ignore.max_entries) return error.IgnoreLimit;
-            const allocator = memory.fixed.allocator();
+            const allocator = memory.allocator();
             const items = try allocator.alloc(ignore_set.Item, literals.len);
             const hostnames = try allocator.alloc([]const u8, custom_ignore.max_hostnames);
             var count: usize = 0;
@@ -300,8 +179,44 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             return .{ .items = projection.items[0..count], .hostnames = projection.hostnames[0..names] };
         }
+        // Does:  Rules out a literal that is a name by the first byte no address has, so its text is not scanned under the mutex.
+        // Holds: True for every literal that TimedEntry.parse accepts.
+        fn mayBeAddress(literal: []const u8) bool {
+            for (literal, 0..) |byte, index| switch (byte) {
+                '0'...'9', 'a'...'f', 'A'...'F', ':', '.' => if (index == shared.types.IgnoreEntry.max_text_bytes) return false,
+                else => return byte == '%' or byte == '/' or std.ascii.isWhitespace(byte),
+            };
+            return true;
+        }
+        // Does:  Copies the ignoreip of a built-in jail that is not running into the row, its addresses apart from its names.
+        // Holds: Runs under the mutex; a name hidden from the caller is counted but never copied.
+        fn copyConfiguredIgnore(memory: *CaptureMemory, literals: []const []const u8, redact: bool, row: *IgnoreJail) !void {
+            if (literals.len > query_v1.max_response_bytes / 2) return error.ResponseTooLarge;
+            const allocator = memory.allocator();
+            const addresses = try allocator.alloc([]const u8, @min(literals.len, ignore_set.max_entries_per_part));
+            const names = try allocator.alloc([]const u8, @min(literals.len, max_ignore_names));
+            var count: usize = 0;
+            for (literals, 0..) |literal, index| {
+                if (mayBeAddress(literal)) {
+                    const address = shared.types.TimedEntry.addressText(literal);
+                    if (shared.types.IgnoreEntry.parse(address)) |_| {
+                        if (count == addresses.len) return error.IgnoreCapacityExceeded;
+                        // Why: A duration is evaluated as an expression, the slowest step here, so only its text is copied now.
+                        const period = std.mem.trim(u8, literal[address.len..], &std.ascii.whitespace);
+                        addresses[count] = try std.mem.concat(allocator, u8, &.{ address, if (period.len == 0) "" else " ", period });
+                        count += 1;
+                        continue;
+                    } else |_| {}
+                }
+                if (index - count == names.len) return error.ResponseTooLarge;
+                names[index - count] = literal;
+            }
+            row.literals = addresses[0..count];
+            row.hostnames = names[0 .. literals.len - count];
+            for (row.hostnames) |*name| name.* = if (redact) redacted_text else try memory.text(name.*);
+        }
         // Holds: Runs under the mutex; own is the capture's copy of the host addresses, so host never borrows live state.
-        fn copyIgnoreJail(self: *const Coordinator, memory: *CaptureMemory, name: []const u8, runtime: ?*const Jail, own: []const shared.IpAddress) !IgnoreJail {
+        fn copyIgnoreJail(self: *const Coordinator, memory: *CaptureMemory, name: []const u8, runtime: ?*const Jail, own: []const shared.IpAddress, redact: bool) !IgnoreJail {
             const cfg = findConfigJail(self.live_cfg, name);
             const resolved: ?config.ResolvedJailConfig = if (cfg) |value| config.resolveJailFromConfig(value, self.live_cfg.defaults) else null;
             const literals = if (cfg) |value| value.ignoreip orelse self.live_cfg.defaults.ignoreip else &.{};
@@ -315,56 +230,87 @@ pub fn Methods(comptime Coordinator: type) type {
                     const view = try copyCustomIgnore(memory, consumer.ignores.live, literals.len, host);
                     items = view.items;
                     hostnames = view.hostnames;
-                } else if (ignoreCell(jail)) |cell| items = try memory.fixed.allocator().dupe(ignore_set.Item, cell.*.entries);
+                } else {
+                    const cell = ignoreCell(jail) orelse return error.HistoryUnavailable;
+                    items = try memory.allocator().dupe(ignore_set.Item, cell.*.entries);
+                }
             } else if (custom) {
                 if (cfg.?.enabled) return error.HistoryUnavailable;
                 if (literals.len > custom_ignore.max_entries) return error.IgnoreLimit;
                 for (literals) |literal| if (literal.len > 254) return error.InvalidIgnoreEntry;
             }
-            return .{
+            var row = IgnoreJail{
                 .name = try memory.text(name),
                 .enabled = if (runtime) |jail| jail.admin_enabled else false,
                 .ignore_file = if (cfg) |value| (if (value.ignore_file) |path| try memory.text(path) else null) else null,
                 .items = items,
                 .hostnames = hostnames,
                 .custom = custom,
-                .literals = if (items == null) try memory.texts(literals) else &.{},
                 .ignoretime_s = if (resolved) |value| value.ignoretime_s else null,
                 .host = host,
             };
+            if (items == null) {
+                if (custom) row.literals = try memory.texts(literals) else try copyConfiguredIgnore(memory, literals, redact, &row);
+            }
+            return row;
         }
-        pub fn ignoreRender(ctx: ?*anyopaque, arena: std.mem.Allocator, jail_filter: ?[]const u8, redact: bool, out: *query_v1.JsonStream) anyerror!void {
-            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            const reader = if (self.history_reader) |*value| value else return error.HistoryUnavailable;
-            var memory = try CaptureMemory.init(self.allocator, ignore_capture_bytes);
-            defer memory.deinit(self.allocator);
-            _ = arena;
-            memory.string_limit = ignore_string_bytes;
-            var captures: [max_jails + 1]IgnoreJail = undefined;
+        // Does:  Adds up what the selected jails hold, as the size of the block copyIgnore fills; the caller holds the mutex.
+        // Holds: The count is only a size: one that is too low costs a second copy into the largest block, never a refusal or a wrong page.
+        fn ignoreBytes(self: *const Coordinator, jail_filter: ?[]const u8, redact: bool) usize {
+            const own = self.selfAddressList().len;
+            var bytes = own * @sizeOf(shared.IpAddress);
+            var selected: usize = 0;
+            for (self.jails) |*jail| {
+                if (jail_filter) |name| if (!std.mem.eql(u8, name, jail.name)) continue;
+                selected += 1;
+                bytes += jail.name.len;
+                if (findConfigJail(self.live_cfg, jail.name)) |cfg| {
+                    if (cfg.ignore_file) |path| bytes += path.len;
+                }
+                if (jail.consumer) |consumer| {
+                    bytes += (consumer.ignores.live.entries.len + own) * @sizeOf(ignore_set.Item) + custom_ignore.max_hostnames * (@sizeOf([]const u8) + 254);
+                } else if (ignoreCell(jail)) |cell| bytes += cell.*.entries.len * @sizeOf(ignore_set.Item);
+            }
+            if (selected == 0) if (jail_filter) |name| {
+                selected = 1;
+                bytes += name.len + ignore_list_bytes;
+                if (findConfigJail(self.live_cfg, name)) |cfg| {
+                    const literals = cfg.ignoreip orelse self.live_cfg.defaults.ignoreip;
+                    if (cfg.ignore_file) |path| bytes += path.len;
+                    const custom = cfg.rule_files.len != 0;
+                    bytes += literals.len * (@sizeOf([]const u8) + if (custom) @as(usize, @sizeOf(ignore_set.Item)) else 0);
+                    // Why: The copy refuses a longer list before it reads further, and it skips a built-in jail's names if they are hidden.
+                    for (literals[0..@min(literals.len, max_ignore_names + ignore_set.max_entries_per_part)]) |literal| if (custom or !redact or mayBeAddress(literal)) {
+                        bytes += literal.len;
+                    };
+                }
+            };
+            return bytes + selected * @sizeOf(IgnoreView) + capturePadding(selected);
+        }
+        // Holds: Every jail is copied in one mutex hold, so the page shows one instant; memory.full means the block was too small for it.
+        fn copyIgnore(self: *Coordinator, reader: *durable.Store, memory: *CaptureMemory, jail_filter: ?[]const u8, redact: bool, page: *IgnorePage) !void {
+            const captures = &page.captures;
             var count: usize = 0;
-            var configured: [config.max_configured_jails]detection.Name = undefined;
-            var configured_count: usize = 0;
             var generation: [32]u8 = undefined;
             var revision: u64 = undefined;
-            var now: i64 = undefined;
             var fallback = false;
             {
                 self.mutex.lockUncancelable(shared.runtime.io());
                 defer self.mutex.unlock(shared.runtime.io());
                 generation = self.published_generation;
                 revision = self.published_revision;
-                now = self.observationWall() orelse self.start_us;
-                const own = try memory.fixed.allocator().dupe(shared.IpAddress, self.selfAddressList());
-                for (self.live_cfg.jails, 0..) |cfg, i| configured[i] = try detection.Name.init(cfg.name);
-                configured_count = self.live_cfg.jails.len;
+                page.now = self.observationWall() orelse self.start_us;
+                const own = try memory.allocator().dupe(shared.IpAddress, self.selfAddressList());
+                for (self.live_cfg.jails, 0..) |cfg, i| page.configured[i] = try detection.Name.init(cfg.name);
+                page.configured_count = self.live_cfg.jails.len;
                 for (self.jails) |*jail| {
                     if (jail.retiring and jail.custom_plan != null and findConfigJail(self.live_cfg, jail.name) == null) continue;
                     if (jail_filter) |name| if (!std.mem.eql(u8, name, jail.name)) continue;
-                    captures[count] = try copyIgnoreJail(self, &memory, jail.name, jail, own);
+                    captures[count] = try copyIgnoreJail(self, memory, jail.name, jail, own, redact);
                     count += 1;
                 }
                 if (jail_filter) |name| if (count == 0) {
-                    captures[0] = try copyIgnoreJail(self, &memory, name, null, &.{});
+                    captures[0] = try copyIgnoreJail(self, memory, name, null, &.{}, redact);
                     count = 1;
                     fallback = true;
                 };
@@ -377,46 +323,60 @@ pub fn Methods(comptime Coordinator: type) type {
             try beginConfigRead(reader, generation);
             errdefer reader.rollback();
             if (try reader.adminRevision() != revision) return error.InvalidatedCursor;
-            var stored: [128]durable.Store.IgnoreJailCount = undefined;
-            const stored_count = try reader.ignoreEntryJailsTx(&stored);
+            page.stored_count = try reader.ignoreEntryJailsTx(&page.stored);
             var filtered: [ignore_set.max_entries_per_part]RuntimeIgnoreEntry = undefined;
             const filtered_count = if (fallback and !captures[0].custom) try reader.ignoreEntriesTx(captures[0].name, &filtered) else 0;
             if (fallback and filtered_count == 0) {
                 var found = false;
-                for (configured[0..configured_count]) |name| if (std.mem.eql(u8, name.slice(), captures[0].name)) {
+                for (page.configured[0..page.configured_count]) |name| if (std.mem.eql(u8, name.slice(), captures[0].name)) {
                     found = true;
                     break;
                 };
                 if (!found) return error.UnknownJail;
             }
-            const built = try memory.fixed.allocator().alloc(struct { items: []const ignore_set.Item, hostnames: []const []const u8 }, count);
+            const built = try memory.allocator().alloc(IgnoreView, count);
             for (captures[0..count], built) |jail, *view| {
                 if (jail.custom) {
-                    const projection = normalizeCustomIgnore(if (jail.items) |items| .{ .items = items, .hostnames = jail.hostnames } else try configuredCustomIgnore(&memory, jail.literals));
+                    const projection = normalizeCustomIgnore(if (jail.items) |items| .{ .items = items, .hostnames = jail.hostnames } else try configuredCustomIgnore(memory, jail.literals));
                     view.* = .{ .items = projection.items, .hostnames = projection.hostnames };
                     continue;
                 }
-                var hostnames: []const []const u8 = &.{};
                 const items: []const ignore_set.Item = if (jail.items) |values| values else try configuredIgnoreItems(
-                    memory.fixed.allocator(),
+                    memory.allocator(),
                     reader,
-                    jail.name,
-                    jail.literals,
+                    jail,
                     if (fallback) filtered[0..filtered_count] else &.{},
-                    jail.host,
-                    jail.ignoretime_s,
-                    now,
-                    &hostnames,
+                    page.now,
                 );
-                view.* = .{ .items = items, .hostnames = hostnames };
+                view.* = .{ .items = items, .hostnames = jail.hostnames };
             }
             try reader.commitTransaction();
             if (!self.unchanged(generation)) return error.InvalidatedCursor;
+            page.views = built;
+        }
+        pub fn ignoreRender(ctx: ?*anyopaque, arena: std.mem.Allocator, jail_filter: ?[]const u8, redact: bool, out: *query_v1.JsonStream) anyerror!void {
+            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
+            const reader = if (self.history_reader) |*value| value else return error.HistoryUnavailable;
+            _ = arena;
+            var page = IgnorePage{};
+            self.mutex.lockUncancelable(shared.runtime.io());
+            const counted = ignoreBytes(self, jail_filter, redact);
+            self.mutex.unlock(shared.runtime.io());
+            var memory = try CaptureMemory.init(self.allocator, @min(counted, ignore_capture_bytes));
+            defer memory.deinit(self.allocator);
+            copyIgnore(self, reader, &memory, jail_filter, redact, &page) catch |failure| {
+                if (!memory.full or memory.backing.len == ignore_capture_bytes) return failure;
+                // Why: The lists can grow after the count; the largest block holds every supported page, so one more copy settles it.
+                memory.deinit(self.allocator);
+                memory.backing = &.{};
+                memory = try CaptureMemory.init(self.allocator, ignore_capture_bytes);
+                try copyIgnore(self, reader, &memory, jail_filter, redact, &page);
+            };
             try out.objectField("limit");
             try out.write(ignore_set.distinct_bound);
             try out.objectField("jails");
             try out.beginArray();
-            for (captures[0..count], built) |jail, view| try writeIgnoreJail(
+            for (page.captures[0..page.views.len], page.views) |jail, view| try writeIgnoreJail(
                 out,
                 jail.name,
                 jail.enabled,
@@ -425,15 +385,15 @@ pub fn Methods(comptime Coordinator: type) type {
                 view.hostnames,
                 if (jail.custom) custom_ignore.max_entries else null,
                 redact,
-                now,
+                page.now,
             );
             try out.endArray();
             try out.objectField("unconfigured");
             try out.beginArray();
-            if (jail_filter == null) for (stored[0..stored_count]) |item| {
+            if (jail_filter == null) for (page.stored[0..page.stored_count]) |item| {
                 const name = item.jail[0..item.jail_len];
                 var found = false;
-                for (configured[0..configured_count]) |cfg| if (std.mem.eql(u8, cfg.slice(), name)) {
+                for (page.configured[0..page.configured_count]) |cfg| if (std.mem.eql(u8, cfg.slice(), name)) {
                     found = true;
                     break;
                 };

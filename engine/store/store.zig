@@ -18,6 +18,7 @@ pub const latest_schema: i64 = 30;
 pub const load_repair_schema: i64 = 24;
 pub const load_repair = @import("load_repair_migration.zig");
 pub const ban_records = @import("ban_records.zig");
+pub const ClockFloors = @import("receipts.zig").ClockFloors;
 pub const SchemaReadyOptions = struct {
     maximum_pending: usize,
     migration: load_repair.Options,
@@ -693,7 +694,6 @@ pub const Store = struct {
     pub const repeatPage = RecordReadsMethods.repeatPage;
     pub const lookup = RecordReadsMethods.lookup;
     pub const standingPage = RecordReadsMethods.standingPage;
-    pub const promotionsWaiting = RecordReadsMethods.promotionsWaiting;
     pub const list_read = @import("list_read.zig");
     const ListReadMethods = list_read.Methods(@This());
     pub const listEditions = ListReadMethods.listEditions;
@@ -775,6 +775,7 @@ pub const Store = struct {
     pub const admitInstallation = EffectsMethods.admitInstallation;
     pub const effectClock = EffectsMethods.effectClock;
     pub const commitEffectClock = EffectsMethods.commitEffectClock;
+    pub const writeEffectClock = EffectsMethods.writeEffectClock;
 
     const ConsumerRetryMethods = @import("consumer_retry.zig").Methods(@This());
     pub const RetryPoolSample = ConsumerRetryMethods.RetryPoolSample;
@@ -818,6 +819,7 @@ pub const Store = struct {
     pub const checkConsumerBatch = ConsumerManifestsMethods.checkConsumerBatch;
     pub const checkConsumerTime = ConsumerManifestsMethods.checkConsumerTime;
     pub const commitConsumerClock = ConsumerManifestsMethods.commitConsumerClock;
+    pub const writeConsumerClock = ConsumerManifestsMethods.writeConsumerClock;
     pub const writeConsumerBatch = ConsumerManifestsMethods.writeConsumerBatch;
     pub const RekeyReport = ConsumerManifestsMethods.RekeyReport;
     pub const CursorRekey = ConsumerManifestsMethods.CursorRekey;
@@ -860,7 +862,7 @@ pub const Store = struct {
     pub const installationSnapshotDetailed = OpenMethods.installationSnapshotDetailed;
 
     const ReceiptsMethods = @import("receipts.zig").Methods(@This());
-    pub const readRetryClock = ReceiptsMethods.readRetryClock;
+    pub const readClockFloors = ReceiptsMethods.readClockFloors;
     pub const admissionClock = ReceiptsMethods.admissionClock;
     pub const readAdmissionClock = ReceiptsMethods.readAdmissionClock;
     pub const readReceiptClock = ReceiptsMethods.readReceiptClock;
@@ -871,12 +873,14 @@ pub const Store = struct {
     pub const validateReceiptGeneration = ReceiptsMethods.validateReceiptGeneration;
     pub const beginReceipt = ReceiptsMethods.beginReceipt;
     pub const reserveReceiptStep = ReceiptsMethods.reserveReceiptStep;
+    pub const writePendingReceipt = ReceiptsMethods.writePendingReceipt;
     pub const restoreReceipt = ReceiptsMethods.restoreReceipt;
 
     const RecordCommitMethods = @import("record_commit.zig").Methods(@This());
     pub const commitRecord = RecordCommitMethods.commitRecord;
     pub const validateRecord = RecordCommitMethods.validateRecord;
     pub const commitRecordStep = RecordCommitMethods.commitRecordStep;
+    pub const writeFileCheckpoint = RecordCommitMethods.writeFileCheckpoint;
 
     const SourcePositionsMethods = @import("source_positions.zig").Methods(@This());
     pub const SourceMaintenance = SourcePositionsMethods.SourceMaintenance;
@@ -886,7 +890,6 @@ pub const Store = struct {
     pub const sourceMaintenance = SourcePositionsMethods.sourceMaintenance;
     pub const recordSequence = SourcePositionsMethods.recordSequence;
     pub const recordGeneration = SourcePositionsMethods.recordGeneration;
-    pub const previousRange = SourcePositionsMethods.previousRange;
     pub const advanceSourceSequence = SourcePositionsMethods.advanceSourceSequence;
     pub const sourceCursor = SourcePositionsMethods.sourceCursor;
     pub const revision = SourcePositionsMethods.revision;

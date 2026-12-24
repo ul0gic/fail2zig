@@ -15,28 +15,26 @@ netlink.
 
 ## Processing and durable state
 
-File and journal records enter bounded native ingestion. A complete record receives a durable
-receipt before processing. Detection, policy, retry state, source progress and enforcement intent
-are committed consistently; in-memory publication and source acknowledgement follow the commit.
-Original event and receipt times survive retry and restart.
+The daemon assigns each complete record a receipt time before filtering it.
+For files, one storage worker processes up to 64 records from one file in a
+single SQLite transaction. The file reader's workspace usually holds 63
+typical lines or about 24 lines of the maximum 2,048 bytes. Each record has
+its own savepoint.
 
-File records are committed in groups. The records that one poll turn of one file source
-yields, up to 64, are written in one write transaction (`BEGIN IMMEDIATE`, one savepoint
-per record, one `COMMIT`) with one `fsync`. The batch is also bounded by the source's
-workspace: about 24 records of the maximum 2,048-byte line, or 63 typical lines. Within
-a group:
+Every line goes through the filter's time and eligibility checks. When a
+new, eligible file line matches nothing and the filter keeps no correlation
+state, the worker can save its progress without storing a separate event
+or receipt row. A single checkpoint covers consecutive lines. The same
+transaction saves any partial failure counts, ban decisions and firewall
+work, and removes older source records that are no longer needed.
 
-- each record still gets its receipt and retry step inside the transaction;
-- the same transaction deletes the records of that source's previous frame that nothing
-  still needs;
-- the source is acknowledged for those records only after the `COMMIT` returns, so a
-  `kill -9` at any point never loses or re-reads an acknowledged record.
+The reader acknowledges only the completed lines covered by a successful
+commit. If a line [waits for a correlation key or active ban slot](#admission-and-backpressure),
+the worker saves its first receipt time and stops the checkpoint before
+that line. A restart retries it at its original age.
 
-One record can commit in its own turn. A refusal leaves earlier records free to
-commit and reports its cause. A [wait for a correlation key or active ban
-slot](#admission-and-backpressure) keeps the waiting record's first receipt.
-Journal sources keep one commit per record. Every commit uses
-`synchronous=FULL`, and one storage worker writes them all.
+Journal sources commit progress one record at a time. All commits use
+`synchronous=FULL`.
 
 SQLite stores source checkpoints and receipts beside the four forms of ban state:
 
@@ -77,9 +75,9 @@ outcome and changes only that source's position:
 
 ### Malformed encoding
 
-Malformed-file repair replaces invalid encoding sequences and embedded NUL/CR with U+FFFD
-for matching, while preserving the original raw hash, byte range, receipt and source
-generation.
+For matching, the file reader replaces invalid encoding sequences and embedded
+NUL/CR with U+FFFD. It identifies the input by the original bytes and their
+position in the file. Repair leaves the receipt time and source generation unchanged.
 
 - Damaged address tokens cannot supply a ban target; an intact address can still match
   when another field contains replacement text.
@@ -401,12 +399,34 @@ policy decisions, installed protection, uncertainty and degraded dependencies.
 
 ### How a request is handled
 
-One event loop thread serves the socket, the HTTP endpoints, timers and signals; one
-storage worker owns the SQLite connection and every transaction. An administrative
-command or a reload, from the socket or from `SIGHUP`, is checked and parsed on the
-loop, handed to the worker, and the loop goes back to serving. It never waits for the
-worker. When the worker finishes, it wakes the loop through an eventfd. The loop
-records the outcome and replies if the caller is still waiting.
+The daemon runs three threads:
+
+| Thread       | Work                                                                                      |
+| ------------ | ----------------------------------------------------------------------------------------- |
+| `fail2zig`   | The event loop: the socket, the HTTP endpoints, timers and signals. It serves from memory. |
+| `f2z-worker` | The storage worker: detection, enforcement, and every write to SQLite.                    |
+| `f2z-reader` | The query reader: the queries that need stored facts, on a read-only connection.          |
+
+An administrative command or a reload, from the socket or from `SIGHUP`, is checked and
+parsed on the loop, handed to the worker, and the loop goes back to serving. It never
+waits for the worker. When the worker finishes, it wakes the loop through an eventfd.
+The loop records the outcome and replies if the caller is still waiting.
+
+Queries work the same way. The loop answers `status`, `health`, `config`, `firewall`
+and `stats` itself, because they need only memory. Every other query goes to the reader,
+which takes one at a time. Others wait on their connection, and the one that has waited
+longest goes next. A query that is blocked in SQLite therefore holds up only the
+queries behind it. The loop keeps answering `health` and `status` and taking commands,
+and a healthy worker keeps detecting and banning.
+
+The worker itself still depends on SQLite. While the database is locked, detection and
+new bans stop, and most commands are rejected or stay `pending`. `firewall withdraw`
+still works. `health` and `status` report the failure once the worker has given up
+waiting.
+
+When the daemon stops, it does not wait for a query that is still inside SQLite. It
+finishes the shutdown work first, logs `stop ended a storage query that had not
+finished` and exits. The reader cannot write, so nothing stored is lost.
 
 The daemon has one slot for an administrative command and one for a reload.
 A `pending` reply leaves the slot occupied until the request finishes. A second
@@ -597,14 +617,13 @@ partial count by replacing its oldest entry. `StorageCapacity` means the
 write would exceed the [page budget](#state-file-pages), which reserves
 room to confirm, release or expire existing bans.
 
-Each record in a batch has a savepoint. When all eight keys of a
-correlation rule are live, a start for another key waits with
-`ContextCapacity`. Only its receipt and clock floor have been written.
-If all active slots are occupied, `RetryCapacity` can occur after the
-store has changed the record and its retry state. The store rolls back
-those changes and restores the first receipt and clock floor.
+When all eight keys of a correlation rule are live, a start for another
+key waits with `ContextCapacity`. If all active slots are occupied,
+`RetryCapacity` can occur after the store has changed the record and its
+retry state. In either case, the worker rolls back the waiting record's
+changes and preserves its first receipt and clock floor.
 
-In both cases the store commits the receipt with any earlier completed
+The store commits the receipt with any earlier completed
 records, even when the waiting record is first in the batch. Retries
 and restarts reuse that time, so an undated line can age out while it
 waits. The source advances only through the completed records.

@@ -18,9 +18,14 @@ pub const Record = struct {
     receipt_time: ?@import("../time/time.zig").Timestamp = null,
     journal_fields: ?[]const JournalField = null,
     journal_monotonic_us: ?u64 = null,
+    file_incarnation: ?[16]u8 = null,
     byte_start: ?u64 = null,
     byte_end: ?u64 = null,
 };
+
+pub fn fileCheckpointId(buffer: *[128]u8, incarnation: [16]u8, offset: u64) ![]const u8 {
+    return @import("std").fmt.bufPrint(buffer, "file:baseline:{x}:{d}", .{ &incarnation, offset });
+}
 
 pub fn warnOversized(record: Record, jail: []const u8, now_ms: u64, last_notice_ms: *?u64) void {
     const bytes = record.oversized_bytes orelse return;

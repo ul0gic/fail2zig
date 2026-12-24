@@ -363,11 +363,6 @@ pub fn Methods(comptime Store: type) type {
             return page;
         }
 
-        // Does:  Counts the active placements a fourth strike placed while standing was full or unavailable.
-        pub fn promotionsWaiting(self: *Store) Error!i64 {
-            return self.integer("SELECT count(*) FROM placement INDEXED BY placement_work WHERE state<>3 AND state=1 AND flags&6<>0;");
-        }
-
         // Does:  Returns the matched text kept for a placement id, copied into the allocator; null when none is kept.
         pub fn recordMatch(self: *Store, allocator: std.mem.Allocator, id: i64) !?[]u8 {
             var row = try self.statement("SELECT d.match FROM cause_detail d JOIN placer c ON c.id=d.placer WHERE d.id=?1 AND " ++ visible_match ++ ";");

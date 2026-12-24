@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 fail2zig maintainers
-// Does:  Builds the status, metrics and health pages and the protection state and cause the status line shares.
+// Does:  Builds the status and metrics pages and the protection state and cause the status line shares.
 // Holds: Status and metrics values are captured while the coordinator mutex is held and serialized only after it is released.
 
 const std = @import("std");
@@ -11,20 +11,19 @@ const build_options = @import("build_options");
 const version = build_options.version;
 const diag_mod = @import("../diag/diag.zig");
 const query_v1 = @import("../net/query_v1.zig");
-const readiness = @import("../platform/readiness.zig");
 const metrics_mod = @import("../diag/metrics.zig");
 const http = @import("../net/http.zig");
 const health = @import("../platform/storage_health.zig");
 const daemon = @import("daemon.zig");
 const ban_limits = @import("../ban/limits.zig");
 const effect = @import("../effect/effect.zig");
-const standing_check = @import("../runtime/standing_check.zig");
 const Jail = daemon.Jail;
 const Knowledge = daemon.Knowledge;
 const query_mod = @import("query.zig");
 const query_lists = @import("query_lists.zig");
+const list_table = @import("../runtime/list_table.zig");
 const CaptureMemory = query_mod.CaptureMemory;
-const legacy_allowance = query_mod.legacy_allowance;
+const JsonStream = query_v1.JsonStream;
 const LossJson = query_mod.LossJson;
 const SourceJson = query_mod.SourceJson;
 const status_capture_bytes = query_mod.status_capture_bytes;
@@ -108,8 +107,19 @@ pub fn Methods(comptime Coordinator: type) type {
             }
             return out[0..count];
         }
+        // Does:  Writes each field of value as a key of the open object; a null optional is left out or written as null.
+        fn members(out: *JsonStream, value: anytype, comptime nulls: enum { omit, write }) !void {
+            inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+                const item = @field(value, name);
+                const absent = if (@typeInfo(@TypeOf(item)) == .optional) nulls == .omit and item == null else false;
+                if (!absent) {
+                    try out.objectField(name);
+                    try out.write(item);
+                }
+            }
+        }
         // Holds: Every row is a SourceJson object; a held row only adds resolver_cause and held_ms after the shared keys.
-        fn renderSources(out: *std.ArrayListUnmanaged(u8), writer: *std.Io.Writer, sources: []SourceJson, held: []const HeldSource) !void {
+        fn writeSources(out: *JsonStream, sources: []SourceJson, held: []const HeldSource) !void {
             std.sort.pdq(SourceJson, sources, {}, struct {
                 fn less(_: void, x: SourceJson, y: SourceJson) bool {
                     return switch (std.mem.order(u8, x.jail, y.jail)) {
@@ -119,21 +129,15 @@ pub fn Methods(comptime Coordinator: type) type {
                     };
                 }
             }.less);
-            try writer.writeByte('[');
-            for (sources, 0..) |row, i| {
-                if (i != 0) try writer.writeByte(',');
-                try std.json.Stringify.value(row, .{}, writer);
+            try out.beginArray();
+            for (sources) |row| try out.write(row);
+            for (held) |entry| {
+                try out.beginObject();
+                try members(out, entry.row, .write);
+                try members(out, .{ .resolver_cause = entry.resolver_cause, .held_ms = entry.held_ms }, .write);
+                try out.endObject();
             }
-            for (held, sources.len..) |entry, i| {
-                if (i != 0) try writer.writeByte(',');
-                try std.json.Stringify.value(entry.row, .{}, writer);
-                if (out.items[out.items.len - 1] != '}') return error.InvalidStatusPayload;
-                out.items.len -= 1;
-                try writer.writeAll(",\"resolver_cause\":");
-                try std.json.Stringify.value(entry.resolver_cause, .{}, writer);
-                try writer.print(",\"held_ms\":{d}}}", .{entry.held_ms});
-            }
-            try writer.writeByte(']');
+            try out.endArray();
         }
         pub const Protection = enum { active, @"log-only", unknown, degraded };
         pub const ProtectionView = struct { protection: Protection, cause: []const u8 };
@@ -173,10 +177,15 @@ pub fn Methods(comptime Coordinator: type) type {
             const cause: []const u8 = if (gate.phase == .intervention and gate.last_failure != null) @errorName(gate.last_failure.?.cause) else if (observation.clock_uncertain) "ClockUncertain" else if (observation.stalled) "WorkerStalled" else if (withdrawn) "FirewallWithdrawn" else if (known != null and known.? == .none and knowledge_cause != null) knowledge_cause.? else if (self.overBlocking()) "EffectRemovalOverdue" else if (knowledge_cause) |value| value else if (gate.last_failure) |failure| @errorName(failure.cause) else if (self.published_effects) |effects| if (effects.cause) |value| @errorName(value) else none_cause else if (self.backend_failure) |failure| @errorName(failure) else none_cause;
             return .{ .protection = protection, .cause = cause };
         }
-        pub fn statusPayload(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, redact: bool) !void {
-            return self.statusPayloadLimit(out, a, redact, legacy_allowance);
+        // Does:  Appends one status page to out, for the readers that keep their own buffer and limit.
+        pub fn statusPayload(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, redact: bool, limit: usize) !void {
+            var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = limit };
+            var stream = JsonStream{ .writer = sink.writer() };
+            statusRender(self, a, redact, &stream) catch |raw| return sink.failure orelse raw;
         }
-        pub fn statusPayloadLimit(self: *Coordinator, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, redact: bool, limit: usize) !void {
+        // Holds: Every value is one the daemon published, copied in one mutex hold; no store read can delay or fail the page.
+        pub fn statusRender(ctx: ?*anyopaque, a: std.mem.Allocator, redact: bool, out: *JsonStream) anyerror!void {
+            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
             var memory = try CaptureMemory.init(a, status_capture_bytes);
             defer memory.deinit(a);
             var generation_hex: [64]u8 = undefined;
@@ -258,86 +267,86 @@ pub fn Methods(comptime Coordinator: type) type {
                         .next_committed_expiry_us = observation.next_committed_expiry_us,
                         .memory_admission_bytes = self.resources.snapshot().used_bytes,
                         .uptime_seconds = if (observation.clock_uncertain) @as(?u64, null) else @as(u64, @intCast(@max(0, @divTrunc(now -| self.start_us, 1_000_000)))),
+                        .paused_sources = paused_sources,
                     },
-                    .paused = paused_sources,
+                    .now_us = now,
+                    .retention_s = self.live_cfg.global.history_retention,
+                    .ceiling = self.live_cfg.global.standing_ceiling,
+                    .standing = self.startup_standing,
+                    .standing_view = self.published_standing,
+                    .list_load = if (query_lists.statusRow(&self.list_table)) |row| @as(?list_table.Row, row.*) else null,
                     .waiting_sources = waiting_sources,
                     .intake_waiting = self.published_intake_waiting,
                     .host_addresses_cause = if (self.self_address_retry) |retry| @as(?[]const u8, @errorName(retry.cause)) else null,
                     .footprint = self.published_footprint,
                     .pool = self.published_pool,
+                    .promotions_waiting = if (self.owner_publication_pending) @as(?usize, null) else self.owner_held,
+                    // Why: A sample taken before a storage failure does not establish what the state file holds now.
+                    .history = if (gate.phase == .healthy) self.published_pool.history else null,
                     .sources = try captureSources(self, &memory, redact),
                     .held = try captureHolds(self, &memory, redact, effect_ms, &held_buffer),
                 };
             };
-            var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = limit };
-            const writer = sink.writer();
-            const payload_start = out.items.len;
-            std.json.Stringify.value(captured.payload, .{ .emit_null_optional_fields = false }, writer) catch |raw| return sink.failure orelse raw;
-            if (out.items.len == payload_start or out.items[out.items.len - 1] != '}') return error.InvalidStatusPayload;
-            out.items.len -= 1;
-            writer.print(",\"paused_sources\":{d}", .{captured.paused}) catch |raw| return sink.failure orelse raw;
-            if (captured.footprint) |footprint| {
-                writer.print(
-                    ",\"state_file_bytes\":{d},\"state_file_pages\":{d},\"state_file_max_pages\":{d},\"state_file_used_pages\":{d},\"state_file_capacity_pages\":{d},\"state_file_owed_pages\":",
-                    .{ footprint.bytes, footprint.pages, footprint.max_pages, footprint.used_pages, footprint.capacity_pages },
-                ) catch |raw| return sink.failure orelse raw;
-                std.json.Stringify.value(footprint.owed_pages, .{}, writer) catch |raw| return sink.failure orelse raw;
-            }
-            writer.print(",\"intake\":\"{s}\",\"intake_cause\":", .{if (captured.intake_waiting) "waiting" else "open"}) catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(if (captured.intake_waiting) @as(?[]const u8, "StorageCapacity") else null, .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.print(",\"waiting_sources\":{d}", .{captured.waiting_sources}) catch |raw| return sink.failure orelse raw;
-            writer.print(",\"host_addresses\":\"{s}\",\"host_addresses_cause\":", .{if (captured.host_addresses_cause == null) "read" else "unreadable"}) catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(captured.host_addresses_cause, .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.print(",\"pool_sample_available\":{},\"pool_sample_pending\":{},\"pool_sample_as_of_us\":", .{ captured.pool.sample != null, captured.pool.pending }) catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(if (captured.pool.sample) |sample| @as(?i64, sample.as_of_us) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
-            if (captured.pool.sample) |sample| {
-                const pool = sample.occupancy;
-                writer.print(",\"pool_tracked\":{d},\"pool_banned\":{d},\"pool_tracking_limit\":{d},\"pool_ban_limit\":{d}", .{ pool.tracked, pool.banned, pool.tracking_limit, pool.ban_limit }) catch |raw| return sink.failure orelse raw;
-            }
-            const retention_s, const now_us, const ceiling, const standing, const standing_view, const list_load = retention: {
-                self.mutex.lockUncancelable(shared.runtime.io());
-                defer self.mutex.unlock(shared.runtime.io());
-                const cfg = self.live_cfg.global;
-                const shown: ?@import("../runtime/list_table.zig").Row = if (query_lists.statusRow(&self.list_table)) |row| row.* else null;
-                break :retention .{ cfg.history_retention, self.observationWall() orelse self.start_us, cfg.standing_ceiling, self.startup_standing, self.published_standing, shown };
-            };
-            const records_since_us: ?i64, const shed_through_us: ?i64, const waiting: ?i64 = if (self.history_reader) |*reader|
-                .{ try reader.recordsSince(), try reader.shedThroughUs(), try reader.promotionsWaiting() }
-            else
-                .{ null, null, null };
-            const held_s = if (shed_through_us) |through| @min(retention_s, @as(u64, @intCast(@divFloor(@max(0, now_us -| through), std.time.us_per_s)))) else retention_s;
-            writer.writeAll(",\"active\":{\"held\":") catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(if (captured.pool.sample) |sample| @as(?u32, sample.occupancy.banned) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.print(",\"cap\":{d}}},\"standing\":{{\"available\":{},\"unavailable_cause\":", .{ ban_limits.active_cap, standing }) catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(standingUnavailableCause(standing, self.startup_backend), .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.writeAll(",\"entries\":") catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(captured.pool.standing_entries, .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.print(",\"ceiling\":{d},\"ceiling_setting\":\"standing_ceiling\",\"promotions_waiting\":", .{ceiling}) catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(waiting, .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.writeAll(",\"pending\":") catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(if (standing_view) |view| @as(?u64, view.pending) else null, .{}, writer) catch |raw| return sink.failure orelse raw;
-            renderStandingSets(writer, standing_view) catch |raw| return sink.failure orelse raw;
-            query_lists.writeStatusLoad(writer, list_load, redact) catch |raw| return sink.failure orelse raw;
-            writer.writeByte('}') catch |raw| return sink.failure orelse raw;
-            writer.print(",\"records\":{{\"retention_asked_s\":{d},\"retention_held_s\":{d},\"records_since_us\":", .{ retention_s, held_s }) catch |raw| return sink.failure orelse raw;
-            std.json.Stringify.value(records_since_us, .{}, writer) catch |raw| return sink.failure orelse raw;
-            writer.writeByte('}') catch |raw| return sink.failure orelse raw;
-            writer.writeAll(",\"sources\":") catch |raw| return sink.failure orelse raw;
-            renderSources(out, writer, captured.sources, captured.held) catch |raw| return sink.failure orelse raw;
-            writer.print(",\"schema_version\":{d}}}", .{query_v1.schema_version}) catch |raw| return sink.failure orelse raw;
-        }
-        // Does:  Writes the sets key of the standing object: one item a set, empty when no firewall manager has published them.
-        fn renderStandingSets(writer: *std.Io.Writer, view: ?standing_check.View) std.Io.Writer.Error!void {
-            try writer.writeAll(",\"sets\":[");
-            if (view) |published| for (published.sets, 0..) |set, index| {
-                if (index != 0) try writer.writeByte(',');
-                try writer.print("{{\"name\":\"{s}\",\"family\":\"{s}\",\"entries\":{d},\"confirmed\":{},\"confirmed_us\":", .{ set.name, set.family, set.entries, set.confirmed });
-                try std.json.Stringify.value(set.confirmed_us, .{}, writer);
-                try writer.writeAll(",\"loaded_us\":");
-                try std.json.Stringify.value(set.loaded_us, .{}, writer);
-                if (set.reload_percent) |percent| try writer.print(",\"reload\":{{\"percent\":{d}}}}}", .{percent}) else try writer.writeAll(",\"reload\":null}");
-            };
-            try writer.writeByte(']');
+            const retention_s = captured.retention_s;
+            const held_s: ?u64 = if (captured.history) |history| held: {
+                const through = history.shed_through_us orelse break :held retention_s;
+                break :held @min(retention_s, @as(u64, @intCast(@divFloor(@max(0, captured.now_us -| through), std.time.us_per_s))));
+            } else null;
+            const sample = captured.pool.sample;
+            try out.beginObject();
+            try members(out, captured.payload, .omit);
+            if (captured.footprint) |footprint| try members(out, .{
+                .state_file_bytes = footprint.bytes,
+                .state_file_pages = footprint.pages,
+                .state_file_max_pages = footprint.max_pages,
+                .state_file_used_pages = footprint.used_pages,
+                .state_file_capacity_pages = footprint.capacity_pages,
+                .state_file_owed_pages = footprint.owed_pages,
+            }, .write);
+            try members(out, .{
+                .intake = if (captured.intake_waiting) @as([]const u8, "waiting") else "open",
+                .intake_cause = if (captured.intake_waiting) @as(?[]const u8, "StorageCapacity") else null,
+                .waiting_sources = captured.waiting_sources,
+                .host_addresses = if (captured.host_addresses_cause == null) @as([]const u8, "read") else "unreadable",
+                .host_addresses_cause = captured.host_addresses_cause,
+                .pool_sample_available = sample != null,
+                .pool_sample_pending = captured.pool.pending,
+                .pool_sample_as_of_us = if (sample) |value| @as(?i64, value.as_of_us) else null,
+            }, .write);
+            if (sample) |value| try members(out, .{
+                .pool_tracked = value.occupancy.tracked,
+                .pool_banned = value.occupancy.banned,
+                .pool_tracking_limit = value.occupancy.tracking_limit,
+                .pool_ban_limit = value.occupancy.ban_limit,
+            }, .write);
+            try out.objectField("active");
+            try out.write(.{ .held = if (sample) |value| @as(?u32, value.occupancy.banned) else null, .cap = ban_limits.active_cap });
+            try out.objectField("standing");
+            try out.beginObject();
+            try members(out, .{
+                .available = captured.standing,
+                .unavailable_cause = standingUnavailableCause(captured.standing, self.startup_backend),
+                .entries = captured.pool.standing_entries,
+                .ceiling = captured.ceiling,
+                .ceiling_setting = "standing_ceiling",
+                .promotions_waiting = captured.promotions_waiting,
+                .pending = if (captured.standing_view) |view| @as(?u64, view.pending) else null,
+            }, .write);
+            try out.objectField("sets");
+            try query_v1.writeStandingSets(out, captured.standing_view);
+            try query_lists.writeStatusLoad(out, captured.list_load, redact);
+            try out.endObject();
+            try out.objectField("records");
+            try out.write(.{
+                .retention_asked_s = retention_s,
+                .retention_held_s = held_s,
+                .records_since_us = if (captured.history) |history| history.since_us else null,
+            });
+            try out.objectField("sources");
+            try writeSources(out, captured.sources, captured.held);
+            try out.objectField("schema_version");
+            try out.write(query_v1.schema_version);
+            try out.endObject();
         }
         pub fn knowledgeAgeMs(self: *const Coordinator, now_ms: ?u64) ?u64 {
             const readback = self.published_view.readback_ns orelse return null;
@@ -404,30 +413,6 @@ pub fn Methods(comptime Coordinator: type) type {
             if (jail.source_missing) return 2;
             if (jailPaused(jail) or !jail.healthy) return 1;
             return 0;
-        }
-        pub fn healthView(ctx: ?*anyopaque, out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator) !void {
-            const self: *Coordinator = @ptrCast(@alignCast(ctx.?));
-            const report = self.readinessReport();
-            var sink = query_v1.ByteSink{ .out = out, .allocator = a, .limit = http.max_response_bytes };
-            readiness.writeJson(report, sink.writer()) catch |raw| return sink.failure orelse raw;
-        }
-        pub const StatusQuery = struct { coordinator: *Coordinator, redact: bool };
-        pub fn statusCallback(ctx: ?*anyopaque, a: std.mem.Allocator, out: *std.array_list.Managed(u8)) anyerror!void {
-            const query: *StatusQuery = @ptrCast(@alignCast(ctx.?));
-            var unmanaged: std.ArrayListUnmanaged(u8) = .empty;
-            defer unmanaged.deinit(a);
-            try query.coordinator.statusPayload(&unmanaged, a, query.redact);
-            if (unmanaged.items.len > query_v1.max_response_bytes) return error.ResponseTooLarge;
-            try out.ensureTotalCapacityPrecise(query_v1.max_response_bytes);
-            out.appendSliceAssumeCapacity(unmanaged.items);
-        }
-        pub fn healthCallback(ctx: ?*anyopaque, a: std.mem.Allocator, out: *std.array_list.Managed(u8)) anyerror!void {
-            var unmanaged: std.ArrayListUnmanaged(u8) = .empty;
-            defer unmanaged.deinit(a);
-            try healthView(ctx, &unmanaged, a);
-            if (unmanaged.items.len > query_v1.max_response_bytes) return error.ResponseTooLarge;
-            try out.ensureTotalCapacityPrecise(query_v1.max_response_bytes);
-            out.appendSliceAssumeCapacity(unmanaged.items);
         }
     };
 }
